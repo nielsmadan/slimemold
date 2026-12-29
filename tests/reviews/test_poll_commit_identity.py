@@ -1,9 +1,13 @@
 import json
+from collections.abc import Mapping
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
 
 from slimemold.cli import main
+from slimemold.commands import common as _common
+from slimemold.commands.poll_rounds import deliver_poll
 from slimemold.reviews import github, poll_delivery, poll_memory, poll_worker
 from slimemold.reviews.poll import (
     Actor,
@@ -17,7 +21,9 @@ from slimemold.reviews.poll import (
     load_settings,
     observe,
 )
-from slimemold.reviews.poll_memory import Notice, Reader, advance
+from slimemold.reviews.poll_memory import Memory, Notice, Reader, advance, remember_identity
+from slimemold.runtime.events import Sink
+from slimemold.scheduler.clock_io import ServiceError, Services
 
 BASE_CONFIG = """
 dev = "fleet-dev"
@@ -39,6 +45,45 @@ owners = ["alder", "birch"]
 
 DEV_EMAIL = "dev@example.com"
 ALT_EMAIL = "12345+fleet-dev@users.noreply.github.com"
+
+# Exact poll.json schema keys from the previous release before commit_emails.
+PREVIOUS_MEMORY_KEYS = {
+    "version",
+    "repos",
+    "turns",
+    "pending",
+    "resume",
+    "unreachable_since",
+    "outage_told",
+    "faults",
+}
+PREVIOUS_REPO_KEYS = {"red_main", "merged_at", "pulls", "red_main_told"}
+PREVIOUS_SEEN_KEYS = {
+    "agent",
+    "reviewer",
+    "review_head",
+    "red_head",
+    "conflicted",
+    "answered",
+    "maintainer_head",
+    "maintainer_rounds",
+    "maintainer_involved",
+    "maintainer_asked",
+    "maintainer_renewed",
+    "unclaimed",
+}
+PREVIOUS_NOTICE_KEYS = {"to", "kind", "repo", "number", "mark", "key", "tries", "message"}
+PREVIOUS_NOTICE_KINDS = {
+    "review",
+    "changes",
+    "red",
+    "conflict",
+    "merged",
+    "unclaimed",
+    "red-main",
+    "maintainer",
+    "unreachable",
+}
 
 
 def _actor(name: str, email: str, login: str | None = None) -> dict[str, object]:
@@ -66,10 +111,7 @@ def _commit_node(
     }
 
 
-def _reply(
-    *pulls: dict[str, object],
-    include_recent: bool = True,
-) -> bytes:
+def _reply(*pulls: dict[str, object], include_recent: bool = True) -> bytes:
     nodes = []
     for item in pulls:
         node = dict(item)
@@ -97,13 +139,15 @@ def _reply(
     ).encode()
 
 
-def _pull_node(
+def _pull_node(  # noqa: PLR0913
     number: int,
     head: str,
     commits: list[dict[str, object]],
     *,
     author: str = "fleet-dev",
     has_previous: bool = False,
+    checks: str = "SUCCESS",
+    incomplete_requests: bool = False,
 ) -> dict[str, object]:
     return {
         "number": number,
@@ -111,14 +155,14 @@ def _pull_node(
         "headRefOid": head,
         "mergeable": "MERGEABLE",
         "author": {"login": author},
-        "reviewRequests": {"pageInfo": {"hasNextPage": False}, "nodes": []},
+        "reviewRequests": {"pageInfo": {"hasNextPage": incomplete_requests}, "nodes": []},
         "latestReviews": {"pageInfo": {"hasNextPage": False}, "nodes": []},
         "commits": {
             "nodes": [
                 {
                     "commit": {
                         "oid": head,
-                        "statusCheckRollup": {"state": "SUCCESS"},
+                        "statusCheckRollup": {"state": checks},
                         "checkSuites": {"nodes": []},
                     }
                 }
@@ -138,6 +182,67 @@ def _settings(tmp_path: Path, emails: list[str] | None = None) -> Settings:
     loaded = load_settings(path)
     assert loaded is not None
     return loaded
+
+
+def _details(settings: Settings, found: poll_memory.Round) -> dict[str, str]:
+    return {
+        n.trigger_id: detail
+        for n in found.ready
+        if n.kind == "commit-identity"
+        and n.number is not None
+        and n.repo in found.snapshots
+        and (detail := identity_detail(settings, found.snapshots[n.repo], n.number, n.mark))
+        is not None
+    }
+
+
+class _Recorder(Sink):
+    def __init__(self) -> None:
+        self.events: list[Mapping[str, object]] = []
+
+    def write(self, event: Mapping[str, object], trigger: str | None = None) -> None:
+        del trigger
+        self.events.append(event)
+
+
+def _delivery(
+    tmp_path: Path,
+    settings: Settings,
+    sent: list[tuple[str, str]],
+    *,
+    fail: bool = False,
+) -> _common.PollDelivery:
+    state = tmp_path / "state"
+    state.mkdir(exist_ok=True)
+    config = tmp_path / "config"
+    config.mkdir(exist_ok=True)
+
+    class _Services(Services):
+        def check_recipient(self, agent: str) -> None:
+            del agent
+
+        def board(self, *args: str, timeout: float = 12) -> dict[str, object]:
+            del timeout
+            if args[0] == "dm":
+                if fail:
+                    raise ServiceError("temporary failure")
+                sent.append((args[1], args[2]))
+                return {
+                    "message": {
+                        "id": "cb_1234567890ab",
+                        "receipts": [{"recipient": args[1], "ping_state": "sent"}],
+                    }
+                }
+            raise AssertionError(f"unexpected board call: {args}")
+
+    paths = _common.ClockPaths(
+        state_dir=state,
+        config_home=config,
+        home=tmp_path,
+        env={},
+        alert_command=None,
+    )
+    return _common.PollDelivery(settings, _Services({}, None), (), paths, False, [])
 
 
 def test_config_omits_commit_emails_by_default(tmp_path: Path) -> None:
@@ -222,82 +327,78 @@ def test_foreign_identity_reported_once_survives_restart_and_re_reports_new_fore
 ) -> None:
     settings = _settings(tmp_path, [DEV_EMAIL])
     project = settings.repos[0]
-    memory_path = tmp_path / "poll.json"
+    memory_path = tmp_path / "state" / poll_memory.NAME
+    memory_path.parent.mkdir(exist_ok=True)
     c1, c2, c3 = "1" * 40, "2" * 40, "3" * 40
     dev = _actor("fleet-dev", DEV_EMAIL, "fleet-dev")
     bad1 = _actor("Test", "test@example.com")
     bad2 = _actor("Throwaway", "throwaway@invalid")
+    empty = _reply()
 
-    def run_round(
-        memory: poll_memory.Memory | None,
-        pulls: list[dict[str, object]],
-    ) -> poll_memory.Round:
+    def run_round(memory: Memory | None, pulls: list[dict[str, object]]) -> poll_memory.Round:
         raw = _reply(*pulls)
-        empty = _reply()
 
         def read(repo: Repo, since: str | None) -> Snapshot:
             payload = raw if repo.slug == "o/project" else empty
-            return github.fetch(
-                repo.slug,
-                "tok",
-                lambda _b, _t: payload,
-                since=since,
-                commits=True,
-            )
+            return github.fetch(repo.slug, "tok", lambda _b, _t: payload, since=since, commits=True)
 
-        reader = Reader(read, github.Unreachable, lambda: False)
-        return advance(settings, memory, {}, reader, 1000)
+        return advance(settings, memory, {}, Reader(read, github.Unreachable, lambda: False), 1000)
 
-    # First look baselines the repo without sending.
     base = run_round(None, [])
     poll_memory.save(memory_path, base.memory)
     reloaded = poll_memory.load(memory_path)
 
-    # Foreign commit appears -> reported once with commit SHA, identity, and guidance.
     first = run_round(reloaded, [_pull_node(7, c1, [_commit_node(c1, bad1)])])
     assert len(first.ready) == 1
     notice = first.ready[0]
-    assert notice.kind == "commit-identity"
-    assert notice.to == "lead-a"
-    assert notice.number == 7
-    assert notice.mark == c1
+    assert (notice.kind, notice.to, notice.number, notice.mark) == (
+        "commit-identity",
+        "lead-a",
+        7,
+        c1,
+    )
     detail = identity_detail(settings, first.snapshots["o/project"], 7, notice.mark)
     assert detail == f"{c1[:12]} (author and committer: Test <test@example.com>)"
 
-    letters = poll_delivery.letters(first.ready, details={notice.trigger_id: detail})
-    assert len(letters) == 1
-    body = letters[0].text
-    assert c1[:12] in body
-    assert "Test <test@example.com>" in body
-    assert "rewrite the commit with the right identity" in body
-    assert "Git configuration" in body
-    assert "https://github.com/o/project/pull/7" in body
-
-    # Worker routing also covers commit-identity with the same message text.
+    body = poll_delivery.letters(first.ready, details={notice.trigger_id: detail})[0].text
+    for expected in (
+        c1[:12],
+        "Test <test@example.com>",
+        "rewrite the commit with the right identity",
+        "Git configuration",
+        "https://github.com/o/project/pull/7",
+    ):
+        assert expected in body
     assert poll_worker.applies(project, notice)
     assert "Test <test@example.com>" in poll_worker.text(notice, detail)
 
-    # Mark delivered, save to disk, and reload to simulate a restart.
-    saved_memory = poll_memory.Memory(
-        repos=first.memory.repos,
-        turns=first.memory.turns,
-        pending=(),
+    # Deliver and save to disk, then reload to simulate a restart.
+    sent: list[tuple[str, str]] = []
+    delivered_mem, failed = deliver_poll(
+        _delivery(tmp_path, settings, sent),
+        first.memory,
+        first.ready,
+        _Recorder(),
+        details=_details(settings, first),
     )
-    poll_memory.save(memory_path, saved_memory)
+    assert not failed
+    assert len(sent) == 1
+    poll_memory.save(memory_path, delivered_mem)
+    assert (memory_path.with_name(poll_memory.IDENTITY_NAME)).exists()
     after_restart = poll_memory.load(memory_path)
 
     # Same head with same foreign commit -> silent.
     again = run_round(after_restart, [_pull_node(7, c1, [_commit_node(c1, bad1)])])
     assert again.ready == ()
 
-    # New head with a valid commit on top of the already-reported foreign commit -> still silent.
+    # New head with a valid commit on top -> still silent.
     pushed_ok = run_round(
         again.memory,
         [_pull_node(7, c2, [_commit_node(c1, bad1), _commit_node(c2, dev)])],
     )
     assert pushed_ok.ready == ()
 
-    # New head with a NEW foreign commit -> reported again with the new commit and identity.
+    # New head with a NEW foreign commit -> reported again with only the new commit's SHA/identity.
     pushed_bad = run_round(
         pushed_ok.memory,
         [
@@ -319,7 +420,152 @@ def test_foreign_identity_reported_once_survives_restart_and_re_reports_new_fore
     second_detail = identity_detail(
         settings, pushed_bad.snapshots["o/project"], 7, second_notice.mark
     )
-    assert second_detail == (f"{c3[:12]} (committer: Throwaway <throwaway@invalid>) and 1 more")
+    assert second_detail == f"{c3[:12]} (committer: Throwaway <throwaway@invalid>)"
+    assert "more" not in second_detail
+
+
+def test_two_commits_at_once_one_gone_before_delivery_other_told_once(tmp_path: Path) -> None:
+    settings = _settings(tmp_path, [DEV_EMAIL])
+    memory_path = tmp_path / "state" / poll_memory.NAME
+    memory_path.parent.mkdir(exist_ok=True)
+    c1, c2 = "1" * 40, "2" * 40
+    bad1 = _actor("Test1", "test1@example.com")
+    bad2 = _actor("Test2", "test2@example.com")
+    empty = _reply()
+
+    def run_round(memory: Memory | None, pulls: list[dict[str, object]]) -> poll_memory.Round:
+        raw = _reply(*pulls)
+
+        def read(repo: Repo, since: str | None) -> Snapshot:
+            payload = raw if repo.slug == "o/project" else empty
+            return github.fetch(repo.slug, "tok", lambda _b, _t: payload, since=since, commits=True)
+
+        return advance(settings, memory, {}, Reader(read, github.Unreachable, lambda: False), 1000)
+
+    base = run_round(None, [])
+    # Round 1: two foreign commits appear at once -> two notices, one per commit, no "and 1 more".
+    r1 = run_round(
+        base.memory, [_pull_node(7, c2, [_commit_node(c1, bad1), _commit_node(c2, bad2)])]
+    )
+    assert [n.mark for n in r1.ready] == [c1, c2]
+    details1 = _details(settings, r1)
+    assert (
+        details1[r1.ready[0].trigger_id]
+        == f"{c1[:12]} (author and committer: Test1 <test1@example.com>)"
+    )
+    assert (
+        details1[r1.ready[1].trigger_id]
+        == f"{c2[:12]} (author and committer: Test2 <test2@example.com>)"
+    )
+    grouped = poll_delivery.letters(r1.ready, details=details1)
+    assert len(grouped) == 1
+    assert c1[:12] in grouped[0].text and c2[:12] in grouped[0].text
+    assert "more" not in grouped[0].text
+
+    # Delivery fails on Round 1 -> neither commit is recorded as told.
+    sent: list[tuple[str, str]] = []
+    mem1, _ = deliver_poll(
+        _delivery(tmp_path, settings, sent, fail=True),
+        r1.memory,
+        r1.ready,
+        _Recorder(),
+        details=details1,
+    )
+    assert sent == []
+    poll_memory.save(memory_path, mem1)
+    assert not memory_path.with_name(poll_memory.IDENTITY_NAME).exists()
+
+    # Round 2: c1 disappeared before delivery, only c2 remains -> c2 is told once.
+    r2 = run_round(poll_memory.load(memory_path), [_pull_node(7, c2, [_commit_node(c2, bad2)])])
+    assert [n.mark for n in r2.ready] == [c2]
+    mem2, failed = deliver_poll(
+        _delivery(tmp_path, settings, sent),
+        r2.memory,
+        r2.ready,
+        _Recorder(),
+        details=_details(settings, r2),
+    )
+    assert not failed
+    assert len(sent) == 1
+    assert c2[:12] in sent[0][1]
+    assert "Test2 <test2@example.com>" in sent[0][1]
+    poll_memory.save(memory_path, mem2)
+
+    # Round 3: c2 is now silent.
+    r3 = run_round(poll_memory.load(memory_path), [_pull_node(7, c2, [_commit_node(c2, bad2)])])
+    assert r3.ready == ()
+
+
+def test_restart_between_finding_and_delivery_and_failed_delivery_retried(tmp_path: Path) -> None:
+    settings = _settings(tmp_path, [DEV_EMAIL])
+    memory_path = tmp_path / "state" / poll_memory.NAME
+    memory_path.parent.mkdir(exist_ok=True)
+    c1 = "a" * 40
+    bad = _actor("Test", "test@example.com")
+    empty = _reply()
+
+    def run_round(memory: Memory | None) -> poll_memory.Round:
+        raw = _reply(_pull_node(7, c1, [_commit_node(c1, bad)]))
+
+        def read(repo: Repo, since: str | None) -> Snapshot:
+            payload = raw if repo.slug == "o/project" else empty
+            return github.fetch(repo.slug, "tok", lambda _b, _t: payload, since=since, commits=True)
+
+        return advance(settings, memory, {}, Reader(read, github.Unreachable, lambda: False), 1000)
+
+    base = advance(
+        settings,
+        None,
+        {},
+        Reader(
+            lambda r, s: github.fetch(r.slug, "tok", lambda _b, _t: empty, since=s, commits=True),
+            github.Unreachable,
+            lambda: False,
+        ),
+        1000,
+    )
+    poll_memory.save(memory_path, base.memory)
+
+    # Finding occurs, then process restarts before delivery happens.
+    found = run_round(poll_memory.load(memory_path))
+    assert [n.mark for n in found.ready] == [c1]
+    assert found.memory.pending == ()
+    poll_memory.save(memory_path, found.memory)
+    assert not memory_path.with_name(poll_memory.IDENTITY_NAME).exists()
+
+    # After restart, commit is found again; delivery fails -> retried on next round.
+    after_restart = run_round(poll_memory.load(memory_path))
+    assert [n.mark for n in after_restart.ready] == [c1]
+    sent: list[tuple[str, str]] = []
+    after_fail, _ = deliver_poll(
+        _delivery(tmp_path, settings, sent, fail=True),
+        after_restart.memory,
+        after_restart.ready,
+        _Recorder(),
+        details=_details(settings, after_restart),
+    )
+    assert sent == []
+    poll_memory.save(memory_path, after_fail)
+    assert not memory_path.with_name(poll_memory.IDENTITY_NAME).exists()
+
+    # Next round succeeds -> delivered once and saved to poll-identity.json.
+    retry = run_round(poll_memory.load(memory_path))
+    assert [n.mark for n in retry.ready] == [c1]
+    after_ok, failed = deliver_poll(
+        _delivery(tmp_path, settings, sent),
+        retry.memory,
+        retry.ready,
+        _Recorder(),
+        details=_details(settings, retry),
+    )
+    assert not failed
+    assert len(sent) == 1
+    poll_memory.save(memory_path, after_ok)
+    assert memory_path.with_name(poll_memory.IDENTITY_NAME).exists()
+
+    # Next round is silent.
+    final = run_round(poll_memory.load(memory_path))
+    assert final.ready == ()
 
 
 def test_non_fault_cases_are_silent(tmp_path: Path) -> None:
@@ -367,70 +613,109 @@ def test_foreign_address_linked_to_unrelated_account_is_reported(tmp_path: Path)
     assert found[0].detail == f"{head[:12]} (author and committer: Test <test@example.com>)"
 
 
-def test_without_setting_nothing_is_reported(tmp_path: Path) -> None:
-    settings = _settings(tmp_path)
-    project = settings.repos[0]
-    head = "f" * 40
-    foreign = _actor("Test", "test@example.com")
-    raw = _reply(_pull_node(10, head, [_commit_node(head, foreign)]))
-    snap = github.fetch("o/project", "tok", lambda _b, _t: raw, commits=True)
-    outcome = observe(settings, project, RepoMemory(), {}, snap)
-    assert [e for e in outcome.events if e.kind == "commit-identity"] == []
-
-
-def test_pending_notice_withdrawn_when_rewritten_clean(tmp_path: Path) -> None:
-    settings = _settings(tmp_path, [DEV_EMAIL])
-    c1, c2 = "1" * 40, "2" * 40
-    dev = _actor("fleet-dev", DEV_EMAIL, "fleet-dev")
+def test_without_setting_nothing_is_reported_and_sidecar_is_removed(tmp_path: Path) -> None:
+    without_emails = _settings(tmp_path)
+    memory_path = tmp_path / "state" / poll_memory.NAME
+    memory_path.parent.mkdir(exist_ok=True)
+    identity_path = memory_path.with_name(poll_memory.IDENTITY_NAME)
+    c1 = "f" * 40
     bad = _actor("Test", "test@example.com")
 
-    raw_bad = _reply(_pull_node(7, c1, [_commit_node(c1, bad)]))
-    raw_clean = _reply(_pull_node(7, c2, [_commit_node(c2, dev)]))
+    seeded = Memory(repos={"o/project": RepoMemory(identity_told={7: frozenset({c1})})})
+    poll_memory.save(memory_path, seeded)
+    assert identity_path.exists()
+
+    raw = _reply(_pull_node(7, c1, [_commit_node(c1, bad)]))
+    snap = github.fetch("o/project", "tok", lambda _b, _t: raw, commits=True)
+    outcome = observe(without_emails, without_emails.repos[0], RepoMemory(), {}, snap)
+    assert [e for e in outcome.events if e.kind == "commit-identity"] == []
+
+    # Without commit_emails, stripping identity_told and saving removes poll-identity.json.
+    loaded = poll_memory.load(memory_path)
+    assert loaded is not None
+    cleared = replace(
+        loaded,
+        repos={slug: replace(repo, identity_told={}) for slug, repo in loaded.repos.items()},
+    )
+    poll_memory.save(memory_path, cleared)
+    assert not identity_path.exists()
+
+
+def test_poll_json_matches_previous_schema_after_skipped_incomplete_and_waiting_rounds(
+    tmp_path: Path,
+) -> None:
+    settings = _settings(tmp_path, [DEV_EMAIL])
+    memory_path = tmp_path / "state" / poll_memory.NAME
+    memory_path.parent.mkdir(exist_ok=True)
+    c1, c2 = "1" * 40, "2" * 40
+    bad = _actor("Test", "test@example.com")
+    empty = _reply()
+
     base = advance(
         settings,
         None,
         {},
         Reader(
-            lambda r, s: github.fetch(
-                r.slug, "tok", lambda _b, _t: _reply(), since=s, commits=True
-            ),
+            lambda r, s: github.fetch(r.slug, "tok", lambda _b, _t: empty, since=s, commits=True),
             github.Unreachable,
             lambda: False,
         ),
         1000,
     )
-    # Queue a pending notice (not delivered yet).
-    queued = advance(
+    # Seed one already-told commit in poll-identity.json.
+    seeded = remember_identity(base.memory, Notice("lead-a", "commit-identity", "o/project", 7, c1))
+    poll_memory.save(memory_path, seeded)
+
+    # Round with:
+    # - o/project having an incomplete PR (#8) AND a red PR (#7) with a new foreign commit (c2)
+    # - o/shared skipped due to deadline expiration
+    raw_project = _reply(
+        _pull_node(7, c2, [_commit_node(c1, bad), _commit_node(c2, bad)], checks="FAILURE"),
+        _pull_node(8, c2, [_commit_node(c2, bad)], incomplete_requests=True),
+    )
+    calls = 0
+
+    def expired() -> bool:
+        return calls >= 1
+
+    def read(repo: Repo, since: str | None) -> Snapshot:
+        nonlocal calls
+        calls += 1
+        return github.fetch(repo.slug, "tok", lambda _b, _t: raw_project, since=since, commits=True)
+
+    found = advance(
         settings,
-        base.memory,
+        poll_memory.load(memory_path),
         {},
-        Reader(
-            lambda r, s: github.fetch(r.slug, "tok", lambda _b, _t: raw_bad, since=s, commits=True),
-            github.Unreachable,
-            lambda: False,
-        ),
+        Reader(read, github.Unreachable, expired),
         1010,
     )
-    assert len(queued.memory.pending) == 1
-    assert queued.memory.pending[0].kind == "commit-identity"
+    assert any(line.get("status") == "skipped" for line in found.lines)
+    assert any(line.get("status") == "incomplete" for line in found.lines)
+    assert any(n.kind == "commit-identity" and n.mark == c2 for n in found.ready)
 
-    # Next round: PR rewritten cleanly -> pending notice is withdrawn.
-    cleared = advance(
-        settings,
-        queued.memory,
-        {},
-        Reader(
-            lambda r, s: github.fetch(
-                r.slug, "tok", lambda _b, _t: raw_clean, since=s, commits=True
-            ),
-            github.Unreachable,
-            lambda: False,
-        ),
-        1020,
+    # Failed delivery leaves red pending in poll.json while commit-identity never enters poll.json.
+    sent: list[tuple[str, str]] = []
+    after, _ = deliver_poll(
+        _delivery(tmp_path, settings, sent, fail=True),
+        found.memory,
+        found.ready,
+        _Recorder(),
+        details=_details(settings, found),
     )
-    assert cleared.ready == ()
-    assert cleared.memory.pending == ()
-    assert any(line.get("status") == "withdrawn" for line in cleared.lines)
+    poll_memory.save(memory_path, after)
+
+    # Validate poll.json against the exact schema keys accepted by the previous version.
+    raw_json = json.loads(memory_path.read_text(encoding="utf-8"))
+    assert set(raw_json) <= PREVIOUS_MEMORY_KEYS
+    for repo_data in raw_json["repos"].values():
+        assert set(repo_data) <= PREVIOUS_REPO_KEYS
+        for seen_data in repo_data["pulls"].values():
+            assert set(seen_data) <= PREVIOUS_SEEN_KEYS
+    for pending_data in raw_json["pending"]:
+        assert set(pending_data) <= PREVIOUS_NOTICE_KEYS
+        assert pending_data["kind"] in PREVIOUS_NOTICE_KINDS
+    assert poll_memory.load(memory_path) is not None
 
 
 def test_preview_cli_shows_commit_identity_and_commits_cut_without_sending(
@@ -478,78 +763,7 @@ def test_preview_cli_shows_commit_identity_and_commits_cut_without_sending(
     assert cut[0]["number"] == 7
     assert cut[0]["read"] == 1
     assert not (state / "poll.json").exists()
-
-
-def test_encode_omits_identity_fields_when_unused() -> None:
-    memory = poll_memory.Memory(
-        repos={"o/project": RepoMemory(pulls={7: Seen(agent="alder")})},
-        pending=(Notice("alder", "red", "o/project", 7, "a" * 40),),
-    )
-    encoded = poll_memory.encode(memory)
-    pull_data = encoded["repos"]["o/project"]["pulls"]["7"]  # type: ignore[index]
-    assert "identity_commits" not in pull_data
-    pending_data = encoded["pending"][0]  # type: ignore[index]
-    assert "detail" not in pending_data
-
-
-def test_pending_notice_survives_head_advance_and_forgetting_does_not_re_report_delivered(
-    tmp_path: Path,
-) -> None:
-    settings = _settings(tmp_path, [DEV_EMAIL])
-    c1, c2, c3 = "1" * 40, "2" * 40, "3" * 40
-    dev = _actor("fleet-dev", DEV_EMAIL, "fleet-dev")
-    bad1 = _actor("Test1", "test1@example.com")
-    bad2 = _actor("Test2", "test2@example.com")
-    empty = _reply()
-
-    def run_round(
-        memory: poll_memory.Memory | None,
-        pulls: list[dict[str, object]],
-    ) -> poll_memory.Round:
-        raw = _reply(*pulls)
-
-        def read(repo: Repo, since: str | None) -> Snapshot:
-            payload = raw if repo.slug == "o/project" else empty
-            return github.fetch(repo.slug, "tok", lambda _b, _t: payload, since=since, commits=True)
-
-        return advance(settings, memory, {}, Reader(read, github.Unreachable, lambda: False), 1000)
-
-    base = run_round(None, [])
-    # Round 1: c1 queued, not delivered yet.
-    r1 = run_round(base.memory, [_pull_node(7, c1, [_commit_node(c1, bad1)])])
-    assert [n.mark for n in r1.ready] == [c1]
-
-    # Round 2: c2 (also foreign) pushed while c1 is still pending -> both stay ready, c1 not dropped.
-    r2 = run_round(
-        r1.memory,
-        [_pull_node(7, c2, [_commit_node(c1, bad1), _commit_node(c2, bad2)])],
-    )
-    assert [n.mark for n in r2.ready] == [c1, c2]
-
-    # Round 3: mark c1 delivered, keep c2 pending, push clean c3 on top -> c2 stays ready, c1 silent.
-    after_c1_sent = poll_memory.Memory(
-        repos=r2.memory.repos,
-        turns=r2.memory.turns,
-        pending=tuple(n for n in r2.memory.pending if n.mark == c2),
-    )
-    r3 = run_round(
-        after_c1_sent,
-        [
-            _pull_node(
-                7, c3, [_commit_node(c1, bad1), _commit_node(c2, bad2), _commit_node(c3, dev)]
-            )
-        ],
-    )
-    assert [n.mark for n in r3.ready] == [c2]
-
-    # Round 4: rewrite c2 cleanly while c2 is still pending -> c2 withdrawn, c1 still remembered.
-    r4 = run_round(
-        r3.memory,
-        [_pull_node(7, c3, [_commit_node(c1, bad1), _commit_node(c3, dev)])],
-    )
-    assert r4.ready == ()
-    assert r4.memory.pending == ()
-    assert r4.memory.repos["o/project"].pulls[7].identity_commits == (c1,)
+    assert not (state / poll_memory.IDENTITY_NAME).exists()
 
 
 def test_unclaimed_shared_repo_holds_until_claimed(tmp_path: Path) -> None:
@@ -575,40 +789,6 @@ def test_unclaimed_shared_repo_holds_until_claimed(tmp_path: Path) -> None:
     assert found[0].to == ("alder",)
 
 
-def test_removing_commit_emails_clears_identity_commits_on_next_round(tmp_path: Path) -> None:
-    without_emails = _settings(tmp_path)
-    memory_path = tmp_path / "poll.json"
-    c1, c2 = "1" * 40, "2" * 40
-    bad = _actor("Test", "test@example.com")
-    raw_project = _reply(_pull_node(7, c1, [_commit_node(c1, bad)]))
-    raw_shared = _reply(_pull_node(8, c2, [_commit_node(c2, bad)]))
-
-    def read(repo: Repo, since: str | None) -> Snapshot:
-        payload = raw_project if repo.slug == "o/project" else raw_shared
-        return github.fetch(repo.slug, "tok", lambda _b, _t: payload, since=since, commits=True)
-
-    # Seed poll.json with remembered identity_commits on both a lead repo and an unclaimed shared PR.
-    seeded = poll_memory.Memory(
-        repos={
-            "o/project": RepoMemory(pulls={7: Seen(identity_commits=(c1,))}),
-            "o/shared": RepoMemory(pulls={8: Seen(identity_commits=(c2,))}),
-        }
-    )
-    poll_memory.save(memory_path, seeded)
-    assert "identity_commits" in memory_path.read_text(encoding="utf-8")
-
-    # One poll round without commit_emails clears identity_commits from every open PR.
-    after = advance(
-        without_emails,
-        poll_memory.load(memory_path),
-        {},
-        Reader(read, github.Unreachable, lambda: False),
-        1000,
-    )
-    poll_memory.save(memory_path, after.memory)
-    assert "identity_commits" not in memory_path.read_text(encoding="utf-8")
-
-
 def test_missing_detail_falls_back_to_short_commit_sha() -> None:
     sha = "abcdef1234567890" + "0" * 24
     notice = Notice("lead-a", "commit-identity", "o/project", 7, sha)
@@ -619,3 +799,108 @@ def test_missing_detail_falls_back_to_short_commit_sha() -> None:
     worker_text = poll_worker.text(notice)
     assert sha[:12] in worker_text
     assert "unknown" not in worker_text
+
+
+def test_waiting_callboard_receipt_reconciles_without_duplicate_dm(tmp_path: Path) -> None:
+    settings = _settings(tmp_path, [DEV_EMAIL])
+    memory_path = tmp_path / "state" / poll_memory.NAME
+    memory_path.parent.mkdir(exist_ok=True)
+    c1 = "e" * 40
+    bad = _actor("Test", "test@example.com")
+    raw = _reply(_pull_node(7, c1, [_commit_node(c1, bad)]))
+    empty = _reply()
+
+    def run_round(memory: Memory | None) -> poll_memory.Round:
+        def read(repo: Repo, since: str | None) -> Snapshot:
+            payload = raw if repo.slug == "o/project" else empty
+            return github.fetch(repo.slug, "tok", lambda _b, _t: payload, since=since, commits=True)
+
+        return advance(settings, memory, {}, Reader(read, github.Unreachable, lambda: False), 1000)
+
+    base = advance(
+        settings,
+        None,
+        {},
+        Reader(
+            lambda r, s: github.fetch(r.slug, "tok", lambda _b, _t: empty, since=s, commits=True),
+            github.Unreachable,
+            lambda: False,
+        ),
+        1000,
+    )
+    poll_memory.save(memory_path, base.memory)
+
+    calls: list[tuple[str, ...]] = []
+    config = tmp_path / "config"
+    config.mkdir(exist_ok=True)
+
+    class _WaitingServices(Services):
+        def __init__(self, ping_state: str) -> None:
+            super().__init__({}, None)
+            self.ping_state = ping_state
+
+        def check_recipient(self, agent: str) -> None:
+            del agent
+
+        def board(self, *args: str, timeout: float = 12) -> dict[str, object]:
+            del timeout
+            calls.append(args)
+            if args[0] == "dm":
+                return {
+                    "message": {
+                        "id": "cb_abcdef123456",
+                        "receipts": [
+                            {
+                                "recipient": args[1],
+                                "ping_state": "pending",
+                                "bellhop_id": "bh_1",
+                            }
+                        ],
+                    }
+                }
+            if args[0] == "receipts":
+                return {"receipts": [{"recipient": "lead-a", "ping_state": self.ping_state}]}
+            raise AssertionError(f"unexpected board call: {args}")
+
+    paths = _common.ClockPaths(
+        state_dir=memory_path.parent,
+        config_home=config,
+        home=tmp_path,
+        env={},
+        alert_command=None,
+    )
+
+    # Round 1: DM is stored in Callboard with ping_state=pending (WAITING).
+    r1 = run_round(poll_memory.load(memory_path))
+    d1 = _common.PollDelivery(settings, _WaitingServices("pending"), (), paths, False, [])
+    m1, _ = deliver_poll(d1, r1.memory, r1.ready, _Recorder(), details=_details(settings, r1))
+    poll_memory.save(memory_path, m1)
+    assert [c[0] for c in calls] == ["dm"]
+    assert json.loads(memory_path.read_text(encoding="utf-8"))["pending"] == []
+
+    # Round 2: next poll reconciles the stored receipt instead of sending a duplicate DM.
+    calls.clear()
+    r2 = run_round(poll_memory.load(memory_path))
+    assert r2.ready == ()
+    d2 = _common.PollDelivery(settings, _WaitingServices("sent"), (), paths, False, [])
+    m2, failed = deliver_poll(d2, r2.memory, r2.ready, _Recorder(), details=_details(settings, r2))
+    assert not failed
+    poll_memory.save(memory_path, m2)
+    assert [c[0] for c in calls] == ["receipts"]
+
+    # Round 3: commit is now recorded as delivered -> silent.
+    r3 = run_round(poll_memory.load(memory_path))
+    assert r3.ready == ()
+    assert m2.identity_pending == ()
+    assert m2.repos["o/project"].identity_told == {7: frozenset({c1})}
+
+
+def test_load_identity_ignores_non_ascii_digit_keys(tmp_path: Path) -> None:
+    path = tmp_path / poll_memory.IDENTITY_NAME
+    path.write_text(
+        json.dumps({"version": 1, "repos": {"o/project": {"²": ["a" * 40], "7": ["b" * 40]}}}),
+        encoding="utf-8",
+    )
+    repos, pending = poll_memory.load_identity(path)
+    assert repos == {"o/project": {7: frozenset({"b" * 40})}}
+    assert pending == ()

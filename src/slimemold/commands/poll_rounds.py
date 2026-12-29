@@ -56,7 +56,7 @@ from slimemold.reviews.poll_delivery import (
     wake,
 )
 from slimemold.reviews.poll_delivery import batch as notice_batch
-from slimemold.reviews.poll_memory import Memory, Notice, told
+from slimemold.reviews.poll_memory import Memory, Notice, remember_identity, told
 from slimemold.runtime import callboard_routes
 from slimemold.runtime.events import STDOUT, Sink, stamp
 from slimemold.runtime.layout import load_agents
@@ -174,6 +174,7 @@ class Posting:
     failed: bool = False
     late: bool = False
     details: Mapping[str, str] = field(default_factory=dict)
+    on_delivered: Callable[[Sequence[Notice]], None] | None = None
 
     def out_of_time(self) -> bool:
         if time.monotonic() < self.deadline:
@@ -215,6 +216,8 @@ class Posting:
                     "apply": True,
                 }
                 self.sink.write(stamp(row, self.now), notice.trigger_id)
+            if self.on_delivered is not None:
+                self.on_delivered(sent)
         elif given_up:
             self.failed = True
             stale = [n for n in given_up if n.kind == poll_stale.KIND]
@@ -324,6 +327,8 @@ class Posting:
                 pending, _ = settled(self.pending, (notice,), DONE)
                 self.pending = pending
                 self.trail("sent", notice, step, key=step.key)
+                if self.on_delivered is not None:
+                    self.on_delivered((notice,))
                 self.save(self.pending, ())
             elif step.to == poll_worker.LEAD:
                 if poll_worker.slot(notice) in ledger and step.reason != poll_worker_send.GIVEN_UP:
@@ -434,20 +439,34 @@ def deliver_poll(  # noqa: PLR0913
 
     def persist(pending: tuple[Notice, ...], finished: Sequence[Notice]) -> None:
         nonlocal kept
-        kept = replace(kept, pending=pending)
+        kept = replace(
+            kept,
+            pending=tuple(n for n in pending if n.kind != "commit-identity"),
+            identity_pending=tuple(
+                n for n in pending if n.kind == "commit-identity" and n.message is not None
+            ),
+        )
         for notice in finished:
             kept = told(kept, notice)
         poll_memory.save(delivery.paths.state_dir / poll_memory.NAME, kept)
 
+    def delivered(sent: Sequence[Notice]) -> None:
+        nonlocal kept
+        for notice in sent:
+            kept = remember_identity(kept, notice)
+
+    initial_pending = (*kept.pending, *kept.identity_pending)
+    ephemeral = tuple(n for n in ready if n.kind == "commit-identity" and n not in initial_pending)
     posting = Posting(
         delivery,
         sink,
-        kept.pending,
+        (*initial_pending, *ephemeral),
         persist,
         time.time(),
         deadline,
         failed=bool(odd),
         details=details or {},
+        on_delivered=delivered,
     )
     for notice in odd:
         posting.note("dropped", error=f"no message is known for {notice.trigger_id}; dropped")
@@ -457,7 +476,11 @@ def deliver_poll(  # noqa: PLR0913
     posting.send_findings(due, branches)
     posting.send_recovered(memory, set(posting.pending) & delivery.recovered)
     posting.finish_receipts(later)
-    return replace(kept, pending=posting.pending), posting.failed
+    remaining = tuple(n for n in posting.pending if n.kind != "commit-identity")
+    remaining_identity = tuple(
+        n for n in posting.pending if n.kind == "commit-identity" and n.message is not None
+    )
+    return replace(kept, pending=remaining, identity_pending=remaining_identity), posting.failed
 
 
 def deliver_updates(

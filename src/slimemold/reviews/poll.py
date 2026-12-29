@@ -407,13 +407,13 @@ class Seen:
     maintainer_asked: bool = False
     maintainer_renewed: bool = False
     unclaimed: int = 0
-    identity_commits: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
 class PullState:
     seen: Seen
     finding_to: str | None
+    identity_told: frozenset[str] = frozenset()
 
 
 @dataclass(frozen=True)
@@ -425,9 +425,14 @@ class RepoMemory:
     red_main_assigned: tuple[str, ...] = ()
     finding_targets: Mapping[int, str] | None = field(default_factory=dict)
     cancelled: frozenset[str] = frozenset()
+    identity_told: Mapping[int, frozenset[str]] = field(default_factory=dict)
 
     def pull_state(self, number: int) -> PullState:
-        return PullState(self.pulls.get(number, Seen()), (self.finding_targets or {}).get(number))
+        return PullState(
+            self.pulls.get(number, Seen()),
+            (self.finding_targets or {}).get(number),
+            self.identity_told.get(number, frozenset()),
+        )
 
 
 @dataclass(frozen=True)
@@ -578,8 +583,7 @@ def format_actor(actor: Actor) -> str:
     return "unknown"
 
 
-def format_foreign(items: Sequence[tuple[Commit, tuple[str, ...]]]) -> str:
-    commit, roles = items[0]
+def format_foreign_commit(commit: Commit, roles: tuple[str, ...]) -> str:
     short = commit.oid[:12]
     if roles == ("author", "committer") and (
         commit.author.name,
@@ -591,49 +595,40 @@ def format_foreign(items: Sequence[tuple[Commit, tuple[str, ...]]]) -> str:
             f"{role}: {format_actor(commit.author if role == 'author' else commit.committer)}"
             for role in roles
         )
-    extra = f" and {len(items) - 1} more" if len(items) > 1 else ""
-    return f"{short} ({who}){extra}"
+    return f"{short} ({who})"
 
 
 def identity_detail(settings: Settings, snapshot: Snapshot, number: int, mark: str) -> str | None:
     pull = next((p for p in snapshot.pulls if p.number == number), None)
     if pull is None:
         return None
-    foreign = foreign_commits(settings, pull)
-    if not foreign:
-        return None
-    ordered = [
-        *(item for item in foreign if item[0].oid == mark),
-        *(item for item in foreign if item[0].oid != mark),
-    ]
-    return format_foreign(ordered)
+    for commit, roles in foreign_commits(settings, pull):
+        if commit.oid == mark:
+            return format_foreign_commit(commit, roles)
+    return None
 
 
-def _observe_identity(
+def _identity_events(
     settings: Settings,
     repo: Repo,
     pull: Pull,
-    seen: Seen,
+    told: frozenset[str],
     finding_agent: str | None,
-) -> tuple[Event | None, Seen]:
-    if not settings.commit_emails:
-        return None, replace(seen, identity_commits=())
-    if finding_agent is None:
-        return None, seen
-    foreign = foreign_commits(settings, pull)
-    foreign_oids = tuple(commit.oid for commit, _ in foreign)
-    fresh = [item for item in foreign if item[0].oid not in seen.identity_commits]
-    if fresh:
-        notice = Event(
+) -> list[Event]:
+    if not settings.commit_emails or finding_agent is None:
+        return []
+    return [
+        Event(
             "commit-identity",
             repo.slug,
             pull.number,
-            fresh[0][0].oid,
+            commit.oid,
             (finding_agent,),
-            detail=format_foreign(fresh),
+            detail=format_foreign_commit(commit, roles),
         )
-        return notice, replace(seen, identity_commits=foreign_oids)
-    return None, replace(seen, identity_commits=foreign_oids)
+        for commit, roles in foreign_commits(settings, pull)
+        if commit.oid not in told
+    ]
 
 
 def observe_pull(
@@ -689,9 +684,7 @@ def observe_pull(
         if pull.mergeable == "CONFLICTING" and not seen.conflicted:
             event("conflict", pull.head, [finding_agent])
             seen = replace(seen, conflicted=True)
-    identity_event, seen = _observe_identity(settings, repo, pull, seen, finding_agent)
-    if identity_event is not None:
-        events.append(identity_event)
+    events.extend(_identity_events(settings, repo, pull, state.identity_told, finding_agent))
     if agent is None and seen.unclaimed < UNCLAIMED_RUNS:
         runs = seen.unclaimed + 1
         event("unclaimed", pull.head, repo.owners if runs == UNCLAIMED_RUNS else ())
@@ -747,16 +740,28 @@ def observe(
     snapshot, cancelled = resolve_cancelled(snapshot, known.cancelled)
     events: list[Event] = []
     pulls: dict[int, Seen] = dict(known.pulls) if snapshot.truncated else {}
+    identity_told: dict[int, frozenset[str]] = (
+        dict(known.identity_told) if settings.commit_emails and snapshot.truncated else {}
+    )
     mine = [pull for pull in snapshot.pulls if pull.author == settings.dev]
     unread = tuple(pull.number for pull in mine if not pull.complete)
     for pull in mine:
         if not pull.complete:
             pulls[pull.number] = known.pulls.get(pull.number, Seen())
+            if settings.commit_emails and pull.number in known.identity_told:
+                identity_told[pull.number] = known.identity_told[pull.number]
             continue
         found, pulls[pull.number], turns = observe_pull(
             settings, repo, pull, known.pull_state(pull.number), turns
         )
         events.extend(found)
+        if settings.commit_emails:
+            current = {commit.oid for commit, _ in foreign_commits(settings, pull)}
+            kept_told = known.identity_told.get(pull.number, frozenset()) & current
+            if kept_told:
+                identity_told[pull.number] = kept_told
+            else:
+                identity_told.pop(pull.number, None)
     whole = () if snapshot.merges_cut else snapshot.merges
     merges = sorted(
         (m for m in whole if m.author == settings.dev and m.at > known.merged_at),
@@ -776,7 +781,12 @@ def observe(
         red_main = snapshot.main
         told = main_recipients(repo, known, snapshot) if memory is None else told
     remembered = RepoMemory(
-        red_main, max([known.merged_at, *(m.at for m in whole)]), pulls, told, cancelled=cancelled
+        red_main,
+        max([known.merged_at, *(m.at for m in whole)]),
+        pulls,
+        told,
+        cancelled=cancelled,
+        identity_told=identity_told,
     )
     return Outcome(() if memory is None else tuple(events), remembered, turns, unread)
 
@@ -825,10 +835,6 @@ def forgotten(memory: RepoMemory, event: Event) -> RepoMemory:
         "maintainer": replace(seen, maintainer_head=None)
         if str(seen.maintainer_rounds) == event.mark
         else seen,
-        "commit-identity": replace(
-            seen,
-            identity_commits=tuple(c for c in seen.identity_commits if c != event.mark),
-        ),
     }
     return replace(memory, pulls={**memory.pulls, event.number: undone.get(event.kind, seen)})
 

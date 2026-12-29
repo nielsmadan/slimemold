@@ -1622,6 +1622,32 @@ def update_round(  # noqa: PLR0913
     return _poll_rounds.deliver_updates(ledger, ready, delivery, sink, send_until)
 
 
+def _identity_details(settings: PollSettings, found: poll_memory.Round) -> dict[str, str]:
+    return {
+        n.trigger_id: detail
+        for n in found.ready
+        if n.kind == "commit-identity"
+        and n.number is not None
+        and n.repo in found.snapshots
+        and (
+            detail := _poll_model.identity_detail(
+                settings, found.snapshots[n.repo], n.number, n.mark
+            )
+        )
+        is not None
+    }
+
+
+def _strip_identity(memory: poll_memory.Memory, enabled: bool) -> poll_memory.Memory:
+    if enabled:
+        return memory
+    return replace(
+        memory,
+        repos={slug: replace(repo, identity_told={}) for slug, repo in memory.repos.items()},
+        identity_pending=(),
+    )
+
+
 def poll_once(
     delivery: _common.PollDelivery,
     sink: Sink,
@@ -1632,7 +1658,10 @@ def poll_once(
     now = time.time()
     state = delivery.paths.state_dir
     claims, finding_targets, diagnostics = poll_claim_inputs(delivery.settings, state)
-    known = poll_memory.load(state / poll_memory.NAME)
+    loaded = poll_memory.load(state / poll_memory.NAME)
+    known = (
+        None if loaded is None else _strip_identity(loaded, bool(delivery.settings.commit_emails))
+    )
     label = None
     review_failed = False
     try:
@@ -1668,19 +1697,7 @@ def poll_once(
     branches = {
         n.trigger_id: found.snapshots[n.repo].branch for n in found.ready if n.kind == "red-main"
     }
-    details = {
-        n.trigger_id: detail
-        for n in found.ready
-        if n.kind == "commit-identity"
-        and n.number is not None
-        and n.repo in found.snapshots
-        and (
-            detail := _poll_model.identity_detail(
-                delivery.settings, found.snapshots[n.repo], n.number, n.mark
-            )
-        )
-        is not None
-    }
+    details = _identity_details(delivery.settings, found)
     memory, delivery_failed = _poll_rounds.deliver_poll(
         replace(delivery, recovered=recovered),
         found.memory,
@@ -1693,7 +1710,9 @@ def poll_once(
         red_main_active.update(
             (n.repo, n.mark) for n in (*found.ready, *memory.pending) if n.kind == "red-main"
         )
-    poll_memory.save(state / poll_memory.NAME, memory)
+    poll_memory.save(
+        state / poll_memory.NAME, _strip_identity(memory, bool(delivery.settings.commit_emails))
+    )
     path = state / reviewed_merges.LIST
     try:
         if not review_failed:
