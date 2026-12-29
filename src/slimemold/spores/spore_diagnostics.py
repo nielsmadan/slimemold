@@ -178,6 +178,10 @@ def capture(  # noqa: PLR0913
     records = None
     with suppress(OSError, ValueError):
         records = _open_records(directory)
+    terminal = None
+    with suppress(OSError):
+        terminal = os.dup(2)
+    pass_fds = tuple(fd for fd in (records, terminal) if fd is not None)
     try:
         return subprocess.Popen(
             [
@@ -192,6 +196,7 @@ def capture(  # noqa: PLR0913
                 str(tmux_dir),
                 _private_identity(tmux_dir),
                 str(os.getpid()),
+                str(terminal) if terminal is not None else "",
             ],
             env={
                 f"{_RELAY_VALUE_PREFIX}{index}": value
@@ -199,12 +204,15 @@ def capture(  # noqa: PLR0913
             },
             stdin=subprocess.PIPE,
             stdout=subprocess.DEVNULL,
-            pass_fds=(records,) if records is not None else (),
+            stderr=subprocess.DEVNULL,
+            pass_fds=pass_fds,
             start_new_session=True,
         )
     finally:
         if records is not None:
             os.close(records)
+        if terminal is not None:
+            os.close(terminal)
 
 
 def _read_record(path: Path) -> tuple[int, str] | None:
@@ -237,8 +245,9 @@ def diagnostic(directory: Path, attempt: str) -> str | None:
 
 
 def _relay(args: Sequence[str]) -> None:
-    records, attempt, role, tmux, identity, parent = args
+    records, attempt, role, tmux, identity, parent, terminal = args
     parent_pid = int(parent)
+    terminal_fd = int(terminal) if terminal else None
     checked_id(attempt, "sandbox diagnostic attempt ID")
     if role not in _ROLES:
         raise ValueError("invalid sandbox diagnostic role")
@@ -246,17 +255,21 @@ def _relay(args: Sequence[str]) -> None:
         value for key, value in os.environ.items() if key.startswith(_RELAY_VALUE_PREFIX)
     )
     final = None
-    for raw in _lines(sys.stdin.buffer):
-        if line := _line(raw, pattern):
-            final = line
-            with suppress(OSError):
-                if select.select([], [2], [], 0)[1]:
-                    os.write(2, (line + "\n").encode("utf-8"))
     try:
+        for raw in _lines(sys.stdin.buffer):
+            if line := _line(raw, pattern):
+                final = line
+                if terminal_fd is not None:
+                    with suppress(OSError):
+                        if select.select([], [terminal_fd], [], 0)[1]:
+                            os.write(terminal_fd, (line + "\n").encode("utf-8"))
         if records and final is not None:
             with suppress(OSError, ValueError):
                 _save(int(records), _record_name(attempt, role), final)
     finally:
+        if terminal_fd is not None:
+            with suppress(OSError):
+                os.close(terminal_fd)
         while os.getppid() == parent_pid:
             time.sleep(0.25)
         _clean_tmux(Path(tmux), identity)
