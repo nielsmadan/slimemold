@@ -87,6 +87,8 @@ class Memory:
     seen: tuple[str, ...]
     batch: str | None = None
     staged: tuple[str, ...] = ()
+    surplus_seen: tuple[str, ...] = ()
+    surplus_staged: tuple[str, ...] = ()
 
 
 def digests(value: object) -> tuple[str, ...]:
@@ -106,13 +108,22 @@ def load(path: Path) -> Memory | None:
         batch = data["batch"]
         if batch is not None and not (isinstance(batch, str) and task_list.DIGEST.fullmatch(batch)):
             raise ValueError
-        return Memory(digests(data["seen"]), batch, digests(data["staged"]))
+        surplus_seen = digests(data["surplus_seen"]) if "surplus_seen" in data else ()
+        surplus_staged = digests(data["surplus_staged"]) if "surplus_staged" in data else ()
+        return Memory(
+            digests(data["seen"]), batch, digests(data["staged"]), surplus_seen, surplus_staged
+        )
     except (ValueError, KeyError, TypeError, RecursionError):
         raise ValueError("unreadable digest task memory") from None
 
 
 def save(path: Path, memory: Memory) -> None:
-    data = json.dumps(asdict(memory)) + "\n"
+    payload = asdict(memory)
+    if not memory.surplus_seen:
+        del payload["surplus_seen"]
+    if not memory.surplus_staged:
+        del payload["surplus_staged"]
+    data = json.dumps(payload) + "\n"
     if len(data) > MEMORY_BYTES:
         raise ValueError("digest task memory exceeds size limit")
     replace_file(path, data, durable=True)
@@ -126,6 +137,34 @@ def reserved_day(path: Path) -> str | None:
     if date.fromisoformat(day).isoformat() != day:
         raise ValueError("unreadable digest task day")
     return day
+
+
+def newest_first(items: Mapping[str, Task], uids: list[str]) -> list[str]:
+    earliest = datetime.min.replace(tzinfo=UTC)
+    return [
+        uid
+        for _, uid in sorted(
+            enumerate(uids),
+            key=lambda pair: (
+                items[pair[1]].updated is not None,
+                items[pair[1]].updated or earliest,
+                pair[0],
+            ),
+            reverse=True,
+        )
+    ]
+
+
+def bound_surplus_seen(
+    seen: tuple[str, ...], current: Mapping[str, Task], limit: int = MAX_ROWS
+) -> tuple[str, ...]:
+    if len(seen) <= limit:
+        return seen
+    active = sum(1 for uid in seen if uid in current)
+    gone_budget = max(0, limit - active)
+    gone = [uid for uid in seen if uid not in current]
+    keep = set(current) | set(gone[-gone_budget:] if gone_budget else ())
+    return tuple(uid for uid in seen if uid in keep)
 
 
 def prepare(
@@ -147,31 +186,43 @@ def prepare(
             return TaskBoard([UNREADABLE], None)
         finished = tasks(task_list.rows(config.finished, env), config)
         plan = tasks(task_list.rows(config.plan, env), config)
+        surplus = (
+            tasks(task_list.rows(config.surplus, env), config)
+            if config.surplus is not None
+            else None
+        )
         seen = previous.seen if previous is not None else tuple(finished)
         known = set(seen)
-        news = [uid for uid in finished if uid not in known]
-        earliest = datetime.min.replace(tzinfo=UTC)
-        ordered_news = [
-            uid
-            for _, uid in sorted(
-                enumerate(news),
-                key=lambda pair: (
-                    finished[pair[1]].updated is not None,
-                    finished[pair[1]].updated or earliest,
-                    pair[0],
-                ),
-                reverse=True,
-            )
-        ]
+        ordered_news = newest_first(finished, [uid for uid in finished if uid not in known])
         lines = done_part([finished[uid].line for uid in ordered_news])
         staged = tuple(ordered_news)
+        if surplus is None:
+            surplus_seen = previous.surplus_seen if previous is not None else ()
+            surplus_staged: tuple[str, ...] = ()
+            surplus_lines: tuple[str, ...] = ()
+        else:
+            raw_surplus_seen = previous.surplus_seen if previous is not None else tuple(surplus)
+            known_surplus = set(raw_surplus_seen)
+            ordered_surplus = newest_first(
+                surplus, [uid for uid in surplus if uid not in known_surplus]
+            )
+            surplus_seen = bound_surplus_seen(
+                raw_surplus_seen, surplus, max(0, MAX_ROWS - len(ordered_surplus))
+            )
+            surplus_staged = tuple(ordered_surplus)
+            surplus_lines = tuple(surplus[uid].line for uid in ordered_surplus)
         # Bind the saved message to this day's exact batch before the sender can see it.
-        batch = hashlib.sha256((day + "".join(staged)).encode()).hexdigest() if staged else None
-        memory = Memory(seen, batch, staged)
+        batch_input = day + "".join(staged)
+        if surplus_staged:
+            batch_input += "|" + "".join(surplus_staged)
+        batch = (
+            hashlib.sha256(batch_input.encode()).hexdigest() if staged or surplus_staged else None
+        )
+        memory = Memory(seen, batch, staged, surplus_seen, surplus_staged)
         if memory != previous:
             save(path, memory)
         ordered = sorted(plan.values(), key=lambda t: (t.order, t.number))
-        return TaskBoard(lines, [t.line for t in ordered], batch)
+        return TaskBoard(lines, [t.line for t in ordered], batch, surplus_lines)
     except (TypeError, ValueError, OSError, RecursionError):
         return TaskBoard([UNREADABLE], None)
 
@@ -182,5 +233,15 @@ def settle(path: Path, batch: str, *, delivered: bool) -> bool:
     except (OSError, ValueError):
         return False
     if memory and memory.batch == batch:
-        save(path, Memory((*memory.seen, *memory.staged) if delivered else memory.seen))
+        save(
+            path,
+            Memory(
+                (*memory.seen, *memory.staged) if delivered else memory.seen,
+                surplus_seen=(
+                    (*memory.surplus_seen, *memory.surplus_staged)
+                    if delivered
+                    else memory.surplus_seen
+                ),
+            ),
+        )
     return memory is not None

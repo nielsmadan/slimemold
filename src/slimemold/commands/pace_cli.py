@@ -54,6 +54,8 @@ def line(item: pace.Standing, zone: ZoneInfo, now: float, *, show_window: bool =
         parts[1] = f"pinned {item.level} until {local(item.pinned_until)}"
         if not item.known:
             parts.append("unknown")
+    if item.surplus:
+        parts.append("surplus")
     if show_window and item.window is not None:
         parts.append(item.window)
     if item.used is not None:

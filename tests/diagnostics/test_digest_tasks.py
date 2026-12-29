@@ -559,3 +559,113 @@ def test_an_installed_file_without_task_lists_keeps_reading_the_old_file(
     capsys.readouterr()
     assert closed(daily.run(2)) == ["P-1"]
     assert capsys.readouterr().err == ""
+
+
+def test_surplus_command_names_newly_started_tasks_once_and_omits_when_empty(daily: Daily) -> None:
+    surplus = daily.home / "surplus"
+    surplus.write_text(document([task(9, "Already running")]))
+    (daily.config / digest_tasks.CONFIG).write_text(
+        f"finished_command={json.dumps(['cat', str(daily.finished)])}\n"
+        f"plan_command={json.dumps(['cat', str(daily.plan)])}\n"
+        f"surplus_command={json.dumps(['cat', str(surplus)])}\n"
+        'owner_field="assignee"\norder_field="rank"\n'
+    )
+    first = daily.run(1)
+    assert "Tasks started because of a surplus:" not in first
+    assert json.loads(daily.memory.read_bytes())["surplus_seen"] == [uid(9)]
+
+    surplus.write_text(
+        document(
+            [
+                task(9, "Already running"),
+                task(12, "Backfill cache", assignee="ann"),
+                task(14, "Tidy logs", assignee="lee"),
+            ]
+        )
+    )
+    second = daily.run(2)
+    sections = second.split("\n\n")
+    assert sections[2] == (
+        "Tasks started because of a surplus:\n- P-14 Tidy logs (lee)\n- P-12 Backfill cache (ann)"
+    )
+    assert set(json.loads(daily.memory.read_bytes())["surplus_seen"]) == {uid(9), uid(12), uid(14)}
+
+    third = daily.run(3)
+    assert "Tasks started because of a surplus:" not in third
+
+
+def test_surplus_command_on_existing_memory_reports_current_tasks_and_retries_on_failure(
+    daily: Daily,
+) -> None:
+    daily.run(1)
+    assert "surplus_seen" not in json.loads(daily.memory.read_bytes())
+
+    surplus = daily.home / "surplus"
+    surplus.write_text(document([task(20, "Started today", assignee="ann")]))
+    (daily.config / digest_tasks.CONFIG).write_text(
+        f"finished_command={json.dumps(['cat', str(daily.finished)])}\n"
+        f"plan_command={json.dumps(['cat', str(daily.plan)])}\n"
+        f"surplus_command={json.dumps(['cat', str(surplus)])}\n"
+        'owner_field="assignee"\norder_field="rank"\n'
+    )
+    fail = daily.home / "fail"
+    fail.touch()
+    attempted = daily.run(2)
+    assert "Tasks started because of a surplus:\n- P-20 Started today (ann)" in attempted
+    assert json.loads(daily.memory.read_bytes())["surplus_staged"] == [uid(20)]
+    assert "surplus_seen" not in json.loads(daily.memory.read_bytes())
+
+    fail.unlink()
+    assert daily.run(3) == attempted
+    assert json.loads(daily.memory.read_bytes())["surplus_seen"] == [uid(20)]
+    assert "surplus_staged" not in json.loads(daily.memory.read_bytes())
+
+
+def test_surplus_seen_keeps_returning_tasks_and_bounds_old_gone_uids(
+    daily: Daily, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(digest_tasks, "MAX_ROWS", 3)
+    surplus = daily.home / "surplus"
+    (daily.config / digest_tasks.CONFIG).write_text(
+        f"finished_command={json.dumps(['cat', str(daily.finished)])}\n"
+        f"plan_command={json.dumps(['cat', str(daily.plan)])}\n"
+        f"surplus_command={json.dumps(['cat', str(surplus)])}\n"
+        'owner_field="assignee"\norder_field="rank"\n'
+    )
+    surplus.write_text(document([task(1), task(2)]))
+    daily.run(1)
+
+    # Task 1 temporarily disappears (e.g. moved out of doing/done), task 3 appears.
+    surplus.write_text(document([task(2), task(3)]))
+    assert "- P-3 A task" in daily.run(2)
+    assert json.loads(daily.memory.read_bytes())["surplus_seen"] == [uid(1), uid(2), uid(3)]
+
+    # Task 1 returns: still remembered so it is not named twice.
+    surplus.write_text(document([task(1), task(2), task(3)]))
+    assert "Tasks started because of a surplus:" not in daily.run(3)
+
+    # Tasks 1 and 2 disappear while 4 and 5 appear: oldest gone UID (1) is dropped once over cap.
+    surplus.write_text(document([task(3), task(4)]))
+    assert "- P-4 A task" in daily.run(4)
+    surplus.write_text(document([task(3), task(4), task(5)]))
+    assert "- P-5 A task" in daily.run(5)
+    seen = json.loads(daily.memory.read_bytes())["surplus_seen"]
+    assert uid(1) not in seen
+    assert {uid(3), uid(4), uid(5)} <= set(seen)
+    assert len(seen) <= 3
+
+
+def test_failed_surplus_command_withholds_task_sections_and_preserves_memory(daily: Daily) -> None:
+    daily.run(1)
+    before = daily.memory.read_bytes()
+    (daily.config / digest_tasks.CONFIG).write_text(
+        f"finished_command={json.dumps(['cat', str(daily.finished)])}\n"
+        f"plan_command={json.dumps(['cat', str(daily.plan)])}\n"
+        f"surplus_command={json.dumps([str(daily.home / 'absent')])}\n"
+        'owner_field="assignee"\norder_field="rank"\n'
+    )
+    assert daily.run(2) == (
+        "Slime Mold, Friday 2026-01-02\n\n"
+        "The task lists could not be read, so what was finished and the plan are missing."
+    )
+    assert daily.memory.read_bytes() == before

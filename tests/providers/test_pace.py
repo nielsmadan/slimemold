@@ -1277,3 +1277,187 @@ def test_automatic_outages_rechecks_uncovered_hold_under_restart_turn(
     monkeypatch.setattr(provider_out, "take_out_all", fail_take_out)
     assert providers.automatic_outages(paths, full, STDOUT, items=items) == 0
     assert not took_out
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        "surplus_end = 24\n",
+        "surplus = 24\nsurplus_end = 34\n",
+        "surplus = true\n",
+        "surplus = 34\nsurplus_end = '24'\n",
+        "surplus = nan\n",
+    ],
+)
+def test_surplus_config_rejects_invalid_thresholds(extra: str) -> None:
+    with pytest.raises(ValueError):
+        pace_config.parse_settings(CONFIG + extra)
+
+
+def test_surplus_config_defaults_off_and_allows_single_or_pair() -> None:
+    plain = pace_config.parse_settings(CONFIG)
+    assert plain.subscriptions["blue"].surplus is None
+    assert plain.subscriptions["blue"].surplus_end is None
+
+    single = pace_config.parse_settings(CONFIG + "surplus = 34\n")
+    assert single.subscriptions["red"].surplus == 34.0
+    assert single.subscriptions["red"].surplus_end == 34.0
+
+    pair = pace_config.parse_settings(CONFIG + "surplus = 34\nsurplus_end = 24\n")
+    assert pair.subscriptions["red"].surplus == 34.0
+    assert pair.subscriptions["red"].surplus_end == 24.0
+
+
+def test_surplus_hysteresis_and_read_only_cli(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    config_text = CONFIG + "surplus = 34\nsurplus_end = 24\n"
+    settings = pace_config.parse_settings(config_text)
+    config_path = tmp_path / "pace.toml"
+    config_path.write_text(config_text)
+    state_dir = tmp_path / "state"
+    doc = report()
+    row = doc["results"][3]
+    weekly = row["data"]["windows"][0]
+    day3 = datetime(2026, 12, 26, 15, 50, tzinfo=UTC).timestamp()
+    day4 = day3 + 86400
+    day5 = day4 + 86400
+
+    def sample(at: float, used: float) -> pace.Standing:
+        row["fetched_at"] = datetime.fromtimestamp(at, UTC).isoformat()
+        weekly["used_percent"] = used
+        return read(state_dir, settings, at, doc)["red"]
+
+    # Day 3 (share 42.86): used 12 -> room ~30.9 (between 24 and 34), not in surplus yet.
+    assert not sample(day3, 12.0).surplus
+    assert "surplus" not in json.loads((state_dir / pace.NAME).read_text())
+
+    # Day 4 (share 57.14): used 12 -> room ~45.1 (>= 34), enters surplus and persists.
+    entered = sample(day4, 12.0)
+    assert entered.level == "ok" and entered.surplus
+    assert json.loads((state_dir / pace.NAME).read_text())["surplus"] == ["red"]
+
+    # Day 4: used 30 -> room ~27.1 (between 24 and 34), stays in surplus via stored memory.
+    assert sample(day4 + 60, 30.0).surplus
+
+    # CLI output shows 'surplus' in text and JSON, and never writes pace.json.
+    monkeypatch.setattr(time, "time", lambda: day4 + 60)
+    before_bytes = (state_dir / pace.NAME).read_bytes()
+    assert main(["pace", "--config", str(config_path), "--state-dir", str(state_dir)]) == 0
+    red_line = next(ln for ln in capsys.readouterr().out.splitlines() if ln.startswith("red "))
+    assert "surplus" in red_line
+    assert (state_dir / pace.NAME).read_bytes() == before_bytes
+
+    assert (
+        main(["pace", "--json", "--config", str(config_path), "--state-dir", str(state_dir)]) == 0
+    )
+    payload = json.loads(capsys.readouterr().out)
+    by_name = {item["subscription"]: item for item in payload["subscriptions"]}
+    assert by_name["blue"]["surplus"] is False
+    assert by_name["red"]["level"] == "ok" and by_name["red"]["surplus"] is True
+    assert (state_dir / pace.NAME).read_bytes() == before_bytes
+
+    # Day 4: used 35 -> room ~22.1 (< 24), exits surplus and clears stored memory.
+    assert not sample(day4 + 120, 35.0).surplus
+    assert "surplus" not in json.loads((state_dir / pace.NAME).read_text())
+
+    # Day 5 (share 71.43): used 44 -> room ~27.4 (between 24 and 34), stays out until >= 34.
+    assert not sample(day5, 44.0).surplus
+
+
+def test_surplus_requires_ok_current_figure_and_open_short_window(tmp_path: Path) -> None:
+    settings = pace_config.parse_settings(CONFIG + "surplus = 34\nsurplus_end = 24\n")
+    doc = report()
+    row = doc["results"][3]
+    weekly = row["data"]["windows"][0]
+    short = row["data"]["windows"][1]
+    day4 = datetime(2026, 12, 27, 15, 50, tzinfo=UTC).timestamp()
+
+    row["fetched_at"] = datetime.fromtimestamp(day4, UTC).isoformat()
+    weekly["used_percent"] = 20.0
+    short["used_percent"] = 0.0
+    short["resets_at"] = datetime.fromtimestamp(day4 + 7200, UTC).isoformat()
+    assert read(tmp_path, settings, day4, doc)["red"].surplus
+
+    # Pinning to slow clears surplus; unpinning restores it.
+    pace.set_pin(tmp_path, "red", pace.Pin("slow", int(day4 + 3600)))
+    pinned = pace.standings(tmp_path, settings, day4 + 10)["red"]
+    assert pinned.level == "slow" and not pinned.surplus
+    pace.set_pin(tmp_path, "red", None)
+    assert pace.standings(tmp_path, settings, day4 + 10)["red"].surplus
+
+    # Stale reading (> max_age_minutes) clears surplus without modifying pace.json.
+    before_bytes = (tmp_path / pace.NAME).read_bytes()
+    stale_at = day4 + settings.max_age_minutes * 60 + 1
+    assert not pace.standings(tmp_path, settings, stale_at)["red"].surplus
+    assert (tmp_path / pace.NAME).read_bytes() == before_bytes
+
+    # Full short window blocks surplus even when room >= 34.
+    row["fetched_at"] = datetime.fromtimestamp(day4 + 60, UTC).isoformat()
+    weekly["used_percent"] = 20.0
+    short["used_percent"] = 95.0
+    short_full = read(tmp_path, settings, day4 + 60, doc)["red"]
+    assert short_full.level == "ok" and short_full.full_until is not None
+    assert not short_full.surplus
+
+
+def test_surplus_clears_when_subscription_source_changes_and_rejects_bad_state(
+    tmp_path: Path,
+) -> None:
+    settings = pace_config.parse_settings(CONFIG + "surplus = 34\nsurplus_end = 24\n")
+    doc = report()
+    day4 = datetime(2026, 12, 27, 15, 50, tzinfo=UTC).timestamp()
+    doc["results"][3]["fetched_at"] = datetime.fromtimestamp(day4, UTC).isoformat()
+    doc["results"][3]["data"]["windows"][0]["used_percent"] = 10.0
+    assert read(tmp_path, settings, day4, doc)["red"].surplus
+
+    changed = pace_config.parse_settings(
+        CONFIG.replace('account = "account-4"', 'account = "account-9"')
+        + "surplus = 34\nsurplus_end = 24\n"
+    )
+    doc["results"][3]["account"]["id"] = "account-9"
+    doc["results"][3]["data"]["windows"][0]["used_percent"] = 30.0
+    assert not read(tmp_path, changed, day4 + 60, doc)["red"].surplus
+
+    raw = json.loads((tmp_path / pace.NAME).read_text())
+    raw["surplus"] = [123]
+    (tmp_path / pace.NAME).write_text(json.dumps(raw))
+    with pytest.raises(ValueError, match="unreadable pace state"):
+        pace.load(tmp_path)
+
+
+def test_dual_window_surplus_requires_both_windows_to_be_current(tmp_path: Path) -> None:
+    settings = pace_config.parse_settings(
+        'zone = "UTC"\n'
+        "[subscriptions.gold]\n"
+        'provider = "opencode-go"\n'
+        'account = "account-5"\n'
+        'weekly = "weekly"\n'
+        'monthly = "monthly"\n'
+        "surplus = 34\n"
+        "surplus_end = 24\n"
+    )
+    sub = settings.subscriptions["gold"]
+    # Weekly window reset 3 days ago with a stale reading from before the reset;
+    # monthly window has a fresh reading with room ~40 (>= 34) and tighter than weekly (~42.9).
+    now = int(datetime(2027, 1, 20, 12, 0, tzinfo=UTC).timestamp())
+    old_week_reset = int(datetime(2027, 1, 18, 0, 0, tzinfo=UTC).timestamp())
+    stale_fetch = old_week_reset - 600
+    month_reset = int(datetime(2027, 2, 1, 0, 0, tzinfo=UTC).timestamp())
+    pace.save(
+        tmp_path,
+        pace.State(
+            {
+                "gold": pace.Entry(
+                    pace.source(sub),
+                    (pace.Figure(50.0, old_week_reset, stale_fetch, None),),
+                    monthly_figures=(pace.Figure(20.0, month_reset, now - 60, None),),
+                )
+            },
+            {},
+        ),
+    )
+    item = pace.standings(tmp_path, settings, now)["gold"]
+    assert item.known and item.level == "ok" and item.window == "monthly"
+    assert item.room is not None and item.room >= 34
+    assert not item.surplus
