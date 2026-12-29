@@ -14,7 +14,15 @@ from slimemold import cli
 from slimemold.commands import common as _cmd_common
 from slimemold.config import service_policy
 from slimemold.providers import provider_record
-from slimemold.spores.dispatch import MAX_BRIEF_BYTES, NAME, Request, read_brief, record_request
+from slimemold.spores import dispatch
+from slimemold.spores.dispatch import (
+    MAX_BRIEF_BYTES,
+    NAME,
+    Request,
+    read_brief,
+    record_request,
+    transaction,
+)
 
 REQUEST = Request("widgets", "fix-title", "widgets-lead", "routine", "Fix the title.\n")
 
@@ -183,3 +191,51 @@ def test_dispatch_profile_check_resolves_tilde_against_account_home_when_home_is
     brief.write_text(REQUEST.brief)
     assert cli.main(dispatch_args(tmp_path, brief)) == 0
     assert json.loads(capsys.readouterr().out)["status"] == "waiting"
+
+
+def leave_journal(directory: Path) -> Path:
+    record_request(directory, REQUEST)
+    store, journal = directory / NAME, directory / f"{NAME}-journal"
+    with closing(sqlite3.connect(store, isolation_level=None)) as db:
+        db.execute("PRAGMA cache_spill = 1")
+        db.execute("PRAGMA cache_size = 1")
+        db.execute("BEGIN IMMEDIATE")
+        db.execute("CREATE TABLE filler (body TEXT)")
+        db.executemany("INSERT INTO filler VALUES (?)", [("x" * 3000,)] * 50)
+        saved = store.read_bytes(), journal.read_bytes()
+        db.execute("ROLLBACK")
+    store.write_bytes(saved[0])
+    journal.write_bytes(saved[1])
+    return journal
+
+
+def test_a_reader_waits_out_a_writer_that_rolls_back(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    journal = leave_journal(tmp_path)
+
+    def writer_finishes(_seconds: float) -> None:
+        with closing(sqlite3.connect(tmp_path / NAME)) as db:
+            db.execute("SELECT count(*) FROM requests").fetchone()
+
+    monkeypatch.setattr(time, "sleep", writer_finishes)
+    with transaction(tmp_path, initialize=False, read_only=True) as db:
+        assert db.execute("SELECT task FROM requests").fetchall() == [(REQUEST.task,)]
+    assert not journal.exists()
+
+
+def test_a_reader_reports_a_journal_that_stays(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    journal = leave_journal(tmp_path)
+    before = journal.read_bytes()
+    pauses: list[float] = []
+    monkeypatch.setattr(time, "sleep", pauses.append)
+    with (
+        pytest.raises(sqlite3.OperationalError) as caught,
+        transaction(tmp_path, initialize=False, read_only=True),
+    ):
+        pass
+    assert caught.value.sqlite_errorcode == sqlite3.SQLITE_READONLY_ROLLBACK
+    assert len(pauses) == dispatch.READ_TRIES - 1
+    assert journal.read_bytes() == before
