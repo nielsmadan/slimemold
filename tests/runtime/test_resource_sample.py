@@ -12,8 +12,23 @@ from unittest.mock import Mock
 import pytest
 
 from slimemold.runtime import resource_sample as sampling
+from slimemold.runtime.bounded_run import BoundedResult, BoundedTimeoutError
 
 BOOT = "e074406b-4861-40cb-977d-11e2036e46ca"
+RECORDED_TOP = (
+    "Processes: 412 total, 3 running, 409 sleeping, 2100 threads\n"
+    "2026/05/01 12:00:00\n"
+    "Load Avg: 3.12, 2.85, 2.40\n"
+    "CPU usage: 12.0% user, 4.0% sys, 84.0% idle\n"
+    "PhysMem: 60G used (5G wired, 4G compressor), 4G unused.\n"
+    "\n"
+    "PID    COMMAND          MEM   CMPRS\n"
+    "0      kernel_task      77G   0B   \n"
+    "446    WindowServer     1536M 256M+\n"
+    "9102*  Google Chrome He 512M+ 128M-\n"
+    "9400-  Software Update  256K  -    \n"
+    "9501   helper\x1bname     1.5G  N/A  \n"
+)
 
 
 @pytest.fixture
@@ -23,6 +38,7 @@ def native(monkeypatch: pytest.MonkeyPatch) -> Mock:
     native.clocks.return_value = (1_234.75, 976.25)
     native.compressed.return_value = 32_768
     native.swap_used.return_value = 0
+    native.memory_processes.return_value = ()
     monkeypatch.setattr(sampling, "_darwin", lambda: native)
     return native
 
@@ -364,3 +380,126 @@ def test_timeout_or_uid_change_keeps_local_inventory_partial(
     timed_out = sampling.collect()
     assert timed_out.complete_uid is None
     assert "local_inventory_partial" in timed_out.issues
+
+
+def test_parse_top_memory_reads_sizes_deltas_and_spaced_names() -> None:
+    parsed = sampling.parse_top_memory(RECORDED_TOP)
+
+    assert parsed == (
+        sampling.MemoryProcessReading(0, "kernel_task", 77 * 1024**3, 0),
+        sampling.MemoryProcessReading(446, "WindowServer", 1536 * 1024**2, 256 * 1024**2),
+        sampling.MemoryProcessReading(9102, "Google Chrome He", 512 * 1024**2, 128 * 1024**2),
+        sampling.MemoryProcessReading(9400, "Software Update", 256 * 1024, None),
+        sampling.MemoryProcessReading(9501, "helper?name", round(1.5 * 1024**3), None),
+    )
+
+
+@pytest.mark.parametrize(
+    "output",
+    [
+        "",
+        "Processes: 1 total\n",
+        "PID    COMMAND          MEM   CMPRS\n",
+        "PID    COMMAND          MEM   CMPRS\nnot-a-pid foo 10M 0B\n",
+        "PID    COMMAND          MEM   CMPRS\n12 foo invalid 0B\n",
+        "PID    COMMAND          MEM   CMPRS\n12 foo 10M invalid\n",
+    ],
+)
+def test_parse_top_memory_rejects_malformed_or_empty_output(output: str) -> None:
+    with pytest.raises(OSError):
+        sampling.parse_top_memory(output)
+
+
+def test_native_memory_processes_uses_bounded_top_and_handles_timeout_and_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    native = object.__new__(sampling._Darwin)
+    calls: list[tuple[tuple[str, ...], dict[str, str], float]] = []
+
+    def fake_run(
+        argv: tuple[str, ...],
+        *,
+        env: dict[str, str],
+        timeout_seconds: float,
+        max_stdout_bytes: int,
+        max_stderr_bytes: int,
+    ) -> BoundedResult:
+        calls.append((tuple(argv), dict(env), timeout_seconds))
+        assert max_stdout_bytes > 0 and max_stderr_bytes > 0
+        return BoundedResult(0, RECORDED_TOP.encode("utf-8"), b"")
+
+    monkeypatch.setattr(sampling, "run_bounded", fake_run)
+    rows = native.memory_processes()
+    assert rows[0] == sampling.MemoryProcessReading(0, "kernel_task", 77 * 1024**3, 0)
+    assert calls == [
+        (
+            ("/usr/bin/top", "-l", "1", "-o", "mem", "-n", "10", "-stats", "pid,command,mem,cmprs"),
+            {"LC_ALL": "C"},
+            sampling._MEMORY_TOP_TIMEOUT_SECONDS,
+        )
+    ]
+
+    monkeypatch.setattr(
+        sampling, "run_bounded", lambda *_args, **_kwargs: BoundedResult(1, b"", b"denied")
+    )
+    with pytest.raises(OSError, match="status 1"):
+        native.memory_processes()
+
+    def timed_out(*_args: object, **_kwargs: object) -> BoundedResult:
+        raise BoundedTimeoutError("process timed out")
+
+    monkeypatch.setattr(sampling, "run_bounded", timed_out)
+    with pytest.raises(OSError, match="timed out"):
+        native.memory_processes()
+
+
+@pytest.mark.parametrize(("level", "expected"), [(2, "warning"), (4, "critical")])
+def test_collect_includes_top_memory_processes_only_under_pressure(
+    native: Mock, level: int, expected: str
+) -> None:
+    uid, pid = os.geteuid(), os.getpid()
+    own = sampling.ProcessReading(pid, 1, 200, 300, 400, "worker", uid)
+    parsed = sampling.parse_top_memory(RECORDED_TOP)
+    native.pids.return_value = sampling._PidList((pid,), True)
+    native.process.return_value = own
+    native.counter.side_effect = [100, 55, 200, level]
+    native.memory_processes.return_value = parsed
+
+    sample = sampling.collect()
+
+    assert sample.pressure == expected
+    assert sample.memory_processes == parsed
+    assert "memory_processes_unavailable" not in sample.issues
+    native.memory_processes.assert_called_once_with()
+
+
+def test_collect_skips_top_memory_processes_at_normal_pressure(native: Mock) -> None:
+    uid, pid = os.geteuid(), os.getpid()
+    own = sampling.ProcessReading(pid, 1, 200, 300, 400, "worker", uid)
+    native.pids.return_value = sampling._PidList((pid,), True)
+    native.process.return_value = own
+    native.counter.side_effect = [100, 55, 200, 1]
+
+    sample = sampling.collect()
+
+    assert sample.pressure == "normal"
+    assert sample.memory_processes == ()
+    assert "memory_processes_unavailable" not in sample.issues
+    native.memory_processes.assert_not_called()
+
+
+def test_collect_keeps_ordinary_reading_when_top_memory_fails(native: Mock) -> None:
+    uid, pid = os.geteuid(), os.getpid()
+    own = sampling.ProcessReading(pid, 1, 200, 300, 400, "worker", uid)
+    native.pids.return_value = sampling._PidList((pid,), True)
+    native.process.return_value = own
+    native.counter.side_effect = [100, 55, 200, 2]
+    native.memory_processes.side_effect = OSError(errno.EIO, "process timed out")
+
+    sample = sampling.collect()
+
+    assert sample.pressure == "warning"
+    assert sample.processes == (own,)
+    assert sample.counters == {"process_slots": (1, 100), "file_entries": (55, 200)}
+    assert sample.memory_processes == ()
+    assert "memory_processes_unavailable" in sample.issues
