@@ -1,7 +1,9 @@
 import argparse
+import contextlib
 import hashlib
 import json
 import os
+import stat
 import sys
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -12,7 +14,9 @@ from slimemold.config import clock_install, clock_service, service_policy
 from slimemold.config.clock_service import ClockServiceConfig, JobSecrets
 from slimemold.config.launcher_file import Injector, store_environment
 from slimemold.runtime import process_group
+from slimemold.scheduler.supervisor_state import EXIT_DESCRIPTORS_CLOSED
 
+_MIN_EXTRA_FD = 3
 _INTERACTIVE_PASS_VARS = (
     "XDG_CONFIG_HOME",
     "XDG_DATA_HOME",
@@ -57,6 +61,8 @@ class ExecRequest:
     as_clock: bool = False
     base_env: Mapping[str, str] | None = None
     prepare: bool = False
+    log_fd: int | None = None
+    status_fd: int | None = None
 
 
 def args_digest(target_argv: Sequence[str]) -> str:
@@ -147,6 +153,10 @@ def trampoline_argv(python: Path, request: ExecRequest) -> tuple[str, ...]:
         words.extend(("--nice", str(request.nice)))
     if request.low_priority_io:
         words.append("--low-priority-io")
+    if request.log_fd is not None:
+        words.extend(("--log-fd", str(request.log_fd)))
+    if request.status_fd is not None:
+        words.extend(("--status-fd", str(request.status_fd)))
     words.append("--")
     words.extend(request.target_argv)
     return tuple(words)
@@ -187,6 +197,8 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--base-env-json")
     parser.add_argument("--nice", type=int, default=0)
     parser.add_argument("--low-priority-io", action="store_true")
+    parser.add_argument("--log-fd", type=int)
+    parser.add_argument("--status-fd", type=int)
     return parser
 
 
@@ -214,15 +226,42 @@ def _resolve_home(
     return service_policy.account_home(env)
 
 
+def _write_status(status_fd: int | None, payload: str) -> None:
+    if status_fd is None:
+        return
+    try:
+        os.write(status_fd, payload.encode("ascii"))
+    except OSError:
+        pass
+    finally:
+        with contextlib.suppress(OSError):
+            os.close(status_fd)
+
+
+@dataclass(frozen=True)
+class _ExecOptions:
+    nice: int = 0
+    low_priority_io: bool = False
+    log_fd: int | None = None
+    status_fd: int | None = None
+
+
 def _exec_target(
     target_argv: tuple[str, ...],
     final_env: Mapping[str, str],
-    *,
-    nice: int,
-    low_priority_io: bool,
+    options: _ExecOptions,
 ) -> Never:
-    if nice > 0 or low_priority_io:
-        process_group.apply_low_priority(nice=nice, low_priority_io=low_priority_io)
+    if options.nice > 0 or options.low_priority_io:
+        process_group.apply_low_priority(nice=options.nice, low_priority_io=options.low_priority_io)
+    if options.log_fd is not None:
+        os.dup2(options.log_fd, 1)
+        os.dup2(options.log_fd, 2)
+        if options.log_fd not in (1, 2):
+            os.close(options.log_fd)
+    if options.status_fd is not None:
+        os.set_inheritable(options.status_fd, False)
+        with contextlib.suppress(OSError):
+            os.write(options.status_fd, b"OK\n")
     os.execve(target_argv[0], list(target_argv), dict(final_env))  # noqa: S606
 
 
@@ -337,6 +376,8 @@ def _run_prepare(
             as_clock=args.as_clock,
             base_env=None if args.as_clock else base_env,
             prepare=False,
+            log_fd=args.log_fd,
+            status_fd=args.status_fd,
         )
         next_argv = (*loaded.injector.command, *trampoline_argv(runtime_python(), next_request))
         next_env = {**base_env, **loaded.injector.env, **verified_store}
@@ -345,8 +386,12 @@ def _run_prepare(
     _exec_target(
         verified_argv,
         {**base_env, **_job_fixed_env(loaded, args.job), **selected},
-        nice=args.nice,
-        low_priority_io=args.low_priority_io,
+        _ExecOptions(
+            nice=args.nice,
+            low_priority_io=args.low_priority_io,
+            log_fd=args.log_fd,
+            status_fd=args.status_fd,
+        ),
     )
 
 
@@ -370,9 +415,43 @@ def _run_finish(
     _exec_target(
         verified_argv,
         {**base_env, **_job_fixed_env(loaded, args.job), **selected},
-        nice=args.nice,
-        low_priority_io=args.low_priority_io,
+        _ExecOptions(
+            nice=args.nice,
+            low_priority_io=args.low_priority_io,
+            log_fd=args.log_fd,
+            status_fd=args.status_fd,
+        ),
     )
+
+
+def _validate_extra_fd(value: int | None, flag: str) -> int | None:
+    if value is None:
+        return None
+    if value < _MIN_EXTRA_FD:
+        raise ValueError(f"{flag} must be >= {_MIN_EXTRA_FD}")
+    return value
+
+
+def _is_open_pipe(fd: int) -> bool:
+    try:
+        info = os.fstat(fd)
+    except OSError:
+        return False
+    return stat.S_ISFIFO(info.st_mode)
+
+
+def _check_inherited_pipes(log_fd: int | None, status_fd: int | None) -> bool:
+    return all(_is_open_pipe(fd) for fd in (log_fd, status_fd) if fd is not None)
+
+
+def _parse_validated_args(raw_argv: Sequence[str]) -> tuple[argparse.Namespace, tuple[str, ...]]:
+    own_argv, target_argv = _split_argv(raw_argv)
+    args = _build_parser().parse_args(own_argv)
+    args.log_fd = _validate_extra_fd(args.log_fd, "--log-fd")
+    args.status_fd = _validate_extra_fd(args.status_fd, "--status-fd")
+    if args.log_fd is not None and args.status_fd is not None and args.log_fd == args.status_fd:
+        raise ValueError("--log-fd and --status-fd must be distinct")
+    return args, target_argv
 
 
 def main(
@@ -381,9 +460,12 @@ def main(
 ) -> int:
     raw_argv = sys.argv[1:] if argv is None else argv
     source_env = os.environ if env is None else env
+    status_fd: int | None = None
     try:
-        own_argv, target_argv = _split_argv(raw_argv)
-        args = _build_parser().parse_args(own_argv)
+        args, target_argv = _parse_validated_args(raw_argv)
+        status_fd = args.status_fd
+        if not _check_inherited_pipes(args.log_fd, status_fd):
+            return EXIT_DESCRIPTORS_CLOSED
         if args.nice < 0:
             raise ValueError("--nice must be >= 0")
         if args.as_clock and args.base_env_json is not None:
@@ -406,14 +488,24 @@ def main(
         _exec_target(
             target_argv,
             target_env,
-            nice=args.nice,
-            low_priority_io=args.low_priority_io,
+            _ExecOptions(
+                nice=args.nice,
+                low_priority_io=args.low_priority_io,
+                log_fd=args.log_fd,
+                status_fd=status_fd,
+            ),
         )
     except MissingSecretsError as exc:
-        print(f"slimemold clock exec ({exc.job}): {exc}", file=sys.stderr)
+        if status_fd is not None:
+            _write_status(status_fd, f"MISSING:{','.join(exc.missing)}\n")
+        else:
+            print(f"slimemold clock exec ({exc.job}): {exc}", file=sys.stderr)
         return 1
     except (ValueError, OSError) as exc:
-        print(f"slimemold clock exec: {exc}", file=sys.stderr)
+        if status_fd is not None:
+            _write_status(status_fd, "EXEC_ERROR\n")
+        else:
+            print(f"slimemold clock exec: {exc}", file=sys.stderr)
         return 1
 
 

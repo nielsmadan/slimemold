@@ -6,12 +6,16 @@ import sys
 import time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
+from datetime import UTC, datetime
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
 from slimemold.cli import main
-from slimemold.reviews import waiting
+from slimemold.reviews import waiting, waiting_serve
+from slimemold.runtime import process_group
+from slimemold.runtime.self_exit import Process
 
 SHORT_TIMING = "Timing(poll=0.02, retry=0.10, run=1.5, term=0.25)"
 
@@ -377,3 +381,236 @@ waiting_serve.executable_identity = identity
         next_link.replace(service.current)
         assert child.wait(timeout=2) == 0
         assert identities()[-1] not in ("None", observed[1])
+
+
+@pytest.mark.parametrize("trigger", ["parent_loss", "sigterm"])
+def test_serve_with_parent_only_signals_own_unreaped_collector_group(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, trigger: str
+) -> None:
+    initial_parent, collector, other_group = 1001, 2001, 3001
+    parent = initial_parent
+    calls: list[tuple[int, str]] = []
+    summary: list[dict[str, object]] = []
+    real_wait = waiting_serve.wait_status
+    snapshot = {other_group: Process(collector, datetime.now(UTC), "fixture-child")}
+    installed_handlers: dict[int, object] = {}
+
+    real_signal = signal.signal
+
+    def capture_signal(signum: int, handler: object) -> object:
+        prev = installed_handlers.get(signum, signal.SIG_DFL)
+        installed_handlers[signum] = handler
+        return prev
+
+    def trigger_stop(pid: int, deadline: float, stopping: Callable[[], bool]) -> str:
+        nonlocal parent
+        assert pid == collector
+        if trigger == "parent_loss":
+            parent = 1
+        else:
+            handler = installed_handlers[signal.SIGTERM]
+            assert callable(handler)
+            handler(signal.SIGTERM, None)
+        return real_wait(pid, deadline, stopping)
+
+    def fake_render(event: dict[str, object], _at: float) -> str:
+        summary.append(event)
+        return "synthetic waiter event"
+
+    def fake_wait(**_kw: object) -> int:
+        calls.append((collector, "wait"))
+        return 0
+
+    monkeypatch.setattr(signal, "signal", capture_signal)
+    monkeypatch.setattr(os, "getppid", lambda: parent)
+    monkeypatch.setattr(os, "getpgid", lambda pid: pid)
+    monkeypatch.setattr(os, "waitid", lambda *_a, **_kw: object())
+    monkeypatch.setattr(waiting_serve, "has_request", lambda *_: True)
+    monkeypatch.setattr(waiting_serve, "wait_status", trigger_stop)
+    monkeypatch.setattr(
+        subprocess,
+        "Popen",
+        lambda *_a, **_k: SimpleNamespace(pid=collector, wait=fake_wait),
+    )
+    monkeypatch.setattr(waiting_serve, "processes", lambda **_: snapshot)
+    monkeypatch.setattr(
+        process_group, "signal_group", lambda pgid, sig: calls.append((pgid, sig.name))
+    )
+    monkeypatch.setattr(
+        waiting_serve, "signal_group", lambda pgid, sig: calls.append((pgid, sig.name))
+    )
+    monkeypatch.setattr(waiting_serve, "render", fake_render)
+    try:
+        rc = waiting_serve.serve_with_parent(
+            tmp_path,
+            ("/not-a-real-collector",),
+            {},
+            Path(sys.executable),
+            timing=waiting_serve.Timing(term=0.05),
+        )
+    finally:
+        monkeypatch.setattr(signal, "signal", real_signal)
+
+    assert rc == 0
+    assert [event["status"] for event in summary] == ["interrupted"]
+    assert summary[0]["other_groups_left"] == [other_group]
+    assert calls == [(collector, "SIGTERM"), (collector, "SIGKILL"), (collector, "wait")]
+
+
+def test_serve_with_parent_ownership_loss_at_first_wait_sends_no_signals(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    initial_parent, collector = 1001, 2001
+    parent = initial_parent
+    calls: list[tuple[int, str]] = []
+    summary: list[dict[str, object]] = []
+
+    def fail_first_wait(_idtype: int, _pid: int, _opts: int) -> None:
+        nonlocal parent
+        parent = 1
+        raise ChildProcessError("already reaped")
+
+    monkeypatch.setattr(os, "getppid", lambda: parent)
+    monkeypatch.setattr(os, "waitid", fail_first_wait)
+    monkeypatch.setattr(waiting_serve, "has_request", lambda *_: True)
+    monkeypatch.setattr(
+        subprocess,
+        "Popen",
+        lambda *_a, **_k: SimpleNamespace(
+            pid=collector, wait=lambda **_kw: calls.append((collector, "wait"))
+        ),
+    )
+    monkeypatch.setattr(
+        process_group, "signal_group", lambda pgid, sig: calls.append((pgid, sig.name))
+    )
+    monkeypatch.setattr(
+        waiting_serve, "signal_group", lambda pgid, sig: calls.append((pgid, sig.name))
+    )
+
+    def record_render(event: dict[str, object], _at: object) -> str:
+        summary.append(event)
+        return "synthetic"
+
+    monkeypatch.setattr(waiting_serve, "render", record_render)
+
+    rc = waiting_serve.serve_with_parent(
+        tmp_path,
+        ("/not-a-real-collector",),
+        {},
+        Path(sys.executable),
+        timing=waiting_serve.Timing(term=0.05),
+    )
+    assert rc == 0
+    assert calls == []
+    assert [event["status"] for event in summary] == ["ownership_lost"]
+
+
+def test_serve_with_parent_ownership_loss_after_term_skips_kill(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    initial_parent, collector = 1001, 2001
+    parent = initial_parent
+    calls: list[tuple[int, str]] = []
+    summary: list[dict[str, object]] = []
+    waitid_calls = 0
+    real_wait = waiting_serve.wait_status
+
+    def lose_parent(pid: int, deadline: float, stopping: Callable[[], bool]) -> str:
+        nonlocal parent
+        parent = 1
+        return real_wait(pid, deadline, stopping)
+
+    def waitid_lose_after_term(_idtype: int, _pid: int, _opts: int) -> None:
+        nonlocal waitid_calls
+        waitid_calls += 1
+        if waitid_calls == 1:
+            return
+        raise ChildProcessError("reaped after SIGTERM")
+
+    monkeypatch.setattr(os, "getppid", lambda: parent)
+    monkeypatch.setattr(os, "waitid", waitid_lose_after_term)
+    monkeypatch.setattr(waiting_serve, "has_request", lambda *_: True)
+    monkeypatch.setattr(waiting_serve, "wait_status", lose_parent)
+    monkeypatch.setattr(
+        subprocess,
+        "Popen",
+        lambda *_a, **_k: SimpleNamespace(
+            pid=collector, wait=lambda **_kw: calls.append((collector, "wait"))
+        ),
+    )
+    monkeypatch.setattr(waiting_serve, "processes", lambda **_: {})
+    monkeypatch.setattr(
+        process_group, "signal_group", lambda pgid, sig: calls.append((pgid, sig.name))
+    )
+    monkeypatch.setattr(
+        waiting_serve, "signal_group", lambda pgid, sig: calls.append((pgid, sig.name))
+    )
+
+    def record_render(event: dict[str, object], _at: object) -> str:
+        summary.append(event)
+        return "synthetic"
+
+    monkeypatch.setattr(waiting_serve, "render", record_render)
+
+    rc = waiting_serve.serve_with_parent(
+        tmp_path,
+        ("/not-a-real-collector",),
+        {},
+        Path(sys.executable),
+        timing=waiting_serve.Timing(term=0.05),
+    )
+    assert rc == 0
+    assert calls == [(collector, "SIGTERM")]
+    assert len(summary) == 1
+    assert summary[0]["status"] == "interrupted"
+    assert summary[0]["ownership_lost"] is True
+
+
+def test_serve_with_parent_resets_inherited_ignored_sigchld(tmp_path: Path) -> None:
+    state = tmp_path / "state"
+    req_dir = state / waiting.REQUESTS_DIR
+    req_dir.mkdir(parents=True)
+    done_file = tmp_path / "done"
+    collector = tmp_path / "collector.py"
+    collector.write_text(
+        f"from pathlib import Path\nPath({str(done_file)!r}).write_text('ran', encoding='utf-8')\n",
+        encoding="utf-8",
+    )
+    (req_dir / "req-1").write_text("1\n", encoding="utf-8")
+
+    launcher_code = f"""
+import signal, subprocess, sys
+signal.signal(signal.SIGCHLD, signal.SIG_IGN)
+proc = subprocess.Popen(
+    [
+        sys.executable, "-I", "-B", "-m", "slimemold",
+        "waiting", "serve", "--state-dir", {str(state)!r}, "--exit-with-parent",
+        "--", sys.executable, {str(collector)!r},
+    ],
+    stdin=subprocess.DEVNULL,
+    stdout=subprocess.PIPE,
+    stderr=subprocess.PIPE,
+    text=True,
+)
+signal.signal(signal.SIGCHLD, signal.SIG_DFL)
+assert proc.stdout is not None
+line = proc.stdout.readline()
+proc.terminate()
+out, err = proc.communicate(timeout=10)
+print(line.strip())
+assert proc.returncode == 0, err
+"""
+    res = subprocess.run(
+        [sys.executable, "-c", launcher_code],
+        env=dict(os.environ),
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=False,
+    )
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert done_file.read_text(encoding="utf-8") == "ran"
+    event = json.loads(res.stdout.strip().splitlines()[0])
+    assert event["status"] == "ok"
+    assert event["exit"] == 0
+    assert "ownership_lost" not in event

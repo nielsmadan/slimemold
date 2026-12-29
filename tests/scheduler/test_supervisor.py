@@ -12,14 +12,12 @@ from pathlib import Path
 import pytest
 
 from slimemold.runtime import process_group
-from slimemold.runtime.self_exit import Process, processes
 from slimemold.scheduler.supervisor import (
     AlwaysOnLaneSpec,
     StepSpec,
     SupervisorSpec,
     SupervisorTiming,
     TimedLaneSpec,
-    _PendingGroupKill,
     _RunningChild,
     _Supervisor,
     run_supervisor,
@@ -34,7 +32,9 @@ from slimemold.scheduler.supervisor_state import (
     SupervisorBusyError,
     SupervisorLock,
     SupervisorState,
-    cleanup_orphans,
+    acquire_lane_lock,
+    is_lane_locked,
+    lane_lock_filename,
     load_state,
     probe_lock,
     record_startup_error,
@@ -66,7 +66,7 @@ def make_step(raw):
     builder = None
     if raw.get("secret_error"):
         err = raw["secret_error"]
-        def fail_builder(_step):
+        def fail_builder(_step, _log_fd=None, _status_fd=None):
             raise ValueError(err)
         builder = fail_builder
     return StepSpec(
@@ -313,6 +313,8 @@ def test_state_round_trip_permissions_and_validation(tmp_path: Path) -> None:
             )
         },
         startup_error=StartupError(at=199, message="example"),
+        conflict_error=StartupError(at=198, message="other loaded"),
+        held_lanes=("poll",),
         recent_failures=(
             JobFailure(job="tick", started_at=120, finished_at=125, exit=1, status="failed"),
         ),
@@ -322,13 +324,17 @@ def test_state_round_trip_permissions_and_validation(tmp_path: Path) -> None:
     assert stat.S_IMODE(state_path.lstat().st_mode) == 0o600
     assert load_state(state_dir) == original
 
-    # Older state files without recent_failures still parse with recent_failures=().
+    # Older state files without recent_failures/conflict_error/held_lanes still parse cleanly.
     legacy_payload = json.loads(state_path.read_text(encoding="utf-8"))
     legacy_payload.pop("recent_failures")
+    legacy_payload.pop("conflict_error")
+    legacy_payload.pop("held_lanes")
     state_path.write_text(json.dumps(legacy_payload), encoding="utf-8")
     loaded_legacy = load_state(state_dir)
     assert loaded_legacy is not None
     assert loaded_legacy.recent_failures == ()
+    assert loaded_legacy.conflict_error is None
+    assert loaded_legacy.held_lanes == ()
 
     state_path.write_text("{not json", encoding="utf-8")
     with pytest.raises(ValueError, match="corrupt"):
@@ -1288,8 +1294,8 @@ time.sleep(30)
 """
 
 
-@pytest.mark.parametrize("mode", ["timeout", "signal", "orphan"])
-def test_detached_child_survives_while_same_session_subpgid_killed(
+@pytest.mark.parametrize("mode", ["timeout", "signal"])
+def test_cancel_signals_only_unreaped_own_group_and_reports_other_groups(
     tmp_path: Path, mode: str
 ) -> None:
     state_dir = tmp_path / "state"
@@ -1349,26 +1355,31 @@ def test_detached_child_survives_while_same_session_subpgid_killed(
         _eventually(lambda: (st := load_state(state_dir)) is not None and len(st.active) == 1)
 
         if mode == "timeout":
-            _eventually(lambda: not _alive(parent_pid) and not _alive(same_pid))
+            _eventually(lambda: not _alive(parent_pid))
             time.sleep(0.08)
+            # Only the child's own process group is signalled; sub-pgid and detached groups stay untouched.
+            assert _alive(same_pid)
             assert _alive(detached_pid)
             rc, _, _ = _stop_proc(proc)
             assert rc == 0
-        elif mode == "signal":
-            rc, _, _ = _stop_proc(proc)
-            assert rc == 0
-            _eventually(lambda: not _alive(parent_pid) and not _alive(same_pid))
-            time.sleep(0.08)
-            assert _alive(detached_pid)
         else:
-            proc.kill()
-            proc.wait(timeout=3)
-            assert _alive(parent_pid) and _alive(same_pid) and _alive(detached_pid)
-            cleaned = cleanup_orphans(state_dir, term_grace_secs=0.2)
-            assert cleaned == 1
-            _eventually(lambda: not _alive(parent_pid) and not _alive(same_pid))
+            rc, _, _ = _stop_proc(proc)
+            assert rc == 0
+            _eventually(lambda: not _alive(parent_pid))
             time.sleep(0.08)
+            assert _alive(same_pid)
             assert _alive(detached_pid)
+
+        other_events = [
+            ev
+            for ev in _read_events(log_dir / "tick.log")
+            if ev.get("event") == "job-other-groups-left"
+        ]
+        assert other_events
+        reported_groups = other_events[0].get("groups")
+        assert isinstance(reported_groups, list)
+        assert same_pid in reported_groups
+        assert detached_pid in reported_groups
     finally:
         if proc.poll() is None:
             _stop_proc(proc)
@@ -1379,123 +1390,418 @@ def test_detached_child_survives_while_same_session_subpgid_killed(
                 process_group.signal_group(pid, signal.SIGKILL)
 
 
-def test_sigkill_orphan_recovery_and_mismatched_start_protection(tmp_path: Path) -> None:
+def _record_stranger_active_state(
+    state_dir: Path, state1: SupervisorState, stranger_pid: int
+) -> None:
+    table = process_group.process_table()
+    assert table is not None and stranger_pid in table
+    stranger_start = int(table[stranger_pid].start.timestamp())
+    save_state(
+        state_dir,
+        SupervisorState(
+            schema_version=state1.schema_version,
+            pid=state1.pid,
+            started_at=state1.started_at,
+            updated_at=state1.updated_at,
+            active=(
+                ActiveChild(
+                    job="stranger",
+                    step="stranger",
+                    pid=stranger_pid,
+                    pgid=stranger_pid,
+                    started_at=stranger_start,
+                    process_start=stranger_start,
+                ),
+            ),
+            jobs=state1.jobs,
+        ),
+    )
+
+
+def _cleanup_supervisor_proc(
+    proc: subprocess.Popen[str] | None, *, expect_zero: bool = False
+) -> None:
+    if proc is None:
+        return
+    if proc.poll() is None:
+        rc, _, _ = _stop_proc(proc)
+        if expect_zero:
+            assert rc == 0
+    else:
+        _close_proc_pipes(proc)
+
+
+def test_stranger_pid_in_state_never_signalled_and_lane_flock_holds_only_busy_lane(
+    tmp_path: Path,
+) -> None:
     state_dir = tmp_path / "state"
     log_dir = tmp_path / "logs"
-    pids_file = tmp_path / "always_pids"
+    slow_pids_file = tmp_path / "slow_pids"
+    slow_release = tmp_path / "slow_release"
+    fast_runs = tmp_path / "fast_runs"
+    stranger_sig = tmp_path / "stranger_sig"
 
-    worker_code = """
-import os, signal, sys, time
+    slow_code = """
+import os, sys, time
 from pathlib import Path
-signal.signal(signal.SIGTERM, signal.SIG_IGN)
-with Path(sys.argv[1]).open("a", encoding="utf-8") as f:
+pids, release = map(Path, sys.argv[1:])
+with pids.open("a", encoding="utf-8") as f:
     f.write(f"{os.getpid()}\\n")
+while not release.exists():
+    time.sleep(0.02)
+"""
+    fast_code = """
+import sys
+from pathlib import Path
+with Path(sys.argv[1]).open("a", encoding="utf-8") as f:
+    f.write("fast\\n")
+"""
+    stranger_code = """
+import signal, sys, time
+from pathlib import Path
+sig_file = Path(sys.argv[1])
+def on_sig(signum, _frame):
+    sig_file.write_text(str(signum), encoding="utf-8")
+signal.signal(signal.SIGTERM, on_sig)
 time.sleep(30)
 """
     cfg: dict[str, object] = {
         "state_dir": str(state_dir),
         "log_dir": str(log_dir),
         "entrypoint": None,
-        "timed_lanes": [],
-        "always_on_lanes": [
+        "timed_lanes": [
             {
-                "name": "waiting",
-                "step": _py_step(
-                    "waiting",
-                    worker_code,
-                    args=(str(pids_file),),
-                    timeout_secs=0.0,
-                    log_name="waiting.log",
-                ),
-            }
+                "name": "slow",
+                "interval_secs": 0.1,
+                "steps": [
+                    _py_step(
+                        "slow",
+                        slow_code,
+                        args=(str(slow_pids_file), str(slow_release)),
+                        timeout_secs=30.0,
+                        log_name="slow.log",
+                    )
+                ],
+            },
+            {
+                "name": "fast",
+                "interval_secs": 0.08,
+                "steps": [_py_step("fast", fast_code, args=(str(fast_runs),))],
+            },
         ],
+        "always_on_lanes": [],
         "timing": _timing_dict(),
     }
 
-    unrelated = subprocess.Popen(
+    stranger = subprocess.Popen(
+        [sys.executable, "-c", stranger_code, str(stranger_sig)],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+    )
+    proc1 = _launch_supervisor(tmp_path, cfg, name="spec_flock1.json")
+    proc2: subprocess.Popen[str] | None = None
+    first_slow_pid = 0
+    try:
+        first_slow_pid = _eventually(
+            lambda: int(_read_lines(slow_pids_file)[0]) if _read_lines(slow_pids_file) else 0
+        )
+        state1 = _eventually(
+            lambda: (
+                st
+                if (st := load_state(state_dir)) is not None
+                and any(child.pid == first_slow_pid for child in st.active)
+                else None
+            )
+        )
+        assert state1 is not None
+
+        proc1.kill()
+        proc1.wait(timeout=3)
+        assert _alive(first_slow_pid)
+
+        # Record the stranger's EXACT pid, pgid, and process_start in clock-supervisor.json.
+        _record_stranger_active_state(state_dir, state1, stranger.pid)
+
+        runs_before = len(_read_lines(fast_runs))
+        proc2 = _launch_supervisor(tmp_path, cfg, name="spec_flock2.json")
+
+        # Supervisor 2 must skip ONLY the busy 'slow' lane while running 'fast' normally.
+        _eventually(
+            lambda: (
+                (st := load_state(state_dir)) is not None
+                and st.pid == proc2.pid
+                and st.held_lanes == ("slow",)
+                and len(_read_lines(fast_runs)) >= runs_before + 3
+            )
+        )
+        # Leftover slow job is untouched, not doubled; stranger got zero signals.
+        assert _alive(first_slow_pid)
+        assert len(_read_lines(slow_pids_file)) == 1
+        assert stranger.poll() is None and _alive(stranger.pid)
+        assert not stranger_sig.exists()
+
+        busy_events = [
+            ev
+            for ev in _read_events(log_dir / "tick.log")
+            if ev.get("event") == "supervisor-lane-busy" and ev.get("job") == "slow"
+        ]
+        assert len(busy_events) == 1
+
+        # Release leftover slow job -> lane lock frees -> supervisor 2 resumes 'slow' automatically.
+        slow_release.touch()
+        _eventually(lambda: len(_read_lines(slow_pids_file)) >= 2)
+        _eventually(lambda: (st := load_state(state_dir)) is not None and st.held_lanes == ())
+        assert any(
+            ev.get("event") == "supervisor-lane-cleared" and ev.get("job") == "slow"
+            for ev in _read_events(log_dir / "tick.log")
+        )
+        assert not stranger_sig.exists()
+    finally:
+        slow_release.touch()
+        _cleanup_supervisor_proc(proc1)
+        _cleanup_supervisor_proc(proc2, expect_zero=True)
+        if first_slow_pid > 0:
+            process_group.signal_group(first_slow_pid, signal.SIGKILL)
+        process_group.signal_group(stranger.pid, signal.SIGKILL)
+        stranger.wait(timeout=2)
+
+
+def test_job_subprocess_does_not_inherit_lane_lock(tmp_path: Path) -> None:
+    state_dir = tmp_path / "state"
+    log_dir = tmp_path / "logs"
+    runs_file = tmp_path / "runs"
+    grandchild_pid_file = tmp_path / "grandchild_pid"
+
+    # Job spawns a detached lingering subprocess (simulating a launched agent session)
+    # and exits immediately; Python closes extra FDs so the subprocess must not hold the lane lock.
+    spawner_code = """
+import subprocess, sys
+from pathlib import Path
+runs, gpid = map(Path, sys.argv[1:])
+if not gpid.exists():
+    child = subprocess.Popen(
         [sys.executable, "-c", "import time; time.sleep(30)"],
         stdin=subprocess.DEVNULL,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
         start_new_session=True,
     )
-    proc1 = _launch_supervisor(tmp_path, cfg, name="spec_orphan1.json")
-    proc2: subprocess.Popen[str] | None = None
-    first_pid = 0
+    gpid.write_text(str(child.pid), encoding="utf-8")
+with runs.open("a", encoding="utf-8") as f:
+    f.write("run\\n")
+"""
+    cfg: dict[str, object] = {
+        "state_dir": str(state_dir),
+        "log_dir": str(log_dir),
+        "entrypoint": None,
+        "timed_lanes": [
+            {
+                "name": "spawner",
+                "interval_secs": 0.08,
+                "steps": [
+                    _py_step(
+                        "spawner",
+                        spawner_code,
+                        args=(str(runs_file), str(grandchild_pid_file)),
+                        timeout_secs=5.0,
+                    )
+                ],
+            }
+        ],
+        "always_on_lanes": [],
+        "timing": _timing_dict(),
+    }
+    proc = _launch_supervisor(tmp_path, cfg, name="spec_noinherit.json")
+    grandchild_pid = 0
     try:
-        first_pid = _eventually(
-            lambda: int(_read_lines(pids_file)[0]) if _read_lines(pids_file) else 0
-        )
-        state1 = _eventually(
+        grandchild_pid = _eventually(
             lambda: (
-                st
-                if (st := load_state(state_dir)) is not None
-                and len(st.active) == 1
-                and st.active[0].process_start is not None
-                else None
+                int(grandchild_pid_file.read_text(encoding="utf-8"))
+                if grandchild_pid_file.exists()
+                and grandchild_pid_file.read_text(encoding="utf-8").strip()
+                else 0
             )
         )
-        assert state1 is not None
-        assert state1.active[0].pid == first_pid
+        # Lane must keep firing on subsequent turns even while grandchild is still alive.
+        _eventually(lambda: len(_read_lines(runs_file)) >= 3)
+        assert _alive(grandchild_pid)
+        rc, _, _ = _stop_proc(proc)
+        assert rc == 0
+        assert _alive(grandchild_pid)
+        assert is_lane_locked(state_dir, "spawner") is False
+    finally:
+        if proc.poll() is None:
+            _stop_proc(proc)
+        else:
+            _close_proc_pipes(proc)
+        if grandchild_pid > 0:
+            process_group.signal_group(grandchild_pid, signal.SIGKILL)
 
-        proc1.kill()
-        proc1.wait(timeout=3)
-        assert _alive(first_pid)
 
-        # Inject two unverified/mismatched records for the unrelated process before supervisor 2 starts.
-        table = process_group.process_table()
-        assert table is not None and unrelated.pid in table
-        actual_start = int(table[unrelated.pid].start.timestamp())
-        augmented = SupervisorState(
-            schema_version=state1.schema_version,
-            pid=state1.pid,
-            started_at=state1.started_at,
-            updated_at=state1.updated_at,
-            active=(
-                state1.active[0],
-                ActiveChild(
-                    job="reused",
-                    step="reused",
-                    pid=unrelated.pid,
-                    pgid=unrelated.pid,
-                    started_at=actual_start + 99,
-                    process_start=actual_start + 99,
-                ),
-                ActiveChild(
-                    job="unverified",
-                    step="unverified",
-                    pid=unrelated.pid,
-                    pgid=unrelated.pid,
-                    started_at=actual_start,
-                    process_start=None,
+def test_runtime_conflict_check_blocks_all_lanes_drains_running_stops_waiter_and_resumes(
+    tmp_path: Path,
+) -> None:
+    state_dir = tmp_path / "state"
+    log_dir = tmp_path / "logs"
+    entrypoint = _make_entrypoint(tmp_path / "entry")
+    tick_started = tmp_path / "tick_started"
+    tick_release = tmp_path / "tick_release"
+    tick_runs = tmp_path / "tick_runs"
+    res_runs = tmp_path / "res_runs"
+    wait_pids = tmp_path / "wait_pids"
+
+    tick_code = """
+import sys, time
+from pathlib import Path
+started, release, runs = map(Path, sys.argv[1:])
+if not started.exists():
+    started.touch()
+    while not release.exists():
+        time.sleep(0.02)
+with runs.open("a", encoding="utf-8") as f:
+    f.write("tick\\n")
+"""
+    res_code = """
+import sys
+from pathlib import Path
+with Path(sys.argv[1]).open("a", encoding="utf-8") as f:
+    f.write("res\\n")
+"""
+    wait_code = """
+import os, sys, time
+from pathlib import Path
+with Path(sys.argv[1]).open("a", encoding="utf-8") as f:
+    f.write(f"{os.getpid()}\\n")
+time.sleep(30)
+"""
+    conflict_state: dict[str, object] = {"value": None, "raise_err": False}
+
+    def runtime_check() -> str | None:
+        if conflict_state["raise_err"]:
+            raise ValueError("launchctl transient timeout")
+        val = conflict_state["value"]
+        return val if isinstance(val, str) else None
+
+    spec = SupervisorSpec(
+        state_dir=state_dir,
+        log_dir=log_dir,
+        entrypoint=entrypoint,
+        timing=SupervisorTiming(
+            poll_secs=0.02,
+            term_grace_secs=0.25,
+            shutdown_grace_secs=0.5,
+            drain_limit_secs=2.0,
+            conflict_poll_secs=0.05,
+        ),
+        runtime_conflict_check=runtime_check,
+        timed_lanes=(
+            TimedLaneSpec(
+                name="tick",
+                interval_secs=0.08,
+                steps=(
+                    _step_spec(
+                        "tick",
+                        tick_code,
+                        args=(str(tick_started), str(tick_release), str(tick_runs)),
+                        timeout_secs=10.0,
+                    ),
                 ),
             ),
-            jobs=state1.jobs,
-        )
-        save_state(state_dir, augmented)
+            TimedLaneSpec(
+                name="resources",
+                interval_secs=0.08,
+                steps=(
+                    _step_spec(
+                        "resources",
+                        res_code,
+                        args=(str(res_runs),),
+                        log_name="resources.log",
+                    ),
+                ),
+            ),
+        ),
+        always_on_lanes=(
+            AlwaysOnLaneSpec(
+                name="waiting",
+                backoff_initial=0.05,
+                backoff_max=0.2,
+                stable_secs=1.0,
+                step=_step_spec(
+                    "waiting",
+                    wait_code,
+                    args=(str(wait_pids),),
+                    timeout_secs=0.0,
+                    log_name="waiting.log",
+                ),
+            ),
+        ),
+    )
 
-        proc2 = _launch_supervisor(tmp_path, cfg, name="spec_orphan2.json")
-        _eventually(lambda: len(_read_lines(pids_file)) >= 2)
-        second_pid = int(_read_lines(pids_file)[1])
-        assert second_pid != first_pid
-        assert not _alive(first_pid)
-        assert _alive(second_pid)
-        assert unrelated.poll() is None and _alive(unrelated.pid)
+    thread, results = _start_inproc_supervisor(spec)
+    try:
+        _eventually(tick_started.exists)
+        first_wait_pid = _eventually(
+            lambda: int(_read_lines(wait_pids)[0]) if _read_lines(wait_pids) else 0
+        )
+        _eventually(lambda: len(_read_lines(res_runs)) >= 2)
+
+        # Trigger runtime conflict while tick is running.
+        conflict_state["value"] = "conflicting LaunchAgents are loaded: org.example.slimemold-tick"
+        _eventually(
+            lambda: (
+                (st := load_state(state_dir)) is not None
+                and st.conflict_error is not None
+                and "org.example.slimemold-tick" in st.conflict_error.message
+            )
+        )
+        # Always-on waiter stops immediately; running tick is allowed to drain cleanly.
+        _eventually(lambda: not _alive(first_wait_pid))
+        assert not _read_lines(tick_runs)
+
+        tick_release.touch()
+        _eventually(lambda: len(_read_lines(tick_runs)) == 1)
+
+        # Transient unreadable launchctl while a conflict is active must NOT clear it.
+        conflict_state["raise_err"] = True
+        res_frozen = len(_read_lines(res_runs))
+        time.sleep(0.25)
+        st_still = load_state(state_dir)
+        assert st_still is not None and st_still.conflict_error is not None
+        assert len(_read_lines(tick_runs)) == 1
+        assert len(_read_lines(res_runs)) == res_frozen
+        assert len(_read_lines(wait_pids)) == 1
+
+        conflict_events = [
+            ev
+            for ev in _read_events(log_dir / "tick.log")
+            if ev.get("event") == "supervisor-conflict"
+        ]
+        assert len(conflict_events) == 1
+
+        # Clear conflict -> supervisor resumes every lane automatically.
+        conflict_state["raise_err"] = False
+        conflict_state["value"] = None
+        _eventually(
+            lambda: (
+                (st := load_state(state_dir)) is not None
+                and st.conflict_error is None
+                and len(_read_lines(tick_runs)) >= 2
+                and len(_read_lines(res_runs)) > res_frozen
+                and len(_read_lines(wait_pids)) >= 2
+            )
+        )
+        assert any(
+            ev.get("event") == "supervisor-conflict-cleared"
+            for ev in _read_events(log_dir / "tick.log")
+        )
     finally:
-        if proc1.poll() is None:
-            _stop_proc(proc1)
-        else:
-            _close_proc_pipes(proc1)
-        if proc2 is not None:
-            if proc2.poll() is None:
-                rc2, _, _ = _stop_proc(proc2)
-                assert rc2 == 0
-            else:
-                _close_proc_pipes(proc2)
-        if first_pid > 0:
-            process_group.signal_group(first_pid, signal.SIGKILL)
-        process_group.signal_group(unrelated.pid, signal.SIGKILL)
-        unrelated.wait(timeout=2)
+        tick_release.touch()
+        _replace_entrypoint(entrypoint)
+        thread.join(timeout=5)
+    assert not thread.is_alive()
+    assert results == [0]
 
 
 def test_concurrent_supervisor_refused_and_conflict_check_records_error(tmp_path: Path) -> None:
@@ -1567,7 +1873,7 @@ def test_concurrent_supervisor_refused_and_conflict_check_records_error(tmp_path
     assert st_conflict.startup_error.message == "conflicting launchagent already loaded"
     assert any(
         ev.get("event") == "supervisor-conflict"
-        and ev.get("message") == "conflicting launchagent already loaded"
+        and ev.get("error") == "conflicting launchagent already loaded"
         for ev in _read_events(log_dir / "tick.log")
     )
 
@@ -1790,7 +2096,9 @@ if count == 2:
 time.sleep(30)
 """
 
-    def fail_builder(_step: StepSpec) -> tuple[tuple[str, ...], dict[str, str]]:
+    def fail_builder(
+        _step: StepSpec, _log_fd: int | None = None, _status_fd: int | None = None
+    ) -> tuple[tuple[str, ...], dict[str, str]]:
         raise ValueError("missing required secret: SECRET_NAME")
 
     spec = SupervisorSpec(
@@ -1954,7 +2262,7 @@ def test_inproc_conflict_check_and_state_edge_cases(tmp_path: Path) -> None:
     assert st is not None and st.startup_error is not None
     assert st.startup_error.message == "conflict detected"
 
-    # Symlink lock rejected.
+    # Symlink lock rejected for both supervisor lock and lane locks.
     sym_state = tmp_path / "sym_state"
     sym_state.mkdir()
     real_lock = tmp_path / "real.lock"
@@ -1963,50 +2271,17 @@ def test_inproc_conflict_check_and_state_edge_cases(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="symlink"):
         SupervisorLock(sym_state).acquire()
 
-    # cleanup_orphans handles corrupt JSON, unverified records, and unavailable process_table.
-    orphan_dir = tmp_path / "orphans"
-    orphan_dir.mkdir(mode=0o700)
-    (orphan_dir / STATE_FILENAME).write_text("{corrupt", encoding="utf-8")
-    (orphan_dir / STATE_FILENAME).chmod(0o600)
-    logged: list[dict[str, object]] = []
-    assert cleanup_orphans(orphan_dir, term_grace_secs=0.1, log=logged.append) == 0
-    assert any(ev.get("event") == "supervisor-state-corrupt" for ev in logged)
+    (sym_state / lane_lock_filename("tick")).symlink_to(real_lock)
+    with pytest.raises(ValueError, match="symlink"):
+        acquire_lane_lock(sym_state, "tick")
+    with pytest.raises(ValueError, match="symlink"):
+        is_lane_locked(sym_state, "tick")
 
-    save_state(
-        orphan_dir,
-        SupervisorState(
-            schema_version=SCHEMA_VERSION,
-            pid=1,
-            started_at=1,
-            updated_at=1,
-            active=(
-                ActiveChild(
-                    job="a", step="a", pid=999999, pgid=999999, started_at=1, process_start=None
-                ),
-                ActiveChild(
-                    job="b", step="b", pid=999998, pgid=999998, started_at=1, process_start=12345
-                ),
-            ),
-            jobs={},
-        ),
-    )
-
-    def fail_ps(*, timeout: float = 3.0) -> dict[int, Process]:
-        raise OSError(f"blocked ({timeout})")
-
-    logged.clear()
-    with pytest.raises(RuntimeError, match="process table unavailable"):
-        cleanup_orphans(orphan_dir, term_grace_secs=0.1, log=logged.append, read_processes=fail_ps)
-    reasons = {ev.get("reason") for ev in logged if ev.get("event") == "supervisor-orphan-skipped"}
-    assert reasons == {"unverified", "process-table-unavailable"}
-
-    # cleanup_orphans re-raises on symlink state file.
-    real_state = tmp_path / "real_state.json"
-    real_state.write_text("{}", encoding="utf-8")
-    (orphan_dir / STATE_FILENAME).unlink()
-    (orphan_dir / STATE_FILENAME).symlink_to(real_state)
-    with pytest.raises(ValueError, match="refusing"):
-        cleanup_orphans(orphan_dir)
+    (sym_state / lane_lock_filename("dirlane")).mkdir()
+    with pytest.raises(ValueError, match="non-regular"):
+        acquire_lane_lock(sym_state, "dirlane")
+    with pytest.raises(ValueError, match="non-regular"):
+        is_lane_locked(sym_state, "dirlane")
 
 
 def test_inproc_drain_limit_and_wait_for_lane_expiry(tmp_path: Path) -> None:
@@ -2180,180 +2455,6 @@ time.sleep(30)
         for pid in (survivor_pid, leader_pid):
             if pid > 0:
                 process_group.signal_group(pid, signal.SIGKILL)
-
-
-def test_pending_group_kill_retries_after_transient_ps_failure_and_missing_leader_cancel(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    state_dir = tmp_path / "state"
-    log_dir = tmp_path / "logs"
-    entrypoint = _make_entrypoint(tmp_path / "entry")
-    subpgid_file = tmp_path / "subpgid"
-    stubborn_pid_file = tmp_path / "stubborn_pid"
-
-    # Case A: leader exits on SIGTERM while a sub-pgid child ignores SIGTERM;
-    # finish_cancel sees 3 consecutive ps failures (so process_table() returns None
-    # and finish_cancel returns False + advances kill_at_mono) before succeeding on retry.
-    leader_with_subpgid_code = """
-import os, signal, subprocess, sys, time
-from pathlib import Path
-sub_file = Path(sys.argv[1])
-sub_code = '''
-import os, signal, sys, time
-from pathlib import Path
-signal.signal(signal.SIGTERM, signal.SIG_IGN)
-os.setpgid(0, 0)
-Path(sys.argv[1]).write_text(str(os.getpid()), encoding="utf-8")
-time.sleep(30)
-'''
-subprocess.Popen(
-    [sys.executable, "-c", sub_code, str(sub_file)],
-    stdin=subprocess.DEVNULL,
-    stdout=subprocess.DEVNULL,
-    stderr=subprocess.DEVNULL,
-    start_new_session=False,
-)
-time.sleep(30)
-"""
-    # Case B: ps omits the live leader during cancel; child still receives SIGTERM/SIGKILL.
-    stubborn_code = """
-import os, signal, sys, time
-from pathlib import Path
-signal.signal(signal.SIGTERM, signal.SIG_IGN)
-Path(sys.argv[1]).write_text(str(os.getpid()), encoding="utf-8")
-time.sleep(30)
-"""
-    finish_phase_failures = {"remaining": 0, "armed": True}
-    finish_results: list[tuple[bool, float]] = []
-    real_finish_cancel = process_group.finish_cancel
-
-    def tracked_finish_cancel(
-        pgid: int,
-        handle: process_group.CancelHandle,
-        *,
-        read_processes: process_group.ProcessReader = processes,
-        same_session_only: bool = False,
-        expected_start: int | None = None,
-    ) -> bool:
-        if handle.groups and finish_phase_failures["armed"]:
-            finish_phase_failures["armed"] = False
-            finish_phase_failures["remaining"] = 3
-        started_call = time.monotonic()
-        ok = real_finish_cancel(
-            pgid,
-            handle,
-            read_processes=read_processes,
-            same_session_only=same_session_only,
-            expected_start=expected_start,
-        )
-        if handle.groups:
-            finish_results.append((ok, started_call))
-        return ok
-
-    monkeypatch.setattr(process_group, "finish_cancel", tracked_finish_cancel)
-
-    def controlled_processes(*, timeout: float = 3.0) -> dict[int, Process]:
-        table = processes(timeout=timeout)
-        if stubborn_pid_file.exists():
-            raw_stubborn = stubborn_pid_file.read_text(encoding="utf-8").strip()
-            if raw_stubborn:
-                table.pop(int(raw_stubborn), None)
-        if finish_phase_failures["remaining"] > 0:
-            finish_phase_failures["remaining"] -= 1
-            raise OSError("transient ps failure")
-        return table
-
-    spec = SupervisorSpec(
-        state_dir=state_dir,
-        log_dir=log_dir,
-        entrypoint=entrypoint,
-        timing=SupervisorTiming(
-            poll_secs=0.02,
-            term_grace_secs=0.15,
-            shutdown_grace_secs=3.0,
-            drain_limit_secs=0.5,
-        ),
-        timed_lanes=(
-            TimedLaneSpec(
-                name="sub",
-                interval_secs=30.0,
-                steps=(
-                    _step_spec(
-                        "sub",
-                        leader_with_subpgid_code,
-                        args=(str(subpgid_file),),
-                        timeout_secs=0.25,
-                    ),
-                ),
-            ),
-            TimedLaneSpec(
-                name="omitted",
-                interval_secs=30.0,
-                steps=(
-                    _step_spec(
-                        "omitted",
-                        stubborn_code,
-                        args=(str(stubborn_pid_file),),
-                        timeout_secs=0.25,
-                        log_name="omitted.log",
-                    ),
-                ),
-            ),
-        ),
-        always_on_lanes=(),
-    )
-
-    results: list[int] = []
-    thread = threading.Thread(
-        target=lambda: results.append(run_supervisor(spec, read_processes=controlled_processes)),
-        daemon=True,
-    )
-    thread.start()
-    sub_pid = 0
-    stubborn_pid = 0
-    try:
-        sub_pid = _eventually(
-            lambda: (
-                int(subpgid_file.read_text(encoding="utf-8"))
-                if subpgid_file.exists() and subpgid_file.read_text(encoding="utf-8").strip()
-                else 0
-            )
-        )
-        stubborn_pid = _eventually(
-            lambda: (
-                int(stubborn_pid_file.read_text(encoding="utf-8"))
-                if stubborn_pid_file.exists()
-                and stubborn_pid_file.read_text(encoding="utf-8").strip()
-                else 0
-            )
-        )
-        _eventually(
-            lambda: (
-                (st := load_state(state_dir)) is not None
-                and st.jobs["sub"].last_status == "timeout"
-            ),
-            seconds=6.0,
-        )
-        _eventually(
-            lambda: (
-                (st := load_state(state_dir)) is not None
-                and st.jobs["omitted"].last_status == "timeout"
-            ),
-            seconds=6.0,
-        )
-        _eventually(lambda: not _alive(sub_pid) and not _alive(stubborn_pid), seconds=6.0)
-    finally:
-        _replace_entrypoint(entrypoint)
-        thread.join(timeout=5)
-        for pid in (sub_pid, stubborn_pid):
-            if pid > 0:
-                process_group.signal_group(pid, signal.SIGKILL)
-
-    assert not thread.is_alive()
-    assert results == [0]
-    assert [ok for ok, _ in finish_results] == [False, True]
-    assert finish_results[1][1] - finish_results[0][1] >= 0.45
 
 
 def test_shutdown_grace_secs_caps_shutdown_wait(tmp_path: Path) -> None:
@@ -2664,120 +2765,6 @@ def test_always_on_backoff_progression_reset_and_distinct_step_snapshots(tmp_pat
         os.close(sup._wake_w)
 
 
-def test_cleanup_orphans_skips_finish_cancel_when_orphan_exits_on_sigterm(
-    tmp_path: Path,
-) -> None:
-    state_dir = tmp_path / "state"
-    pid_file = tmp_path / "orphan_pid"
-    launcher_code = """
-import subprocess, sys
-from pathlib import Path
-p = subprocess.Popen(
-    [sys.executable, "-c", "import time; time.sleep(30)"],
-    stdin=subprocess.DEVNULL,
-    stdout=subprocess.DEVNULL,
-    stderr=subprocess.DEVNULL,
-    start_new_session=True,
-)
-Path(sys.argv[1]).write_text(str(p.pid), encoding="utf-8")
-"""
-    subprocess.run(
-        [sys.executable, "-c", launcher_code, str(pid_file)],
-        check=True,
-        timeout=5,
-    )
-    orphan_pid = int(pid_file.read_text(encoding="utf-8"))
-    ps_calls = 0
-
-    def counting_processes(*, timeout: float = 3.0) -> dict[int, Process]:
-        nonlocal ps_calls
-        ps_calls += 1
-        return processes(timeout=timeout)
-
-    try:
-        table = process_group.process_table()
-        assert table is not None and orphan_pid in table
-        started = int(table[orphan_pid].start.timestamp())
-        save_state(
-            state_dir,
-            SupervisorState(
-                schema_version=SCHEMA_VERSION,
-                pid=99999,
-                started_at=started,
-                updated_at=started,
-                active=(
-                    ActiveChild(
-                        job="clean",
-                        step="clean",
-                        pid=orphan_pid,
-                        pgid=orphan_pid,
-                        started_at=started,
-                        process_start=started,
-                    ),
-                ),
-                jobs={},
-            ),
-        )
-        cleaned = cleanup_orphans(
-            state_dir,
-            term_grace_secs=1.0,
-            read_processes=counting_processes,
-        )
-        assert cleaned == 1
-        assert ps_calls == 1
-        assert not _alive(orphan_pid)
-    finally:
-        process_group.signal_group(orphan_pid, signal.SIGKILL)
-
-
-def test_run_supervisor_refuses_start_and_preserves_active_when_orphan_ps_unavailable(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
-) -> None:
-    state_dir = tmp_path / "state"
-    log_dir = tmp_path / "logs"
-    active = (
-        ActiveChild(
-            job="tick",
-            step="tick",
-            pid=999998,
-            pgid=999998,
-            started_at=100,
-            process_start=100,
-        ),
-    )
-    save_state(
-        state_dir,
-        SupervisorState(
-            schema_version=SCHEMA_VERSION,
-            pid=1111,
-            started_at=90,
-            updated_at=100,
-            active=active,
-            jobs={},
-        ),
-    )
-
-    def fail_ps(*, timeout: float = 3.0) -> dict[int, Process]:
-        raise OSError("ps unavailable")
-
-    spec = SupervisorSpec(
-        state_dir=state_dir,
-        log_dir=log_dir,
-        entrypoint=None,
-        timed_lanes=(),
-        always_on_lanes=(),
-        timing=_FAST_TIMING,
-    )
-    rc = run_supervisor(spec, read_processes=fail_ps)
-    assert rc == 1
-    assert "process table unavailable" in capsys.readouterr().err
-    persisted = load_state(state_dir)
-    assert persisted is not None
-    assert persisted.active == active
-    assert persisted.startup_error is not None
-    assert "process table unavailable" in persisted.startup_error.message
-
-
 def test_recent_failures_persist_across_later_success_and_restart(tmp_path: Path) -> None:
     state_dir = tmp_path / "state"
     log_dir = tmp_path / "logs"
@@ -2915,104 +2902,6 @@ def test_skip_while_paused_skips_extra_lane_until_unpaused(tmp_path: Path) -> No
     assert results == [0]
 
 
-def test_pending_group_kill_protects_pid_reuse_and_backs_off_finish_cancel(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    spec = SupervisorSpec(
-        state_dir=tmp_path / "state",
-        log_dir=tmp_path / "logs",
-        entrypoint=None,
-        timed_lanes=(),
-        always_on_lanes=(),
-        timing=_FAST_TIMING,
-    )
-    sup = _Supervisor(spec)
-    dummy = subprocess.Popen(
-        [sys.executable, "-c", "pass"],
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-    )
-    dummy.wait(timeout=2)
-    step = _step_spec("job", "pass")
-    try:
-        monkeypatch.setattr(process_group, "groups_alive", lambda _h: True)
-        base_handle = process_group.CancelHandle(
-            pgid=4444,
-            expected_start=None,
-            groups={5555: Process(4444, processes()[os.getpid()].start, "child")},
-            signal_leader=True,
-            same_session_only=True,
-        )
-
-        # Case 1: process_start known -> preserves expected_start on handle and _PendingGroupKill.
-        child_known = _RunningChild(
-            lane_name="job",
-            lane_kind="timed",
-            step=step,
-            proc=dummy,
-            pid=4444,
-            pgid=4444,
-            started_at=100,
-            started_mono=10.0,
-            deadline_mono=None,
-            process_start=123456,
-            pipe_fd=None,
-            state="stopping_term",
-            cancel_handle=base_handle,
-            kill_at_mono=15.0,
-        )
-        sup._queue_remaining_group_kill(child_known, 12.0)
-        assert len(sup._pending_group_kills) == 1
-        queued = sup._pending_group_kills[0]
-        assert queued.expected_start == 123456
-        assert queued.handle.expected_start == 123456
-        assert queued.handle.signal_leader is True
-
-        # Case 2: process_start None -> disables signal_leader so reaped PID is never signalled.
-        child_unknown = _RunningChild(
-            lane_name="job",
-            lane_kind="timed",
-            step=step,
-            proc=dummy,
-            pid=4444,
-            pgid=4444,
-            started_at=100,
-            started_mono=10.0,
-            deadline_mono=None,
-            process_start=None,
-            pipe_fd=None,
-            state="stopping_term",
-            cancel_handle=base_handle,
-            kill_at_mono=15.0,
-        )
-        sup._queue_remaining_group_kill(child_unknown, 12.0)
-        assert len(sup._pending_group_kills) == 2
-        queued_unknown = sup._pending_group_kills[1]
-        assert queued_unknown.expected_start is None
-        assert queued_unknown.handle.signal_leader is False
-
-        # Case 3: _finish_child_cancel backs off kill_at_mono when finish_cancel returns False.
-        monkeypatch.setattr(process_group, "finish_cancel", lambda *_a, **_kw: False)
-        sup._finish_child_cancel(child_known, 20.0)
-        assert child_known.state == "stopping_term"
-        assert child_known.kill_at_mono == pytest.approx(20.5)
-
-        # Case 4: _force_shutdown_kill never calls blind signal_group for reaped pending kills.
-        signals_sent: list[tuple[int, signal.Signals]] = []
-        monkeypatch.setattr(
-            process_group, "signal_group", lambda pgid, sig: signals_sent.append((pgid, sig))
-        )
-        sup._force_shutdown_kill([], 30.0)
-        assert signals_sent == []
-    finally:
-        if dummy.stdout is not None:
-            dummy.stdout.close()
-        sup._selector.close()
-        os.close(sup._wake_r)
-        os.close(sup._wake_w)
-
-
 def test_selector_register_failure_cleans_child_and_abnormal_exit_reaps_children(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -3086,126 +2975,6 @@ time.sleep(30)
     assert any(f.job == "worker" and f.status == "drain_killed" for f in st2.recent_failures)
 
 
-def test_shutdown_grace_timeout_runs_force_kill_once(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    state_dir = tmp_path / "state"
-    log_dir = tmp_path / "logs"
-    timing = SupervisorTiming(
-        poll_secs=0.05,
-        term_grace_secs=0.05,
-        drain_limit_secs=0.05,
-        shutdown_grace_secs=0.05,
-    )
-    spec = SupervisorSpec(
-        state_dir=state_dir,
-        log_dir=log_dir,
-        entrypoint=None,
-        timed_lanes=(),
-        always_on_lanes=(),
-        timing=timing,
-    )
-    sup = _Supervisor(spec)
-    base_handle = process_group.CancelHandle(
-        pgid=7777,
-        expected_start=None,
-        groups={7778: Process(7777, processes()[os.getpid()].start, "descendant")},
-        signal_leader=False,
-        same_session_only=True,
-    )
-    sup._pending_group_kills.append(
-        _PendingGroupKill(
-            pgid=7777,
-            expected_start=None,
-            handle=base_handle,
-            kill_at_mono=time.monotonic() + 60.0,
-        )
-    )
-    sup._received_signal = signal.SIGTERM
-    finish_calls: list[int] = []
-
-    def fake_finish_cancel(pgid: int, *_args: object, **_kwargs: object) -> bool:
-        finish_calls.append(pgid)
-        return False
-
-    monkeypatch.setattr(process_group, "groups_alive", lambda _h: True)
-    monkeypatch.setattr(process_group, "finish_cancel", fake_finish_cancel)
-    assert sup.run() == 0
-    assert finish_calls == [7777]
-    timeout_events = [
-        ev
-        for ev in _read_events(log_dir / "tick.log")
-        if ev.get("event") == "supervisor-shutdown-timeout"
-    ]
-    assert len(timeout_events) == 1
-
-
-def test_cleanup_orphans_fails_closed_when_finish_cancel_loses_process_table(
-    tmp_path: Path,
-) -> None:
-    state_dir = tmp_path / "state"
-    worker = subprocess.Popen(
-        [
-            sys.executable,
-            "-c",
-            "import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(30)",
-        ],
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-        start_new_session=True,
-    )
-    try:
-        table = process_group.process_table()
-        assert table is not None and worker.pid in table
-        actual_start = int(table[worker.pid].start.timestamp())
-        save_state(
-            state_dir,
-            SupervisorState(
-                schema_version=SCHEMA_VERSION,
-                pid=999999,
-                started_at=actual_start - 10,
-                updated_at=actual_start,
-                active=(
-                    ActiveChild(
-                        job="waiting",
-                        step="waiting",
-                        pid=worker.pid,
-                        pgid=worker.pid,
-                        started_at=actual_start,
-                        process_start=actual_start,
-                    ),
-                ),
-                jobs={},
-            ),
-        )
-        calls = {"count": 0}
-
-        def flaky_processes(*, timeout: float = 5.0) -> dict[int, Process]:
-            del timeout
-            calls["count"] += 1
-            if calls["count"] == 1:
-                return processes()
-            raise OSError("ps failed during finish_cancel")
-
-        events: list[dict[str, object]] = []
-        with pytest.raises(RuntimeError, match="process table unavailable"):
-            cleanup_orphans(
-                state_dir,
-                term_grace_secs=0.05,
-                log=events.append,
-                read_processes=flaky_processes,
-            )
-        assert any(
-            ev.get("event") == "supervisor-orphan-skipped"
-            and ev.get("reason") == "process-table-unavailable"
-            for ev in events
-        )
-    finally:
-        process_group.signal_group(worker.pid, signal.SIGKILL)
-        worker.wait(timeout=2)
-
-
 def test_job_snapshot_last_duration_secs_optional_and_validated(tmp_path: Path) -> None:
     state_dir = tmp_path / "state"
     state_dir.mkdir()
@@ -3259,3 +3028,55 @@ def test_job_snapshot_last_duration_secs_optional_and_validated(tmp_path: Path) 
         )
         with pytest.raises(ValueError, match="last_duration_secs"):
             load_state(state_dir)
+
+
+def test_supervisor_cancel_helpers_never_signal_non_unreaped_child(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    spec = SupervisorSpec(
+        state_dir=tmp_path / "state",
+        log_dir=tmp_path / "logs",
+        entrypoint=None,
+        timed_lanes=(),
+        always_on_lanes=(),
+        timing=_FAST_TIMING,
+    )
+    sup = _Supervisor(spec)
+    dummy = subprocess.Popen(
+        [sys.executable, "-c", "pass"],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+    )
+    dummy.wait(timeout=2)
+    step = _step_spec("worker", "pass")
+    sent: list[tuple[int, signal.Signals]] = []
+    monkeypatch.setattr(process_group, "signal_group", lambda pgid, sig: sent.append((pgid, sig)))
+    monkeypatch.setattr(
+        os,
+        "waitid",
+        lambda *_a, **_kw: (_ for _ in ()).throw(ChildProcessError("not our child")),
+    )
+    try:
+        sup._abort_spawned_child((dummy, None, None))
+        assert sent == []
+
+        child = _make_dummy_running_child("worker", step, dummy, time.monotonic())
+        sup._begin_cancel(child, "timeout", time.monotonic())
+        assert sent == []
+        assert child.state == "stopping_kill"
+        assert child.kill_at_mono is None
+
+        sup._finish_child_cancel(child, time.monotonic())
+        assert sent == []
+
+        dummy.returncode = None
+        sup._force_shutdown_kill([child], time.monotonic())
+        assert sent == []
+    finally:
+        dummy.returncode = 0
+        if dummy.stdout is not None:
+            dummy.stdout.close()
+        sup._selector.close()
+        os.close(sup._wake_r)
+        os.close(sup._wake_w)
