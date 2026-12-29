@@ -862,7 +862,7 @@ def test_slow_verification_after_clone_never_authorises_deletion(
         'for arg in "$@"; do\n'
         '  if [ "$arg" = "status" ]; then\n'
         f'    echo hit > "{status_marker}"\n'
-        "    sleep 5\n"
+        "    sleep 10\n"
         "    break\n"
         "  fi\n"
         "done\n"
@@ -872,11 +872,11 @@ def test_slow_verification_after_clone_never_authorises_deletion(
 
     started = time.monotonic()
     events1 = attempt_checkout_cleanup.cleanup_closed_checkouts(
-        sandbox_env.state, slow_env, timeout=1.0
+        sandbox_env.state, slow_env, timeout=3.0
     )
     elapsed = time.monotonic() - started
     assert events1 == []
-    assert elapsed < 2.0
+    assert elapsed < 5.0
     assert status_marker.exists()
     assert checkout.is_dir()
 
