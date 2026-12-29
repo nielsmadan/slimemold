@@ -17,7 +17,7 @@ from slimemold.cli import main
 from slimemold.commands import usage_cli
 from slimemold.commands.usage_cli import BACKUP_NAME, LOCK_NAME, REPORT_NAME, schedule_refresh_with
 from slimemold.config import service_policy
-from slimemold.runtime import launch_records
+from slimemold.runtime import files, launch_records
 from slimemold.runtime.launch_records import Kind
 from slimemold.runtime.self_exit import Process
 from slimemold.runtime.store import NAME as HISTORY_NAME
@@ -2118,7 +2118,7 @@ def test_default_off_controls_and_schedule_state_write_failure(
         == 1
     )
     err_payload = json.loads(capsys.readouterr().out)
-    assert err_payload["reason"] == "schedule_state_write_failed"
+    assert err_payload["reason"] == "schedule_state_unreadable"
     assert main(["usage", "report", "--config", str(cfg_on), "--state-dir", str(state_on)]) == 0
     assert json.loads(capsys.readouterr().out)["days"] == ["2026-03-29"]
     # Without recorded freshness evidence, late slot is not silently treated as done
@@ -2136,6 +2136,38 @@ def test_default_off_controls_and_schedule_state_write_failure(
         == "started"
     )
     assert len(spawned) == 1
+
+    # Opt-in: write failure when saving schedule state after commit is also distinguished
+    state_write_err = tmp_path / "state-write-err"
+    orig_replace = files.replace_file
+
+    def fail_schedule_write(path: Path, contents: str, *, durable: bool = False) -> None:
+        if path.name == usage_cli.SCHEDULE_STATE_NAME:
+            raise OSError("disk full")
+        orig_replace(path, contents, durable=durable)
+
+    monkeypatch.setattr(usage_cli, "replace_file", fail_schedule_write)
+    assert (
+        main(
+            [
+                "usage",
+                "refresh",
+                "--config",
+                str(cfg_on),
+                "--state-dir",
+                str(state_write_err),
+                "--day",
+                "2026-03-29",
+                "--json",
+            ]
+        )
+        == 1
+    )
+    assert json.loads(capsys.readouterr().out)["reason"] == "schedule_state_write_failed"
+    assert (
+        main(["usage", "report", "--config", str(cfg_on), "--state-dir", str(state_write_err)]) == 0
+    )
+    assert json.loads(capsys.readouterr().out)["days"] == ["2026-03-29"]
 
 
 def test_schedule_recheck_retains_hour_throttle_across_slot_boundary(tmp_path: Path) -> None:
@@ -2204,3 +2236,253 @@ def test_schedule_recheck_retains_hour_throttle_across_slot_boundary(tmp_path: P
         == "started"
     )
     assert len(spawned2) == 4
+
+
+def test_delayed_scheduled_child_skips_after_concurrent_clean_refresh(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    _stub_as_clock(monkeypatch, tmp_path)
+    run_usage = usage_cli.run
+    now = datetime(2026, 3, 30, 0, 30, tzinfo=BERLIN)
+    monkeypatch.setattr(usage_cli, "run", lambda args: run_usage(args, now=lambda: now))
+
+    export = tmp_path / "export.json"
+    scans = tmp_path / "scans.txt"
+    scans.write_text("0", encoding="utf-8")
+    rl = _write_fake_rl(
+        tmp_path / "rl",
+        "from pathlib import Path\n"
+        f"c = Path({str(scans)!r})\n"
+        "c.write_text(str(int(c.read_text()) + 1))\n"
+        f"print(Path({str(export)!r}).read_text())\n",
+    )
+    cfg = _write_config(
+        tmp_path / ".config/slimemold/usage.toml",
+        rl_path=rl,
+        at="00:30",
+        recheck_at="08:30",
+    )
+    state = tmp_path / ".local/state/slimemold/clock"
+
+    def claude_input() -> int:
+        assert main(["usage", "report", "--config", str(cfg), "--state-dir", str(state)]) == 0
+        doc = json.loads(capsys.readouterr().out)
+        return next(int(r["input"]) for r in doc["rows"] if r["harness"] == "claude")
+
+    # 1. Early clean report at 00:30 saves 160
+    export.write_text(json.dumps(_clean_export("2026-03-29", 160)), encoding="utf-8")
+    detained: list[list[str]] = []
+    assert (
+        schedule_refresh_with(
+            cfg,
+            state,
+            home=tmp_path,
+            env={},
+            now=now,
+            spawner=lambda argv, _env: detained.append(list(argv)),
+        )
+        == "started"
+    )
+    assert "--scheduled" in detained[0]
+    assert main([*detained[0][4:], "--json"]) == 0
+    capsys.readouterr()
+    assert claude_input() == 160 and scans.read_text() == "1"
+
+    # 2. Scheduled 08:30 child is detained; concurrent clean manual refresh saves 230
+    now = datetime(2026, 3, 30, 8, 30, tzinfo=BERLIN)
+    assert (
+        schedule_refresh_with(
+            cfg,
+            state,
+            home=tmp_path,
+            env={},
+            now=now,
+            spawner=lambda argv, _env: detained.append(list(argv)),
+        )
+        == "started"
+    )
+    export.write_text(json.dumps(_clean_export("2026-03-29", 230)), encoding="utf-8")
+    assert (
+        main(
+            [
+                "usage",
+                "refresh",
+                "--config",
+                str(cfg),
+                "--state-dir",
+                str(state),
+                "--day",
+                "2026-03-29",
+                "--json",
+            ]
+        )
+        == 0
+    )
+    capsys.readouterr()
+    assert claude_input() == 230 and scans.read_text() == "2"
+
+    # Tick at 08:31 sees done; detained child runs with 120 export and skips without scanning
+    now = datetime(2026, 3, 30, 8, 31, tzinfo=BERLIN)
+    assert (
+        schedule_refresh_with(
+            cfg,
+            state,
+            home=tmp_path,
+            env={},
+            now=now,
+            spawner=lambda argv, _env: detained.append(list(argv)),
+        )
+        == "done"
+    )
+    export.write_text(json.dumps(_clean_export("2026-03-29", 120)), encoding="utf-8")
+    assert main([*detained[1][4:], "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["status"] == "done"
+    assert claude_input() == 230 and scans.read_text() == "2"
+
+    # 3. Explicit --as-clock --day (without --scheduled) still runs and replaces with 120
+    now = datetime(2026, 3, 30, 8, 35, tzinfo=BERLIN)
+    assert main(["usage", "refresh", "--as-clock", "--day", "2026-03-29", "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["status"] == "ok"
+    assert claude_input() == 120 and scans.read_text() == "3"
+
+    # 4. --scheduled does not bypass pause or day validation
+    assert (
+        main(["usage", "refresh", "--as-clock", "--scheduled", "--day", "2026-03-30", "--json"])
+        == 1
+    )
+    assert json.loads(capsys.readouterr().out)["reason"] == "invalid_day"
+    monkeypatch.setattr(
+        service_policy,
+        "pause_decision",
+        lambda _marker: service_policy.StartDecision("paused", "paused"),
+    )
+    assert (
+        main(["usage", "refresh", "--as-clock", "--scheduled", "--day", "2026-03-29", "--json"])
+        == 0
+    )
+    assert json.loads(capsys.readouterr().out)["status"] == "paused"
+    assert scans.read_text() == "3"
+
+
+def test_unreadable_schedule_state_fails_closed_without_reset_or_rescan(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    run_usage = usage_cli.run
+    now = datetime(2026, 3, 30, 10, 31, tzinfo=BERLIN)
+    monkeypatch.setattr(usage_cli, "run", lambda args: run_usage(args, now=lambda: now))
+
+    rl = _write_fake_rl(
+        tmp_path / "rl",
+        f"import json; print(json.dumps({_clean_export('2026-03-28', 90)!r}))",
+    )
+    cfg = _write_config(tmp_path / "cfg/usage.toml", rl_path=rl, at="00:30", recheck_at="08:30")
+    state = tmp_path / "state"
+    spawned: list[list[str]] = []
+
+    # Three late attempts at 08:30, 09:30, 10:30; 10:31 is throttled
+    for hour in (8, 9, 10):
+        assert (
+            schedule_refresh_with(
+                cfg,
+                state,
+                home=tmp_path,
+                env={},
+                now=datetime(2026, 3, 30, hour, 30, tzinfo=BERLIN),
+                spawner=lambda argv, _env: spawned.append(list(argv)),
+            )
+            == "started"
+        )
+    assert (
+        schedule_refresh_with(
+            cfg,
+            state,
+            home=tmp_path,
+            env={},
+            now=datetime(2026, 3, 30, 10, 31, tzinfo=BERLIN),
+            spawner=lambda argv, _env: spawned.append(list(argv)),
+        )
+        == "throttled"
+    )
+    sched_path = state / usage_cli.SCHEDULE_STATE_NAME
+    original_bytes = sched_path.read_bytes()
+
+    # Unreadable schedule state (0o644) + manual refresh of another day must NOT reset attempts
+    sched_path.chmod(0o644)
+    assert (
+        main(
+            [
+                "usage",
+                "refresh",
+                "--config",
+                str(cfg),
+                "--state-dir",
+                str(state),
+                "--day",
+                "2026-03-28",
+                "--json",
+            ]
+        )
+        == 1
+    )
+    assert json.loads(capsys.readouterr().out)["reason"] == "schedule_state_unreadable"
+    assert sched_path.read_bytes() == original_bytes
+    assert (
+        schedule_refresh_with(
+            cfg,
+            state,
+            home=tmp_path,
+            env={},
+            now=datetime(2026, 3, 30, 10, 32, tzinfo=BERLIN),
+            spawner=lambda argv, _env: spawned.append(list(argv)),
+        )
+        == "error"
+    )
+    capsys.readouterr()
+    assert len(spawned) == 3
+
+    # Fixing permissions preserves all 3 prior attempts -> 10:33 remains throttled
+    sched_path.chmod(0o600)
+    assert (
+        schedule_refresh_with(
+            cfg,
+            state,
+            home=tmp_path,
+            env={},
+            now=datetime(2026, 3, 30, 10, 33, tzinfo=BERLIN),
+            spawner=lambda argv, _env: spawned.append(list(argv)),
+        )
+        == "throttled"
+    )
+    assert len(spawned) == 3
+
+    # Persistent read failure on a writable schedule path never loops or spawns
+    state_loop = tmp_path / "state-loop"
+    orig_read = files.read_file
+
+    def fail_schedule_read(
+        path: Path, limit: int, *, private: bool = False, follow: bool = False
+    ) -> bytes | None:
+        if path.name == usage_cli.SCHEDULE_STATE_NAME:
+            raise OSError("transient read failure")
+        return orig_read(path, limit, private=private, follow=follow)
+
+    monkeypatch.setattr(usage_cli, "read_file", fail_schedule_read)
+    loop_spawns: list[list[str]] = []
+    outcomes = [
+        schedule_refresh_with(
+            cfg,
+            state_loop,
+            home=tmp_path,
+            env={},
+            now=datetime(2026, 3, 30, 8, 30 + minute, tzinfo=BERLIN),
+            spawner=lambda argv, _env: loop_spawns.append(list(argv)),
+        )
+        for minute in range(5)
+    ]
+    capsys.readouterr()
+    assert outcomes == ["error"] * 5
+    assert loop_spawns == []
