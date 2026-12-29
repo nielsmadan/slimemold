@@ -44,7 +44,7 @@ table = {pid: Process(ppid, datetime.fromisoformat(start), exe)
          for pid, ppid, start, exe in json.load(sys.stdin)}
 table[os.getpid()] = Process(parent, table[parent].start, 'slimemold')
 common.processes = lambda: table
-attempt_exit.processes = lambda: table
+attempt_exit.processes = lambda *, timeout=3: table
 attempt_retire.remaining_processes = lambda launch: [
     p for p in launch.processes if p.pid in table
 ]

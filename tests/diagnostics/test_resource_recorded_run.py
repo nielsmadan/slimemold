@@ -226,7 +226,7 @@ def test_registered_child_follows_its_dispatch_from_readiness_to_verified_exit(
     worker = fleet.worker
     monkeypatch.setattr(attempt_readiness, "time", SimpleNamespace(time=lambda: fleet.at))
     monkeypatch.setattr(attempt_finish, "processes", lambda: worker.table)
-    monkeypatch.setattr(attempt_exit, "processes", lambda: worker.table)
+    monkeypatch.setattr(attempt_exit, "processes", lambda *, timeout=3: worker.table)
     assert worker.check().state == "waiting"
     assert worker.answer().state == "ready"
     owner = ("worker", worker.sid, worker.attempt[:8])

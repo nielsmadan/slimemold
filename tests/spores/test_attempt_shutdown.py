@@ -114,7 +114,7 @@ def test_two_finished_neighbors_only_consume_their_own_request(
     other = Worker(worker.directory, "pi", monkeypatch, task="neighbor", first_process=(30, STAMP))
     second = finish_worker(other, monkeypatch)
     table = worker.table | other.table
-    monkeypatch.setattr(attempt_exit, "processes", lambda: table)
+    monkeypatch.setattr(attempt_exit, "processes", lambda *, timeout=3: table)
     assert request_shutdown(worker.directory, receipt) == "requested"
     monkeypatch.setattr(attempt_shutdown, "getpid", lambda: 30)
     neighbor = Generation(30, OWNER.started_at)

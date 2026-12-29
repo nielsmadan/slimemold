@@ -191,7 +191,7 @@ def test_finish_job_rejects_non_job_bad_caller_and_non_active_states(
 def test_finish_job_validates_result_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     worker, _ = _job_worker(tmp_path, monkeypatch)
     monkeypatch.setattr(attempt_readiness, "processes", lambda: worker.table)
-    monkeypatch.setattr(attempt_exit, "processes", lambda: worker.table)
+    monkeypatch.setattr(attempt_exit, "processes", lambda *, timeout=3: worker.table)
 
     missing = tmp_path / "missing.md"
     with pytest.raises(ValueError, match="does not exist"):

@@ -4,11 +4,35 @@ import selectors
 import signal
 import subprocess
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
+from pathlib import Path
 
 READ_CHUNK_BYTES = 65536
 REAP_SECONDS = 0.2
+
+
+class BudgetExpired(Exception):
+    pass
+
+
+@dataclass(frozen=True)
+class Deadline:
+    at: float
+    monotonic: Callable[[], float] = time.monotonic
+
+    def left(self, cap: float) -> float:
+        remaining_seconds = self.at - self.monotonic()
+        if remaining_seconds <= 0:
+            raise BudgetExpired("time budget expired")
+        return min(cap, remaining_seconds)
+
+    def expired(self) -> bool:
+        return self.monotonic() >= self.at
+
+
+def remaining(deadline: Deadline | None, cap: float) -> float:
+    return cap if deadline is None else deadline.left(cap)
 
 
 class BoundedRunError(ValueError):
@@ -16,7 +40,9 @@ class BoundedRunError(ValueError):
 
 
 class BoundedTimeoutError(BoundedRunError):
-    pass
+    def __init__(self, message: str = "process timed out", *, stderr: bytes = b"") -> None:
+        super().__init__(message)
+        self.stderr = stderr
 
 
 class BoundedOutputLimitError(BoundedRunError):
@@ -84,10 +110,10 @@ def _read_streams(
         while selector.get_map():
             left = until - time.monotonic()
             if left <= 0:
-                raise BoundedTimeoutError("process timed out")
+                raise BoundedTimeoutError("process timed out", stderr=bytes(err))
             ready = selector.select(left)
             if not ready:
-                raise BoundedTimeoutError("process timed out")
+                raise BoundedTimeoutError("process timed out", stderr=bytes(err))
             for key, _ in ready:
                 if key.data == "stdout":
                     part = os.read(
@@ -109,13 +135,14 @@ def _read_streams(
     return bytes(out), bytes(err)
 
 
-def run_bounded(
+def run_bounded(  # noqa: PLR0913
     argv: Sequence[str],
     *,
     env: Mapping[str, str],
     timeout_seconds: float,
     max_stdout_bytes: int,
     max_stderr_bytes: int,
+    cwd: Path | None = None,
 ) -> BoundedResult:
     if timeout_seconds <= 0:
         raise BoundedTimeoutError("process timed out")
@@ -127,6 +154,7 @@ def run_bounded(
     try:
         child = subprocess.Popen(
             list(argv),
+            cwd=cwd,
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
@@ -138,13 +166,13 @@ def run_bounded(
     try:
         raw_out, raw_err = _read_streams(child, until, max_stdout_bytes, max_stderr_bytes)
         if not _wait_unreaped(child, until):
-            raise BoundedTimeoutError("process timed out")
+            raise BoundedTimeoutError("process timed out", stderr=raw_err)
         if child.returncode is None:
             _kill_group(child.pid, signal.SIGKILL)
         try:
             status = child.wait(timeout=REAP_SECONDS)
         except subprocess.TimeoutExpired:
-            raise BoundedTimeoutError("process timed out") from None
+            raise BoundedTimeoutError("process timed out", stderr=raw_err) from None
     finally:
         _terminate_group(child)
     return BoundedResult(status, raw_out, raw_err)

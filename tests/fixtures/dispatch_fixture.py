@@ -178,7 +178,7 @@ class Worker:
 
 def ready_worker(worker: Worker, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(attempt_finish, "processes", lambda: worker.table)
-    monkeypatch.setattr(attempt_exit, "processes", lambda: worker.table)
+    monkeypatch.setattr(attempt_exit, "processes", lambda *, timeout=3: worker.table)
     assert worker.check().state == "waiting"
     assert worker.answer().state == "ready"
 

@@ -116,7 +116,7 @@ def outcome_class(raw: str) -> str:
         "skipped",
         HELD,
     )
-    if raw in (*skipped, *RESTART_SKIPPED, "preview", "ignored", "interrupted"):
+    if raw in (*skipped, *RESTART_SKIPPED, "preview", "ignored", "interrupted", "retained"):
         return "skipped"
     fine = (
         "sent",
@@ -127,6 +127,7 @@ def outcome_class(raw: str) -> str:
         "running",
         "found-running",
         "succeeded",
+        "removed",
     )
     if raw in (*fine, *RESTART_OK):
         return "ok"

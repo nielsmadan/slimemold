@@ -157,7 +157,13 @@ on the worker's behalf. The launcher clears `TMUX` and `TMUX_PANE` and gives the
 
 A clone or sandbox startup failure stops the launch. The `spore start` result reports the failure.
 After a verified exit, `spore close` and `spore retire` report the checkout as `removed` or
-`retained`. Cleanup checks the recorded folder's identity and verifies that the origin still has
+`retained`. When `spore close` returns before the worker ends, each applied clock tick
+(`slimemold tick --apply`) runs the same checkout cleanup automatically for finished, accepted
+attempts once all pinned processes are gone, leaving refused folders in place and logging each
+refusal once. Because verification clones the origin in the clock's child environment (without extra
+credentials), a private origin that the account's Git configuration cannot read fails the clone,
+is reported once as `retained` after three ticks while keeping the folder, and can be removed
+afterwards with `spore close` from a session with access. Cleanup checks the recorded folder's identity and verifies that the origin still has
 the history referenced by HEAD and every local ref, including branches, tags, custom refs and
 saved stashes. A pull request's head ref on the origin can supply that history after a squash merge
 and branch deletion. Cleanup preserves staged, modified and untracked work and keeps the checkout

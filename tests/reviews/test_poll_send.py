@@ -248,7 +248,7 @@ owners = ["lead", "other"]
             attempt_pulls.claim_pull(world.state, (slug, 7), settings, worker.call)
 
     path = world.state / claims.NAME
-    monkeypatch.setattr(attempt_exit, "processes", lambda: worker.table)
+    monkeypatch.setattr(attempt_exit, "processes", lambda *, timeout=3: worker.table)
     if state == "exited":
         for pid in (10, 11, 20, 21):
             worker.table.pop(pid, None)
