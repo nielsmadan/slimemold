@@ -122,7 +122,7 @@ to use their usual wrappers.
 root = "~/example/worker-checkouts"
 
 [spore_sandbox.profiles]
-pi-small = ["/opt/example/bin/confine", "--workdir", "{workdir}", "--"]
+pi-small = ["/opt/example/bin/confine", "--workdir", "{workdir}", "--allow", "{session_dir}", "--"]
 
 [spore_sandbox.repositories]
 widgets = "https://git.example.test/team/widgets.git"
@@ -143,7 +143,31 @@ Before a start, Slime Mold clones that origin in full into `spore-<attempt>` und
 root. The worker starts at the origin's default HEAD and its role tells it to use the assigned
 clone. The sandbox command must start with an absolute program and contain a separate
 `{workdir}` word among the arguments after the program, which Slime Mold replaces with the
-absolute checkout path. Slime Mold appends the harness command after the listed arguments and
+absolute checkout path. An optional `{session_dir}` word is replaced with the worker's own
+per-checkout session directory inside the harness home configured in `launcher.toml`: under
+`projects/` for Claude Code and under `sessions/` for Pi. For Claude Code, Slime Mold refuses a
+checkout path longer than 200 characters (shorten `spore_sandbox.root`), because Claude Code
+shortens longer project directory names with a hash. Slime Mold creates that directory with
+mode `0700` before starting the sandbox (accepting an existing directory owned by the same user)
+and refuses a path containing a symlink anywhere in it, another owner, or an existing
+non-directory. `{session_dir}` is refused for harnesses that have no per-checkout session
+directory — Codex stores sessions by date and Antigravity stores them by conversation ID — and
+never falls back to the parent sessions directory. Unknown placeholders of the form `{word}` in a
+sandbox command are refused when reading `launcher.toml`. Without `{session_dir}`, Slime Mold
+leaves the command and session folders untouched.
+
+When upgrading to `{session_dir}`, install the Slime Mold build that supports it before adding
+`{session_dir}` to `launcher.toml`. When rolling back to an older Slime Mold, remove
+`{session_dir}` from `launcher.toml` first: an older build does not expand it and passes the
+literal `{session_dir}` word to the sandbox program.
+
+When a sandbox makes Claude Code's settings read-only, a sandboxed Claude Code worker starting in
+a fresh clone stops at the folder trust prompt. An installation can pass `CLAUDE_CODE_SANDBOXED=1`
+in the sandbox command (for example through `/usr/bin/env CLAUDE_CODE_SANDBOXED=1` or the sandbox
+wrapper's environment flag) to avoid that prompt; note that `CLAUDE_CODE_SANDBOXED` is
+undocumented by Anthropic and may change without notice.
+
+Slime Mold appends the harness command after the listed arguments and
 executes the sandbox command after credential injection. The sandbox command must execute
 the harness in place.
 This keeps the process identity that startup, readiness and exit checks use. Both Codex legs run

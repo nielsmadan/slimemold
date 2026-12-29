@@ -762,9 +762,22 @@ def test_antigravity_configuration_must_not_hold_links(site: Installation) -> No
 
 def test_the_example_file_is_valid(tmp_path: Path) -> None:
     example = tmp_path / "launcher.toml"
-    example.write_text((ROOT / "docs/launcher.example.toml").read_text())
+    text = (ROOT / "docs/launcher.example.toml").read_text()
+    example.write_text(text)
     file = read_launcher_file(example, tmp_path)
     assert file.harnesses.keys() == {"claude", "codex", "pi", "antigravity"}
+
+    uncommented = "\n".join(
+        line[2:]
+        if line.startswith("# ")
+        and any(token in line for token in ("[spore_sandbox", "root =", "pi-small =", "widgets ="))
+        else line
+        for line in text.splitlines()
+    )
+    example.write_text(uncommented)
+    with_sandbox = read_launcher_file(example, tmp_path)
+    assert with_sandbox.spore_sandbox is not None
+    assert "{session_dir}" in with_sandbox.spore_sandbox.profiles["pi-small"]
 
 
 @pytest.mark.parametrize("damage", ["link", "hard link", "directory"])
@@ -828,11 +841,67 @@ HOME = {"claude": {"home": "/fixture"}}
             {"pass": ["A"], "injector": {"command": ["/i"], "env": {"A": "x"}}},
             "more than one source: A",
         ),
+        (
+            {
+                "spore_sandbox": {
+                    "root": "/checkouts",
+                    "profiles": {"p": ["/bin/box", "{session_dir}"]},
+                }
+            },
+            "expected an absolute program and a {workdir} word",
+        ),
+        (
+            {
+                "spore_sandbox": {
+                    "root": "/checkouts",
+                    "profiles": {"p": ["/bin/box", "{workdir}", "{session-dir}"]},
+                }
+            },
+            "spore_sandbox.profiles.p: unknown placeholder: {session-dir}",
+        ),
+        (
+            {
+                "spore_sandbox": {
+                    "root": "/checkouts",
+                    "profiles": {"p": ["/bin/box", "{workdir}", "{other}"]},
+                }
+            },
+            "spore_sandbox.profiles.p: unknown placeholder: {other}",
+        ),
     ],
 )
 def test_a_wrong_entry_is_named(data: dict[str, object], message: str) -> None:
     with pytest.raises(ValueError, match=re.escape(message)):
         parse_launcher_file({**HOME, **data}, Path("/account"), "digest")
+
+
+def test_sandbox_placeholders_accept_session_dir_and_non_placeholder_braces() -> None:
+    parsed = parse_launcher_file(
+        {
+            **HOME,
+            "spore_sandbox": {
+                "root": "/checkouts",
+                "profiles": {
+                    "p": [
+                        "/bin/box",
+                        "--workdir",
+                        "{workdir}",
+                        "--allow",
+                        "{session_dir}",
+                        "--json",
+                        '{"ok": true}',
+                        "--rule",
+                        '(regex #"^/dev/ttys[0-9]{1,3}$")',
+                        "--",
+                    ]
+                },
+            },
+        },
+        Path("/account"),
+        "digest",
+    )
+    assert parsed.spore_sandbox is not None
+    assert parsed.spore_sandbox.profiles["p"][4] == "{session_dir}"
 
 
 @pytest.mark.parametrize("role", LAUNCHES)

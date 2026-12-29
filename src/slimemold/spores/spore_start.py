@@ -322,7 +322,9 @@ def launcher_for(  # noqa: PLR0913
         if project is not None and selected.trains_on_requests and project.kind == "open_source"
         else None
     )
-    worker = spore_sandbox.prepare_worker(directory, path, file, request, attempt, env, origin)
+    worker = spore_sandbox.prepare_worker(
+        directory, path, file, request, attempt, env, origin, harness=harness
+    )
     if worker is None and spawner is not None:
         configured_wrapper(settings, harness)
     runtime = runtime_directory(bellhop_config, env)

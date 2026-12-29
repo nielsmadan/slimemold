@@ -54,7 +54,12 @@ EXAMPLE_REQUIRE_SECRETS = "1"
 # root = "~/example/worker-checkouts"
 #
 # [spore_sandbox.profiles]
-# pi-small = ["/opt/example/bin/confine", "--workdir", "{workdir}", "--"]
+# {workdir} is required. {session_dir} is optional and limits a Claude Code or Pi worker to its own
+# per-checkout session directory (refused for Codex and Antigravity). Install a Slime Mold build
+# that supports {session_dir} before adding it here, and remove it here before rolling back.
+# For sandboxed Claude Code with read-only settings, passing CLAUDE_CODE_SANDBOXED=1 (undocumented
+# by Anthropic) in the sandbox command avoids the fresh-clone folder trust prompt.
+# pi-small = ["/opt/example/bin/confine", "--workdir", "{workdir}", "--allow", "{session_dir}", "--"]
 #
 # [spore_sandbox.repositories]
 # widgets = "https://git.example.test/team/widgets.git"
