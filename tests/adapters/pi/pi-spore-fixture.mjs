@@ -97,6 +97,12 @@ const timer = setInterval(async () => {
     renameSync('command.json', 'command.used');
     const args = JSON.parse(readFileSync('command.used', 'utf8'));
     const result = spawnSync(python, ['-I', 'worker-command.py', ...args], { encoding: 'utf8', timeout: 25000 });
-    publish('reply.json', [result.status, result.stdout, result.stderr]);
+    const error = result.error ? (result.error.code ?? result.error.name ?? 'error') : null;
+    publish('reply.json', [
+      result.status,
+      result.stdout ?? '',
+      result.stderr ?? '',
+      { signal: result.signal ?? null, error },
+    ]);
   }
 }, 25);
