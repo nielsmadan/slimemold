@@ -1,5 +1,6 @@
 import json
 import os
+import pty
 import shlex
 import shutil
 import subprocess
@@ -618,3 +619,58 @@ def test_diagnostics_keep_the_last_nonblank_line_without_credentials() -> None:
     assert spore_diagnostics.last_line(out, env, secret_names=("SYNTHETIC",)) == (
         "fatal: [url] using [redacted] and [redacted]"
     )
+
+
+def test_diagnostics_relay_records_line_when_terminal_is_already_gone(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    attempt = "a" * 32
+    tmux_dir = tmp_path / "tmux"
+    tmux_dir.mkdir(mode=0o700)
+    delayed = tmp_path / "delayed-python"
+    shim(delayed, f'sleep 0.3\nexec {shlex.quote(sys.executable)} "$@"')
+    monkeypatch.setattr(sys, "executable", str(delayed))
+    pid, master = pty.fork()
+    if pid == 0:
+        try:
+            relay = spore_diagnostics.capture(tmp_path, attempt, "pi", {}, tmux_dir)
+            if relay.stdin is not None:
+                relay.stdin.write(
+                    b"sandbox fixture refused https://name:fixture-secret@invalid.test\n"
+                )
+                relay.stdin.close()
+        finally:
+            os._exit(0)
+    try:
+        os.waitpid(pid, 0)
+    finally:
+        os.close(master)
+    wait_until(lambda: spore_diagnostics.diagnostic(tmp_path, attempt) is not None)
+    assert spore_diagnostics.diagnostic(tmp_path, attempt) == "sandbox fixture refused [url]"
+
+
+def test_diagnostics_relay_forwards_line_to_open_terminal(tmp_path: Path) -> None:
+    attempt = "b" * 32
+    tmux_dir = tmp_path / "tmux"
+    tmux_dir.mkdir(mode=0o700)
+    master, slave = os.openpty()
+    saved_stderr = os.dup(2)
+    try:
+        os.dup2(slave, 2)
+        os.close(slave)
+        relay = spore_diagnostics.capture(tmp_path, attempt, "pi", {}, tmux_dir)
+    finally:
+        os.dup2(saved_stderr, 2)
+        os.close(saved_stderr)
+    try:
+        assert relay.stdin is not None
+        relay.stdin.write(b"sandbox fixture refused https://name:fixture-secret@invalid.test\n")
+        relay.stdin.close()
+        wait_until(lambda: spore_diagnostics.diagnostic(tmp_path, attempt) is not None)
+        output = os.read(master, 4096)
+        assert b"sandbox fixture refused [url]" in output
+        assert spore_diagnostics.diagnostic(tmp_path, attempt) == "sandbox fixture refused [url]"
+    finally:
+        relay.terminate()
+        relay.wait(timeout=5)
+        os.close(master)
