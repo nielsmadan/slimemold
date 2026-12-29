@@ -504,19 +504,12 @@ def test_a_shutdown_that_counts_from_an_earlier_time_dates_its_record_and_notice
     assert before is not None and before.id == NEW
 
 
-def shut(
-    fleet: Fleet,
-    *,
-    force: bool = True,
-    unseen: bool = False,
-    may_force: frozenset[str] | None = None,
-) -> int:
+def shut(fleet: Fleet, *, force: bool = True, unseen: bool = False) -> int:
     forcing = fleet.forcing(unseen=unseen)
     options = Options(
         ID,
         partial(surviving, forcing=forcing),
         partial(force_all, forcing=forcing) if force else None,
-        may_force=may_force,
     )
     done = shut_down(fleet.services(), fleet.directory, fleet.look, fleet.console, options).done
     return 0 if done else 3
@@ -818,31 +811,3 @@ def test_without_the_option_a_staying_session_is_left_running(staying: Fleet) ->
     assert staying.closed == [] and statuses(staying) == []
     assert staying.said[-1].endswith("`slimemold attach NAME` shows a session.")
     assert "Sessions that still run after the wait" not in " ".join(staying.said)
-
-
-def test_a_session_outside_may_force_is_asked_and_waited_for_but_left_alone_under_force(
-    staying: Fleet,
-) -> None:
-    staying.wire.seen = {A, B}
-    allowed = frozenset({"birch"})
-    assert shut(staying, may_force=allowed) == 3
-    assert staying.closed == [(SOCKET, "%2")]
-    assert 10 in staying.table and 20 not in staying.table
-    assert (
-        "alder (0a0a0a0a): not ended by force: alder is not in clock_recipients; close it yourself"
-        in staying.said
-    )
-    assert all("bh_000000000000" not in call for call in statuses(staying))
-    staying.said.clear()
-    staying.wire.calls.clear()
-    assert shut(staying, unseen=True, may_force=allowed) == 3
-    assert staying.closed == [(SOCKET, "%2")]
-    assert statuses(staying) == []
-    assert "Sessions that still run after the wait" not in " ".join(staying.said)
-    assert (
-        "alder (0a0a0a0a): not ended by force: alder is not in clock_recipients; close it yourself"
-        in staying.said
-    )
-    staying.leaving = {staying.at + 5: 10}
-    assert shut(staying, may_force=allowed) == 0
-    assert staying.said[-1] == "Shutdown abcdef01: all 2 sessions have ended."
