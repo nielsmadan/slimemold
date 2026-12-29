@@ -1,6 +1,7 @@
 import ctypes
 import errno
 import os
+import re
 import resource
 import sys
 import time
@@ -10,6 +11,8 @@ from dataclasses import dataclass
 from functools import cache
 from typing import cast
 from uuid import UUID
+
+from slimemold.runtime.bounded_run import BoundedRunError, run_bounded
 
 _PID_LIST_FDS = 1
 _PID_TASK_ALL_INFO = 2
@@ -25,6 +28,19 @@ _PROCESS_BUDGET_SECONDS = 2
 _MICROSECONDS = 1_000_000
 _NANOSECONDS = 1_000_000_000
 _PRESSURE = {1: "normal", 2: "warning", 4: "critical"}
+_TOP_BINARY = "/usr/bin/top"
+_MEMORY_TOP_LIMIT = 10
+_MEMORY_TOP_TIMEOUT_SECONDS = 4.0
+_MEMORY_TOP_MAX_BYTES = 65_536
+_MEMORY_SIZE_PATTERN = re.compile(r"^(\d+(?:\.\d+)?)([BKMGT])[+-]?$", re.IGNORECASE)
+_MEMORY_ROW_PATTERN = re.compile(r"^(\d+)[*+-]?\s+(.+?)\s+(\S+)\s+(\S+)$")
+_MEMORY_UNITS = {
+    "B": 1,
+    "K": 1024,
+    "M": 1024**2,
+    "G": 1024**3,
+    "T": 1024**4,
+}
 
 
 @dataclass(frozen=True, slots=True)
@@ -40,6 +56,14 @@ class ProcessReading:
 
 
 @dataclass(frozen=True, slots=True)
+class MemoryProcessReading:
+    pid: int
+    name: str
+    footprint_bytes: int
+    compressed_bytes: int | None = None
+
+
+@dataclass(frozen=True, slots=True)
 class Sample:
     boot: str
     at: int
@@ -52,6 +76,7 @@ class Sample:
     swap_used_bytes: int | None = None
     awake: float | None = None
     complete_uid: int | None = None
+    memory_processes: tuple[MemoryProcessReading, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -423,6 +448,85 @@ class _Darwin:
                 raise OSError(errno.EOVERFLOW, "descriptor list exceeds sampling capacity")
             capacity = min(capacity * 2, _MAX_DESCRIPTOR_SLOTS)
 
+    def memory_processes(self) -> tuple[MemoryProcessReading, ...]:
+        try:
+            result = run_bounded(
+                (
+                    _TOP_BINARY,
+                    "-l",
+                    "1",
+                    "-o",
+                    "mem",
+                    "-n",
+                    str(_MEMORY_TOP_LIMIT),
+                    "-stats",
+                    "pid,command,mem,cmprs",
+                ),
+                env={"LC_ALL": "C"},
+                timeout_seconds=_MEMORY_TOP_TIMEOUT_SECONDS,
+                max_stdout_bytes=_MEMORY_TOP_MAX_BYTES,
+                max_stderr_bytes=4_096,
+            )
+        except BoundedRunError as exc:
+            raise OSError(errno.EIO, str(exc)) from exc
+        if result.returncode != 0:
+            raise OSError(errno.EIO, f"top exited with status {result.returncode}")
+        return parse_top_memory(result.stdout.decode("utf-8", errors="replace"))
+
+
+def _parse_memory_size(token: str) -> int | None:
+    match = _MEMORY_SIZE_PATTERN.fullmatch(token)
+    if match is None:
+        return None
+    raw_value, unit = match.groups()
+    scale = _MEMORY_UNITS[unit.upper()]
+    if "." in raw_value:
+        return round(float(raw_value) * scale)
+    return int(raw_value) * scale
+
+
+def parse_top_memory(output: str) -> tuple[MemoryProcessReading, ...]:
+    lines = output.splitlines()
+    header_index = next(
+        (
+            index
+            for index, line in enumerate(lines)
+            if line.split() == ["PID", "COMMAND", "MEM", "CMPRS"]
+        ),
+        None,
+    )
+    if header_index is None:
+        raise OSError(errno.EIO, "top memory header unavailable")
+    rows: list[MemoryProcessReading] = []
+    for line in lines[header_index + 1 :]:
+        stripped = line.strip()
+        if not stripped:
+            continue
+        match = _MEMORY_ROW_PATTERN.fullmatch(stripped)
+        if match is None:
+            raise OSError(errno.EIO, "invalid top memory row")
+        raw_pid, raw_name, raw_mem, raw_cmprs = match.groups()
+        pid = int(raw_pid)
+        if pid > _MAX_PID:
+            raise OSError(errno.EIO, "invalid top process ID")
+        footprint = _parse_memory_size(raw_mem)
+        if footprint is None:
+            raise OSError(errno.EIO, "invalid top memory size")
+        compressed: int | None
+        if raw_cmprs in ("-", "N/A"):
+            compressed = None
+        else:
+            compressed = _parse_memory_size(raw_cmprs)
+            if compressed is None:
+                raise OSError(errno.EIO, "invalid top compressed memory size")
+        name = "".join(character if character.isprintable() else "?" for character in raw_name)
+        rows.append(MemoryProcessReading(pid, name, footprint, compressed))
+        if len(rows) >= _MEMORY_TOP_LIMIT:
+            break
+    if not rows:
+        raise OSError(errno.EIO, "top memory output has no processes")
+    return tuple(rows)
+
 
 @cache
 def _darwin() -> _Darwin:
@@ -563,6 +667,13 @@ def collect() -> Sample:
     swap_used_bytes = _optional(native.swap_used)
     if swap_used_bytes is None:
         issues.append("swap_unavailable")
+    memory_processes: tuple[MemoryProcessReading, ...] = ()
+    if pressure in ("warning", "critical"):
+        observed_memory = _optional(native.memory_processes)
+        if observed_memory is None:
+            issues.append("memory_processes_unavailable")
+        else:
+            memory_processes = observed_memory
     return Sample(
         boot,
         at,
@@ -575,4 +686,5 @@ def collect() -> Sample:
         swap_used_bytes=swap_used_bytes,
         awake=awake,
         complete_uid=complete_uid,
+        memory_processes=memory_processes,
     )

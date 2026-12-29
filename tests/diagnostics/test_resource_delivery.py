@@ -16,7 +16,7 @@ from slimemold.diagnostics import (
     resource_history,
 )
 from slimemold.diagnostics.alerts import lock
-from slimemold.runtime.resource_sample import ProcessReading, Sample
+from slimemold.runtime.resource_sample import ProcessReading, Sample, parse_top_memory
 from slimemold.scheduler.clock_io import CLOCK, JSON, ServiceError, Services
 
 CPU = "resource-" + "1" * 32
@@ -536,3 +536,74 @@ def test_defer_requires_current_evidence_and_clears_after_resolution(scenario: S
         assert db.execute("SELECT due FROM reminders").fetchall() == []
     scenario.step(5 * NUDGE)
     assert len(launches(scenario)) == 1
+
+
+def test_memory_pressure_alerts_name_top_processes_at_warning_and_critical(
+    configured: Scenario,
+) -> None:
+    top_output = """\
+Processes: 412 total, 3 running, 409 sleeping, 2100 threads
+PID    COMMAND          MEM   CMPRS
+0      kernel_task      77G   0B
+9102   Google Chrome He 512M+ 128M
+"""
+    parsed = parse_top_memory(top_output)
+    for minute in range(6):
+        elapsed = minute * 60
+        sample = Sample(
+            "test-boot",
+            START + elapsed,
+            float(elapsed),
+            "warning",
+            (),
+            {},
+            (),
+            memory_processes=parsed,
+        )
+        assert resource_history.record(configured.readings, sample, {}, ()) is True
+    configured.step(5 * 60)
+
+    warning_text = launches(configured)[0][1]
+    assert "Review sustained memory pressure finding resource-" in warning_text
+    assert "kernel_task (pid 0, 77 GiB)" in warning_text
+    assert "Google Chrome He (pid 9102, 512 MiB, 128 MiB compressed)" in warning_text
+
+    for minute in (6, 7):
+        elapsed = minute * 60
+        sample = Sample(
+            "test-boot",
+            START + elapsed,
+            float(elapsed),
+            "critical",
+            (),
+            {},
+            (),
+            memory_processes=parsed,
+        )
+        assert resource_history.record(configured.readings, sample, {}, ()) is True
+    configured.step(7 * 60)
+
+    critical_text = launches(configured)[1][1]
+    assert "Review critical memory pressure resource-" in critical_text
+    assert "kernel_task (pid 0, 77 GiB)" in critical_text
+    assert "Google Chrome He (pid 9102, 512 MiB, 128 MiB compressed)" in critical_text
+
+
+def test_memory_pressure_alert_notes_unavailable_top_processes(configured: Scenario) -> None:
+    for minute in (0, 1):
+        elapsed = minute * 60
+        sample = Sample(
+            "test-boot",
+            START + elapsed,
+            float(elapsed),
+            "critical",
+            (),
+            {},
+            ("memory_processes_unavailable",),
+        )
+        assert resource_history.record(configured.readings, sample, {}, ()) is True
+    configured.step(60)
+
+    alert_text = launches(configured)[0][1]
+    assert "Review critical memory pressure resource-" in alert_text
+    assert "Machine-wide top memory processes were unavailable." in alert_text

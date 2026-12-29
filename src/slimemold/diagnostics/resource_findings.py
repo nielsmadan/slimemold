@@ -1,6 +1,6 @@
 from collections import defaultdict
 from dataclasses import dataclass, replace
-from typing import Literal, TypedDict, cast
+from typing import Literal, NotRequired, TypedDict, cast
 from uuid import uuid4
 
 CPU_LINE = 0.8
@@ -44,6 +44,13 @@ class CounterRow(TypedDict):
     ceiling: int
 
 
+class MemoryProcessRow(TypedDict):
+    pid: int
+    name: str
+    footprint_bytes: int
+    compressed_bytes: int | None
+
+
 class Reading(TypedDict):
     boot: str
     at: int
@@ -60,6 +67,7 @@ class Reading(TypedDict):
     complete_uid: int | None
     continuity: Continuity
     processes: list[ProcessRow]
+    memory_processes: NotRequired[list[MemoryProcessRow]]
 
 
 class ProcessFinding(TypedDict):
@@ -251,14 +259,19 @@ def machine_measurements(previous: Reading | None, current: Reading) -> dict[Sub
             )
     pressure = current["pressure"]
     if pressure in ("normal", "warning", "critical"):
+        details: dict[str, object] = {
+            "pressure": pressure,
+            "compressed_bytes": current["compressed_bytes"],
+            "swap_used_bytes": current["swap_used_bytes"],
+            "processes": current["processes"],
+        }
+        if memory_processes := current.get("memory_processes"):
+            details["memory_processes"] = memory_processes
+        if "memory_processes_unavailable" in current["issues"]:
+            details["memory_processes_unavailable"] = True
         result[("memory_pressure",)] = Measurement(
             pressure != "normal",
-            {
-                "pressure": pressure,
-                "compressed_bytes": current["compressed_bytes"],
-                "swap_used_bytes": current["swap_used_bytes"],
-                "processes": current["processes"],
-            },
+            details,
             critical_pair=pressure == "critical"
             and previous is not None
             and previous["pressure"] == "critical",
