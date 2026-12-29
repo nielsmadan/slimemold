@@ -26,7 +26,6 @@ from slimemold.adapters.pi import pi_capture
 from slimemold.config import service_policy
 from slimemold.config.launcher_file import LauncherFile
 from slimemold.config.sync import Settings
-from slimemold.runtime import self_exit
 from slimemold.runtime.bindings import binding_store, require_binding_schema
 from slimemold.runtime.events import printable
 from slimemold.runtime.files import read_file, replace_file
@@ -620,25 +619,49 @@ def _direct_child_exited(pid: int) -> bool | None:
         return None
 
 
-def _table_has_other_group_member(pid: int, remaining: float) -> bool | None:
+def _parse_pid_pgid(line: str) -> tuple[int, int] | None:
+    match line.split():
+        case [raw_pid, raw_pgid]:
+            try:
+                return int(raw_pid), int(raw_pgid)
+            except ValueError:
+                return None
+        case _:
+            return None
+
+
+def _ps_other_group_member(pid: int, deadline: float) -> bool | None:
+    remaining = deadline - time.monotonic()
     if remaining <= 0:
         return None
     try:
-        table = self_exit.processes(timeout=remaining)
-    except (OSError, ValueError, subprocess.SubprocessError):
+        report = subprocess.run(
+            ["/bin/ps", "-axo", "pid=,pgid="],
+            env={"LC_ALL": "C"},
+            capture_output=True,
+            check=True,
+            text=True,
+            timeout=remaining,
+        )
+    except (OSError, subprocess.SubprocessError):
         return None
-    if not table:
-        return None
-    for member in table:
-        if member <= 0 or member == pid:
+    saw_row = False
+    for line in report.stdout.splitlines():
+        if time.monotonic() >= deadline:
+            return None
+        if not line.strip():
             continue
-        with suppress(ProcessLookupError, PermissionError):
-            if os.getpgid(member) == pid:
-                return True
-    return False
+        parsed = _parse_pid_pgid(line)
+        if parsed is None:
+            return None
+        member, pgid = parsed
+        saw_row = True
+        if member > 0 and member != pid and pgid == pid:
+            return True
+    return False if saw_row and time.monotonic() < deadline else None
 
 
-def _other_members_alive(pid: int, remaining: float) -> bool | None:
+def _other_members_alive(pid: int, deadline: float) -> bool | None:
     try:
         os.killpg(pid, 0)
     except ProcessLookupError:
@@ -649,7 +672,7 @@ def _other_members_alive(pid: int, remaining: float) -> bool | None:
     else:
         if sys.platform == "darwin":
             return True
-    return _table_has_other_group_member(pid, remaining)
+    return _ps_other_group_member(pid, deadline)
 
 
 def _wait_group_exit(pid: int, deadline: float) -> tuple[bool, bool]:
@@ -657,8 +680,7 @@ def _wait_group_exit(pid: int, deadline: float) -> tuple[bool, bool]:
         exited = _direct_child_exited(pid)
         if exited is None:
             return False, False
-        left = deadline - time.monotonic()
-        if exited and _other_members_alive(pid, left) is False:
+        if exited and _other_members_alive(pid, deadline) is False:
             return True, True
         left = deadline - time.monotonic()
         if left <= 0:
@@ -672,8 +694,8 @@ def _initial_group_state(pid: int, deadline: float) -> tuple[bool, bool]:
         return False, False
     if not exited:
         return False, True
-    budget = min(STOP_POLL_SECONDS, max(0.0, deadline - time.monotonic()))
-    return _other_members_alive(pid, budget) is False, True
+    probe_deadline = min(deadline, time.monotonic() + STOP_POLL_SECONDS)
+    return _other_members_alive(pid, probe_deadline) is False, True
 
 
 def _finish_stop_process_group(

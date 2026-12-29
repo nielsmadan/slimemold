@@ -28,7 +28,6 @@ from sessions.test_terminal import BEGAN, STARTED, Bound, envelope, record, stor
 from slimemold.adapters.claude import claude_capture
 from slimemold.adapters.codex import codex_capture
 from slimemold.adapters.pi import pi_capture
-from slimemold.runtime import self_exit
 from slimemold.runtime.launch_records import Kind
 from slimemold.runtime.layout import Engine
 from slimemold.runtime.process_group import signal_unreaped_group
@@ -1828,34 +1827,51 @@ def test_stop_process_group_never_signals_when_waitid_reports_ownership_lost(
 def test_other_members_alive_non_darwin_uses_process_table_and_fails_closed(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    now = [10.0]
     monkeypatch.setattr(sys, "platform", "linux")
     monkeypatch.setattr(os, "killpg", lambda _pid, _sig: None)
-    monkeypatch.setattr(
-        self_exit,
-        "processes",
-        lambda *, timeout=3: {12345: Process(1, BEGAN, "py"), 12346: Process(12345, BEGAN, "py")},
-    )
-    monkeypatch.setattr(os, "getpgid", lambda pid: 99999 if pid == 12346 else pid)
-    assert fork_attach._other_members_alive(12345, 0.2) is False
+    monkeypatch.setattr(time, "monotonic", lambda: now[0])
 
-    monkeypatch.setattr(os, "getpgid", lambda pid: 12345 if pid == 12346 else pid)
-    assert fork_attach._other_members_alive(12345, 0.2) is True
+    def make_ps(stdout: str) -> Callable[..., subprocess.CompletedProcess[str]]:
+        def fake_run(*args: object, **kwargs: object) -> subprocess.CompletedProcess[str]:
+            return subprocess.CompletedProcess(["/bin/ps"], 0, stdout=stdout, stderr="")
 
-    monkeypatch.setattr(self_exit, "processes", lambda *, timeout=3: {})
-    assert fork_attach._other_members_alive(12345, 0.2) is None
+        return fake_run
 
-    def fail_ps(*, timeout: float = 3) -> dict[int, Process]:
-        raise subprocess.TimeoutExpired(["/bin/ps"], timeout)
+    monkeypatch.setattr(subprocess, "run", make_ps("12345 12345\n12346 99999\n"))
+    assert fork_attach._other_members_alive(12345, 10.2) is False
 
-    monkeypatch.setattr(self_exit, "processes", fail_ps)
-    assert fork_attach._other_members_alive(12345, 0.2) is None
-    assert fork_attach._other_members_alive(12345, 0.0) is None
+    monkeypatch.setattr(subprocess, "run", make_ps("12345 12345\n12346 12345\n"))
+    assert fork_attach._other_members_alive(12345, 10.2) is True
+
+    monkeypatch.setattr(subprocess, "run", make_ps(""))
+    assert fork_attach._other_members_alive(12345, 10.2) is None
+
+    monkeypatch.setattr(subprocess, "run", make_ps("not-a-pid\n"))
+    assert fork_attach._other_members_alive(12345, 10.2) is None
+
+    def fail_ps(*args: object, **kwargs: object) -> subprocess.CompletedProcess[str]:
+        raise subprocess.TimeoutExpired(["/bin/ps"], 0.2)
+
+    monkeypatch.setattr(subprocess, "run", fail_ps)
+    assert fork_attach._other_members_alive(12345, 10.2) is None
+
+    called = False
+
+    def must_not_run(*args: object, **kwargs: object) -> subprocess.CompletedProcess[str]:
+        nonlocal called
+        called = True
+        raise AssertionError("ps should not run when deadline is already spent")
+
+    monkeypatch.setattr(subprocess, "run", must_not_run)
+    assert fork_attach._other_members_alive(12345, 10.0) is None
+    assert not called
 
     def raise_esrch(_pid: int, _sig: int) -> None:
         raise ProcessLookupError
 
     monkeypatch.setattr(os, "killpg", raise_esrch)
-    assert fork_attach._other_members_alive(12345, 0.2) is False
+    assert fork_attach._other_members_alive(12345, 10.2) is False
 
 
 def test_ringleader_run_handles_non_default_sigchld_and_restores_it(
@@ -1988,12 +2004,14 @@ def test_ringleader_run_budgets_non_darwin_probes_and_preserves_timeout(
     monkeypatch.setattr(fork_attach, "_direct_child_exited", lambda _pid: True)
     seen_timeouts: list[float] = []
 
-    def slow_ps(*, timeout: float = 3) -> dict[int, Process]:
+    def slow_ps(
+        *args: object, timeout: float = 3.0, **kwargs: object
+    ) -> subprocess.CompletedProcess[str]:
         seen_timeouts.append(timeout)
         now[0] += timeout
         raise subprocess.TimeoutExpired(["/bin/ps"], timeout)
 
-    monkeypatch.setattr(self_exit, "processes", slow_ps)
+    monkeypatch.setattr(subprocess, "run", slow_ps)
     events: list[tuple[signal.Signals, float]] = []
 
     def record_signal(_pid: int, sig: signal.Signals) -> bool:
@@ -2036,6 +2054,133 @@ def test_ringleader_run_budgets_non_darwin_probes_and_preserves_timeout(
         pytest.approx(1.0),
         pytest.approx(1.0),
     ]
+
+
+def test_ringleader_run_bounds_late_successful_non_darwin_ps_parse_to_deadline(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    now = [0.0]
+
+    def fake_monotonic() -> float:
+        return now[0]
+
+    def fake_sleep(seconds: float) -> None:
+        now[0] += max(0.0, seconds)
+
+    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setattr(os, "killpg", lambda _pid, _sig: None)
+    monkeypatch.setattr(time, "monotonic", fake_monotonic)
+    monkeypatch.setattr(time, "sleep", fake_sleep)
+    monkeypatch.setattr(fork_attach, "STOP_WAITS", ((signal.SIGINT, 2.0), (signal.SIGTERM, 1.0)))
+    monkeypatch.setattr(fork_attach, "KILL_WAIT_SECONDS", 1.0)
+    monkeypatch.setattr(fork_attach, "_direct_child_exited", lambda _pid: True)
+    populated = "99995 99995\n" + "".join(f"{1000 + i} {1000 + i}\n" for i in range(600))
+    real_parse = fork_attach._parse_pid_pgid
+    parsed_rows = 0
+
+    def slow_parse(line: str) -> tuple[int, int] | None:
+        nonlocal parsed_rows
+        parsed_rows += 1
+        now[0] += 0.0004
+        return real_parse(line)
+
+    def late_ps(
+        *args: object, timeout: float = 3.0, **kwargs: object
+    ) -> subprocess.CompletedProcess[str]:
+        now[0] += max(0.0, timeout - 0.02)
+        return subprocess.CompletedProcess(["/bin/ps"], 0, stdout=populated, stderr="")
+
+    monkeypatch.setattr(fork_attach, "_parse_pid_pgid", slow_parse)
+    monkeypatch.setattr(subprocess, "run", late_ps)
+    events: list[tuple[signal.Signals, float]] = []
+
+    def record_signal(_pid: int, sig: signal.Signals) -> bool:
+        events.append((sig, now[0]))
+        return True
+
+    monkeypatch.setattr(fork_attach, "signal_unreaped_group", record_signal)
+    wait_timeouts: list[float | None] = []
+
+    class FakeProcess:
+        pid = 99995
+        returncode: int | None = None
+        stdout = None
+        stderr = None
+        stdin = None
+
+        def communicate(self, timeout: float | None = None) -> tuple[bytes, bytes]:
+            raise subprocess.TimeoutExpired(["sample"], timeout or 1.0)
+
+        def wait(self, timeout: float | None = None) -> int:
+            wait_timeouts.append(timeout)
+            self.returncode = -signal.SIGKILL
+            return self.returncode
+
+    monkeypatch.setattr(subprocess, "Popen", lambda *args, **kwargs: FakeProcess())
+    rl = fork_attach.Ringleader("sample", tmp_path, tmp_path, dict(os.environ))
+
+    with pytest.raises(subprocess.TimeoutExpired):
+        rl._run(("sample",), timeout=1.0)
+
+    assert [sig for sig, _ in events] == [signal.SIGINT, signal.SIGTERM, signal.SIGKILL]
+    assert events[0][1] == pytest.approx(0.05, abs=0.002)
+    assert events[1][1] == pytest.approx(2.0, abs=0.002)
+    assert events[2][1] == pytest.approx(3.0, abs=0.002)
+    assert now[0] == pytest.approx(4.0, abs=0.002)
+    assert wait_timeouts == [0.0]
+    assert parsed_rows < 250
+
+
+def test_stop_process_group_non_darwin_early_ps_confirms_member_then_absence(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    now = [0.0]
+
+    def fake_monotonic() -> float:
+        return now[0]
+
+    def fake_sleep(seconds: float) -> None:
+        now[0] += max(0.0, seconds)
+
+    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setattr(os, "killpg", lambda _pid, _sig: None)
+    monkeypatch.setattr(time, "monotonic", fake_monotonic)
+    monkeypatch.setattr(time, "sleep", fake_sleep)
+    monkeypatch.setattr(fork_attach, "STOP_WAITS", ((signal.SIGINT, 2.0), (signal.SIGTERM, 1.0)))
+    monkeypatch.setattr(fork_attach, "_direct_child_exited", lambda _pid: True)
+    signals_sent: list[signal.Signals] = []
+
+    def record_signal(_pid: int, sig: signal.Signals) -> bool:
+        signals_sent.append(sig)
+        return True
+
+    def staged_ps(
+        *args: object, timeout: float = 3.0, **kwargs: object
+    ) -> subprocess.CompletedProcess[str]:
+        now[0] += 0.01
+        if signal.SIGTERM in signals_sent:
+            stdout = "99994 99994\n1 1\n"
+        else:
+            stdout = "99994 99994\n99999 99994\n1 1\n"
+        return subprocess.CompletedProcess(["/bin/ps"], 0, stdout=stdout, stderr="")
+
+    monkeypatch.setattr(fork_attach, "signal_unreaped_group", record_signal)
+    monkeypatch.setattr(subprocess, "run", staged_ps)
+
+    class FakeProcess:
+        pid = 99994
+        returncode: int | None = None
+
+        def wait(self, timeout: float | None = None) -> int:
+            self.returncode = 0
+            return 0
+
+    proc = FakeProcess()
+    fork_attach.stop_process_group(proc)  # type: ignore[arg-type]
+
+    assert signals_sent == [signal.SIGINT, signal.SIGTERM]
+    assert proc.returncode == 0
+    assert now[0] == pytest.approx(2.01)
 
 
 def test_ringleader_run_and_stop_process_group_bound_final_reap_wait(
