@@ -2,13 +2,16 @@ import os
 import re
 import tomllib
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import time
 from pathlib import Path
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from slimemold.config import service_policy
+from slimemold.diagnostics.usage_attribution import usable_group
 from slimemold.runtime.files import read_file
+from slimemold.runtime.layout import valid_name
+from slimemold.sessions.recorded_sessions import SPORE
 
 CONFIG = "usage.toml"
 MAX_CONFIG_BYTES = 64 * 1024
@@ -31,6 +34,7 @@ KEYS = frozenset(
         "max_output_bytes",
         "ringleader",
         "roots",
+        "agent_groups",
     }
 )
 HHMM = re.compile(r"([01][0-9]|2[0-3]):([0-5][0-9])")
@@ -46,6 +50,7 @@ class Settings:
     timeout_seconds: int = DEFAULT_TIMEOUT_SECONDS
     max_output_bytes: int = DEFAULT_MAX_OUTPUT_BYTES
     ringleader: str = DEFAULT_RINGLEADER
+    agent_groups: Mapping[str, str] = field(default_factory=dict)
 
     @property
     def harnesses(self) -> tuple[str, ...]:
@@ -162,6 +167,21 @@ def _parse_roots(raw: object, home: Path | None) -> dict[str, tuple[Path, ...]]:
     return parsed
 
 
+def _parse_agent_groups(raw: object) -> dict[str, str]:
+    if raw is None:
+        return {}
+    if not isinstance(raw, dict):
+        raise ConfigError("agent_groups must be a table")
+    parsed: dict[str, str] = {}
+    for key, value in raw.items():
+        if not isinstance(key, str) or not valid_name(key) or SPORE.fullmatch(key) is not None:
+            raise ConfigError("agent_groups keys must be agent names")
+        if not isinstance(value, str) or not usable_group(value):
+            raise ConfigError("agent_groups values must be printable group labels")
+        parsed[key] = value
+    return parsed
+
+
 def parse_settings(text: str, *, account_home: Path | None = None) -> Settings:
     try:
         data = tomllib.loads(text)
@@ -195,6 +215,7 @@ def parse_settings(text: str, *, account_home: Path | None = None) -> Settings:
             MAX_MAX_OUTPUT_BYTES,
         ),
         ringleader=_parse_ringleader(data.get("ringleader"), account_home),
+        agent_groups=_parse_agent_groups(data.get("agent_groups")),
     )
 
 

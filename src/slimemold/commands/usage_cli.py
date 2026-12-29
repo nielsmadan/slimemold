@@ -927,11 +927,9 @@ def _run_report(args: argparse.Namespace, now: Now) -> int:
     if unreadable:
         doc = project_read(None, now=current, zone=settings.zone, override="unreadable")
     else:
-        groups = (
-            _load_agent_groups(paths)
-            if saved is not None and is_valid_saved_report(saved) and saved["zone"] == settings.zone
-            else None
-        )
+        groups: Mapping[str, str] | None = None
+        if saved is not None and is_valid_saved_report(saved) and saved["zone"] == settings.zone:
+            groups = {**_load_agent_groups(paths), **settings.agent_groups}
         doc = project_read(saved, now=current, zone=settings.zone, agent_groups=groups)
     print(json.dumps(doc, allow_nan=False))
     return 0

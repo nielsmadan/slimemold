@@ -17,6 +17,7 @@ def test_parse_minimal_settings() -> None:
     assert settings.ringleader == "rl"
     assert settings.roots == {"claude": (Path("/synthetic/claude/projects"),)}
     assert settings.harnesses == ("claude",)
+    assert settings.agent_groups == {}
 
 
 def test_parse_full_settings_with_multiple_roots_and_tilde(tmp_path: Path) -> None:
@@ -79,6 +80,28 @@ antigravity = "/synthetic/antigravity"
         'at = "06:00"\n[roots]\nclaude = "/synthetic/../escape"\n',
         'at = "06:00"\n[roots]\nclaude = []\n',
         'at = "06:00"\n[roots]\nclaude = [""]\n',
+        'at = "06:00"\nagent_groups = "ops"\n[roots]\nclaude = "/synthetic/claude"\n',
+        'at = "06:00"\n[roots]\nclaude = "/synthetic/claude"\n[agent_groups]\nBad_Name = "ops"\n',
+        'at = "06:00"\n[roots]\nclaude = "/synthetic/claude"\n[agent_groups]\n"ops desk" = "group"\n',
+        (
+            'at = "06:00"\n[roots]\nclaude = "/synthetic/claude"\n'
+            '[agent_groups]\n"spore-00000000000000000000000000000000" = "ops"\n'
+        ),
+        'at = "06:00"\n[roots]\nclaude = "/synthetic/claude"\n[agent_groups]\nalpha-lead = 7\n',
+        'at = "06:00"\n[roots]\nclaude = "/synthetic/claude"\n[agent_groups]\nalpha-lead = true\n',
+        'at = "06:00"\n[roots]\nclaude = "/synthetic/claude"\n[agent_groups]\nalpha-lead = ""\n',
+        'at = "06:00"\n[roots]\nclaude = "/synthetic/claude"\n[agent_groups]\nalpha-lead = " ops"\n',
+        'at = "06:00"\n[roots]\nclaude = "/synthetic/claude"\n[agent_groups]\nalpha-lead = "ops "\n',
+        'at = "06:00"\n[roots]\nclaude = "/synthetic/claude"\n[agent_groups]\nalpha-lead = "ops\\n"\n',
+        'at = "06:00"\n[roots]\nclaude = "/synthetic/claude"\n[agent_groups]\nalpha-lead = "\\u007f"\n',
+        'at = "06:00"\n[roots]\nclaude = "/synthetic/claude"\n[agent_groups]\nalpha-lead = "spore"\n',
+        'at = "06:00"\n[roots]\nclaude = "/synthetic/claude"\n[agent_groups]\nalpha-lead = "Spore"\n',
+        (
+            'at = "06:00"\n[roots]\nclaude = "/synthetic/claude"\n'
+            '[agent_groups]\nalpha-lead = "spore-00000000000000000000000000000000"\n'
+        ),
+        'at = "06:00"\n[roots]\nclaude = "/synthetic/claude"\n'
+        '[agent_groups]\nalpha-lead = "' + "a" * 65 + '"\n',
     ],
 )
 def test_parse_invalid_settings_rejected(text: str) -> None:
@@ -93,6 +116,31 @@ def test_parse_recheck_at_error_messages() -> None:
         parse_settings('at = "08:30"\nrecheck_at = "08:30"\n[roots]\nclaude = "/synthetic/c"\n')
     with pytest.raises(ConfigError, match="recheck_at must be later than at"):
         parse_settings('at = "08:30"\nrecheck_at = "00:30"\n[roots]\nclaude = "/synthetic/c"\n')
+
+
+def test_parse_agent_groups_table() -> None:
+    text = (
+        'at = "06:00"\n[roots]\nclaude = "/synthetic/claude"\n'
+        '[agent_groups]\ngamma-lead = "ops desk"\ndelta-keeper = "keepers"\n'
+    )
+    settings = parse_settings(text)
+    assert settings.agent_groups == {"gamma-lead": "ops desk", "delta-keeper": "keepers"}
+
+
+def test_parse_empty_agent_groups_table_is_empty() -> None:
+    text = 'at = "06:00"\n[roots]\nclaude = "/synthetic/claude"\n[agent_groups]\n'
+    assert parse_settings(text).agent_groups == {}
+
+
+def test_parse_agent_groups_error_messages() -> None:
+    head = 'at = "06:00"\n'
+    roots = '[roots]\nclaude = "/synthetic/claude"\n'
+    with pytest.raises(ConfigError, match="agent_groups must be a table"):
+        parse_settings(head + 'agent_groups = "ops"\n' + roots)
+    with pytest.raises(ConfigError, match="agent_groups keys must be agent names"):
+        parse_settings(head + roots + '[agent_groups]\nBad_Name = "ops"\n')
+    with pytest.raises(ConfigError, match="agent_groups values must be printable group labels"):
+        parse_settings(head + roots + '[agent_groups]\nalpha-lead = "spore"\n')
 
 
 def test_load_missing_returns_none(tmp_path: Path) -> None:
