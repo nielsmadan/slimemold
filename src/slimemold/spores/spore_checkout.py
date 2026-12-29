@@ -21,6 +21,7 @@ from slimemold.runtime.bounded_run import (
     remaining,
     run_bounded,
 )
+from slimemold.runtime.events import printable
 from slimemold.runtime.files import acquire_lock
 from slimemold.spores import spore_diagnostics
 from slimemold.spores.attempt_members import require_attempt
@@ -75,6 +76,7 @@ METADATA = {
     "rr-cache",
     "gc.log",
 }
+TOOL_CACHES = {"curtains": {"passes.jsonl"}}
 
 
 @dataclass(frozen=True)
@@ -528,12 +530,32 @@ def reflogs(metadata: int, *, strict: bool, has_stash: bool) -> dict[bytes, set[
     return logs
 
 
+def unsupported(metadata: int, names: set[str]) -> set[str]:
+    found = names - METADATA - TOOL_CACHES.keys()
+    for name in names & TOOL_CACHES.keys():
+        if not stat.S_ISDIR(os.stat(name, dir_fd=metadata, follow_symlinks=False).st_mode):
+            found.add(name)
+            continue
+        with opened_directory(name, parent=metadata) as fd, os.scandir(fd) as entries:
+            held = {entry.name: entry.stat(follow_symlinks=False) for entry in entries}
+        foreign = {
+            f"{name}/{item}"
+            for item, info in held.items()
+            if item not in TOOL_CACHES[name] or not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+        }
+        found |= foreign or ({name} if held.keys() != TOOL_CACHES[name] else set())
+    return found
+
+
 def refs(metadata: int, *, strict: bool = False) -> tuple[bytes, dict[bytes, set[bytes]]]:
     names = set(os.listdir(metadata))
     if active := names & OPERATION_IN_PROGRESS:
         raise ValueError(f"checkout has a Git operation in progress ({', '.join(sorted(active))})")
-    if names - METADATA:
-        raise ValueError("worker Git metadata includes unsupported repository state")
+    if unknown := unsupported(metadata, names):
+        raise ValueError(
+            "worker Git metadata includes unsupported repository state "
+            f"({printable(', '.join(sorted(unknown)[:3]))})"
+        )
     local = packed(read_metadata(metadata, "packed-refs")) if "packed-refs" in names else {}
     if "refs" in names:
         local.update({name: raw.strip() for name, raw in metadata_tree(metadata, b"refs").items()})
