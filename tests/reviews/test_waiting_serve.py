@@ -18,6 +18,7 @@ from slimemold.runtime import process_group
 from slimemold.runtime.self_exit import Process
 
 SHORT_TIMING = "Timing(poll=0.02, retry=0.10, run=1.5, term=0.25)"
+ROOM_TO_START_A_HELPER = "Timing(poll=0.02, retry=0.10, run=1.5, term=1.5)"
 
 
 def eventually[T](check: Callable[[], T], seconds: float = 3.0) -> T:
@@ -184,29 +185,37 @@ def test_failure_retries_a_fresh_request_and_stops_retrying_when_it_ages(
         assert service.records() == records
 
 
-CHILD = """
+WRITE_WHOLE = """
+def write_whole(path, text):
+    part = path.with_name(path.name + '.part')
+    part.write_text(text)
+    part.replace(path)
+"""
+CHILD = f"""
 import os, signal, subprocess, sys, time
 from pathlib import Path
+{WRITE_WHOLE}
 pid, term, helper = map(Path, sys.argv[1:])
 
 def stop(*_):
     term.touch()
     if helper.name == 'helper':
         process = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(4)'])
-        helper.write_text(str(process.pid))
+        write_whole(helper, str(process.pid))
         os._exit(0)
 
 signal.signal(signal.SIGTERM, stop)
-pid.write_text(str(os.getpid()))
+write_whole(pid, str(os.getpid()))
 time.sleep(4)
 """
-PARENT = """
+PARENT = f"""
 import os, signal, subprocess, sys
 from pathlib import Path
+{WRITE_WHOLE}
 request, pid, detached, child_code, *child_args = sys.argv[1:]
 signal.signal(signal.SIGTERM, signal.SIG_IGN)
 Path(request).unlink()
-Path(pid).write_text(str(os.getpid()))
+write_whole(Path(pid), str(os.getpid()))
 subprocess.run([sys.executable, '-c', child_code, *child_args], timeout=5,
                start_new_session=detached == "True")
 """
@@ -228,6 +237,11 @@ def gone(pid: int) -> bool:
 def test_stopping_ends_the_process_and_its_child(
     service: Service, stop: signal.Signals | None
 ) -> None:
+    if stop is not None:
+        service.install(
+            "first",
+            f"waiting_serve.serve = partial(waiting_serve.serve, timing={ROOM_TO_START_A_HELPER})",
+        )
     request = service.request()
     parent_pid = service.home / "parent"
     child_pid = service.home / "child"
@@ -245,10 +259,10 @@ def test_stopping_ends_the_process_and_its_child(
         str(term),
         str(helper),
     ) as child:
-        pid = eventually(lambda: int(child_pid.read_text() or "0") if child_pid.exists() else 0)
+        pid = eventually(lambda: int(child_pid.read_text()) if child_pid.exists() else 0)
         if stop is not None:
             child.send_signal(stop)
-            assert child.wait(timeout=2) == 0
+            assert child.wait(timeout=4) == 0
         (record,) = eventually(service.records)
         assert record["status"] == ("timeout" if stop is None else "interrupted")
         assert term.is_file()
@@ -296,7 +310,7 @@ waiting_serve.processes = read
         str(term),
         str(service.home / "unused"),
     ) as child:
-        pid = eventually(lambda: int(child_pid.read_text() or "0") if child_pid.exists() else 0)
+        pid = eventually(lambda: int(child_pid.read_text()) if child_pid.exists() else 0)
         child.send_signal(signal.SIGTERM)
         assert child.wait(timeout=3) == 0
         (record,) = service.records()
