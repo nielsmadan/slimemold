@@ -2366,6 +2366,81 @@ def test_delayed_scheduled_child_skips_after_concurrent_clean_refresh(
     assert scans.read_text() == "3"
 
 
+def test_delayed_scheduled_child_skips_when_recheck_opt_in_removed(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    _stub_as_clock(monkeypatch, tmp_path)
+    run_usage = usage_cli.run
+    now = datetime(2026, 3, 30, 0, 30, tzinfo=BERLIN)
+    monkeypatch.setattr(usage_cli, "run", lambda args: run_usage(args, now=lambda: now))
+
+    export = tmp_path / "export.json"
+    scans = tmp_path / "scans.txt"
+    scans.write_text("0", encoding="utf-8")
+    rl = _write_fake_rl(
+        tmp_path / "rl",
+        "from pathlib import Path\n"
+        f"c = Path({str(scans)!r})\n"
+        "c.write_text(str(int(c.read_text()) + 1))\n"
+        f"print(Path({str(export)!r}).read_text())\n",
+    )
+    cfg = _write_config(
+        tmp_path / ".config/slimemold/usage.toml", rl_path=rl, at="00:30", recheck_at="08:30"
+    )
+    state = tmp_path / ".local/state/slimemold/clock"
+    export.write_text(json.dumps(_clean_export("2026-03-29", 160)), encoding="utf-8")
+    detained: list[list[str]] = []
+    assert (
+        schedule_refresh_with(
+            cfg,
+            state,
+            home=tmp_path,
+            env={},
+            now=now,
+            spawner=lambda argv, _env: detained.append(list(argv)),
+        )
+        == "started"
+    )
+    assert main([*detained[0][4:], "--json"]) == 0
+    capsys.readouterr()
+
+    # Hold the 08:30 --scheduled child, remove recheck_at, make schedule state unreadable
+    now = datetime(2026, 3, 30, 8, 30, tzinfo=BERLIN)
+    assert (
+        schedule_refresh_with(
+            cfg,
+            state,
+            home=tmp_path,
+            env={},
+            now=now,
+            spawner=lambda argv, _env: detained.append(list(argv)),
+        )
+        == "started"
+    )
+    _write_config(cfg, rl_path=rl, at="00:30")
+    (state / usage_cli.SCHEDULE_STATE_NAME).chmod(0o644)
+    export.write_text(json.dumps(_clean_export("2026-03-29", 120)), encoding="utf-8")
+    assert (
+        schedule_refresh_with(
+            cfg,
+            state,
+            home=tmp_path,
+            env={},
+            now=now,
+            spawner=lambda argv, _env: detained.append(list(argv)),
+        )
+        == "done"
+    )
+    assert main([*detained[1][4:], "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["status"] == "done"
+    assert scans.read_text() == "1"
+    assert main(["usage", "report", "--config", str(cfg), "--state-dir", str(state)]) == 0
+    doc = json.loads(capsys.readouterr().out)
+    assert next(int(r["input"]) for r in doc["rows"] if r["harness"] == "claude") == 160
+
+
 def test_unreadable_schedule_state_fails_closed_without_reset_or_rescan(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

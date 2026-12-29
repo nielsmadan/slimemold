@@ -747,6 +747,8 @@ def _check_service_pause(as_clock: bool, store: Path, current: datetime) -> str 
 def _scheduled_skip_outcome(
     settings: Settings, state_dir: Path, target_day: str, current: datetime
 ) -> tuple[dict[str, object], int, bool] | None:
+    if settings.recheck_at is None:
+        return {"event": "usage-refresh", "status": "done", "day": target_day}, 0, False
     if target_day != closed_day(current, settings.zone):
         return {"event": "usage-refresh", "status": "done", "day": target_day}, 0, False
     active = _active_slot(settings, current)
@@ -789,7 +791,7 @@ def _refresh_with_settings(
         return {"event": "usage-refresh", "status": "error", "reason": "invalid_day"}, 1, False
     try:
         with _usage_lock(paths.state):
-            if scheduled and settings.recheck_at is not None:
+            if scheduled:
                 skipped = _scheduled_skip_outcome(settings, paths.state, target_day, current)
                 if skipped is not None:
                     return skipped
