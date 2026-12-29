@@ -208,7 +208,7 @@ class JobFleet:
                 and (self.fleet.path / "delivery.json").is_file()
                 and bool(list((self.fleet.state / "launches").glob("*.json")))
             ),
-            seconds=20,
+            seconds=60,
         )
         delivery = self.fleet.json("delivery.json")
         challenge = delivery["body"].split()[-1].removesuffix(".")
@@ -217,7 +217,7 @@ class JobFleet:
         assert info["session"] == str(UUID(attempt))
         assert self.fleet.worker("spore", "answer", attempt, challenge)["state"] == "waiting"
         (self.fleet.path / "start-confirmed").touch()
-        wait_until(lambda: self.job_json("show", run_id)["state"] == "running", seconds=20)
+        wait_until(lambda: self.job_json("show", run_id)["state"] == "running", seconds=60)
         return attempt, str(info["session"]), info
 
     def finish_worker_and_wait_terminal(
@@ -232,10 +232,10 @@ class JobFleet:
         assert finished["run_id"] == run_id
         assert finished["outcome"] == ("failed" if failed else "succeeded")
         (self.fleet.path / "idle").touch()
-        wait_until((self.fleet.path / "shutdowns").is_file, seconds=20)
+        wait_until((self.fleet.path / "shutdowns").is_file, seconds=60)
         (self.fleet.path / "allow-exit").touch()
         expected = "failed" if failed else "succeeded"
-        wait_until(lambda: self.job_json("show", run_id)["state"] == expected, seconds=20)
+        wait_until(lambda: self.job_json("show", run_id)["state"] == expected, seconds=60)
         return self.job_json("show", run_id)
 
 

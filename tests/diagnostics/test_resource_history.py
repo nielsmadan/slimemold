@@ -1,3 +1,4 @@
+import json
 import os
 import sqlite3
 import stat
@@ -11,7 +12,7 @@ import pytest
 from slimemold.diagnostics import resource_history
 from slimemold.diagnostics.resource_findings import Snapshot
 from slimemold.diagnostics.resource_history import history, record, report
-from slimemold.runtime.resource_sample import ProcessReading, Sample
+from slimemold.runtime.resource_sample import MemoryProcessReading, ProcessReading, Sample
 
 AT = 1_800_000_000
 OWNER = ("project", "native-session", "launch")
@@ -380,3 +381,63 @@ def test_future_resource_schema_is_refused_without_touching_history(path: Path) 
         history(path)
     with closing(sqlite3.connect(path)) as connection:
         assert connection.execute("SELECT at FROM samples").fetchall() == [(AT,)]
+
+
+def test_memory_processes_recorded_under_pressure_absent_at_normal_and_schema_compatible(
+    path: Path,
+) -> None:
+    top_rows = (
+        MemoryProcessReading(0, "kernel_task", 77 * 1024**3, 0),
+        MemoryProcessReading(446, "WindowServer", 512 * 1024**2, 128 * 1024**2),
+    )
+    assert record(path, frame(0, worker(0), pressure="normal"), {}, ())
+    assert "memory_processes" not in latest(path)
+
+    for seconds in (60, 120):
+        sample = replace(
+            frame(seconds, worker(seconds), pressure="critical"),
+            memory_processes=top_rows,
+        )
+        assert record(path, sample, {}, ())
+
+    current = latest(path)
+    assert current["memory_processes"] == [
+        {
+            "pid": 0,
+            "name": "kernel_task",
+            "footprint_bytes": 77 * 1024**3,
+            "compressed_bytes": 0,
+        },
+        {
+            "pid": 446,
+            "name": "WindowServer",
+            "footprint_bytes": 512 * 1024**2,
+            "compressed_bytes": 128 * 1024**2,
+        },
+    ]
+    (active,) = rows(report(path), "findings")
+    assert active["kind"] == "memory_pressure"
+    assert active["memory_processes"] == current["memory_processes"]
+    (delivered,) = rows(resource_history.delivery_report(path), "findings")
+    assert delivered["memory_processes"] == current["memory_processes"]
+
+    with closing(sqlite3.connect(path)) as connection:
+        assert connection.execute("PRAGMA user_version").fetchone()[0] == 1
+        window_body = connection.execute("SELECT body FROM windows").fetchone()[0]
+
+    window_doc = json.loads(window_body)
+    assert "memory_processes" not in window_doc
+    assert window_doc["details"]["memory_processes"] == current["memory_processes"]
+
+    failed = replace(
+        frame(180, worker(180), pressure="critical"),
+        issues=("memory_processes_unavailable",),
+    )
+    assert record(path, failed, {}, ())
+    after_failure = latest(path)
+    assert "memory_processes" not in after_failure
+    assert "memory_processes_unavailable" in after_failure["issues"]
+    (failed_finding,) = rows(report(path), "findings")
+    assert failed_finding["memory_processes_unavailable"] is True
+    (failed_delivery,) = rows(resource_history.delivery_report(path), "findings")
+    assert failed_delivery["memory_processes_unavailable"] is True

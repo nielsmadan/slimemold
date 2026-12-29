@@ -218,7 +218,7 @@ def _reading(
     previous: Reading | None,
 ) -> Reading:
     ranked = sorted(processes.values(), key=lambda process: (-process["rss_bytes"], process["pid"]))
-    return {
+    reading: Reading = {
         "boot": sample.boot,
         "at": sample.at,
         "elapsed": sample.elapsed,
@@ -238,6 +238,17 @@ def _reading(
         "continuity": continuity(previous, sample.boot, sample.elapsed, sample.awake),
         "processes": ranked[:TOP_PROCESSES],
     }
+    if sample.memory_processes:
+        reading["memory_processes"] = [
+            {
+                "pid": process.pid,
+                "name": process.name,
+                "footprint_bytes": process.footprint_bytes,
+                "compressed_bytes": process.compressed_bytes,
+            }
+            for process in sample.memory_processes
+        ]
+    return reading
 
 
 def _save_findings(
@@ -398,14 +409,33 @@ def delivery_report(path: Path) -> dict[str, object]:
         if connection is None:
             return {"latest": None, "findings": [], "recent_findings": []}
         latest = connection.execute(SUMMARY).fetchone()
-        active = [
-            {"id": ident, "kind": kind, "pressure": pressure, "recovering": bool(recovering)}
-            for ident, kind, pressure, recovering in connection.execute(
-                """SELECT id, kind, json_extract(body, '$.details.pressure'),
-                          json_extract(body, '$.recovering') FROM windows
-                   WHERE status = 'active' ORDER BY started_elapsed, id"""
-            )
-        ]
+        active: list[dict[str, object]] = []
+        for (
+            ident,
+            kind,
+            pressure,
+            recovering,
+            raw_memory,
+            memory_unavailable,
+        ) in connection.execute(
+            """SELECT id, kind, json_extract(body, '$.details.pressure'),
+                      json_extract(body, '$.recovering'),
+                      json_extract(body, '$.details.memory_processes'),
+                      json_extract(body, '$.details.memory_processes_unavailable')
+               FROM windows
+               WHERE status = 'active' ORDER BY started_elapsed, id"""
+        ):
+            item: dict[str, object] = {
+                "id": ident,
+                "kind": kind,
+                "pressure": pressure,
+                "recovering": bool(recovering),
+            }
+            if isinstance(raw_memory, str):
+                item["memory_processes"] = json.loads(raw_memory)
+            if memory_unavailable:
+                item["memory_processes_unavailable"] = True
+            active.append(item)
         resolved = [
             {"id": ident, "status": "resolved"}
             for (ident,) in connection.execute(

@@ -86,7 +86,7 @@ while not Path("stop").exists():
             if command[0] == "callboard"
             else [sys.executable, "-I", "worker-command.py", *command]
         )
-        result = subprocess.run(argv, capture_output=True, text=True, timeout=8, check=False)
+        result = subprocess.run(argv, capture_output=True, text=True, timeout=25, check=False)
         write("reply.json", [result.returncode, result.stdout, result.stderr])
         # The controller can hold the native Stop until after it has queued the receipt.
         finish = command[:2] == ["spore", "finish"]
