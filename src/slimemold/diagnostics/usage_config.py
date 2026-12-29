@@ -22,7 +22,16 @@ MIN_MAX_OUTPUT_BYTES = 1024 * 1024
 MAX_MAX_OUTPUT_BYTES = 512 * 1024 * 1024
 DEFAULT_RINGLEADER = "rl"
 KEYS = frozenset(
-    {"at", "zone", "paused", "timeout_seconds", "max_output_bytes", "ringleader", "roots"}
+    {
+        "at",
+        "recheck_at",
+        "zone",
+        "paused",
+        "timeout_seconds",
+        "max_output_bytes",
+        "ringleader",
+        "roots",
+    }
 )
 HHMM = re.compile(r"([01][0-9]|2[0-3]):([0-5][0-9])")
 
@@ -32,6 +41,7 @@ class Settings:
     at: time
     zone: str
     roots: Mapping[str, tuple[Path, ...]]
+    recheck_at: time | None = None
     paused: bool = False
     timeout_seconds: int = DEFAULT_TIMEOUT_SECONDS
     max_output_bytes: int = DEFAULT_MAX_OUTPUT_BYTES
@@ -46,13 +56,22 @@ class ConfigError(ValueError):
     pass
 
 
-def _parse_at(raw: object) -> time:
+def _parse_time(raw: object, key: str) -> time:
     if not isinstance(raw, str):
-        raise ConfigError("at must be HH:MM")
+        raise ConfigError(f"{key} must be HH:MM")
     match = HHMM.fullmatch(raw)
     if match is None:
-        raise ConfigError("at must be HH:MM")
+        raise ConfigError(f"{key} must be HH:MM")
     return time(int(match[1]), int(match[2]))
+
+
+def _parse_recheck_at(raw: object, at: time) -> time | None:
+    if raw is None:
+        return None
+    recheck_at = _parse_time(raw, "recheck_at")
+    if recheck_at <= at:
+        raise ConfigError("recheck_at must be later than at")
+    return recheck_at
 
 
 def _parse_zone(raw: object) -> str:
@@ -154,8 +173,10 @@ def parse_settings(text: str, *, account_home: Path | None = None) -> Settings:
         raise ConfigError("usage config requires at")
     if "roots" not in data:
         raise ConfigError("usage config requires [roots]")
+    at = _parse_time(data["at"], "at")
     return Settings(
-        at=_parse_at(data["at"]),
+        at=at,
+        recheck_at=_parse_recheck_at(data.get("recheck_at"), at),
         zone=_parse_zone(data.get("zone")),
         roots=_parse_roots(data["roots"], account_home),
         paused=_parse_bool(data.get("paused"), "paused", False),
