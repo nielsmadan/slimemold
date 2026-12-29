@@ -29,7 +29,10 @@ OWNERSHIP_REASONS: Mapping[Ownership, str] = {
         "the worker's process exited but its terminal has not; retry, and if it stays open, "
         "close that terminal by hand"
     ),
-    "unverified": "the worker's terminal could not be verified; retry",
+    "unverified": (
+        "the worker's terminal could not be verified; retry, and if it stays this way, "
+        "type /quit in the worker's own terminal"
+    ),
 }
 
 
@@ -83,7 +86,10 @@ class Control:
             raise ValueError("invalid private terminal control command")
         left = self.deadline - time.monotonic()
         if left <= 0 or not select.select([], [self.input], [], left)[1]:
-            raise Refused("the worker's terminal did not answer in time; no input sent; retry")
+            raise Refused(
+                "the worker's terminal did not answer in time; no input sent; retry, "
+                "and if it stays this way, type /quit in the worker's own terminal"
+            )
         if os.write(self.input, raw) != len(raw):
             raise OSError("partial private terminal control write")
 
@@ -187,7 +193,7 @@ def without_hint(above: str, line: str) -> str:
 
 
 def prompt_row(screen: bytes, cursor: bytes) -> int | None:
-    report = re.fullmatch(rb"2\|([0-9]{1,3})\n", cursor)
+    report = re.fullmatch(rb"2\|([0-9]{1,3})\|1\n", cursor)
     if report is None or (row := int(report[1])) == 0:
         return None
     lines = screen.decode("utf-8", errors="replace").split("\n")
@@ -196,7 +202,7 @@ def prompt_row(screen: bytes, cursor: bytes) -> int | None:
     top, bottom = (SGR.sub("", lines[at]) for at in (row - 1, row + 1))
     typed = without_hint("\n".join(lines[:row]), lines[row])
     box = f"{top}\n{typed.rstrip(' ')}\n{bottom}"
-    return row if re.fullmatch(r"─{20,}\n>\n─{20,}", box) else None
+    return row if top == bottom and re.fullmatch(r"─{20,}\n>\n─{20,}", box) else None
 
 
 def guard(witness: TerminalWitness, *, attached: int, row: int | None = None) -> str:
@@ -215,7 +221,7 @@ def guard(witness: TerminalWitness, *, attached: int, row: int | None = None) ->
         ("session_attached", attached),
     )
     if row is not None:
-        checks += (("cursor_x", 2), ("cursor_y", row))
+        checks += (("cursor_flag", 1), ("cursor_x", 2), ("cursor_y", row))
     condition = "1"
     for key, value in checks:
         condition = f"#{{&&:{condition},#{{==:#{{{key}}},{value}}}}}"
@@ -244,15 +250,16 @@ def send_quit(
     screen = control.query(witness.socket, ("capture-pane", "-p", "-e", "-t", pane), deadline)
     cursor = control.query(
         witness.socket,
-        ("display-message", "-p", "-t", pane, "#{cursor_x}|#{cursor_y}"),
+        ("display-message", "-p", "-t", pane, "#{cursor_x}|#{cursor_y}|#{cursor_flag}"),
         deadline,
     )
     if screen.returncode or cursor.returncode:
         raise Refused(OWNERSHIP_REASONS["unverified"])
     if (row := prompt_row(screen.stdout, cursor.stdout)) is None:
         raise Refused(
-            "the worker's input line holds a draft or is not recognized; clear it or close the "
-            "open dialog, and retry"
+            "the worker's input line holds a draft, a dialog is open, or the prompt is not "
+            "recognized; clear the draft or close the dialog and retry, or type /quit in its "
+            "terminal"
         )
     for check in (busy, claim):
         if (reason := check()) is not None:

@@ -40,12 +40,20 @@ def busy_reason(origin: OriginStart, app_home: Path, call: Call) -> str | None:
         problem = report_problem(report)
         row = original_row(origin, report or {}, path, unique_pid=True)
     except (OSError, TypeError, ValueError, subprocess.SubprocessError) as exc:
-        return f"HooklineSinker could not be read ({exc}); retry"
-    if problem is not None:
         return (
-            f"HooklineSinker's report cannot be relied on ({problem}); most problems clear after "
-            f"ten minutes, so retry then. If it stays this way, {ENDS_IT}"
+            f"HooklineSinker could not be read ({exc}); retry, and if it stays this way, {ENDS_IT}"
         )
+    if problem is not None:
+        if problem in ("unsupported protocol", "no problem list"):
+            guidance = f"this will not clear by itself, so {ENDS_IT}"
+        elif "recent problem(s) on this machine" in problem:
+            guidance = (
+                f"most problems clear after ten minutes, so retry then. "
+                f"If it stays this way, {ENDS_IT}"
+            )
+        else:
+            guidance = f"retry, and if it stays this way, {ENDS_IT}"
+        return f"HooklineSinker's report cannot be relied on ({problem}); {guidance}"
     if row is None:
         return (
             "HooklineSinker does not confirm the original conversation as the only one in the "

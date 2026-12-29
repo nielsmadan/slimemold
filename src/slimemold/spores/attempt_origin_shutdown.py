@@ -1,3 +1,4 @@
+import os
 import sqlite3
 import subprocess
 import time
@@ -7,7 +8,7 @@ from pathlib import Path
 from typing import Literal
 from uuid import uuid4
 
-from slimemold.runtime.resource_sample import read_process
+from slimemold.runtime.resource_sample import read_process_identity as read_process
 from slimemold.spores import attempt_origin, retirement_record
 from slimemold.spores.attempt_finish import origin_finish_receipt
 from slimemold.spores.attempt_retire import guard_writes
@@ -84,13 +85,26 @@ class Result:
     detail: str
 
 
+class PostSendError(ValueError):
+    def __init__(self, result: Result, problem: Exception) -> None:
+        super().__init__(f"{result.detail}")
+        self.result = result
+        self.problem = problem
+
+
 def process_state(pid: int, birth_us: int) -> ProcessState:
     try:
-        return "live" if read_process(pid).started_us == birth_us else "gone"
+        process = read_process(pid)
     except ProcessLookupError:
         return "gone"
     except (OSError, ValueError):
         return "unverified"
+    if process.started_us != birth_us:
+        return "gone"
+    uid = getattr(process, "uid", -1)
+    if isinstance(uid, int) and uid >= 0 and uid != os.getuid():
+        return "gone"
+    return "live"
 
 
 def observe(witness: TerminalWitness) -> Processes:
@@ -234,8 +248,9 @@ def send(
     environment: Mapping[str, str],
     same_lead: Callable[[], bool],
     busy: Callable[[], str | None],
-) -> str | None:
+) -> tuple[Submission, str | None]:
     witness, claimed = request.witness, False
+    submission: Submission = "pending"
 
     def ready() -> str | None:
         if not same_lead():
@@ -243,9 +258,12 @@ def send(
         return busy()
 
     def claim() -> str | None:
-        nonlocal claimed
+        nonlocal claimed, submission
         claimed = request.advance("pending", "submitting", CLAIM_SECONDS)
-        return None if claimed else "another controller is already sending the quit; retry"
+        if claimed:
+            submission = "submitting"
+            return None
+        return "another controller is already sending the quit; retry"
 
     try:
         attempt_origin.require_private_directory(witness.socket.parent.lstat())
@@ -254,18 +272,27 @@ def send(
             deadline = time.monotonic() + SEND_SECONDS
             refused = request_quit(witness, environment, deadline, busy=ready, claim=claim)
     except (OSError, ValueError, sqlite3.Error, subprocess.SubprocessError) as exc:
-        return None if claimed else f"the quit could not be prepared ({exc}); no input sent; retry"
+        if claimed:
+            return "submitting", None
+        return (
+            "pending",
+            (
+                f"the quit could not be prepared ({exc}); no input sent; retry, "
+                "and if it stays this way, type /quit in its terminal"
+            ),
+        )
     if claimed:
+        target: Submission = "submitted" if refused is None else "pending"
         try:
-            request.advance(
-                "submitting", "submitted" if refused is None else "pending", RELEASE_SECONDS
-            )
+            if request.advance("submitting", target, RELEASE_SECONDS):
+                submission = target
         except (OSError, ValueError, sqlite3.Error) as exc:
             if refused is not None:
                 return (
-                    f"{refused}. No input was sent, but that could not be saved ({exc}); {BY_HAND}"
+                    "submitting",
+                    f"{refused}. No input was sent, but that could not be saved ({exc}); {BY_HAND}",
                 )
-    return refused
+    return submission, refused
 
 
 def describe(states: Processes, submission: Submission, refused: str | None) -> str:
@@ -274,6 +301,21 @@ def describe(states: Processes, submission: Submission, refused: str | None) -> 
     if states.native == "gone":
         return OWNERSHIP_REASONS["native-exited"]
     return refused or ATTEMPTED[submission]
+
+
+def post_send_detail(
+    states: Processes, submission: Submission, refused: str | None, exc: Exception
+) -> str:
+    if states.exited:
+        sent = (
+            "the quit was sent"
+            if submission == "submitted"
+            else "a quit may already have been sent"
+        )
+        base = f"{sent} and {EXITED}, but the exit could not be recorded; retry"
+    else:
+        base = refused or ATTEMPTED[submission]
+    return f"{base} (post-send check failed: {exc})"
 
 
 def shutdown(directory: Path, action: Action, caller: Callable[[], str], native: Input) -> Result:
@@ -304,17 +346,25 @@ def shutdown(directory: Path, action: Action, caller: Callable[[], str], native:
     states, refused = observe(witness), None
     exiting = states.native == "gone"
     if submission == "pending" and not exiting:
-        refused = send(
+        submission, refused = send(
             request, native.environment, lambda: caller() == lead, lambda: native.busy(start)
         )
         exiting = refused is None
     if not states.exited:
         states = wait_for_exit(witness, EXIT_SECONDS if exiting else 0)
-    if states.exited and caller() != lead:
-        raise ValueError("the calling lead changed before recording exit")
-    with transaction(directory, initialize=False, read_only=not states.exited, timeout=1) as db:
-        submission = request.current(db)
-        if states.exited:
-            save_exit(db, kind, receipt)
+    try:
+        if states.exited and caller() != lead:
+            raise ValueError("the calling lead changed before recording exit")
+        with transaction(directory, initialize=False, read_only=not states.exited, timeout=1) as db:
+            submission = request.current(db)
+            if states.exited:
+                save_exit(db, kind, receipt)
+    except (OSError, ValueError, sqlite3.Error, subprocess.SubprocessError) as exc:
+        if submission == "pending":
+            raise
+        detail = post_send_detail(states, submission, refused, exc)
+        raise PostSendError(
+            Result(attempt, receipt, submission, states, False, detail), exc
+        ) from exc
     detail = describe(states, submission, refused)
     return Result(attempt, receipt, submission, states, states.exited, detail)

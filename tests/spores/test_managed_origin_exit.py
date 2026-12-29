@@ -611,3 +611,18 @@ def test_unidentified_conversation_waits_for_a_typed_quit(worker: Worker) -> Non
     assert "never identified" in result.detail and "typing /quit" in result.detail
     assert worker.reads == []
     worker.terminal.assert_no_quit()
+
+
+@pytest.mark.parametrize(
+    "obstacle",
+    [unreadable_report, other_protocol, shared_directory, draft],
+)
+def test_persistent_refusals_tell_caller_to_type_quit(
+    worker: Worker, obstacle: Callable[[Worker], AbstractContextManager[None]]
+) -> None:
+    with obstacle(worker):
+        refused = worker.end()
+        assert "/quit" in refused.detail
+        if obstacle is other_protocol:
+            assert "ten minutes" not in refused.detail
+        worker.terminal.assert_no_quit()

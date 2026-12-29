@@ -1,4 +1,6 @@
 import errno
+import os
+import sys
 import time
 from collections.abc import Callable
 from pathlib import Path
@@ -6,6 +8,7 @@ from uuid import uuid4
 
 import pytest
 
+from slimemold.runtime import resource_sample
 from slimemold.runtime.resource_sample import ProcessReading
 from slimemold.spores import attempt_origin, retirement_record
 from slimemold.spores import attempt_origin_shutdown as close
@@ -177,13 +180,25 @@ def test_durable_request_not_a_send_when_witness_is_lost(
     assert "no original terminal is saved" in result.detail
 
 
-FOOTERS = ("? for shortcuts   Gemini 3.6 Flash · medium", "AG | example-model medium | 3%", "")
+FOOTERS = (
+    "? for shortcuts   Gemini 3.6 Flash · medium",
+    "AG | example-model medium | 3%",
+    "",
+    "Keyboard: ↑/↓ status\nesc note\nAG | example-model medium | 3%",
+)
 
 
 @pytest.mark.parametrize("footer", FOOTERS)
 @pytest.mark.parametrize(
     ("cursor", "input_row", "expected"),
-    [(b"2|1\n", ">", 1), (b"3|1\n", ">", None), (b"2|1\n", "> draft", None), (b"2|0\n", ">", None)],
+    [
+        (b"2|1|1\n", ">", 1),
+        (b"2|1|0\n", ">", None),
+        (b"2|1\n", ">", None),
+        (b"3|1|1\n", ">", None),
+        (b"2|1|1\n", "> draft", None),
+        (b"2|0|1\n", ">", None),
+    ],
 )
 def test_empty_prompt_is_recognized_with_any_footer(
     cursor: bytes, input_row: str, expected: int | None, footer: str
@@ -196,7 +211,7 @@ def test_empty_prompt_is_recognized_with_any_footer(
 @pytest.mark.parametrize("below", ["continued draft", ""])
 def test_prompt_needs_its_closing_rule(below: str) -> None:
     screen = f"{'─' * 30}\n>\n{below}\n"
-    assert prompt_row(screen.encode(), b"2|1\n") is None
+    assert prompt_row(screen.encode(), b"2|1|1\n") is None
 
 
 HINT = "\x1b[90mAuto mode: safe commands approved (shift+tab to cycle)\x1b[39m"
@@ -217,7 +232,7 @@ HINT = "\x1b[90mAuto mode: safe commands approved (shift+tab to cycle)\x1b[39m"
 def test_grey_hint_is_no_draft(typed: str, expected: int | None) -> None:
     rule = f"\x1b[90m{'─' * 30}"
     screen = f"{rule}\n\x1b[94m>\x1b[39m {typed}\n{rule}\n\x1b[39mAG | example-model\n"
-    assert prompt_row(screen.encode(), b"2|1\n") == expected
+    assert prompt_row(screen.encode(), b"2|1|1\n") == expected
 
 
 @pytest.mark.parametrize("edge", ["above", "below"])
@@ -225,9 +240,118 @@ def test_a_grey_title_beside_the_input_is_a_dialog(edge: str) -> None:
     rule, titled = "─" * 30, f"──── Select a model {'─' * 30}"
     above, below = (titled, rule) if edge == "above" else (rule, titled)
     screen = f"\x1b[90m{above}\n\x1b[94m>\x1b[39m \x1b[90mSearch models\n{below}\x1b[39m\n"
-    assert prompt_row(screen.encode(), b"2|1\n") is None
+    assert prompt_row(screen.encode(), b"2|1|1\n") is None
 
 
 def test_a_line_that_starts_grey_from_the_line_above_is_no_input() -> None:
     rule = "─" * 30
-    assert prompt_row(f"\x1b[90m{rule}\n>\n{rule}\n".encode(), b"2|1\n") is None
+    assert prompt_row(f"\x1b[90m{rule}\n>\n{rule}\n".encode(), b"2|1|1\n") is None
+
+
+def test_pid_reused_by_another_account_is_verified_gone(
+    terminal: tuple[str, TerminalWitness], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, witness = terminal
+    if sys.platform == "darwin":
+        assert resource_sample.read_process_identity(1).uid == 0
+        own = resource_sample.read_process(os.getpid())
+        basic = resource_sample._darwin().process_basic(os.getpid())
+        assert (basic.pid, basic.parent, basic.started_us, basic.uid) == (
+            own.pid,
+            own.parent,
+            own.started_us,
+            own.uid,
+        )
+        assert close.process_state(1, 1) == "gone"
+
+    other_uid = os.getuid() + 1
+    monkeypatch.setattr(
+        close,
+        "read_process",
+        lambda pid: ProcessReading(pid, 1, witness.server_birth_us, 0, 0, "other", uid=other_uid),
+    )
+    assert close.process_state(witness.server, witness.server_birth_us) == "gone"
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="requires Darwin sysctl fallback")
+def test_unreadable_sysctl_fallback_stays_unverified(
+    terminal: tuple[str, TerminalWitness], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, witness = terminal
+    fallback_calls: list[int] = []
+
+    def deny_proc(_pid: int) -> ProcessReading:
+        raise PermissionError(errno.EPERM, "denied")
+
+    def deny_sysctl(pid: int) -> ProcessReading:
+        fallback_calls.append(pid)
+        raise PermissionError(errno.EPERM, "sysctl denied")
+
+    monkeypatch.setattr(resource_sample, "read_process", deny_proc)
+    monkeypatch.setattr(resource_sample._darwin(), "process_basic", deny_sysctl)
+    monkeypatch.setattr(close, "read_process", resource_sample.read_process_identity)
+    assert close.process_state(witness.server, witness.server_birth_us) == "unverified"
+    assert fallback_calls == [witness.server]
+
+
+@pytest.mark.parametrize(
+    ("screen", "cursor"),
+    [
+        (f"{'─' * 30}\n>\n{'─' * 20}\nAG | example-model\n", b"2|1|1\n"),
+        (
+            (
+                f"{'─' * 40}\n\x1b[94m>\x1b[39m\n{'─' * 40}\n"
+                "\x1b[1mSwitch Model\x1b[0m\n  Search: \x1b[7m \x1b[0m\n"
+                "Keyboard: ↑/↓ Navigate  enter Select  esc Go Back\n"
+            ),
+            b"0|5|0\n",
+        ),
+        (
+            (
+                f"{'─' * 40}\n\x1b[94m>\x1b[39m\n{'─' * 40}\n"
+                "\x1b[1mSettings\x1b[0m\n  Search: \x1b[7m \x1b[0m\n"
+                "Keyboard: ↑/↓ Navigate  ←/→ Change  enter Select  esc Clear Search/Exit\n"
+            ),
+            b"40|5|0\n",
+        ),
+        (
+            (
+                f"{'─' * 40}\n\x1b[94m>\x1b[39m\n{'─' * 40}\n"
+                "\x1b[1mMCP Servers\x1b[0m\n  No MCP servers configured.\n"
+                "Keyboard: ↑/↓ Navigate  enter Actions  esc Exit\n"
+            ),
+            b"0|5|0\n",
+        ),
+        (
+            (
+                f"{'─' * 40}\n\x1b[94m>\x1b[39m /\n{'─' * 40}\n"
+                "> /add-dir  Add a directory\nesc to cancel\n"
+            ),
+            b"3|1|1\n",
+        ),
+    ],
+)
+def test_dialog_drawn_like_input_box_is_rejected(screen: str, cursor: bytes) -> None:
+    assert prompt_row(screen.encode(), cursor) is None
+
+
+def test_post_send_error_carries_submission_result(
+    tmp_path: Path, terminal: tuple[str, TerminalWitness], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    attempt, _ = terminal
+    leads = iter(["lead", "other"])
+    observed = [close.Processes("live", "live", "live")]
+
+    def send_and_exit(*_: object, claim: Callable[[], str | None], **_checks: object) -> None:
+        assert claim() is None
+        observed[0] = close.Processes("gone", "gone", "gone")
+
+    monkeypatch.setattr(close, "request_quit", send_and_exit)
+    monkeypatch.setattr(close, "EXIT_SECONDS", 0)
+    monkeypatch.setattr(close, "observe", lambda _: observed[0])
+    with pytest.raises(close.PostSendError) as exc_info:
+        close.shutdown(tmp_path, close.Action(attempt, "retire"), lambda: next(leads), NATIVE_INPUT)
+    result = exc_info.value.result
+    assert (result.attempt_id, result.submission, result.exited) == (attempt, "submitted", False)
+    assert result.processes == close.Processes("gone", "gone", "gone")
+    assert "quit was sent" in result.detail

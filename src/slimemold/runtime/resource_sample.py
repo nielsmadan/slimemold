@@ -3,6 +3,7 @@ import errno
 import os
 import re
 import resource
+import struct
 import sys
 import time
 from collections.abc import Callable, Mapping
@@ -18,6 +19,14 @@ _PID_LIST_FDS = 1
 _PID_TASK_ALL_INFO = 2
 _PID_BSD_INFO = 3
 _PID_BY_UID = 4
+_CTL_KERN = 1
+_KERN_PROC = 14
+_KERN_PROC_PID = 1
+_KINFO_PROC_SIZE = 648
+_KINFO_STARTTIME_OFFSET = 0
+_KINFO_PID_OFFSET = 40
+_KINFO_UID_OFFSET = 420
+_KINFO_PPID_OFFSET = 560
 _FD_SOCKET = 2
 _HOST_VM_INFO64 = 4
 _MAX_PID = (1 << 31) - 1
@@ -256,6 +265,18 @@ class _Darwin:
             "sysctlbyname",
             (ctypes.c_char_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t),
         )
+        self._sysctl_mib = _bind(
+            library,
+            "sysctl",
+            (
+                ctypes.c_void_p,
+                ctypes.c_uint32,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_size_t,
+            ),
+        )
         self._continuous = _bind(library, "mach_continuous_time", (), ctypes.c_uint64)
         self._absolute = _bind(library, "mach_absolute_time", (), ctypes.c_uint64)
         get_timebase = _bind(library, "mach_timebase_info", (ctypes.c_void_p,))
@@ -425,6 +446,36 @@ class _Darwin:
             self._executable(pid, bsd),
         )
 
+    def process_basic(self, pid: int) -> ProcessReading:
+        if not 0 < pid <= _MAX_PID:
+            raise OSError(errno.EINVAL, "invalid process ID")
+        mib = (ctypes.c_int * 4)(_CTL_KERN, _KERN_PROC, _KERN_PROC_PID, pid)
+        buf = (ctypes.c_char * _KINFO_PROC_SIZE)()
+        size = ctypes.c_size_t(_KINFO_PROC_SIZE)
+        ctypes.set_errno(0)
+        if self._sysctl_mib(mib, 4, buf, ctypes.byref(size), None, 0) != 0:
+            raise OSError(ctypes.get_errno() or errno.EIO, "process information unavailable")
+        if size.value == 0:
+            raise ProcessLookupError(errno.ESRCH, "process not found")
+        if size.value != _KINFO_PROC_SIZE:
+            raise OSError(errno.EIO, "invalid process information")
+        raw = bytes(buf)
+        started_sec, started_usec = struct.unpack_from("<qi", raw, _KINFO_STARTTIME_OFFSET)
+        (found_pid,) = struct.unpack_from("<i", raw, _KINFO_PID_OFFSET)
+        (uid,) = struct.unpack_from("<I", raw, _KINFO_UID_OFFSET)
+        (parent,) = struct.unpack_from("<i", raw, _KINFO_PPID_OFFSET)
+        if found_pid != pid or started_sec <= 0 or not 0 <= started_usec < _MICROSECONDS:
+            raise OSError(errno.EIO, "invalid process information")
+        return ProcessReading(
+            pid,
+            parent,
+            started_sec * _MICROSECONDS + started_usec,
+            0,
+            0,
+            "",
+            uid,
+        )
+
     def descriptors(self, pid: int) -> tuple[int, int]:
         entry_size = ctypes.sizeof(_FDInfo)
         ctypes.set_errno(0)
@@ -545,6 +596,13 @@ def boot_clocks() -> tuple[float, float]:
 
 def read_process(pid: int) -> ProcessReading:
     return _darwin().process(pid)
+
+
+def read_process_identity(pid: int) -> ProcessReading:
+    try:
+        return read_process(pid)
+    except PermissionError:
+        return _darwin().process_basic(pid)
 
 
 def _optional[T](probe: Callable[[], T]) -> T | None:

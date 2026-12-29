@@ -125,7 +125,7 @@ Claim and finish both read the original transcript and stop at 64 MiB. Past that
 | `processes` | `live`, `gone` or `unverified` for each of the three generations. |
 | `detail` | Why the request is still pending and what to do about it. |
 
-A refusal before the send leaves `submission` at `pending`, so the same command sends later. The one exception is a refusal between the claim and the keys that cannot be saved because another process holds the store for more than five seconds: `submission` then stays `submitting`, and `detail` gives the refusal and says that nothing was sent. After `submitting` or `submitted` the command never sends again: if the worker stays open, type `/quit` in its terminal and run the command to verify the exit. A person can type `/quit` at any time, whatever the state.
+A refusal before the send leaves `submission` at `pending`, so the same command sends later. The one exception is a refusal between the claim and the keys that cannot be saved because another process holds the store for more than five seconds: `submission` then stays `submitting`, and `detail` gives the refusal and says that nothing was sent. If an error occurs after `/quit` was claimed or sent (for example, the calling lead changed or the store could not be updated), the command exits `1` with the error on stderr and still prints its JSON (`state: "pending"`, `submission`, `queued`, `processes` and `detail`) so the caller learns whether keys were sent. After `submitting` or `submitted` the command never sends again: if the worker stays open, type `/quit` in its terminal and run the command to verify the exit. A person can type `/quit` at any time, whatever the state.
 
 The worker's terminal is on its own tmux socket, `agy-<attempt>.tmux` in the Bellhop runtime directory (`BELLHOP_RUNTIME_DIR`, or `runtime_dir` in Bellhop's config, by default `/tmp/bellhop-<uid>`). To type into it, run `tmux -S <runtime directory>/agy-<attempt>.tmux attach`. Detach before running the command again, because an attached client blocks the send.
 
@@ -134,7 +134,7 @@ The worker's terminal is on its own tmux socket, `agy-<attempt>.tmux` in the Bel
 Both commands use the same evidence.
 
 - **The worker is idle.** HooklineSinker lists the original conversation as the only running one on the saved PID and start time, with the transcript path of that conversation, and its last event is `Stop` with phase `idle` (Antigravity's `fullyIdle: true`). The transcript file has not been written since that `Stop`, and the `Stop` time is not in the future. The command checks this before it opens the terminal and again after reading the input line and confirming the calling lead, immediately before it claims the send.
-- **The input line is empty.** The screen shows a rule, a bare `>` and another rule, with the cursor directly behind the `>`. The footer and model name are not read, because a configured status line replaces them. A busy worker shows the same empty line, so this protects a draft and says nothing about idleness.
+- **The input line is empty.** The screen shows matching top and bottom rules around a bare `>`, with a visible cursor (`cursor_flag = 1`) directly behind the `>`. Nothing below the closing rule is read, because a configured status line replaces the footer and may span several lines with arbitrary text. tmux checks the visible cursor and its position again in the same command that types the keys. A busy worker shows the same empty line, so this protects a draft and open dialogs (in agy 1.6.2, modal dialogs hide and move the cursor; a hypothetical dialog that kept a visible cursor at column 2 inside matching `─` rules around a bare `>` could still match) and says nothing about idleness.
 - **The terminal is the original one.** The socket, server, session, pane, process births and native image match the saved witness. No client is attached and the pane is not in copy mode. tmux checks the session, pane, client, mode and cursor again in the same command that types the keys.
 
 The transcript check compares the file's modification time with `observedAt`, which has whole seconds, and does not read the file, so the 64 MiB limit does not apply. On agy 1.6.2 the last write came 33 to 189 ms before the `Stop` hook in 93 native turns (30 plain replies, 30 with a tool call and 33 failed model calls), so there is no extra margin.
@@ -144,17 +144,17 @@ The transcript check compares the file's modification time with `observedAt`, wh
 | `detail` mentions | What helps |
 | --- | --- |
 | `HooklineSinker reports the worker as working` | Retry after the turn. A turn interrupted with Esc, a model that is unavailable or out of allowance, or a child conversation that reported early can leave it this way although nothing runs. Another completed turn settles it, or type `/quit`. |
-| `report cannot be relied on` | HooklineSinker recorded a problem on this machine in the last ten minutes, possibly from another agent, or its report has another format. `hooklinesinker sessions --json` lists the problems. Retry after ten minutes. A damaged session record or another report format does not clear by itself; type `/quit` then. |
+| `report cannot be relied on` | HooklineSinker recorded a problem on this machine in the last ten minutes, possibly from another agent, or its report has another format. `hooklinesinker sessions --json` lists the problems. Retry after ten minutes for recent problems. An unsupported protocol or missing problem list does not clear by itself, and `detail` says directly to type `/quit`. |
 | `the transcript check` | Retry after the turn. If it stays this way, type `/quit`. |
 | `the only one in the worker's process` | Another conversation was opened in the same terminal, or HooklineSinker lost the original. Retry; if it stays this way, type `/quit`. |
 | `never identified` | Startup failed before the conversation was bound. Type `/quit`. |
-| `holds a draft or is not recognized` | Clear the input line or leave the open dialog. The command never clears it. |
+| `holds a draft, a dialog is open, or the prompt is not recognized` | Clear the draft or close the open dialog and retry, or type `/quit` in its terminal. The command never clears the line or dismisses a dialog. |
 | `a client is attached`, `copy mode` | Detach, or leave copy mode. |
 | `another pane, window or session` | Close the extra pane, window or session. |
 | `was replaced` | The saved terminal is gone or is another one. Nothing is sent to it. Retry; if it stays this way, type `/quit` in the worker's own terminal. |
 | `process exited but its terminal has not` | Retry. If the terminal stays open, close it by hand; `/quit` has nothing left to end. |
 | `no original terminal is saved` | The start never recorded a terminal, so the command cannot verify an exit. Look for a leftover worker by hand. |
-| `could not be read`, `could not be prepared`, `could not be verified`, `did not answer in time` | A check failed before anything was sent. Retry. |
+| `could not be read`, `could not be prepared`, `could not be verified`, `did not answer in time` | A check failed before anything was sent. Retry; if it stays this way, type `/quit` in its terminal. |
 
 The evidence cannot show a turn that starts between the last check and the keys, a turn that starts in the same second as the `Stop` when its own hook was also lost, or a descendant process that was not saved. The send turns off the hook that deletes the terminal's socket, so a dead `agy-<attempt>.tmux` file stays in the Bellhop runtime directory. Its name is never used again.
 
@@ -228,7 +228,7 @@ The legacy close/exit records require `attempt_finishes`, which requires `attemp
 
 The controller uses a single bounded control connection to the recorded private socket, with a guarded attach to the original pane. It never reconnects to send input, signals a recorded PID, kills a pane, or falls back to a different server. This scopes the action to the original terminal, not to whichever conversation was bound when it first started. As with failed handoff cleanup, the action disables the socket-removal hook: checking an inode and then unlinking the path would race with path replacement. It explicitly enables exit on an empty server instead.
 
-`/quit` is ordinary terminal input, not a native close RPC, and `submitted` does not mean that the app interpreted it. A screen read and hooks do not atomically establish native editor state. `exited` is true only after the server, supervisor and native generations were each directly observed gone (missing PID or different precise birth). A missing or replaced socket, disappearance from HooklineSinker, a timeout and an inaccessible process are not exit evidence. Other descendants were not pinned and are not covered.
+`/quit` is ordinary terminal input, not a native close RPC, and `submitted` does not mean that the app interpreted it. A screen read and hooks do not atomically establish native editor state. `exited` is true only after the server, supervisor and native generations were each directly observed gone (missing PID, different precise birth, or different account owner). A missing or replaced socket, disappearance from HooklineSinker, a timeout and an unreadable process are not exit evidence. Other descendants were not pinned and are not covered.
 
 ## Disposable QA
 
