@@ -175,14 +175,16 @@ def test_failure_retries_a_fresh_request_and_stops_retrying_when_it_ages(
     status = "failed" if startable else "unavailable"
     with service.run(*command) as child:
         records = eventually(lambda: rows if len(rows := service.records()) >= 2 else [])
-        assert [row["status"] for row in records] == [status, status]
+        assert {row["status"] for row in records} == {status}
         if startable:
-            assert [row["exit"] for row in records] == [7, 7]
+            assert {row["exit"] for row in records} == {7}
         age = time.time() - waiting.STALE_REQUEST_SECONDS - 2
         os.utime(request, (age, age))
-        time.sleep(0.15)
+        seen = len(service.records())
+        time.sleep(0.5)
         assert child.poll() is None
-        assert service.records() == records
+        # One attempt may have been under way when the request aged.
+        assert len(service.records()) <= seen + 1
 
 
 WRITE_WHOLE = """
