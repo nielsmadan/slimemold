@@ -89,7 +89,10 @@ def test_run_trigger_times_out_and_kills_grandchild_holding_stdout(tmp_path: Pat
         run_trigger(_py(script), env={}, timeout_seconds=1.5)
     assert time.monotonic() - started < 8.0
     wait_deadline = time.monotonic() + 5.0
-    while not pid_file.exists() and time.monotonic() < wait_deadline:
+    while (
+        not (pid_file.exists() and pid_file.read_text(encoding="utf-8").strip())
+        and time.monotonic() < wait_deadline
+    ):
         time.sleep(0.02)
     assert pid_file.exists()
     grandchild_pid = int(pid_file.read_text(encoding="utf-8"))

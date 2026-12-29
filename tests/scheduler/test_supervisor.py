@@ -2977,7 +2977,9 @@ time.sleep(30)
     sup2 = _Supervisor(spec2)
 
     def boom_select(_timeout: float | None = None) -> list[object]:
-        _eventually(pid_file.exists)
+        _eventually(
+            lambda: pid_file.exists() and bool(pid_file.read_text(encoding="utf-8").strip())
+        )
         raise RuntimeError("unexpected selector crash")
 
     monkeypatch.setattr(sup2._selector, "select", boom_select)
