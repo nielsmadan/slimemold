@@ -26,12 +26,13 @@ from slimemold.adapters.pi import pi_capture
 from slimemold.config import service_policy
 from slimemold.config.launcher_file import LauncherFile
 from slimemold.config.sync import Settings
+from slimemold.runtime import self_exit
 from slimemold.runtime.bindings import binding_store, require_binding_schema
 from slimemold.runtime.events import printable
 from slimemold.runtime.files import read_file, replace_file
 from slimemold.runtime.layout import HOME_KEYS, Engine
 from slimemold.runtime.leftover_sessions import readable_store, store_version
-from slimemold.runtime.process_group import other_group_members_alive, signal_unreaped_group
+from slimemold.runtime.process_group import signal_unreaped_group
 from slimemold.runtime.self_exit import processes
 from slimemold.scheduler.clock_io import child_environment
 from slimemold.sessions import earlier_sessions, fork_start, launch, session_capture, terminal
@@ -70,6 +71,7 @@ ENDINGS = (signal.SIGINT, signal.SIGHUP, signal.SIGTERM)
 STOP_WAITS = ((signal.SIGINT, 2.0), (signal.SIGTERM, 1.0))
 STOP_POLL_SECONDS = 0.05
 KILL_WAIT_SECONDS = 1.0
+REAP_WAIT_SECONDS = 0.5
 READ_ERRORS = (OSError, ValueError, RecursionError)
 ANSWER_ERRORS = (*READ_ERRORS, subprocess.SubprocessError)
 
@@ -595,6 +597,22 @@ def captured(
     )
 
 
+@contextmanager
+def _exclusive_reaping() -> Iterator[None]:
+    previous = signal.getsignal(signal.SIGCHLD)
+    if previous == signal.SIG_DFL:
+        yield
+        return
+    try:
+        signal.signal(signal.SIGCHLD, signal.SIG_DFL)
+    except ValueError as exc:
+        raise OSError("cannot establish exclusive child reaping") from exc
+    try:
+        yield
+    finally:
+        signal.signal(signal.SIGCHLD, previous)
+
+
 def _direct_child_exited(pid: int) -> bool | None:
     try:
         return os.waitid(os.P_PID, pid, os.WEXITED | os.WNOWAIT | os.WNOHANG) is not None
@@ -602,7 +620,25 @@ def _direct_child_exited(pid: int) -> bool | None:
         return None
 
 
-def _other_members_alive(pid: int) -> bool | None:
+def _table_has_other_group_member(pid: int, remaining: float) -> bool | None:
+    if remaining <= 0:
+        return None
+    try:
+        table = self_exit.processes(timeout=remaining)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+    if not table:
+        return None
+    for member in table:
+        if member <= 0 or member == pid:
+            continue
+        with suppress(ProcessLookupError, PermissionError):
+            if os.getpgid(member) == pid:
+                return True
+    return False
+
+
+def _other_members_alive(pid: int, remaining: float) -> bool | None:
     try:
         os.killpg(pid, 0)
     except ProcessLookupError:
@@ -610,19 +646,19 @@ def _other_members_alive(pid: int) -> bool | None:
     except PermissionError:
         if sys.platform == "darwin":
             return False
-        return other_group_members_alive(pid)
-    if sys.platform == "darwin":
-        return True
-    return other_group_members_alive(pid)
+    else:
+        if sys.platform == "darwin":
+            return True
+    return _table_has_other_group_member(pid, remaining)
 
 
-def _wait_group_exit(pid: int, wait: float) -> tuple[bool, bool]:
-    deadline = time.monotonic() + max(0.0, wait)
+def _wait_group_exit(pid: int, deadline: float) -> tuple[bool, bool]:
     while True:
         exited = _direct_child_exited(pid)
         if exited is None:
             return False, False
-        if exited and _other_members_alive(pid) is False:
+        left = deadline - time.monotonic()
+        if exited and _other_members_alive(pid, left) is False:
             return True, True
         left = deadline - time.monotonic()
         if left <= 0:
@@ -630,36 +666,53 @@ def _wait_group_exit(pid: int, wait: float) -> tuple[bool, bool]:
         time.sleep(min(STOP_POLL_SECONDS, left))
 
 
+def _initial_group_state(pid: int, deadline: float) -> tuple[bool, bool]:
+    exited = _direct_child_exited(pid)
+    if exited is None:
+        return False, False
+    if not exited:
+        return False, True
+    budget = min(STOP_POLL_SECONDS, max(0.0, deadline - time.monotonic()))
+    return _other_members_alive(pid, budget) is False, True
+
+
+def _finish_stop_process_group(
+    process: subprocess.Popen[bytes], *, owned: bool, stopped: bool
+) -> None:
+    if not owned:
+        return
+    reap_deadline = time.monotonic() + REAP_WAIT_SECONDS
+    if not stopped:
+        reap_deadline = time.monotonic() + KILL_WAIT_SECONDS
+        if signal_unreaped_group(process.pid, signal.SIGKILL):
+            _, owned = _wait_group_exit(process.pid, reap_deadline)
+        else:
+            owned = False
+    if owned and process.returncode is None:
+        with suppress(ChildProcessError, subprocess.TimeoutExpired):
+            process.wait(timeout=max(0.0, reap_deadline - time.monotonic()))
+
+
 def stop_process_group(process: subprocess.Popen[bytes]) -> None:
-    if process.returncode is not None:
+    if process.returncode is not None or signal.getsignal(signal.SIGCHLD) != signal.SIG_DFL:
         return
     owned = True
     stopped = False
     try:
-        for signum, wait in STOP_WAITS:
-            exited = _direct_child_exited(process.pid)
-            if exited is None:
-                owned = False
-                return
-            if exited and _other_members_alive(process.pid) is False:
-                stopped = True
-                return
+        for index, (signum, wait) in enumerate(STOP_WAITS):
+            stage_deadline = time.monotonic() + max(0.0, wait)
+            if index == 0:
+                stopped, owned = _initial_group_state(process.pid, stage_deadline)
+                if stopped or not owned:
+                    return
             if not signal_unreaped_group(process.pid, signum):
                 owned = False
                 return
-            stopped, owned = _wait_group_exit(process.pid, wait)
+            stopped, owned = _wait_group_exit(process.pid, stage_deadline)
             if stopped or not owned:
                 return
     finally:
-        if owned:
-            if not stopped:
-                if signal_unreaped_group(process.pid, signal.SIGKILL):
-                    _, owned = _wait_group_exit(process.pid, KILL_WAIT_SECONDS)
-                else:
-                    owned = False
-            if owned and process.returncode is None:
-                with suppress(ChildProcessError):
-                    process.wait()
+        _finish_stop_process_group(process, owned=owned, stopped=stopped)
 
 
 @dataclass(frozen=True)
@@ -698,19 +751,25 @@ class Ringleader:
         timeout: float,
         env: Mapping[str, str] | None = None,
     ) -> subprocess.CompletedProcess[bytes]:
-        with subprocess.Popen(
-            argv,
-            env=self.env if env is None else env,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            start_new_session=True,
-        ) as process:
+        with _exclusive_reaping():
+            process = subprocess.Popen(
+                argv,
+                env=self.env if env is None else env,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                start_new_session=True,
+            )
             try:
                 stdout, stderr = process.communicate(timeout=timeout)
             except BaseException:
                 stop_process_group(process)
                 raise
+            finally:
+                for stream in (process.stdout, process.stderr, process.stdin):
+                    if stream is not None:
+                        with suppress(OSError):
+                            stream.close()
             return subprocess.CompletedProcess(argv, process.returncode, stdout, stderr)
 
     def verify_args(self, agent: str) -> tuple[str, ...]:
