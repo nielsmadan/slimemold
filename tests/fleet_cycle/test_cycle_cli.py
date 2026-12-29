@@ -1807,25 +1807,90 @@ def test_a_shutdown_on_request_does_not_ask_a_configured_agent_outside_the_recip
     assert [call[4] for call in stored(installed)] == ["birch", "alder"]
 
 
-@pytest.mark.parametrize("option", ["--force", "--force-unseen"])
-def test_a_person_shutdown_with_force_leaves_an_unlisted_configured_agent_alone(
+def test_a_person_shutdown_with_force_ends_an_unlisted_configured_agent_only_after_notice(
     installed: Installed,
     staying: Panes,
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
-    option: str,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     unlisted_alder(installed, tmp_path)
-    assert main(["cycle", "shutdown", "--wait", "90", option]) == 3
-    printed = capsys.readouterr().out.splitlines()
-    assert [call[4] for call in stored(installed)] == ["alder", "birch"]
-    assert (
-        "alder (0a0a0a0a): not ended by force: alder is not in clock_recipients; close it yourself"
-        in printed
+    installed.wire.seen = {"0b0b0b0b-bbbb"}
+    assert main(["cycle", "shutdown", "--wait", "90", "--force"]) == 3
+    capsys.readouterr()
+    assert staying.closed() == ["%2"]
+    assert 100 in installed.table and 200 not in installed.table
+    assert forced_entries(installed) == [("alder", "left alone"), ("birch", "ended")]
+
+    passed = [0.0]
+
+    def shown_late(seconds: float) -> None:
+        passed[0] += seconds
+        if passed[0] >= 60:
+            installed.wire.seen.add("0a0a0a0a-aaaa")
+
+    monkeypatch.setattr(
+        _cmd_common,
+        "cycle_console",
+        lambda wait: Console(print, lambda: 1000, lambda: passed[0], shown_late, wait),
+    )
+    assert main(["cycle", "shutdown", "--wait", "90", "--force"]) == 3
+    out_late = capsys.readouterr().out
+    assert "found 30 seconds ago, and it gets 60" in out_late
+    assert staying.closed() == ["%2"]
+    assert 100 in installed.table
+
+    passed[0] = 0.0
+    installed.wire.seen = {"0a0a0a0a-aaaa"}
+    assert main(["cycle", "shutdown", "--wait", "90", "--force"]) == 0
+    out_ended = capsys.readouterr().out.splitlines()
+    assert f"alder (0a0a0a0a): {GONE}" in out_ended
+    assert out_ended[-1].endswith(": all 2 sessions have ended.")
+    assert staying.closed() == ["%2", "%1"]
+    assert 100 not in installed.table
+    assert forced_entries(installed)[-1] == ("alder", "ended")
+    page = events_after(installed.state / HISTORY, 0, "cycle-forced")
+    assert [r.entry.body["agent"] for r in page.records] == ["birch", "alder"]
+    assert [alert.text.partition(" (shutdown")[0] for alert in forced_alerts(page)] == [
+        "birch (0b0b0b0b) was ended by force: its pane was closed and its processes are gone",
+        "alder (0a0a0a0a) was ended by force: its pane was closed and its processes are gone",
+    ]
+
+
+def test_a_person_shutdown_with_force_unseen_ends_an_unlisted_configured_agent(
+    installed: Installed,
+    staying: Panes,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    unlisted_alder(installed, tmp_path)
+    installed.wire.seen = set()
+    assert main(["cycle", "shutdown", "--wait", "90", "--force-unseen"]) == 0
+    out = capsys.readouterr().out.splitlines()
+    assert f"alder (0a0a0a0a): {GONE}; its notice was never found in its transcript" in out
+    assert staying.closed() == ["%1", "%2"]
+    assert 100 not in installed.table and 200 not in installed.table
+    assert forced_entries(installed) == [("alder", "ended"), ("birch", "ended")]
+
+
+def test_removing_an_unlisted_agent_from_agents_dir_between_runs_leaves_it_alone_under_force(
+    installed: Installed,
+    staying: Panes,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    unlisted_alder(installed, tmp_path)
+    assert main(["cycle", "shutdown", "--wait", "0"]) == 3
+    capsys.readouterr()
+    (installed.home / ".config/slimemold/agents/alder/agent.toml").unlink()
+    (installed.home / ".config/slimemold/agents/alder").rmdir()
+    assert main(["cycle", "shutdown", "--wait", "90", "--force-unseen"]) == 3
+    out = capsys.readouterr().out.splitlines()
+    assert any(
+        "alder (0a0a0a0a): not ended by force: no ring for it was accepted" in s for s in out
     )
     assert staying.closed() == ["%2"]
     assert 100 in installed.table and 200 not in installed.table
-    assert forced_entries(installed) == [("birch", "ended")]
 
 
 def test_an_unconfigured_unlisted_bound_session_is_never_asked_or_ended(

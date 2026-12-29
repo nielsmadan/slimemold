@@ -89,12 +89,12 @@ def unarmed(directory: Path, cycle_id: str) -> str | None:
     return None
 
 
-def shutdown_services(clock: _common.CycleClock) -> tuple[Services, frozenset[str]]:
+def shutdown_services(clock: _common.CycleClock) -> Services:
     recipients = clock.services.clock_recipients
     if recipients is None:
         raise _common.Refused("no configured clock_recipients are allowed by the installed policy")
     configured = frozenset(agent.name for agent in load_agents(clock.agents_dir))
-    return replace(clock.services, clock_recipients=recipients | configured), recipients
+    return replace(clock.services, clock_recipients=recipients | configured)
 
 
 def run_cycle_shutdown(args: argparse.Namespace) -> int:
@@ -106,12 +106,11 @@ def run_cycle_shutdown(args: argparse.Namespace) -> int:
             "the notice takes time to arrive"
         )
     clock = _common.cycle_clock(needs_pause=True)
-    services, recipients = shutdown_services(clock)
+    services = shutdown_services(clock)
     directory = clock.paths.state_dir
     console = _common.cycle_console(args.wait)
-    options = replace(
-        shutdown_options(clock, console, uuid4().hex, force=args.force, unseen=args.force_unseen),
-        may_force=recipients,
+    options = shutdown_options(
+        clock, console, uuid4().hex, force=args.force, unseen=args.force_unseen
     )
     with _common.cycle_lock(clock.paths):
         if ending:
