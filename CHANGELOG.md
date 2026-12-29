@@ -6,6 +6,24 @@ User-facing changes to slimemold. While it is on `0.x`, a minor release may brea
 Don't edit this file by hand or add an `Unreleased` section; `curtains` refuses to release while
 one is present.
 
+## 0.6.1 - 2026-12-29
+
+### Features
+
+- Ask configured agents outside clock_recipients during manual cycle shutdown (#352)
+- Remove closed sandboxed worker checkouts on clock tick (#348)
+- Name pending Claude background tasks and wakeups from session reports (#347)
+- Allow --force and --force-unseen to end unlisted configured agents asked by cycle shutdown (#353)
+
+### Fixes
+
+- Say how to retry a task when its dispatch key is taken (#349)
+- Give the check before a session start 15 seconds on a busy machine (#351)
+- Stop fork preflight process group after direct child exits (#343)
+- Omit process names from resource wakes and ignore malformed optional details (#355)
+- Recover unread messages when an Antigravity agent has one (#356)
+- Prefer uv-managed Python to avoid macOS framework exec (#364)
+
 ## 0.6.0 - 2026-12-29
 
 ### Features
