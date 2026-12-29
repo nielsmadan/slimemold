@@ -29,7 +29,7 @@ from slimemold.spores.attempt_readiness import (
     require_clean,
 )
 from slimemold.spores.attempt_receipt import generation_matches
-from slimemold.spores.attempt_snapshot import Snapshot, read_snapshot, read_version
+from slimemold.spores.attempt_snapshot import Snapshot, Version, read_snapshot, read_version
 from slimemold.spores.dispatch import checked_id
 
 NAME, LOCK = "poll-worker-silent.json", "worker-silent.lock"
@@ -110,19 +110,29 @@ def clean_problem(raw: object) -> str | None:
     return " ".join(printable(raw).split())[:PROBLEM_CHARS] or None
 
 
-def ready_workers(directory: Path, snapshot: Snapshot | None = None) -> dict[str, Worker] | None:
-    snap = read_snapshot(directory) if snapshot is None else snapshot
+def open_workers(directory: Path) -> tuple[Version, dict[str, Worker]] | None:
+    snap = read_snapshot(directory)
     if snap is None:
         return None
-    if snap["version"]["incarnation"] == "absent":
+    workers = ready_workers(directory, snapshot=snap)
+    if workers is None or (
+        snap["version"]["incarnation"] != "absent" and snap["version"] != read_version(directory)
+    ):
+        return None
+    return snap["version"], workers
+
+
+def ready_workers(directory: Path, snapshot: Snapshot | None = None) -> dict[str, Worker] | None:
+    if snapshot is None:
+        opened = open_workers(directory)
+        return None if opened is None else opened[1]
+    if snapshot["version"]["incarnation"] == "absent":
         return {}
     try:
         dispatches = spore_list.list_dispatches(directory)["dispatches"]
     except (OSError, sqlite3.Error, ValueError, TypeError):
         return None
-    if snapshot is None and snap["version"] != read_version(directory):
-        return None
-    by_attempt = {r["attempt"]: r for r in snap["attempts"]}
+    by_attempt = {r["attempt"]: r for r in snapshot["attempts"]}
     workers: dict[str, Worker] = {}
     for r in dispatches:
         if r.get("kind") == "job" or r.get("outcome") != "ready":

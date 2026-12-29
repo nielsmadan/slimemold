@@ -715,3 +715,80 @@ def test_recheck_before_lead_dm_skips_worker_that_resumed_after_wake(sclock: Sil
     assert sclock.run() == 0
     assert sclock.dms == []
     assert ATTEMPT_2 not in poll_silent.load(sclock.state / poll_silent.NAME)[0].entries
+
+
+def _retire_origin(state: Path, attempt_id: str, sid: str, now: float) -> None:
+    with closing(_init_dispatch(state)) as db, db:
+        db.execute(retirement_record.ORIGIN_SCHEMA.format(table=retirement_record.ORIGIN_TABLE))
+        db.execute(
+            f"INSERT OR IGNORE INTO {retirement_record.ORIGIN_TABLE}"  # noqa: S608
+            "(attempt_id,receipt,session,requested_at) VALUES (?,?,?,?)",
+            (attempt_id, "ee" * 16, sid, int(now)),
+        )
+
+
+@pytest.mark.parametrize("change", ["retired", "rule-removed"])
+def test_change_during_last_probe_before_wake_sends_nothing(
+    sclock: SilentClock, change: str
+) -> None:
+    sid, _ = sclock.add_worker(
+        attempt_id=ATTEMPT,
+        task="t1",
+        pid=101,
+        origin=True,
+        harness="antigravity",
+        pulls=(("o/r", 1),),
+        obs_ago=3600,
+        mtime_ago=3600,
+    )
+    fired = False
+
+    def during_last_probe() -> None:
+        nonlocal fired
+        if len(sclock.field.probes) == 2 and not fired:
+            fired = True
+            if change == "retired":
+                _retire_origin(sclock.state, ATTEMPT, sid, sclock.now)
+            else:
+                sclock.switch.unlink()
+
+    sclock.field.on_probe = during_last_probe
+    assert sclock.run() == 0
+    assert fired
+    assert sclock.bellhop_sends == []
+    assert ATTEMPT not in poll_silent.load(sclock.state / poll_silent.NAME)[0].entries
+
+
+@pytest.mark.parametrize("change", ["retired", "rule-removed"])
+def test_change_during_last_probe_before_lead_dm_sends_nothing(
+    sclock: SilentClock, change: str
+) -> None:
+    sid, _ = sclock.add_worker(
+        attempt_id=ATTEMPT,
+        task="t1",
+        pid=101,
+        origin=True,
+        harness="antigravity",
+        pulls=(("o/r", 1),),
+        obs_ago=3600,
+        mtime_ago=3600,
+    )
+    assert sclock.run() == 0 and len(sclock.bellhop_sends) == 1
+
+    sclock.now += 15 * 60
+    sclock.field.probes.clear()
+    fired = False
+
+    def during_last_probe() -> None:
+        nonlocal fired
+        if len(sclock.field.probes) == 2 and not fired:
+            fired = True
+            if change == "retired":
+                _retire_origin(sclock.state, ATTEMPT, sid, sclock.now)
+            else:
+                sclock.switch.unlink()
+
+    sclock.field.on_probe = during_last_probe
+    assert sclock.run() == 0
+    assert fired
+    assert sclock.dms == []

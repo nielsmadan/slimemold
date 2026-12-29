@@ -930,6 +930,42 @@ def _send_wake(
         posting.note("worker-wake-failed", **fields, reason=str(exc))
 
 
+def _recheck_silent(
+    switch: Path,
+    found: tuple[int, int],
+    queue: IdleQueue[poll_silent.Ledger],
+    posting: Posting,
+    key: str,
+) -> (
+    tuple[
+        Mapping[str, poll_silent.Worker],
+        poll_silent.Worker | None,
+        poll_silent.Sample | None,
+        frozenset[str],
+    ]
+    | None
+):
+    delivery, paths = posting.delivery, posting.delivery.paths
+    opened = poll_silent.open_workers(paths.state_dir)
+    if opened is None:
+        return None
+    version, workers = opened
+    w = workers.get(key)
+    fresh = (
+        poll_silent.observe({key: w}, paths.env, frozenset({w.lead}), posting.deadline)
+        if w is not None
+        else {}
+    )
+    if fresh is None or read_version(paths.state_dir) != version:
+        return None
+    if (now_found := poll_idle.thresholds(switch)) != found:
+        if now_found is None:
+            queue.advance(poll_silent.disabled(queue.ledger))
+            posting.pending = queue.ledger.pending
+        return None
+    return workers, w, fresh.get(key), idle_recipients(paths, delivery.services.clock_recipients)
+
+
 def _wake_due(
     config: Path,
     found: tuple[int, int],
@@ -943,36 +979,27 @@ def _wake_due(
     for w, _ in due:
         if posting.out_of_time():
             return True
-        if (now_found := poll_idle.thresholds(switch)) != found:
-            if now_found is None:
-                queue.advance(poll_silent.disabled(queue.ledger))
-                posting.pending = queue.ledger.pending
+        checked = _recheck_silent(switch, found, queue, posting, w.attempt)
+        if checked is None:
             return True
+        _, fresh_w, fresh_sample, allowed = checked
+        if fresh_w is None or fresh_sample is None:
+            continue
         if _common.held(delivery, None) == "paused":
             posting.note("paused", waiting=len(posting.pending))
             return True
-        fresh_workers = poll_silent.ready_workers(paths.state_dir)
-        if fresh_workers is None:
-            return True
-        fresh_w = fresh_workers.get(w.attempt)
-        allowed = idle_recipients(paths, delivery.services.clock_recipients)
         if delivery.as_clock:
             allowed &= recipient_list.ceiling(
                 paths.config_home / "slimemold/config.toml", service_policy.installed_policy()
             )
-        if fresh_w is None or fresh_w.lead not in allowed:
+        if fresh_w.lead not in allowed or posting.out_of_time():
             continue
-        fresh_samples = poll_silent.observe(
-            {w.attempt: fresh_w}, paths.env, allowed, posting.deadline
-        )
-        if fresh_samples is None:
-            return True
         now = time.time()
         full = poll_silent.full_subscriptions(config.parent, paths.state_dir, now) | woken_subs
         still = poll_silent.wakes_due(
-            queue.ledger, {w.attempt: fresh_w}, fresh_samples, now - found[1] * 60, full
+            queue.ledger, {w.attempt: fresh_w}, {w.attempt: fresh_sample}, now - found[1] * 60, full
         )
-        if not still or posting.out_of_time():
+        if not still:
             continue
         fresh_w, since = still[0]
         if fresh_w.subscription is not None:
@@ -988,41 +1015,27 @@ def _post_silent_leads(
     posting: Posting,
     state: tuple[Mapping[str, poll_silent.Worker], dict[str, poll_silent.Sample]],
 ) -> None:
-    delivery, paths = posting.delivery, posting.delivery.paths
+    delivery = posting.delivery
     workers, samples = state
     current, ready = poll_silent.leads_due(queue.ledger, workers, samples, time.time())
     queue.advance(current)
     posting.pending = queue.ledger.pending
     for notice in posting.available(ready, lambda n: n.to):
         key = poll_silent.attempt(notice)
-        if (now_found := poll_idle.thresholds(switch)) != found:
-            if now_found is None:
-                queue.advance(poll_silent.disabled(queue.ledger))
-                posting.pending = queue.ledger.pending
+        checked = _recheck_silent(switch, found, queue, posting, key)
+        if checked is None:
             break
-        allowed = idle_recipients(paths, delivery.services.clock_recipients)
+        fresh_workers, fresh_w, fresh_sample, allowed = checked
         hold = poll_send_gate(delivery, notice.to, allowed)
         if hold == "paused":
             posting.note(hold, target=notice.to)
             break
         if hold == "recipient-removed":
             samples[key] = poll_silent.Sample("excluded")
-            queue.advance(poll_silent.reconcile(queue.ledger, samples))
-            posting.pending = queue.ledger.pending
-            continue
-        fresh_workers = poll_silent.ready_workers(paths.state_dir)
-        if fresh_workers is None:
-            break
-        fresh_w = fresh_workers.get(key)
-        if fresh_w is None:
+        elif fresh_w is None or fresh_sample is None:
             samples.pop(key, None)
-            queue.advance(poll_silent.reconcile(queue.ledger, samples))
-            posting.pending = queue.ledger.pending
-            continue
-        fresh = poll_silent.observe({key: fresh_w}, paths.env, allowed, posting.deadline)
-        if fresh is None:
-            break
-        samples[key] = fresh[key]
+        else:
+            samples[key] = fresh_sample
         reconciled = poll_silent.reconcile(queue.ledger, samples)
         current, still_due = poll_silent.leads_due(reconciled, fresh_workers, samples, time.time())
         queue.advance(current)
