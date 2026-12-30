@@ -1,5 +1,4 @@
 import os
-import re
 import sqlite3
 import stat
 import tempfile
@@ -21,6 +20,7 @@ from slimemold.config.service_policy import account_home
 from slimemold.runtime.launch_records import clock_directory
 from slimemold.runtime.leftover_sessions import Generation
 from slimemold.runtime.self_exit import processes
+from slimemold.runtime.session_dirs import claude_project_folder, pi_project_folder
 from slimemold.spores import attempt_origin, spore_checkout, spore_diagnostics
 from slimemold.spores.attempt_readiness import saved_exchange
 from slimemold.spores.dispatch import NAME, Request, checked_id, table_exists, transaction
@@ -74,7 +74,7 @@ def executable(command: tuple[str, ...]) -> None:
 
 def session_dir_parts(harness: str, checkout: Path) -> tuple[str, str]:
     if harness == "claude":
-        encoded = re.sub(r"[^a-zA-Z0-9]", "-", str(checkout))
+        encoded = claude_project_folder(checkout)
         if len(encoded) > CLAUDE_MAX_PROJECT_NAME:
             raise ValueError(
                 f"spore_sandbox.root produces a Claude Code session directory name longer than "
@@ -82,8 +82,7 @@ def session_dir_parts(harness: str, checkout: Path) -> tuple[str, str]:
             )
         return "projects", encoded
     if harness == "pi":
-        encoded = re.sub(r"[/\\:]", "-", str(checkout).removeprefix("/"))
-        return "sessions", f"--{encoded}--"
+        return "sessions", pi_project_folder(checkout)
     reason = SESSION_DIR_REFUSALS.get(harness, f"{harness} has no per-checkout session directory")
     raise ValueError(f"{SESSION_DIR} is not supported for {harness} ({reason})")
 

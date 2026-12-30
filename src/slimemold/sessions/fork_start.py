@@ -8,7 +8,6 @@ import shutil
 import subprocess
 import sys
 import time
-import unicodedata
 from collections.abc import Callable, Collection, Iterator, Mapping
 from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass
@@ -30,6 +29,12 @@ from slimemold.runtime import callboard_routes
 from slimemold.runtime.files import acquire_lock, read_file, replace_file
 from slimemold.runtime.launch_records import check_directory, clock_directory, state_home
 from slimemold.runtime.self_exit import ancestors, processes
+from slimemold.runtime.session_dirs import (
+    claude_project_folder,
+)
+from slimemold.runtime.session_dirs import (
+    pi_project_folder as _pi_project_folder,
+)
 from slimemold.scheduler.clock_io import child_environment
 from slimemold.sessions import launch
 from slimemold.sessions.fork_pane import (
@@ -231,12 +236,8 @@ def canonical(value: object) -> Path:
     return path
 
 
-def project_folder(cwd: Path) -> str:
-    return re.sub(r"[^a-zA-Z0-9]", "-", unicodedata.normalize("NFC", str(cwd)))
-
-
-def pi_project_folder(cwd: Path) -> str:
-    return f"--{re.sub(r'[/\\\\:]', '-', re.sub(r'^[/\\\\]+', '', str(cwd)))}--"
+project_folder = claude_project_folder
+pi_project_folder = _pi_project_folder
 
 
 def _claude_native_matches(home: Path, cwd: Path, session: str, native: Path) -> bool:

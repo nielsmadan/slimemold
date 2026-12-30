@@ -55,7 +55,7 @@ installed wheel build. `scripts/migrate_layout.py` converts open branches using
 - `runtime/`: zero-dependency runtime, storage and process primitives (`_build.py`, `bindings.py`,
   `bounded_run.py`, `callboard_routes.py`, `events.py`, `files.py`, `launch_records.py`,
   `launch_stages.py`, `layout.py`, `leftover_sessions.py`, `log_rotate.py`, `process_group.py`,
-  `resource_sample.py`, `self_exit.py`, `store.py`).
+  `resource_sample.py`, `self_exit.py`, `session_dirs.py`, `store.py`).
   `store.py` is the append-only run history (`history.sqlite3`). `launch_stages.py` owns the
   injected argument vector, which `spores/origin_observer.py` must recognize.
 - `config/`: `sync.py` renders launch entries; `service_policy.py` reads

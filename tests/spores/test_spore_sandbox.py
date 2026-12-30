@@ -999,6 +999,19 @@ def test_claude_session_dir_refuses_names_over_200_chars_and_pi_allows_them(
     with pytest.raises(ValueError, match=r"spore_sandbox\.root"):
         spore_sandbox.session_dir_parts("claude", too_long_checkout)
 
+    emoji_200_utf16 = (
+        Path("/" + "x" * (197 - len(f"/spore-{attempt}")) + "\U0001f415") / f"spore-{attempt}"
+    )
+    assert len(str(emoji_200_utf16)) == 199
+    assert spore_sandbox.session_dir_parts("claude", emoji_200_utf16)[0] == "projects"
+
+    emoji_201_utf16 = (
+        Path("/" + "x" * (198 - len(f"/spore-{attempt}")) + "\U0001f415") / f"spore-{attempt}"
+    )
+    assert len(str(emoji_201_utf16)) == 200
+    with pytest.raises(ValueError, match=r"spore_sandbox\.root"):
+        spore_sandbox.session_dir_parts("claude", emoji_201_utf16)
+
     pi_parent, pi_leaf = spore_sandbox.session_dir_parts("pi", too_long_checkout)
     assert pi_parent == "sessions" and pi_leaf.startswith("--") and pi_leaf.endswith("--")
 
@@ -1010,6 +1023,24 @@ def test_claude_session_dir_refuses_names_over_200_chars_and_pi_allows_them(
         spore_sandbox.require_session_dir_config(
             "claude-prof", ("/bin/box", "{workdir}", "{session_dir}"), "claude", short_link / "root"
         )
+
+
+def test_prepare_session_dir_creates_fixed_non_ascii_claude_folders(tmp_path: Path) -> None:
+    home = tmp_path.resolve() / "claude"
+    home.mkdir()
+    decomposed = spore_sandbox.prepare_session_dir(
+        home, "claude", Path("/work/cafe\u0301/run"), create=True
+    )
+    composed = spore_sandbox.prepare_session_dir(
+        home, "claude", Path("/work/caf\u00e9/run"), create=True
+    )
+    emoji = spore_sandbox.prepare_session_dir(
+        home, "claude", Path("/work/dog\U0001f415/run"), create=True
+    )
+    assert decomposed == home / "projects/-work-caf--run"
+    assert composed == home / "projects/-work-caf--run"
+    assert emoji == home / "projects/-work-dog---run"
+    assert decomposed.is_dir() and emoji.is_dir()
 
 
 def test_spore_start_refuses_session_dir_on_codex_before_cloning(confined: Confined) -> None:
