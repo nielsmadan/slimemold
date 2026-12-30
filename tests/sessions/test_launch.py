@@ -95,6 +95,30 @@ def test_claude_gets_its_command_and_environment(site: Installation) -> None:
     }
 
 
+def test_the_slimemold_command_starts_a_harness_through_a_link(site: Installation) -> None:
+    entry = site.program("versioned", "")
+    entry.write_text(
+        f"#!{site.runtime}/bin/python\nimport sys\nfrom slimemold.cli import main\nsys.exit(main())\n"
+    )
+    stable = site.home / "stable/slimemold"
+    stable.parent.mkdir()
+    stable.symlink_to(entry)
+    site.file("injected.json", json.dumps(site.injected))
+    done = subprocess.run(
+        [str(stable), "launch", "--config", str(site.config), *site.args("claude")],
+        env=site.caller(),
+        cwd=site.home,
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert done.returncode == 0, done.stderr
+    result = Result(**json.loads(done.stdout))
+    assert result.argv[:4] == host(site, "claude")
+    assert result.argv[-1] == MESSAGE
+
+
 def test_a_fork_gets_claudes_environment_and_no_identity(site: Installation) -> None:
     options = fork_arguments(SESSION, "claude-opus-5-6[1m]", "high", site.prompt, MESSAGE)
     done = site.run("claude", *options, env={"SLIMEMOLD_LAUNCH_AGENT": "inherited"})
@@ -247,7 +271,8 @@ class ObserverWithItsTerminal(OriginObserver):
 
 
 @pytest.mark.skipif(sys.platform != "darwin", reason="Darwin kqueue process observation")
-def test_the_origin_observer_witnesses_an_antigravity_worker(runtime: Path) -> None:
+@pytest.mark.parametrize("built_in", [False, True], ids=["wrapper", "built-in-launcher"])
+def test_the_origin_observer_witnesses_an_antigravity_worker(runtime: Path, built_in: bool) -> None:
     if (tmux := shutil.which("tmux")) is None:
         pytest.skip("private tmux unavailable")
     with tempfile.TemporaryDirectory(dir="/tmp") as temp:
@@ -260,6 +285,9 @@ def test_the_origin_observer_witnesses_an_antigravity_worker(runtime: Path) -> N
             f"command = ({str(python)!r}, '-I', '-m', 'slimemold.launch', 'antigravity')\n"
             "os.execv(command[0], (*command, *sys.argv[1:]))\n",
         )
+        packaged = next(site.runtime.glob("lib/python3.*/site-packages/slimemold/launch.py"))
+        module = ("-m", "slimemold.launch", "--config", str(site.config), "antigravity")
+        launcher, start_args = (packaged, module) if built_in else (wrapper, (str(wrapper),))
         clock = site.home / "state/slimemold/clock"
         clock.parent.mkdir(parents=True)
         socket = site.home / "o.sock"
@@ -270,8 +298,8 @@ def test_the_origin_observer_witnesses_an_antigravity_worker(runtime: Path) -> N
             caller,
             socket,
             OriginProgram(
-                wrapper,
-                (str(python), "-I", str(wrapper)),
+                launcher,
+                (str(python), "-I", *start_args),
                 Path(sys.executable),
                 Path("/bin/sleep"),
                 site.app,

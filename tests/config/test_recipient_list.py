@@ -12,7 +12,7 @@ from slimemold.config.sync import Settings
 
 
 def settings(path: Path, *names: str) -> Settings:
-    return Settings(path, path, path, path, path, {}, config_recipients=frozenset(names))
+    return Settings(path, path, path, path, {}, config_recipients=frozenset(names))
 
 
 def linked(path: Path, data: bytes | None) -> None:

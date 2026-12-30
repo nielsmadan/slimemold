@@ -25,7 +25,7 @@ from slimemold.adapters.codex import codex_capture
 from slimemold.adapters.pi import pi_capture
 from slimemold.config import service_policy
 from slimemold.config.launcher_file import LauncherFile
-from slimemold.config.sync import Settings
+from slimemold.config.sync import Settings, launch_operands
 from slimemold.runtime.bindings import binding_store, require_binding_schema
 from slimemold.runtime.events import printable
 from slimemold.runtime.files import read_file, replace_file
@@ -359,9 +359,7 @@ def original(
                     else SUPPORTED_HARNESSES
                 )
                 raise Stop(REFUSED, f"it runs on {harness}, and {action}")
-            prompt_raw = entry["command"][3]
-            if not isinstance(prompt_raw, str):
-                raise TypeError("prompt must be a string")
+            _, _, prompt_raw = launch_operands(entry["command"])
             return Original(
                 agent,
                 "",
@@ -374,9 +372,7 @@ def original(
                 engines,
             )
         attach_harness = HARNESSES[harness]
-        _, raw_model, effort, prompt = entry["command"][:4]
-        if not (isinstance(raw_model, str) and isinstance(effort, str) and isinstance(prompt, str)):
-            raise TypeError("command entries must be strings")
+        raw_model, effort, prompt = launch_operands(entry["command"])
         provider, model = attach_harness.parse_target(raw_model)
         found = Original(
             agent,

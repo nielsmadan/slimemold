@@ -14,6 +14,7 @@ from uuid import uuid4
 
 import pytest
 
+import slimemold
 from runtime.test_self_exit import NOW, binding, store
 from slimemold import cli
 from slimemold.adapters.antigravity import agy_transcript
@@ -55,6 +56,8 @@ def runtime() -> Iterator[Path]:
 
 
 class Site:
+    bootstrap: tuple[str, ...] | None = None
+
     def __init__(self, base: Path, runtime: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         self.app = base / "antigravity"
         self.app.mkdir(mode=0o700)
@@ -139,7 +142,7 @@ class Site:
         assert env["BELLHOP_RUNTIME_DIR"] == str(self.runtime)
         assert program == OriginProgram(
             self.launcher.resolve(),
-            (sys.executable, "-I", str(self.wrapper)),
+            self.bootstrap or (sys.executable, "-I", str(self.wrapper)),
             Path(sys.executable),
             self.agy,
             self.app,
@@ -438,6 +441,32 @@ def test_original_reply_only_credits_the_configured_origin(
         assert attempt_origin.saved_terminal(db, attempt) == witness
         assert saved_exchange(db, attempt) is None
         assert recorded_start(db, attempt, initialize=False) is None
+
+
+def test_an_origin_without_wrappers_starts_through_the_packaged_launcher(
+    tmp_path: Path,
+    runtime: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    site = Site(tmp_path.resolve(), runtime, monkeypatch)
+    site.wrapper.unlink()
+    launcher_file = site.config.with_name("launcher.toml")
+    launcher_file.write_text(f'[claude]\nhome = "{site.app}"\n')
+    launcher_file.chmod(0o600)
+    site.config.write_text(
+        site.config.read_text().replace(
+            'wrapper_dir="../../bin"', f"launcher_file={json.dumps(str(launcher_file))}"
+        )
+    )
+    monkeypatch.setenv("PATH", f"{site.agy.parent}{os.pathsep}{os.environ['PATH']}")
+    site.launcher = Path(slimemold.__file__).with_name("launch.py")
+    module = (sys.executable, "-I", "-m", "slimemold.launch")
+    site.bootstrap = (*module, "--config", str(launcher_file), "antigravity")
+
+    assert cli.main(["spore", "start", site.dispatch(capsys)]) == 0
+    assert json.loads(capsys.readouterr().out)["state"] == "waiting"
+    assert len(site.launches) == 1
 
 
 @pytest.mark.parametrize("reply", ["exact", "miscopied", "silent"])

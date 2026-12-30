@@ -192,6 +192,44 @@ def test_launcher_for_resolves_tilde_against_account_home_when_home_is_foreign(
     assert "profiles that can be used: large" in capsys.readouterr().err
 
 
+@pytest.mark.parametrize("harness", ["claude", "codex", "pi"])
+def test_a_worker_without_wrappers_starts_through_the_packaged_launcher(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, harness: str
+) -> None:
+    config = tmp_path / "slimemold"
+    (config / "agents/spores").mkdir(parents=True)
+    launcher_file = config / "launcher.toml"
+    launcher_file.write_text(f'[{harness}]\nhome="{tmp_path}"\n')
+    launcher_file.chmod(0o600)
+    (config / "config.toml").write_text(
+        'agents_dir="agents"\nprompt_dir="prompts"\nlauncher_file="launcher.toml"\n'
+        f'bellhop_config="../bellhop/config.toml"\ndefault_cwd=".."\n[homes]\n{harness}=".."\n'
+    )
+    for role in ("agents/AGENTS.md", "agents/spores/AGENTS.md"):
+        (config / role).write_text("Role.\n")
+    (config / "agents/spores/profiles.toml").write_text(
+        f'[normal]\nharness="{harness}"\nmodel="example/model"\neffort="low"\n'
+    )
+    started: list[tuple[str, tuple[str, ...] | None]] = []
+
+    def spawner(
+        _directory: Path, _cwd: Path, env: dict[str, str], *, managed: tuple[str, ...] | None
+    ) -> None:
+        started.append((env["PATH"], managed))
+
+    monkeypatch.setattr(spore_start, f"{harness.capitalize()}Spawner", spawner)
+    monkeypatch.setattr(spore_start, "export_relay", lambda *_: tmp_path / "relay.json")
+    with tempfile.TemporaryDirectory(dir="/tmp") as runtime:
+        env = {
+            "XDG_CONFIG_HOME": str(tmp_path),
+            "BELLHOP_RUNTIME_DIR": runtime,
+            "PATH": "/usr/bin:/bin",
+        }
+        launcher_for(tmp_path / "state", env, REQUEST, "a" * 32)
+    module = (sys.executable, "-I", "-m", "slimemold.launch")
+    assert started == [("/usr/bin:/bin", (*module, "--config", str(launcher_file), harness))]
+
+
 def test_first_start_creates_the_configured_private_runtime(tmp_path: Path) -> None:
     config = tmp_path / "config.toml"
     runtime = tmp_path / "run"

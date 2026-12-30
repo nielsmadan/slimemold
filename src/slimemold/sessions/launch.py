@@ -54,10 +54,11 @@ from slimemold.sessions.launcher import (
 from slimemold.spores import spore_sandbox
 from slimemold.spores.attempt_origin import unique_fields
 
-USAGE = (
-    "usage: python -I -m slimemold.launch [--config FILE] "
-    "{claude,codex,pi,antigravity,opencode} MODEL EFFORT PROMPT_FILE [harness arguments]"
+OPERANDS = (
+    "[--config FILE] {claude,codex,pi,antigravity,opencode} "
+    "MODEL EFFORT PROMPT_FILE [harness arguments]"
 )
+USAGE = f"usage: python -I -m slimemold.launch {OPERANDS}"
 CONFIG = DEFAULT_CONFIG
 HOLD_LOG = "slimemold/launch-holds.log"
 XDG_DEFAULTS = {

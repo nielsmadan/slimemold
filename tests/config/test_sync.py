@@ -1,4 +1,5 @@
 import json
+import time
 import tomllib
 from pathlib import Path
 
@@ -6,7 +7,14 @@ import pytest
 
 from slimemold.cli import main
 from slimemold.config.service_policy import ClockPolicy
-from slimemold.config.sync import BEGIN, check_output_collisions, load_settings, merge_config
+from slimemold.config.sync import (
+    BEGIN,
+    check_output_collisions,
+    launch_operands,
+    load_settings,
+    merge_config,
+)
+from slimemold.providers import provider_out
 from slimemold.runtime.layout import load_agents, parse_agent
 from slimemold.runtime.store import NAME, read
 
@@ -685,3 +693,173 @@ def test_sync_renders_only_idle_restart_row_and_keeps_others_unchanged(config: P
         {"agent": "waking", "action": "restart", "cron": "20 5 * * *", "only_idle": True},
         {"agent": "waking", "action": "launch", "cron": "0 9 * * *"},
     ]
+
+
+def executable(path: Path) -> Path:
+    save(path, "#!/bin/sh\n")
+    path.chmod(0o700)
+    return path
+
+
+def stable_program(base: Path) -> Path:
+    link = base / "stable/slimemold"
+    link.parent.mkdir()
+    link.symlink_to(executable(base / "versions/1/bin/slimemold"))
+    return link
+
+
+def launcher_file(config: Path) -> None:
+    path = config.parent / "launch.toml"
+    save(path, f'[pi]\nhome = "{config.parent}"\n')
+    path.chmod(0o600)
+
+
+def without_wrappers(config: Path, extra: str = "") -> None:
+    launcher_file(config)
+    text = config.read_text().replace('wrapper_dir = "wrap"\n', 'launcher_file = "launch.toml"\n')
+    save(config, extra + text)
+
+
+def rendered(config: Path) -> dict[str, dict[str, object]]:
+    save(config.parent / "agents/author/agent.toml", MANIFEST.replace('"pi"', '"codex"'))
+    save(config.parent / "agents/reviewer/agent.toml", MANIFEST)
+    assert main(["sync", "--config", str(config)]) == 0
+    agents: dict[str, dict[str, object]] = tomllib.loads(
+        (config.parent / "bellhop.toml").read_text()
+    )["agents"]
+    return agents
+
+
+def built_in(config: Path, program: Path, harness: str, agent: str) -> list[str]:
+    return [
+        *(str(program), "launch", "--config", str(config.parent / "launch.toml"), harness),
+        *("provider/model", "high", str(config.parent / f"prompt files/{agent}.md")),
+    ]
+
+
+def test_sync_without_wrappers_starts_agents_through_the_linked_program(config: Path) -> None:
+    program = stable_program(config.parent)
+    without_wrappers(config, 'program = "stable/slimemold"\n')
+
+    agents = rendered(config)
+
+    assert agents["reviewer"]["command"] == built_in(config, program, "pi", "reviewer")
+    codex = built_in(config, program, "codex", "author")
+    assert agents["author"]["command"] == codex
+    assert agents["author"]["server_command"] == [*codex, "app-server"]
+
+
+def test_the_program_defaults_to_the_command_that_was_called(
+    config: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    program = stable_program(config.parent)
+    monkeypatch.setenv("PATH", str(executable(config.parent / "other/slimemold").parent))
+    monkeypatch.setattr("sys.argv", [str(program)])
+    without_wrappers(config)
+
+    assert rendered(config)["reviewer"]["command"] == built_in(config, program, "pi", "reviewer")
+
+
+def test_an_automatic_render_keeps_the_program_of_the_last_sync(
+    config: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    program = stable_program(config.parent)
+    monkeypatch.setattr("sys.argv", [str(program)])
+    without_wrappers(config)
+    before = rendered(config)
+
+    monkeypatch.setattr("sys.argv", [str(program.resolve())])
+    until = int(time.time()) + 3600
+    provider_out.take_out(provider_out.Source(config, time.time), "elsewhere", until, "clock")
+
+    after = tomllib.loads((config.parent / "bellhop.toml").read_text())["agents"]
+    assert after == before
+    assert str(program.resolve()) not in (config.parent / "provider-out.sides.json").read_text()
+
+
+def test_an_automatic_render_without_a_recorded_program_asks_for_a_sync(
+    config: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("sys.argv", [str(stable_program(config.parent))])
+    without_wrappers(config)
+    before = rendered(config)
+    (config.parent / provider_out.PROGRAM).unlink()
+
+    until = int(time.time()) + 3600
+    with pytest.raises(provider_out.Moved, match="run `slimemold sync` first"):
+        provider_out.take_out(provider_out.Source(config, time.time), "elsewhere", until, "clock")
+    assert tomllib.loads((config.parent / "bellhop.toml").read_text())["agents"] == before
+
+
+def test_the_program_is_found_on_the_path(config: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    program = stable_program(config.parent)
+    monkeypatch.setenv("PATH", str(program.parent))
+    monkeypatch.setattr("sys.argv", ["/example/__main__.py"])
+    without_wrappers(config)
+
+    assert rendered(config)["reviewer"]["command"] == built_in(config, program, "pi", "reviewer")
+
+
+def test_the_program_falls_back_to_the_running_runtime(
+    config: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    program = executable(config.parent / "runtime/bin/slimemold")
+    monkeypatch.setenv("PATH", str(config.parent))
+    monkeypatch.setattr("sys.argv", ["/example/__main__.py"])
+    monkeypatch.setattr("sys.prefix", str(config.parent / "runtime"))
+    without_wrappers(config)
+
+    assert rendered(config)["reviewer"]["command"] == built_in(config, program, "pi", "reviewer")
+
+
+@pytest.mark.parametrize(
+    ("extra", "said"),
+    [
+        pytest.param("", "cannot locate the slimemold executable; set program", id="not-found"),
+        pytest.param(
+            'program = "missing"\n', "program: expected an executable file", id="wrong-setting"
+        ),
+    ],
+)
+def test_sync_writes_nothing_without_a_usable_program(
+    config: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    extra: str,
+    said: str,
+) -> None:
+    monkeypatch.setenv("PATH", str(config.parent))
+    monkeypatch.setattr("sys.argv", ["/example/__main__.py"])
+    monkeypatch.setattr("sys.prefix", str(config.parent))
+    without_wrappers(config, extra)
+    save(config.parent / "agents/reviewer/agent.toml", MANIFEST)
+
+    assert main(["sync", "--config", str(config)]) == 1
+    assert said in capsys.readouterr().err
+    assert not (config.parent / "bellhop.toml").exists()
+
+
+def test_wrappers_stay_in_use_beside_a_launcher_file(config: Path) -> None:
+    launcher_file(config)
+    save(config, 'launcher_file = "launch.toml"\n' + config.read_text())
+    assert rendered(config)["reviewer"]["command"] == [
+        str(config.parent / "wrap/fleet-pi"),
+        *("provider/model", "high", str(config.parent / "prompt files/reviewer.md")),
+    ]
+
+
+def test_a_config_needs_a_launcher_file_or_wrappers(config: Path) -> None:
+    save(config, config.read_text().replace('wrapper_dir = "wrap"\n', ""))
+    with pytest.raises(ValueError, match="expected launcher_file or wrapper_dir"):
+        load_settings(config)
+
+
+@pytest.mark.parametrize(
+    "prefix",
+    [
+        pytest.param(["/w/fleet-pi"], id="wrapper"),
+        pytest.param(["/b/slimemold", "launch", "--config", "/l.toml", "pi"], id="built-in"),
+    ],
+)
+def test_operands_are_read_from_a_launch_command(prefix: list[str]) -> None:
+    assert launch_operands([*prefix, "m", "high", "/p.md"]) == ("m", "high", "/p.md")

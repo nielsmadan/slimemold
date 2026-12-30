@@ -1,4 +1,6 @@
 import json
+import shutil
+import sys
 import tomllib
 import unicodedata
 from collections.abc import Callable, Mapping, Sequence
@@ -6,6 +8,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from slimemold.config import service_policy
+from slimemold.runtime import process_group
 from slimemold.runtime.files import replace_file
 from slimemold.runtime.layout import HOME_KEYS, Agent, Engine, required_string, valid_name
 from slimemold.scheduler.nudge import NudgeSettings, parse_nudge
@@ -35,7 +38,6 @@ class ForkTools:
 class Settings:
     agents_dir: Path
     prompt_dir: Path
-    wrapper_dir: Path
     bellhop_config: Path
     default_cwd: Path
     homes: dict[str, Path]
@@ -45,6 +47,14 @@ class Settings:
     antigravity_spore: AntigravitySpore | None = None
     launcher_file: Path | None = None
     fork: ForkTools = ForkTools()
+    wrapper_dir: Path | None = None
+    program: Path | None = None
+
+    @property
+    def built_in_launcher(self) -> Path:
+        if self.launcher_file is None:
+            raise ValueError("expected launcher_file or wrapper_dir")
+        return self.launcher_file
 
 
 def load_settings(path: Path, *, account_home: Path | None = None) -> Settings:
@@ -53,7 +63,7 @@ def load_settings(path: Path, *, account_home: Path | None = None) -> Settings:
 
 def parse_settings(path: Path, text: str, *, account_home: Path | None = None) -> Settings:
     data = tomllib.loads(text)
-    fields = ("agents_dir", "prompt_dir", "wrapper_dir", "bellhop_config", "default_cwd")
+    fields = ("agents_dir", "prompt_dir", "bellhop_config", "default_cwd")
     optional = {
         "homes",
         "schedule_file",
@@ -62,9 +72,13 @@ def parse_settings(path: Path, text: str, *, account_home: Path | None = None) -
         "antigravity_spore",
         "launcher_file",
         "fork",
+        "wrapper_dir",
+        "program",
     }
     if unknown := data.keys() - {*fields, *optional}:
         raise ValueError(f"unknown settings: {', '.join(sorted(unknown))}")
+    if not data.keys() & {"wrapper_dir", "launcher_file"}:
+        raise ValueError("expected launcher_file or wrapper_dir")
     homes = data.get("homes")
     if not isinstance(homes, dict) or homes.keys() - HOME_KEYS.keys():
         raise ValueError("homes: expected a table keyed by harness")
@@ -105,9 +119,12 @@ def parse_settings(path: Path, text: str, *, account_home: Path | None = None) -
     fork = data.get("fork", {})
     if not isinstance(fork, dict) or fork.keys() - {"ringleader", "verified"}:
         raise ValueError("fork: expected a table with ringleader and verified")
-    launcher = "launcher_file"
+    launch_paths = {
+        key: resolve(required_string(data, key))
+        for key in ("launcher_file", "wrapper_dir", "program")
+        if key in data
+    }
     return Settings(
-        launcher_file=resolve(required_string(data, launcher)) if launcher in data else None,
         fork=ForkTools(**{key: resolve(required_string(fork, key)) for key in fork}),
         homes=resolved_homes,
         schedule_file=schedule,
@@ -115,6 +132,7 @@ def parse_settings(path: Path, text: str, *, account_home: Path | None = None) -
         nudge=parse_nudge(data["nudge"]) if "nudge" in data else None,
         antigravity_spore=antigravity,
         **paths,
+        **launch_paths,
     )
 
 
@@ -136,9 +154,45 @@ def home_variables(agent: Agent, settings: Settings) -> str:
     return ", ".join(f"{key} = {quoted(home)}" for key, home in homes.items())
 
 
+def slimemold_program(configured: Path | None) -> Path:
+    if configured is not None:
+        if process_group.executable_identity(configured) is None:
+            raise ValueError(f"program: expected an executable file: {configured}")
+        return configured
+    called = Path(sys.argv[0]).absolute()
+    on_path = shutil.which("slimemold")
+    candidates = (
+        *([called] if called.name == "slimemold" else []),
+        *([Path(on_path).absolute()] if on_path else []),
+        Path(sys.prefix).absolute() / "bin/slimemold",
+    )
+    for candidate in candidates:
+        # The path keeps its links, so an entry follows the next deploy.
+        if process_group.executable_identity(candidate) is not None:
+            return candidate
+    raise ValueError("cannot locate the slimemold executable; set program in the sync config")
+
+
+def launch_prefix(settings: Settings, harness: str) -> list[str]:
+    if settings.wrapper_dir is not None:
+        return [str(settings.wrapper_dir / f"fleet-{harness}")]
+    program = slimemold_program(settings.program)
+    return [str(program), "launch", "--config", str(settings.built_in_launcher), harness]
+
+
+def launch_operands(command: object) -> tuple[str, str, str]:
+    match command:
+        case [_, "launch", "--config", _, _, str(model), str(effort), str(prompt), *_]:
+            return model, effort, prompt
+        case [_, str(model), str(effort), str(prompt), *_]:
+            return model, effort, prompt
+        case _:
+            raise ValueError("expected a launch command with model, effort and prompt file")
+
+
 def launch_lines(agent: Agent, settings: Settings, engine: Engine) -> list[str]:
     command = [
-        str(settings.wrapper_dir / f"fleet-{engine.harness}"),
+        *launch_prefix(settings, engine.harness),
         engine.model,
         engine.effort,
         str(prompt_path(settings, agent)),

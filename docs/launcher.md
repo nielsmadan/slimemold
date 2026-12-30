@@ -1,7 +1,11 @@
 # How the launcher works
 
-`python -I -m slimemold.launch` is the launcher an installation should use. The README describes
-[its file, wrappers and exits](../README.md#the-launcher). It runs in three processes, each
+`slimemold launch` is the launcher an installation should use. The README describes
+[its file, wrappers and exits](../README.md#the-launcher). The command replaces itself with
+`python -I -m slimemold.launch`, run by its own interpreter, so that neither `PYTHONPATH` nor
+the working directory changes what the launcher imports; a caller that is isolated already goes on
+directly. Unsandboxed workers start that module without the command in between. The
+launcher runs in three processes, each
 replacing the one before, and the code is the same for every harness:
 
 1. **Start** (`start` in `sessions/launch.py`, entered via the top-level `launch.py` shim) resolves the runtime's directory once and executes that
@@ -413,6 +417,9 @@ if the `agy` PATH entry execs another image. Older observers only recognize the 
 restore the legacy wrapper, hook, and observer pins before rolling back to one.
 
 ## Upgrade and rollback
+
+A build without `slimemold launch` requires `wrapper_dir` and the `fleet-<harness>` wrappers.
+Restore both and run `slimemold sync` before rolling back to one.
 
 Install the runtime with the core first; leave the existing wrappers selected. Switching wrappers
 is a separate change. A replacement wrapper should be able to use the retained legacy wrapper

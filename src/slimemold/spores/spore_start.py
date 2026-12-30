@@ -114,13 +114,17 @@ def native_observer(
     ):
         if not program.is_file() or not os.access(program, os.X_OK):
             raise ValueError("expected executable Antigravity spore programs")
-    wrapper_dir = settings.wrapper_dir.resolve(strict=True)
+    wrapper_dir = settings.wrapper_dir and settings.wrapper_dir.resolve(strict=True)
     if worker is not None:
         launcher = Path(__file__).parents[1] / "launch.py"
         command = worker.launcher(sys.executable, "antigravity")
         cwd = worker.checkout.path
+    elif wrapper_dir is None:
+        launcher = (Path(__file__).parents[1] / "launch.py").resolve(strict=True)
+        command = launch_module(config.bootstrap_python, settings, "antigravity")
+        cwd = settings.default_cwd
     else:
-        wrapper = wrapper_dir / configured_wrapper(settings, "antigravity").name
+        wrapper = configured_wrapper(wrapper_dir, "antigravity")
         launcher = (config.launcher_source or wrapper_dir.parent / "fleet/launch").resolve(
             strict=True
         )
@@ -129,7 +133,8 @@ def native_observer(
         command = (str(config.bootstrap_python), "-I", str(wrapper))
         cwd = settings.default_cwd
     path = os.pathsep.join(part for part in env["PATH"].split(os.pathsep) if os.path.isabs(part))
-    path = os.pathsep.join((str(wrapper_dir), path))
+    if wrapper_dir is not None:
+        path = os.pathsep.join((str(wrapper_dir), path))
     agy = shutil.which("agy", path=path)
     if agy is None or Path(agy).resolve(strict=True) != config.native_entry.resolve(strict=True):
         raise ValueError("Antigravity launch PATH does not resolve the configured agy entry")
@@ -148,8 +153,27 @@ def native_observer(
     )
 
 
-def configured_wrapper(settings: Settings, harness: str) -> Path:
-    wrapper = settings.wrapper_dir / f"fleet-{harness}"
+def launch_module(python: str | Path, settings: Settings, harness: str) -> tuple[str, ...]:
+    config = str(settings.built_in_launcher)
+    return (str(python), "-I", "-m", "slimemold.launch", "--config", config, harness)
+
+
+def managed_launcher(
+    settings: Settings, worker: spore_sandbox.Worker | None, harness: str
+) -> tuple[str, ...] | None:
+    if worker is not None:
+        return worker.launcher(sys.executable, harness)
+    if settings.wrapper_dir is None:
+        return launch_module(sys.executable, settings, harness)
+    return None
+
+
+def with_wrappers(settings: Settings, path: str) -> str:
+    return path if settings.wrapper_dir is None else f"{settings.wrapper_dir}{os.pathsep}{path}"
+
+
+def configured_wrapper(wrapper_dir: Path, harness: str) -> Path:
+    wrapper = wrapper_dir / f"fleet-{harness}"
     if not wrapper.is_file() or not os.access(wrapper, os.X_OK):
         raise ValueError(
             f"expected an executable {wrapper.name} in the configured wrapper directory"
@@ -325,8 +349,8 @@ def launcher_for(  # noqa: PLR0913
     worker = spore_sandbox.prepare_worker(
         directory, path, file, request, attempt, env, origin, harness=harness
     )
-    if worker is None and spawner is not None:
-        configured_wrapper(settings, harness)
+    if worker is None and spawner is not None and settings.wrapper_dir is not None:
+        configured_wrapper(settings.wrapper_dir, harness)
     runtime = runtime_directory(bellhop_config, env)
     endpoint = runtime / socket_name
     if len(os.fsencode(endpoint)) >= UNIX_PATH_BYTES:
@@ -337,7 +361,7 @@ def launcher_for(  # noqa: PLR0913
         raise ValueError(f"dispatch {harness.capitalize()} terminal socket already exists")
     launch_env = {
         **child_environment(env),
-        "PATH": os.pathsep.join((str(settings.wrapper_dir), env.get("PATH", os.defpath))),
+        "PATH": with_wrappers(settings, env.get("PATH", os.defpath)),
         "BELLHOP_RUNTIME_DIR": str(runtime),
     }
     observer = None
@@ -347,7 +371,7 @@ def launcher_for(  # noqa: PLR0913
         spawn = native_spawn
     else:
         launch_env[HOME_KEYS[harness]] = str(home)
-        managed = worker.launcher(sys.executable, harness) if worker is not None else None
+        managed = managed_launcher(settings, worker, harness)
         cwd = worker.checkout.path if worker is not None else settings.default_cwd
         spawn = spawner(directory, cwd, launch_env, managed=managed)
     role = prepare_role(

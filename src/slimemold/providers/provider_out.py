@@ -4,7 +4,7 @@ from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 
-from slimemold.config.sync import Settings, load_settings, render
+from slimemold.config.sync import Settings, load_settings, render, slimemold_program
 from slimemold.providers import pace_move
 from slimemold.providers.bellhop_reason import reasons
 from slimemold.providers.placement import Seat, place
@@ -17,6 +17,8 @@ from slimemold.runtime.layout import STRENGTHS, Agent, Engine, load_agents, load
 
 SYNCED = "provider-out.synced"
 DIGEST_LIMIT = 256
+PROGRAM = "provider-out.program"
+PROGRAM_LIMIT = 4096
 
 
 @dataclass(frozen=True)
@@ -147,6 +149,18 @@ def moved_on(config: Path, settings: Settings, agents: Sequence[Agent]) -> str |
     return None
 
 
+def with_program(directory: Path, settings: Settings, *, deliberate: bool) -> Settings:
+    if settings.wrapper_dir is not None:
+        return settings
+    if deliberate or settings.program is not None:
+        return replace(settings, program=slimemold_program(settings.program))
+    # The clock runs by a versioned path, which must not get into the entries.
+    raw = read_file(directory / PROGRAM, PROGRAM_LIMIT)
+    if raw is None:
+        raise Moved("no program of the last sync is on record; run `slimemold sync` first")
+    return replace(settings, program=Path(raw.decode("utf-8").removesuffix("\n")))
+
+
 @dataclass(frozen=True)
 class Source:
     config: Path
@@ -167,6 +181,7 @@ def rendered_with(
         found = digest(config, settings, agents)
         if not deliberate:
             unchanged(directory, found)
+        settings = with_program(directory, settings, deliberate=deliberate)
         saved = pace_move.load(directory)
         nightly = saved.for_seats(seats(agents))
         warning = None
@@ -200,6 +215,8 @@ def rendered_with(
             rendering.write()
         keep(directory, settings, agents)
         if deliberate:
+            if settings.program is not None:
+                replace_file(directory / PROGRAM, f"{settings.program}\n")
             replace_file(directory / SYNCED, found + "\n")
         if before != after or after.empty:
             save(directory, after)

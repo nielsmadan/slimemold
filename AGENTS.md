@@ -59,14 +59,15 @@ installed wheel build. `scripts/migrate_layout.py` converts open branches using
   Command handlers live in `commands/` (`common.py`, `sync.py`, `clock.py`, `clock_jobs.py`,
   `clock_service.py`, `clock_exec.py`, `cycle.py`, `restart.py`, `providers.py`, `sessions.py`,
   `spores.py`, `jobs.py`, `poll.py`, `poll_rounds.py`, `work.py`, `diagnostics.py`, `pace_cli.py`,
-  `resource_cli.py`, `rules.py`, `self_install.py`, `usage_cli.py`, `standards_cli.py`, `watches.py`).
+  `resource_cli.py`, `launch.py`, `rules.py`, `self_install.py`, `usage_cli.py`, `standards_cli.py`, `watches.py`).
 - `runtime/`: zero-dependency runtime, storage and process primitives (`_build.py`, `bindings.py`,
   `bounded_run.py`, `callboard_routes.py`, `child_runs.py`, `events.py`, `files.py`, `launch_records.py`,
   `launch_stages.py`, `layout.py`, `leftover_sessions.py`, `log_rotate.py`, `process_group.py`,
   `resource_sample.py`, `self_exit.py`, `session_dirs.py`, `store.py`).
   `store.py` is the append-only run history (`history.sqlite3`). `launch_stages.py` owns the
   injected argument vector, which `spores/origin_observer.py` must recognize.
-- `config/`: `sync.py` renders launch entries; `service_policy.py` reads
+- `config/`: `sync.py` renders launch entries and reads the operands back out of one
+  (`launch_operands`, for both the wrapper and the `slimemold launch` form); `service_policy.py` reads
   `/etc/slimemold/clock.toml` and the pause marker; `clock_install.py` discovers the installed
   LaunchAgent; `clock_service.py` parses `clock-service.toml`, renders/writes LaunchAgent plists,
   and checks for conflicting loaded jobs; `launcher_file.py` reads the launcher TOML file; `rule_source.py` and

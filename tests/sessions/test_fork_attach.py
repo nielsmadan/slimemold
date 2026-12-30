@@ -1059,8 +1059,17 @@ def entry(path: Path, text: str) -> Path:
     return config
 
 
-def test_the_original_is_read_from_its_bellhop_entry(tmp_path: Path) -> None:
-    command = '["/bin/start", "claude-opus-5-6", "high", "/prompts/alder.md"]'
+@pytest.mark.parametrize(
+    "start",
+    [
+        pytest.param('"/bin/start"', id="wrapper"),
+        pytest.param(
+            '"/bin/slimemold", "launch", "--config", "/l.toml", "claude"', id="built-in-launcher"
+        ),
+    ],
+)
+def test_the_original_is_read_from_its_bellhop_entry(tmp_path: Path, start: str) -> None:
+    command = f'[{start}, "claude-opus-5-6", "high", "/prompts/alder.md"]'
     config = entry(tmp_path, f'harness = "claude"\ncwd = "/work"\ncommand = {command}')
 
     assert fork_attach.original("alder", config) == Original(

@@ -14,6 +14,7 @@ from slimemold.commands import common as _common
 from slimemold.commands import cycle as _cycle
 from slimemold.commands import diagnostics as _diagnostics
 from slimemold.commands import jobs as _jobs
+from slimemold.commands import launch as _launch
 from slimemold.commands import models_cli, pace_cli, resource_cli, standards_cli, usage_cli
 from slimemold.commands import poll as _poll
 from slimemold.commands import providers as _providers
@@ -43,6 +44,7 @@ def build_parser() -> argparse.ArgumentParser:
     config_home = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
     _sync.add_sync(commands, config_home)
     _self_install.add_self(commands)
+    _launch.add_launch(commands)
     _clock_service.add_clock(commands)
     clock = commands.add_parser("tick", help="preview due slots or dispatch one scheduler tick")
     source = clock.add_mutually_exclusive_group()
@@ -108,10 +110,20 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def run_passed_through(argv: Sequence[str]) -> int | None:
+    match argv:
+        case ["self", *rest]:
+            return _self_install.run_self_argv(rest)
+        case ["launch", *rest] if rest[:1] not in (["-h"], ["--help"]):
+            return _launch.run_launch_argv(rest)
+        case _:
+            return None
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     raw_argv = list(sys.argv[1:] if argv is None else argv)
-    if raw_argv and raw_argv[0] == "self":
-        return _self_install.run_self_argv(raw_argv[1:])
+    if (passed := run_passed_through(raw_argv)) is not None:
+        return passed
     parser = build_parser()
     args = parser.parse_args(argv)
     claim = args.command == "spore" and args.spore_action == "claim"
