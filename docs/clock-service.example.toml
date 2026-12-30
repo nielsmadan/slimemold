@@ -90,6 +90,14 @@ enabled = true
 required_secrets = ["GH_TOKEN"]
 optional_secrets = ["GH_TOKEN_EXAMPLE"]
 
+# Built-in lane 5: daily refresh of the scores shown by `slimemold models`. It runs only when
+# this table is present and names ARTIFICIAL_ANALYSIS_KEY; a key missing from the store is fine.
+# Remove this table before going back to a build without it.
+[jobs.models]
+interval_secs = 86400
+timeout_secs = 120
+optional_secrets = ["ARTIFICIAL_ANALYSIS_KEY"]
+
 # Optional extra timed lanes. Each runs independently in its own session and process group.
 # Output is discarded by default (not stored on disk) while exit code and last_duration_secs go
 # into `slimemold clock status`. Set log_file explicitly to capture output under log_dir.
@@ -109,12 +117,3 @@ optional_secrets = ["GH_TOKEN_EXAMPLE"]
 # [timed_jobs.env]
 # PATH = "/opt/example/bin:/usr/bin:/bin"
 # SSH_CONNECTION = "127.0.0.1 1 127.0.0.1 22"
-#
-# # Daily model benchmark refresh (no-op exit 0 when ARTIFICIAL_ANALYSIS_KEY is unset).
-# [[timed_jobs]]
-# name = "models-refresh"
-# argv = ["/opt/example/bin/slimemold", "models", "refresh"]
-# interval_secs = 86400
-# timeout_secs = 120
-# required_secrets = []
-# optional_secrets = ["ARTIFICIAL_ANALYSIS_KEY"]

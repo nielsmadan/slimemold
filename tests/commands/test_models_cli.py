@@ -531,25 +531,59 @@ def test_models_show_treats_out_of_range_store_values_as_unread(
     assert "no value" in table
 
 
-def test_clock_service_example_models_refresh_job_parses(tmp_path: Path) -> None:
+def test_clock_service_example_names_the_models_key(tmp_path: Path) -> None:
     example = Path(__file__).resolve().parents[2] / "docs" / "clock-service.example.toml"
-    text = example.read_text(encoding="utf-8")
-    uncommented_lines: list[str] = []
-    in_block = False
-    for line in text.splitlines():
-        if line.startswith("# # Daily model benchmark refresh"):
-            in_block = True
-            continue
-        if in_block and line.startswith("# "):
-            uncommented_lines.append(line.removeprefix("# "))
-        else:
-            in_block = False
-            uncommented_lines.append(line)
-    parsed = tomllib.loads("\n".join(uncommented_lines))
+    parsed = tomllib.loads(example.read_text(encoding="utf-8"))
     cfg = clock_service.parse_clock_service_config(parsed, tmp_path, "0" * 64)
-    assert len(cfg.extra_jobs) == 1
-    job = cfg.extra_jobs[0]
-    assert job.name == "models-refresh"
-    assert job.interval_secs == 86400
-    assert job.secrets.required == ()
-    assert job.secrets.optional == ("ARTIFICIAL_ANALYSIS_KEY",)
+    assert cfg.models is not None
+    assert models.API_KEY_ENV in cfg.models.secrets.optional
+
+
+def test_scheduled_refresh_records_a_failed_fetch_and_exits_zero(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    state_dir = tmp_path / "state"
+    with _fake_api(lambda _path: (500, None, {})) as (url, _seen):
+        code = models_cli._run_refresh(
+            state_dir,
+            {models.API_KEY_ENV: FAKE_KEY},
+            lambda: 1700000000.0,
+            api_url=url,
+            allow_insecure_local=True,
+            scheduled=True,
+        )
+    assert code == 0
+    state = models.load_state(state_dir)
+    assert state is not None
+    assert state.problem == "Artificial Analysis returned HTTP 500."
+    assert models.last_attempt(state_dir) == 1700000000.0
+    assert "HTTP 500" in capsys.readouterr().err
+
+
+def test_scheduled_refresh_fails_when_the_problem_cannot_be_recorded(tmp_path: Path) -> None:
+    state_dir = tmp_path / "state"
+    state_dir.mkdir(mode=0o700)
+    store = state_dir / models.NAME
+    store.write_text("{broken", encoding="utf-8")
+    store.chmod(0o600)
+    with _fake_api(lambda _path: (500, None, {})) as (url, _seen):
+        code = models_cli._run_refresh(
+            state_dir,
+            {models.API_KEY_ENV: FAKE_KEY},
+            lambda: 1700000000.0,
+            api_url=url,
+            allow_insecure_local=True,
+            scheduled=True,
+        )
+    assert code == 1
+
+
+def test_scheduled_refresh_without_key_is_silent(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv(models.API_KEY_ENV, raising=False)
+    state_dir = tmp_path / "state"
+    assert cli.main(["models", "refresh", "--scheduled", "--state-dir", str(state_dir)]) == 0
+    captured = capsys.readouterr()
+    assert (captured.out, captured.err) == ("", "")
+    assert not state_dir.exists()

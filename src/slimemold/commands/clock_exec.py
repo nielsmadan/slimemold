@@ -39,6 +39,7 @@ _BUILTIN_AS_CLOCK_ARGS: Mapping[str, tuple[str, ...]] = {
     "poll": ("poll", "--as-clock", "--apply"),
     "resources": ("resources", "sample"),
     "waiting": ("waiting", "collect", "--as-clock"),
+    clock_service.MODELS_JOB: ("models", "refresh", "--scheduled"),
 }
 
 

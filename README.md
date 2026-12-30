@@ -417,11 +417,11 @@ Service ticks (`--as-clock`) require a root-owned `/etc/slimemold/clock.toml` ho
 
 Install and activate the clock LaunchAgent separately from `sync`. Slime Mold ships a built-in multi-lane clock supervisor (`slimemold clock`) and plist generator (`slimemold clock plist`), documented in full in [the clock service guide](docs/clock-service.md) and [the example clock-service config](docs/clock-service.example.toml):
 
-- **What it runs:** four independent lanes from `/etc/slimemold/clock-service.toml` (or `--config` interactively) — `tick`+`nudge`, `poll` (waiting boundedly on `tick` so neither blocks the other), `resources sample` (`Nice 5` + throttled disk I/O), and always-on `waiting serve` — plus optional `[[timed_jobs]]`, with narrow per-job `[injector]` secret isolation via `clock_exec` and rotating 1 MiB × 3 logs.
+- **What it runs:** four independent lanes from `/etc/slimemold/clock-service.toml` (or `--config` interactively) — `tick`+`nudge`, `poll` (waiting boundedly on `tick` so neither blocks the other), `resources sample` (`Nice 5` + throttled disk I/O), and always-on `waiting serve` — plus an optional daily `models` lane and optional `[[timed_jobs]]`, with narrow per-job `[injector]` secret isolation via `clock_exec` and rotating 1 MiB × 3 logs.
 - **Discovery:** Slime Mold checks `~/Library/LaunchAgents` and `/Library/LaunchAgents` for a single plist whose label ends in `.slimemold-clock` or `.slimemold-tick` (such as `org.example.slimemold-clock` or `org.example.slimemold-tick`). Both supervised (`slimemold clock run`) plists and legacy (`slimemold-clock` wrapper) plists are supported; finding more than one matching plist fails `selfcheck`, `cycle`, and `health` rather than guessing, and `clock plist --out` refuses to write a second matching plist into a scanned `LaunchAgents` directory.
 - **Trust:** in `--as-clock` mode, `clock-service.toml`, the plist, and every parent directory must be protected from writes by the service account and owned by root or the protected installation owner. Executables in `[injector].command` and secret-bearing job `argv` are not refused if writable by the service account (it can invoke the injector itself), but `slimemold clock plist` warns on stderr for each writable path or parent directory.
 - **Install & switch over:** write `/etc/slimemold/clock-service.toml` (listing replaced agents under `replaces = [...]`), prepare the replacement plist outside `LaunchAgents` with `slimemold clock plist --label <label> --home <service-home> --out <path>` and check who can write the injector and each program that gets keys, unload any legacy `.slimemold-tick`, `resources`, or `waiting serve` LaunchAgents **first** (`launchctl bootout`) before moving/linking the new plist into place, and bootstrap it (`launchctl bootstrap`). Valid, trusted runtime edits to `clock-service.toml` are picked up automatically; changes to `log_dir`, `drain_limit_secs`, or `session_type` still require regenerating and reloading the plist.
-- **Inspect:** run `slimemold clock status --json`, `slimemold health --json`, `slimemold selfcheck --json`, or `launchctl print gui/$(id -u)/<label>`, and check `tick.log`, `resources.log`, `waiting.log`, and `supervisor.log` under `log_dir`.
+- **Inspect:** run `slimemold clock status --json`, `slimemold health --json`, `slimemold selfcheck --json`, or `launchctl print gui/$(id -u)/<label>`, and check `tick.log`, `resources.log`, `waiting.log`, `models.log`, and `supervisor.log` under `log_dir`.
 - **Upgrades & stop:** replacing the `slimemold` binary, making a valid runtime edit to `clock-service.toml`, or running `launchctl bootout` (`SIGTERM`) stops `waiting` immediately, starts nothing new (including no `nudge` after a finishing `tick`), lets every currently running timed step finish within its own timeout under `drain_limit_secs` (`ExitTimeOut = drain_limit_secs + 30`), leaves detached Bellhop/tmux agent sessions untouched, and exits `0` so launchd starts the new build or config.
 - **Roll back:** `launchctl bootout` the supervised plist and restore the legacy `.slimemold-tick` (and any legacy `resources`/`waiting serve`) plists **before** switching `current` back to an older build, then `launchctl bootstrap` the legacy plists. `launcher.toml`, `config.toml`, `/etc/slimemold/clock.toml`, `history.sqlite3`, and scheduler journals are unchanged; older builds ignore `clock-service.toml`, `clock-supervisor.json`, and `clock-supervisor.lock`.
 
@@ -1228,7 +1228,7 @@ slimemold models --json    # schema_version 1 JSON for readers
 slimemold models refresh   # fetch updated values from Artificial Analysis
 ```
 
-`slimemold models` accepts `--config FILE` (default: `$XDG_CONFIG_HOME/slimemold/config.toml`) and `--state-dir DIR` (default: `$XDG_STATE_HOME/slimemold/clock`); `slimemold models refresh` accepts `--state-dir DIR`. `slimemold models` reads only the local config and `<state-dir>/models.json`; it never opens the network or reads an API key.
+`slimemold models` accepts `--config FILE` (default: `$XDG_CONFIG_HOME/slimemold/config.toml`) and `--state-dir DIR` (default: `$XDG_STATE_HOME/slimemold/clock`); `slimemold models refresh` accepts `--state-dir DIR` and `--scheduled`. `slimemold models` reads only the local config and `<state-dir>/models.json`; it never opens the network or reads an API key.
 
 `slimemold models refresh` reads `ARTIFICIAL_ANALYSIS_KEY` from the environment and pulls all pages from `https://artificialanalysis.ai/api/v2/language/models/free` with the key in the `x-api-key` header (one pull per run, no retry loop; HTTP 429 stops immediately). Without `ARTIFICIAL_ANALYSIS_KEY`, `models refresh` exits `0` without writing anything; before any `<state-dir>/models.json` exists, `slimemold models` reports status `"off"` (if a key was used earlier and later removed, `slimemold models` continues to report `"ok"` or `"unread"` from the stored file). Once a fetch with a key is tried, status is `"unread"` until a complete pull succeeds, then `"ok"`. Only a complete pull replaces stored values; if a later fetch breaks off, status stays `"ok"` with the previous snapshot and `problem` holds one sentence.
 
@@ -1236,7 +1236,14 @@ Profiles are listed in `profiles.toml` order, with one row per level assignment 
 
 Attribution: benchmark data comes from [Artificial Analysis](https://artificialanalysis.ai) (internal use only with attribution). Costs are API prices of a benchmark task, not subscription costs.
 
-Schedule `slimemold models refresh` once a day with a `[[timed_jobs]]` entry and `optional_secrets = ["ARTIFICIAL_ANALYSIS_KEY"]` in `clock-service.toml`; see [docs/clock-service.example.toml](docs/clock-service.example.toml). A refresh stops once its 90-second deadline passes (including between response chunks and after the last page), and the timed job's `timeout_secs` remains the hard limit.
+The [clock service](docs/clock-service.md#model-scores) refreshes the scores once a day when `clock-service.toml` lets it have the key:
+
+```toml
+[jobs.models]
+optional_secrets = ["ARTIFICIAL_ANALYSIS_KEY"]
+```
+
+It calls `slimemold models refresh --scheduled`, which exits `0` when a failed fetch was recorded as `problem` and prints nothing without a key; without the flag a failed fetch exits `1`. A refresh stops once its 90-second deadline passes (including between response chunks and after the last page), and the job's `timeout_secs` remains the hard limit.
 
 ## Daily digest
 

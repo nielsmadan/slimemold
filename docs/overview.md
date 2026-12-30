@@ -7,7 +7,7 @@ scheduler clock, nudge, run history, health and self-check; and the deploy watch
 
 - [README](../README.md): what Slime Mold is and the user-facing contract of every command.
 - [Installing and rolling back](install.md): bootstrapping from a source archive, verified release and `main` installs, offline `activate` and `rollback`, retention, and recovery.
-- [Clock service](clock-service.md): how `slimemold clock` supervises `tick`, `poll`, `resources`, and `waiting serve`, with install, switchover, inspection, and rollback steps; [the clock-service file](clock-service.example.toml) with every key.
+- [Clock service](clock-service.md): how `slimemold clock` supervises `tick`, `poll`, `resources`, `waiting serve`, and the optional `models` refresh, with install, switchover, inspection, and rollback steps; [the clock-service file](clock-service.example.toml) with every key.
 - [Health contract](health-contract.md): the commands and documents the watchdog reads; the only
   interface between the two parts.
 - [Daily token-usage report schema](usage-report-schema.md): the versioned JSON contract printed by

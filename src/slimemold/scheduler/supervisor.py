@@ -75,6 +75,7 @@ class TimedLaneSpec:
     wait_for_lane_limit_secs: float = 300.0
     trigger_on_pause_change: bool = False
     skip_while_paused: bool = False
+    due_in: Callable[[], float] | None = None
 
 
 @dataclass(frozen=True)
@@ -1218,6 +1219,9 @@ class _Supervisor:
                 or mono < lane.next_due
                 or lane.spec.name in self._held_lanes
             ):
+                continue
+            if lane.spec.due_in is not None and (wait := lane.spec.due_in()) > 0:
+                lane.next_due = mono + min(wait, lane.spec.interval_secs)
                 continue
             if (
                 lane.spec.skip_while_paused

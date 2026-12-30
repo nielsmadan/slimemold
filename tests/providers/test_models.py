@@ -666,3 +666,25 @@ def test_validate_base_url_enforces_https_unless_local_test() -> None:
     ):
         with pytest.raises(models.ModelsError):
             models._validate_base_url(bad_url, allow_insecure_local=True)
+
+
+@pytest.mark.parametrize(
+    ("fetched_at", "attempted_at", "expected"),
+    [
+        pytest.param(None, None, 0, id="never-fetched"),
+        pytest.param(9_000, 9_000, 9_000, id="fresh-fetch"),
+        pytest.param(0, 0, 0, id="fetch-as-old-as-the-interval"),
+        pytest.param(None, 9_900, 900, id="first-fetch-just-failed"),
+        pytest.param(0, 9_900, 900, id="old-fetch-and-just-failed"),
+        pytest.param(0, 9_000, 0, id="retry-wait-over"),
+        pytest.param(5_000, 9_900, 5_000, id="failed-by-hand-while-fresh"),
+        pytest.param(20_000, 20_000, 0, id="times-in-the-future"),
+    ],
+)
+def test_seconds_until_due(fetched_at: int | None, attempted_at: int | None, expected: int) -> None:
+    assert (
+        models.seconds_until_due(
+            fetched_at, attempted_at, now=10_000, interval_secs=10_000, retry_secs=1_000
+        )
+        == expected
+    )

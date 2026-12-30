@@ -33,6 +33,7 @@ CHUNK_BYTES = 65536
 MAX_STORE_BYTES = 16 * 1024 * 1024
 MAX_PROBLEM_LEN = 300
 LOCK_WAIT_SECONDS = 5.0
+RETRY_SECS = 7200
 EFFORT_RE = re.compile(r"\b(minimal|low|medium|high|xhigh|max)\b", re.IGNORECASE)
 LOCAL_HOSTS = frozenset({"127.0.0.1", "::1", "localhost"})
 
@@ -460,14 +461,58 @@ def save_state(directory: Path, state: ModelsState) -> None:
 
 
 @contextlib.contextmanager
-def state_lock(directory: Path, *, wait: float = LOCK_WAIT_SECONDS) -> Iterator[None]:
+def state_lock(directory: Path, *, wait: float = LOCK_WAIT_SECONDS) -> Iterator[int]:
     directory.mkdir(mode=0o700, parents=True, exist_ok=True)
     fd = os.open(directory / LOCK, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
     try:
         acquire_lock(fd, wait=wait)
-        yield
+        yield fd
     finally:
         os.close(fd)
+
+
+def record_attempt(lock_fd: int, now: float) -> None:
+    # Older versions refuse unknown keys in models.json, so the lock file's mtime holds the time.
+    os.utime(lock_fd, (now, now))
+
+
+def last_attempt(directory: Path) -> float | None:
+    try:
+        return (directory / LOCK).lstat().st_mtime
+    except OSError:
+        return None
+
+
+def seconds_until_due(
+    fetched_at: float | None,
+    attempted_at: float | None,
+    *,
+    now: float,
+    interval_secs: float,
+    retry_secs: float,
+) -> float:
+    waits = [
+        since + span - now
+        for since, span in ((fetched_at, interval_secs), (attempted_at, retry_secs))
+        if since is not None and since <= now
+    ]
+    return max([0.0, *waits])
+
+
+def refresh_due_in(
+    directory: Path, *, now: float, interval_secs: float, retry_secs: float
+) -> float:
+    try:
+        state = load_state(directory)
+    except ModelsError:
+        state = None
+    return seconds_until_due(
+        state.fetched_at if state is not None else None,
+        last_attempt(directory),
+        now=now,
+        interval_secs=interval_secs,
+        retry_secs=retry_secs,
+    )
 
 
 class _SameOriginRedirectHandler(urllib.request.HTTPRedirectHandler):
