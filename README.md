@@ -2714,13 +2714,13 @@ A task text is not trusted. Only a line that is exactly this command counts, and
 
 - The clone is an absolute path or starts with `~/`. Paths, names and branches consist of letters, digits, `.`, `_`, `-` and `/`; a clone path may also have `+`. `..` is refused, and so is a part that could be read as an option.
 - The commit is written in full, and the target is a branch under `refs/heads/`. A forced push, any other option, and the all-zero commit, which would delete the branch, are refused.
-- The branch is not the repository's default branch. The poll knows the default branch of the repositories in `poll.toml`; a push to any other repository is left out.
+- The branch is not the repository's default branch. The poll knows it for the repositories in `poll.toml`. While it is unknown, as for any other repository, the push is left out.
 
 The same command twice in a task is one entry, and a task has at most 20.
 
-`subjects`, newest first, and `files` compare the commit with the merge base of `origin`'s default branch in the clone, as last fetched there. Git runs there without network, tokens, hooks or any program the clone's configuration names. `added` and `removed` are `null` for a binary file. At most 20 subjects and 100 files are listed; `"cut": true` on the entry says that there are more. Both lists are `null` when the clone or the commit is missing or the clone's `origin` is another repository.
+`subjects`, newest first, and `files` compare the commit with the merge base of `origin`'s default branch in the clone, as last fetched there. Git runs there without network, tokens, hooks or any program the clone's configuration names. `added` and `removed` are `null` for a binary file. At most 20 subjects and 100 files are listed; `"cut": true` on the entry says that there are more. Both lists are `null` when the clone or the commit is missing, the clone's `origin` is another repository or the time ran out. Every round checks this again.
 
-An entry leaves the list once the [pull request list](#pull-request-list) has a pull request of that repository with that commit as its head, and it does not come back. The step takes at most about five seconds of a round. What does not fit follows in the next one. `waiting.json` keeps the pushes under a top-level `pushes` key, which an older build ignores.
+An entry leaves the list once the [pull request list](#pull-request-list) has a pull request of that repository with that commit as its head, and it does not come back. The step takes at most about five seconds of a round. What does not fit follows in the next one. `waiting.json` keeps the pushes under a top-level `pushes` key, which an older build ignores. Pushes that would make the file too large to read are left out.
 
 The maintainer's shell runs `command` with the hooks and configuration of the clone it names, so check that path before running it.
 

@@ -947,8 +947,10 @@ def save(path: Path, stored: Stored) -> None:
             if stored.listed_read_at
             else {}
         ),
-        **({"pushes": waiting_pushes.encode(stored.pushes)} if stored.pushes else {}),
     }
+    room = LIMIT - len(json.dumps(data) + "\n" + ', "pushes": ')
+    if pushes := waiting_pushes.encode(stored.pushes, room):
+        data["pushes"] = pushes
     replace_file(path, json.dumps(data) + "\n", durable=True)
 
 

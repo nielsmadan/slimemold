@@ -300,6 +300,100 @@ def test_a_push_to_the_default_branch_or_an_unknown_one_is_left_out(
     assert texts.asked == ["P-1"]
 
 
+@pytest.mark.parametrize("tasks_fail", [False, True])
+def test_a_default_branch_no_longer_known_hides_the_push_until_it_is_known_again(
+    waits: Waits,
+    texts: Texts,
+    clone: Clone,
+    capsys: pytest.CaptureFixture[str],
+    *,
+    tasks_fail: bool,
+) -> None:
+    texts.one(clone.line(clone.commit("chore: ci", {"ci.yml": "one\n"})))
+    waits.poll()
+    before = pushes(waits.shown(capsys))
+    assert before is not None
+
+    texts.default(None)
+    if tasks_fail:
+        waits.fleet.tasks(command=["false"], text_command=texts.command)
+    waits.poll(NOW + 300)
+    assert pushes(waits.shown(capsys)) is None
+
+    texts.default("main")
+    waits.poll(NOW + 600)
+    assert pushes(waits.shown(capsys)) == before
+
+
+@pytest.mark.parametrize("problem", ["origin", "commit"])
+def test_known_details_go_when_the_clone_no_longer_holds_them(
+    waits: Waits, texts: Texts, clone: Clone, capsys: pytest.CaptureFixture[str], problem: str
+) -> None:
+    head = clone.commit("chore: ci", {"ci.yml": "one\n"})
+    texts.one(clone.line(head))
+    waits.poll()
+    assert (pushes(waits.shown(capsys)) or [])[0]["subjects"] == ["chore: ci"]
+
+    if problem == "origin":
+        clone.git("remote", "set-url", "origin", "https://github.com/o/other.git")
+    else:
+        (clone.path / ".git/objects" / head[:2] / head[2:]).unlink()
+    waits.poll(NOW + 300)
+
+    (push,) = pushes(waits.shown(capsys)) or []
+    assert (push["command"], push["subjects"], push["files"]) == (clone.line(head), None, None)
+
+
+def test_a_failed_step_shows_no_pushes_and_keeps_the_list(
+    waits: Waits,
+    texts: Texts,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    texts.one(LINE)
+    waits.poll()
+
+    def broken(*_: object) -> dict[str, waiting_pushes.Record]:
+        raise RuntimeError("no thread")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(waiting_pushes, "refreshed", broken)
+        waits.poll(NOW + 300)
+    found = waits.shown(capsys)
+    assert (found["complete"], keys(found), pushes(found)) == (True, ["P-1"], None)
+
+    waits.poll(NOW + 600)
+    assert len(pushes(waits.shown(capsys)) or []) == 1
+
+
+@pytest.mark.parametrize(("spare", "kept"), [(-1, False), (0, True), (1, True)])
+def test_pushes_take_only_the_room_the_reader_leaves(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, spare: int, *, kept: bool
+) -> None:
+    path = tmp_path / waiting.NAME
+    (push,) = waiting_pushes.parse(LINE)
+    items = tuple(waiting.Item("task", f"P-{n}", "é" * 100) for n in range(20))
+    plain = waiting.Stored("keeper", tasks=waiting.Part(items, NOW))
+    records = {
+        f"P-{n}": waiting_pushes.Record(NOW, float(NOW), True, (push,) * (n + 1)) for n in range(2)
+    }
+    waiting.save(path, plain)
+    alone = path.read_text()
+    waiting.save(path, replace(plain, pushes=records))
+    whole = path.stat().st_size
+    monkeypatch.setattr(waiting, "LIMIT", whole + spare)
+
+    waiting.save(path, replace(plain, pushes=records))
+
+    stored = waiting.load(path)
+    assert stored is not None
+    assert stored.pushes == (records if kept else {"P-0": records["P-0"]})
+    assert path.stat().st_size <= waiting.LIMIT
+    monkeypatch.setattr(waiting, "LIMIT", len(alone))
+    waiting.save(path, replace(plain, pushes=records))
+    assert path.read_text() == alone
+
+
 def test_long_lists_are_cut(
     waits: Waits, texts: Texts, clone: Clone, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -577,7 +671,7 @@ def test_slow_texts_end_with_the_deadline_and_the_untried_come_first(tmp_path: P
     assert {found[key].tried_at for key in before} == {NOW - 300}
 
 
-def test_a_round_out_of_time_keeps_what_was_read(tmp_path: Path) -> None:
+def test_a_round_out_of_time_keeps_the_push_without_unchecked_details(tmp_path: Path) -> None:
     changes = waiting_pushes.Changes("base", ("chore: ci",), ())
     (push,) = waiting_pushes.parse(LINE)
     known = replace(push, default="main", changes=changes)
@@ -587,7 +681,7 @@ def test_a_round_out_of_time_keeps_what_was_read(tmp_path: Path) -> None:
         "P-1", NOW, before, context(tmp_path, ""), Deadline(time.monotonic() - 1)
     )
 
-    assert found == before
+    assert found == replace(before, pushes=(replace(known, changes=None),))
 
 
 def test_the_stored_pushes_stay_under_their_limit(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -599,6 +693,6 @@ def test_the_stored_pushes_stay_under_their_limit(monkeypatch: pytest.MonkeyPatc
     }
     monkeypatch.setattr(waiting_pushes, "STORED_LIMIT", 2000)
 
-    kept = waiting_pushes.decode(json.loads(json.dumps(waiting_pushes.encode(records))))
+    kept = waiting_pushes.decode(json.loads(json.dumps(waiting_pushes.encode(records, 10_000))))
 
     assert kept == {"P-1": records["P-1"]}

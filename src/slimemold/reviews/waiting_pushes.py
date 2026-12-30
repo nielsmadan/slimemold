@@ -169,14 +169,18 @@ def read_changes(push: Push, env: Mapping[str, str], deadline: Deadline) -> Chan
             Path("/"), env, "-C", clone, "-c", "core.fsmonitor=false", *args, deadline=deadline
         )
 
-    base = git("rev-parse", "--verify", f"refs/remotes/origin/{push.default}^{{commit}}")
-    tip = base.decode().strip()
-    if push.changes is not None and push.changes.base == tip:
-        return push.changes
     origin = git("config", "--local", "--no-includes", "--get-all", "remote.origin.url")
     source = ORIGIN.fullmatch(origin.decode().removesuffix("\n"))
     if source is None or source[1].lower() != push.repository.lower():
         raise ValueError("the clone belongs to another repository")
+    named = git(
+        "rev-parse", f"refs/remotes/origin/{push.default}^{{commit}}", f"{push.commit}^{{commit}}"
+    )
+    tip, commit = named.decode().split()
+    if commit != push.commit:
+        raise ValueError("the pushed object is not a commit")
+    if push.changes is not None and push.changes.base == tip:
+        return push.changes
     shared = git("merge-base", tip, push.commit).decode().strip()
     log = git("rev-list", f"--max-count={MAX_SUBJECTS + 1}", "--format=%s", f"{tip}..{push.commit}")
     subjects = log.decode(errors="replace").split("\n")[1::2]
@@ -203,15 +207,13 @@ def read_changes(push: Push, env: Mapping[str, str], deadline: Deadline) -> Chan
 
 
 def compared(push: Push, context: Context, deadline: Deadline) -> Push:
-    push = replace(push, default=context.defaults.get(push.repository.lower(), push.default))
+    push = replace(push, default=context.defaults.get(push.repository.lower()))
     if not push.listed:
         return push
     try:
         own = Deadline(min(deadline.at, deadline.monotonic() + CLONE_SECONDS))
         return replace(push, changes=read_changes(push, context.env, own))
-    except BudgetExpired:
-        return push
-    except (OSError, ValueError):
+    except (BudgetExpired, OSError, ValueError):
         return replace(push, changes=None)
 
 
@@ -249,12 +251,24 @@ def refreshed(
         return dict(zip(order, found, strict=True))
 
 
-def without_pulled(records: Records, pulls: Mapping[str, Entry]) -> dict[str, Record]:
+def unread(records: Records) -> dict[str, Record]:
+    return {key: replace(record, read=False) for key, record in records.items()}
+
+
+def settled(
+    records: Records, defaults: Mapping[str, str], pulls: Mapping[str, Entry]
+) -> dict[str, Record]:
     heads = {(slug.lower(), pull.head) for slug, entry in pulls.items() for pull in entry.pulls}
 
     def mark(push: Push) -> Push:
-        seen = push.pulled or (push.repository.lower(), push.commit) in heads
-        return replace(push, pulled=seen, changes=None if seen else push.changes)
+        slug = push.repository.lower()
+        seen = push.pulled or (slug, push.commit) in heads
+        return replace(
+            push,
+            pulled=seen,
+            default=defaults.get(slug),
+            changes=None if seen else push.changes,
+        )
 
     return {
         key: replace(record, pushes=tuple(map(mark, record.pushes)))
@@ -267,7 +281,7 @@ def entries(record: Record | None) -> list[dict[str, object]]:
     return [push.entry() for push in pushes if push.listed]
 
 
-def encode(records: Records) -> dict[str, object]:
+def encode(records: Records, room: int) -> dict[str, object]:
     rows = {key: asdict(record) for key, record in records.items()}
     sizes = {key: len(json.dumps({key: row})) for key, row in rows.items()}
     kept: dict[str, object] = {}
@@ -275,7 +289,7 @@ def encode(records: Records) -> dict[str, object]:
     # An oversized file would make the whole waiting list unreadable, so the largest go first.
     for key in sorted(rows, key=lambda key: (sizes[key], key)):
         total += sizes[key]
-        if total > STORED_LIMIT:
+        if total > min(room, STORED_LIMIT):
             break
         kept[key] = rows[key]
     return dict(sorted(kept.items()))

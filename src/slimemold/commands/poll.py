@@ -1173,40 +1173,42 @@ def resolve_listed(
     )
 
 
+def default_branches(
+    settings: PollSettings, state: Path, snapshots: Mapping[str, Snapshot]
+) -> dict[str, str]:
+    # Only GitHub's answer counts: a clone named in a task text could claim any default branch.
+    known: Mapping[str, poll_workflows.RepoState] = {}
+    with contextlib.suppress(OSError, ValueError):
+        known = poll_workflows.load(state / poll_workflows.NAME).repos
+    found = {
+        repo.slug.lower(): (snapshots[repo.slug].branch if repo.slug in snapshots else None)
+        or (known[repo.slug].branch if repo.slug in known else None)
+        for repo in settings.repos
+    }
+    return {slug: branch for slug, branch in found.items() if branch}
+
+
 def read_pushes(
     read: waiting.TaskRead,
     paths: _common.ClockPaths,
-    snapshots: Mapping[str, Snapshot],
+    defaults: Mapping[str, str],
     sink: Sink,
     deadline: float,
 ) -> waiting_pushes.Records | None:
     if read.text_command is None:
         return None if read.failed else {}
-    before: waiting.Stored | None = None
+    stored: waiting.Stored | None = None
     with contextlib.suppress(OSError, ValueError):
-        before = waiting.load(paths.state_dir / waiting.NAME)
-    # Only GitHub's answer counts: a clone named in a task text could claim any default branch.
-    branches: dict[str, str | None] = {slug: snap.branch for slug, snap in snapshots.items()}
-    with contextlib.suppress(OSError, ValueError):
-        known = poll_workflows.load(paths.state_dir / poll_workflows.NAME).repos
-        branches = {slug: state.branch for slug, state in known.items()} | {
-            slug: branch for slug, branch in branches.items() if branch
-        }
-    context = waiting_pushes.Context(
-        read.text_command,
-        paths.env,
-        {slug.lower(): branch for slug, branch in branches.items() if branch},
-        time.time(),
-    )
+        stored = waiting.load(paths.state_dir / waiting.NAME)
+    before = stored.pushes if stored else {}
+    context = waiting_pushes.Context(read.text_command, paths.env, defaults, time.time())
     try:
-        return waiting_pushes.refreshed(
-            read.for_maintainer(), before.pushes if before else {}, context, deadline
-        )
+        return waiting_pushes.refreshed(read.for_maintainer(), before, context, deadline)
     except Exception as exc:  # noqa: BLE001
         _poll_rounds.update_error(
             sink, "waiting-pushes-error", ValueError(printable(f"{type(exc).__name__}: {exc}"))
         )
-        return None
+        return waiting_pushes.unread(before)
 
 
 def collect_waiting(
@@ -1228,7 +1230,8 @@ def collect_waiting(
     if started_at is not None:
         search_keys = (waiting.ref(f.repo, f.number) for a in answers for f in a.found)
         fresh = fetch_waiting_repos(settings, paths.state_dir, deadline, extra_keys=search_keys)
-    pushes = read_pushes(task_read, paths, fresh[0] if fresh else {}, sink, deadline)
+    defaults = default_branches(settings, paths.state_dir, fresh[0] if fresh else {})
+    pushes = read_pushes(task_read, paths, defaults, sink, deadline)
     waiting_lock = (
         alerts_lock(paths.state_dir / waiting.LOCK)
         if started_at is None
@@ -1300,8 +1303,8 @@ def collect_waiting(
                 whole=not keep_search and not search.problems and not listed.problems,
             ),
             listed_read_at,
-            waiting_pushes.without_pulled(
-                before.pushes if keep_tasks or pushes is None else pushes, pulls
+            waiting_pushes.settled(
+                before.pushes if keep_tasks or pushes is None else pushes, defaults, pulls
             ),
         )
         waiting.save(path, stored)
