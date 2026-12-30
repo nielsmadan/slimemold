@@ -52,6 +52,7 @@ from slimemold.runtime.self_exit import ancestors, processes
 program = Path(sys.argv[0]).name
 args = sys.argv[1:]
 ok = {"schema_version": 1, "status": "ok"}
+PS_SECONDS = 10  # below the 12 seconds Slime Mold waits for a program
 
 
 def _log_failure(detail: str) -> None:
@@ -87,7 +88,7 @@ try:
     agent, sid, pid = (info[key] for key in ("agent", "session", "pid"))
     match program, args:
         case "callboard", ["join", handle] if harness == "claude":
-            assert handle == agent and pid in ancestors(os.getpid(), processes())
+            assert handle == agent and pid in ancestors(os.getpid(), processes(timeout=PS_SECONDS))
             Path("joined").touch()
             reply = {**ok, "handle": agent}
         case "callboard", ["who", "--json"] if Path("without-join").exists() or (harness == "claude" and not Path("joined").exists()):
@@ -99,7 +100,7 @@ try:
             report = {"protocol": 1, "remoteHost": None, "running": True, "agent": harness, "phase": info.get("phase", "idle"),
                       "activity": {"subagents": info.get("subagents", 0)},
                       "session": {"id": sid}, "process": {"pid": pid,
-                      "startedAt": processes()[pid].start.isoformat()}}
+                      "startedAt": processes(timeout=PS_SECONDS)[pid].start.isoformat()}}
             reports = [report]
             if harness == "claude" and Path("ambiguous-report").exists():
                 reports.append(report)
