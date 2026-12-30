@@ -204,12 +204,24 @@ class Sides:
             "XDG_CONFIG_HOME": str(self.site.home / ".config"),
         }
 
-    def edges(self, *, now: float = 1_800_000_000.0) -> Edges:
+    def edges(
+        self,
+        *,
+        now: float = 1_800_000_000.0,
+        reported: Sequence[Mapping[str, object]] = (),
+    ) -> Edges:
         env = self.env()
+
+        def run(argv: Sequence[str]) -> subprocess.CompletedProcess[str]:
+            if argv and argv[0] == "hooklinesinker":
+                payload = {"protocol": 1, "sessions": list(reported), "problems": []}
+                return subprocess.CompletedProcess(list(argv), 0, json.dumps(payload), "")
+            return terminal.command(argv, env=env)
+
         return Edges(
             self.site.home,
             env,
-            lambda argv: terminal.command(argv, env=env),
+            run,
             lambda _: None,
             now=lambda: now,
         )

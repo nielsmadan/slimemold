@@ -9,7 +9,7 @@ import subprocess
 import sys
 import time
 from collections.abc import Callable, Collection, Iterator, Mapping
-from contextlib import AbstractContextManager, contextmanager
+from contextlib import AbstractContextManager, contextmanager, suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -28,6 +28,7 @@ from slimemold.config.sync import load_settings
 from slimemold.runtime import callboard_routes
 from slimemold.runtime.files import acquire_lock, read_file, replace_file
 from slimemold.runtime.launch_records import check_directory, clock_directory, state_home
+from slimemold.runtime.leftover_sessions import Generation
 from slimemold.runtime.self_exit import ancestors, processes
 from slimemold.runtime.session_dirs import (
     claude_project_folder,
@@ -36,7 +37,7 @@ from slimemold.runtime.session_dirs import (
     pi_project_folder as _pi_project_folder,
 )
 from slimemold.scheduler.clock_io import child_environment
-from slimemold.sessions import launch
+from slimemold.sessions import attached_records, launch
 from slimemold.sessions.fork_pane import (
     ForkRecord,
     PaneStart,
@@ -856,7 +857,7 @@ def _visible_fork_number(original: str, name: str) -> int | None:
     return int(rest) if re.fullmatch(r"[1-9][0-9]*", rest) else None
 
 
-def _fork_name_from_record(record: ForkRecord) -> str | None:
+def fork_name_from_record(record: ForkRecord) -> str | None:
     cmd = record.pane.command
     if not cmd:
         return None
@@ -867,6 +868,10 @@ def _fork_name_from_record(record: ForkRecord) -> str | None:
             return cmd[i + 1]
     matched = re.search(r'You are fork "([a-z0-9-]+)" of ', cmd[-1])
     return matched.group(1) if matched else None
+
+
+def _fork_name_from_record(record: ForkRecord) -> str | None:
+    return fork_name_from_record(record)
 
 
 def _recorded_fork_names(directory: Path) -> set[str]:
@@ -935,22 +940,49 @@ def write_json_record(directory: Path, filename: str, fields: Mapping[str, objec
         os.close(fd)
 
 
+def recorded_marker_path(directory: Path, receipt: Receipt) -> Path:
+    return record_path(directory, receipt).with_suffix(".recorded")
+
+
 def write_record(
     directory: Path, receipt: Receipt, options: Options, server: Server, name: str
 ) -> ForkRecord:
     notice = notice_path(directory, receipt)
+    mark = secrets.token_hex(16)
+    spec = HARNESSES[receipt.harness]
+    attached_path = attached_records.record_path(directory.parent, receipt.operation)
+    marker = recorded_marker_path(directory, receipt)
+    attached = attached_records.AttachedRecord(
+        record_id=receipt.operation,
+        kind="fork",
+        agent=options.original,
+        name=name,
+        harness=spec.launcher_harness,
+        session_id=receipt.session,
+        home=str(receipt.home),
+        started_at=max(1, int(time.time())),
+        pane=attached_records.make_pane_proof(
+            str(server.socket), server.file, server.identity, mark
+        ),
+        process=None,
+        ended_at=None,
+    )
     record = ForkRecord(
         receipt.digest,
         str(server.socket),
         server.file,
         server.identity,
-        secrets.token_hex(16),
+        mark,
         plan_pane(receipt, options, server, notice, name),
     )
     try:
         replace_file(notice, _notice_for(options, name), durable=True)
+        attached_records.write_record(directory.parent, attached)
+        replace_file(marker, "1\n", durable=True)
         write_json_record(directory, record_path(directory, receipt).name, record.fields())
-    except OSError:
+    except (OSError, ValueError):
+        attached_records.remove_record(attached_path)
+        marker.unlink(missing_ok=True)
         raise Refused("state_unusable", "could not write the fork's record") from None
     return record
 
@@ -993,13 +1025,25 @@ class RunningCheck:
     kind: str = "fork"
 
 
+def _settled_generation(
+    found: Mapping[tuple[int, datetime], timedelta],
+    seen: Collection[tuple[int, datetime]],
+) -> Generation | None:
+    stayed = [item for item in found if item in seen]
+    chosen = stayed if len(stayed) == 1 else list(found) if len(found) == 1 else []
+    if len(chosen) != 1:
+        return None
+    pid, started = chosen[0]
+    return Generation(pid, int(started.timestamp()))
+
+
 def await_harness(
     server: Server,
     record: ForkRecord,
     pane: ForkPane,
     sleep: Callable[[float], None],
     check: RunningCheck = RunningCheck(),
-) -> None:
+) -> Generation | None:
     since = time.monotonic()
     deadline = since + START_SECONDS
     seen: Collection[tuple[int, datetime]] = ()
@@ -1012,9 +1056,9 @@ def await_harness(
         now = time.monotonic()
         stayed = any(item in found for item in seen)
         if any(age.total_seconds() >= START_SECONDS for age in found.values()):
-            return
+            return _settled_generation(found, seen)
         if stayed and now - since >= SETTLE_SECONDS:
-            return
+            return _settled_generation(found, seen)
         if not stayed:
             if now >= deadline:
                 raise ValueError(f"{check.spec.label} did not stay in the {check.kind}'s pane")
@@ -1024,8 +1068,8 @@ def await_harness(
 
 def await_claude(
     server: Server, record: ForkRecord, pane: ForkPane, sleep: Callable[[float], None]
-) -> None:
-    await_harness(server, record, pane, sleep)
+) -> Generation | None:
+    return await_harness(server, record, pane, sleep)
 
 
 def keep_no_longer(server: Server, pane: ForkPane) -> None:
@@ -1179,8 +1223,14 @@ def start(receipt: Receipt, options: Options, env: Mapping[str, str]) -> dict[st
     try:
         with start_lock(directory):
             status, server, record, pane = placed(directory, receipt, options, env)
-        await_harness(server, record, pane, time.sleep, RunningCheck(spec, ready_file))
+        pinned = await_harness(server, record, pane, time.sleep, RunningCheck(spec, ready_file))
         keep_no_longer(server, pane)
+        if pinned is not None:
+            with suppress(*RECORD_ERRORS):
+                attached_records.update_record(
+                    attached_records.record_path(directory.parent, receipt.operation),
+                    process=pinned,
+                )
     except BlockingIOError:
         raise Refused("busy", "another fork is being started; try again") from None
     except (*RECORD_ERRORS, subprocess.SubprocessError):

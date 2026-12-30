@@ -229,6 +229,24 @@ def _claude_pane(args: Sequence[str], runtime_dir: Path | None) -> LaunchPlan:
             identity = MappingProxyType({})
         case (
             "--side",
+            "--session-id",
+            session,
+            "--name",
+            name,
+            "--model",
+            model,
+            "--effort",
+            effort,
+            "--append-system-prompt-file",
+            notice,
+            "--",
+            message,
+        ) if _valid_title(name) and message.strip():
+            native = _native_uuid(session)
+            argv_args = args[1:]
+            identity = MappingProxyType({SIDE_SESSION: "1"})
+        case (
+            "--side",
             "--name",
             name,
             "--model",
@@ -262,11 +280,18 @@ def _claude_pane(args: Sequence[str], runtime_dir: Path | None) -> LaunchPlan:
     )
 
 
-def claude_side_arguments(
-    name: str, model: str, effort: str, notice: Path, message: str
+def claude_side_arguments(  # noqa: PLR0913
+    name: str,
+    model: str,
+    effort: str,
+    notice: Path,
+    message: str,
+    *,
+    session_id: str | None = None,
 ) -> tuple[str, ...]:
+    assigned = ("--session-id", session_id) if session_id is not None else ()
     return (
-        *("--side", "--name", name, "--model", model, "--effort", effort),
+        *("--side", *assigned, "--name", name, "--model", model, "--effort", effort),
         *("--append-system-prompt-file", str(notice), "--", message),
     )
 
@@ -293,17 +318,25 @@ def fork_ready_path(notice: Path) -> Path:
     return notice.with_name(f"{notice.name}.ready")
 
 
-def pi_side_arguments(
-    name: str, target: tuple[str, str], effort: str, notice: Path, message: str
+def pi_side_arguments(  # noqa: PLR0913
+    name: str,
+    target: tuple[str, str],
+    effort: str,
+    notice: Path,
+    message: str,
+    *,
+    session_id: str | None = None,
 ) -> tuple[str, ...]:
     provider, model = target
+    assigned = ("--session-id", session_id) if session_id is not None else ()
     return (
-        *("--side", "--name", name, "--provider", provider, "--model", model),
+        *("--side", *assigned, "--name", name, "--provider", provider, "--model", model),
         *("--thinking", effort, "--append-system-prompt", str(notice), "--", message),
     )
 
 
 def _pi_pane(python: Path, args: Sequence[str], runtime_dir: Path | None) -> LaunchPlan:
+    native: UUID | None = None
     match args:
         case (
             "--session",
@@ -357,6 +390,26 @@ def _pi_pane(python: Path, args: Sequence[str], runtime_dir: Path | None) -> Lau
             identity = MappingProxyType({})
         case (
             "--side",
+            "--session-id",
+            session,
+            "--name",
+            name,
+            "--provider",
+            provider,
+            "--model",
+            model,
+            "--thinking",
+            effort,
+            "--append-system-prompt",
+            notice,
+            "--",
+            message,
+        ) if _valid_title(name) and message.strip() and not message.startswith("@"):
+            native = _native_uuid(session)
+            argv_args = args[1:]
+            identity = MappingProxyType({SIDE_SESSION: "1"})
+        case (
+            "--side",
             "--name",
             name,
             "--provider",
@@ -399,7 +452,7 @@ def _pi_pane(python: Path, args: Sequence[str], runtime_dir: Path | None) -> Lau
         (*_adapter("pi", python), *exact, *argv_args),
         identity,
         prompt,
-        None,
+        native,
         None,
         runtime_dir,
     )

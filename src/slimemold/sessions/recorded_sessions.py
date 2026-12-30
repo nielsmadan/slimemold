@@ -26,6 +26,8 @@ from slimemold.runtime.leftover_sessions import (
     retried,
 )
 from slimemold.runtime.self_exit import Process, processes
+from slimemold.sessions import attached_records, side_records
+from slimemold.sessions.attached_records import AttachedRecord
 from slimemold.sessions.launch_retention import SCAN_LIMIT
 from slimemold.spores import attempt_members, attempt_origin, failed_start, retirement_record
 from slimemold.spores.attempt_drop import dropped
@@ -58,15 +60,22 @@ class Spore:
 
 
 @dataclass(frozen=True)
+class AgentOwner:
+    kind: Literal["agent", "side", "fork"]
+    agent: str
+
+
+@dataclass(frozen=True)
 class Claim:
     harness: str
     session: str
-    owner: str | Spore
+    owner: AgentOwner | Spore
     launch: LaunchKey | None
     pins: frozenset[Generation]
     home: str | None
     ended: int | None
     whole_launch: bool
+    pane_live: bool | None = False
 
 
 @dataclass(frozen=True)
@@ -282,7 +291,9 @@ def launch_claims(
         if session is None:
             unnamed[harness] += 1
             continue
-        owner = attempt.spore if attempt is not None else agent
+        owner: AgentOwner | Spore = (
+            attempt.spore if attempt is not None else AgentOwner("agent", agent)
+        )
         claims.append(
             Claim(
                 harness,
@@ -353,8 +364,78 @@ def recorded_end(held: Iterable[Claim]) -> str | None:
     return datetime.fromtimestamp(last, UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def owner_name(owner: str | Spore) -> str:
-    return owner if isinstance(owner, str) else f"spore-{owner.attempt}"
+def owner_name(owner: AgentOwner | Spore) -> str:
+    if isinstance(owner, Spore):
+        return f"spore-{owner.attempt}"
+    if owner.kind == "agent":
+        return owner.agent
+    label = "side session" if owner.kind == "side" else "fork"
+    return f"{label} of {owner.agent}"
+
+
+def _attached_label(rec: AttachedRecord) -> str:
+    prefix = "side session" if rec.kind == "side" else "fork"
+    return f"{prefix} {printable(rec.name)}"
+
+
+def attached_claims(
+    records: Iterable[AttachedRecord],
+    look: Observation,
+    env: Mapping[str, str],
+) -> tuple[list[Claim], list[str]]:
+    claims: list[Claim] = []
+    problems: list[str] = []
+    for rec in records:
+        label = _attached_label(rec)
+        sid = rec.session_id
+        gen = rec.process
+        pane_live: bool | None = False
+        if sid is None:
+            if rec.ended_at is not None or rec.pane is None:
+                problems.append(f"{label}: ended without a recorded session ID")
+                continue
+            try:
+                pane = side_records.pane_of_proof(rec.pane, env)
+            except (*READ_ERRORS, subprocess.SubprocessError) as exc:
+                problems.append(f"{label}: {printable(exc)}")
+                continue
+            if pane is None or pane.dead:
+                problems.append(f"{label}: ended without a recorded session ID")
+                continue
+            if look.table is None or not look.complete:
+                problems.append(f"{label}: its session ID could not be proved")
+                continue
+            sid, proved_gen = side_records.prove_session_id(
+                rec.harness, rec.pane, pane, look.reported, look.table, pinned=rec.process
+            )
+            if sid is None:
+                problems.append(f"{label}: its session ID could not be proved while running")
+                continue
+            gen = proved_gen or gen
+            pane_live = True
+        elif rec.ended_at is None and gen is None and rec.pane is not None:
+            try:
+                pane = side_records.pane_of_proof(rec.pane, env)
+            except (*READ_ERRORS, subprocess.SubprocessError) as exc:
+                problems.append(f"{label}: {printable(exc)}")
+                pane_live = None
+            else:
+                pane_live = pane is not None and not pane.dead
+        pins = frozenset({gen}) if gen is not None else frozenset()
+        claims.append(
+            Claim(
+                rec.harness,
+                sid,
+                AgentOwner(rec.kind, rec.agent),
+                (f"attached-{rec.kind}", rec.harness, rec.record_id),
+                pins,
+                rec.home,
+                rec.ended_at,
+                whole_launch=True,
+                pane_live=pane_live,
+            )
+        )
+    return claims, problems
 
 
 def unaccounted(strays: int, listed: Iterable[Mapping[str, object]]) -> list[str]:
@@ -396,13 +477,18 @@ def rows(claims: Iterable[Claim], look: Observation) -> tuple[list[dict[str, obj
             problems.append(f"{harness} session {session}: its recorded end is not a time")
             continue
         running = look.running(key, {pin for claim in held for pin in claim.pins})
+        if running is not True and any(claim.pane_live is True for claim in held):
+            running = True
+        elif running is False and any(claim.pane_live is None for claim in held):
+            running = None
         found.append(
             {
                 "harness": harness,
                 "session_id": session,
                 "home": next(iter(homes), None),
-                "agent": owner if isinstance(owner, str) else None,
+                "agent": owner.agent if isinstance(owner, AgentOwner) else None,
                 "spore": asdict(owner) if isinstance(owner, Spore) else None,
+                "kind": owner.kind if isinstance(owner, AgentOwner) else "spore",
                 "running": running,
                 "ended_at": ended_at if running is False else None,
                 "resume": RESUMES,
@@ -412,40 +498,17 @@ def rows(claims: Iterable[Claim], look: Observation) -> tuple[list[dict[str, obj
 
 
 def reported_process(record: Mapping[str, object]) -> Generation | None:
-    process = record.get("process")
-    if not isinstance(process, dict):
-        return None
-    try:
-        started = datetime.fromisoformat(process["startedAt"])
-        return Generation(positive_int(process["pid"]), int(started.timestamp()))
-    except (KeyError, OverflowError, TypeError, ValueError):
-        return None
+    return side_records.reported_generation(record)
 
 
 def codex_processes(table: Mapping[int, Process]) -> set[Generation]:
-    named = {
-        pid: Path(item.executable).name
-        for pid, item in table.items()
-        if Path(item.executable).name.startswith("codex")
-    }
-    return {
-        Generation(pid, int(table[pid].start.timestamp()))
-        for pid, name in named.items()
-        if name == "codex" or table[pid].parent not in named
-    }
+    return side_records.codex_processes(table)
 
 
-# hooklinesinker drops the record of an idle Codex app-server session after a day, without a problem.
 def stray_codex(
     table: Mapping[int, Process], reported: Reported, recorded: Collection[Generation]
 ) -> int:
-    listed = {
-        reported_process(record)
-        for (harness, _), records in reported.items()
-        if harness == "codex"
-        for record in records
-    }
-    return len(codex_processes(table) - listed - set(recorded))
+    return side_records.stray_codex(table, reported, recorded)
 
 
 def observe(reporter: Reporter, recorded: Collection[Generation]) -> tuple[Observation, list[str]]:
@@ -466,19 +529,49 @@ def observe(reporter: Reporter, recorded: Collection[Generation]) -> tuple[Obser
     return Observation(table, reported, complete, strays), [*unsure, *problems, *unseen]
 
 
-def document(clock: Path, reporter: Reporter) -> dict[str, object]:
+def document(
+    clock: Path, reporter: Reporter, *, env: Mapping[str, str] | None = None
+) -> dict[str, object]:
     # An attempt is stored before its launch record, so records are read first.
+    # Snapshot legacy dirs before attached-sessions so concurrent starts stay covered.
+    side_files, side_dir_errors = side_records.list_side_files(clock)
+    fork_files, fork_dir_errors = side_records.list_fork_files(clock)
     members, damaged = launched(clock / "launches")
     attempts, unread = dispatched(clock)
+    attached, attached_damaged = attached_records.list_records(
+        attached_records.attached_directory(clock)
+    )
+    covered_ids = {item.record_id for item in attached}
+    covered_marks = {item.pane.mark for item in attached if item.pane is not None}
+    older_forks_pairs, fork_problems = side_records.legacy_forks(
+        clock, covered_ids, files=fork_files, env=env
+    )
+    older_forks = [rec for rec, _ in older_forks_pairs]
     recorded = {pin for item in members if item.key[1] == "codex" for pin in item.generations}
     recorded |= {pin for item in attempts if item.harness == "codex" for pin in item.pins}
+    recorded |= {
+        item.process for item in attached if item.harness == "codex" and item.process is not None
+    }
     look, unseen = observe(reporter, recorded)
+    runtime_env = os.environ if env is None else env
+    older_sides, side_problems = side_records.legacy_sides(
+        clock,
+        covered_marks,
+        runtime_env,
+        look.table,
+        look.reported,
+        complete=look.complete,
+        files=side_files,
+    )
     from_launches, doubtful, unnamed = launch_claims(members, attempts)
     known = {claim.owner for claim in from_launches if isinstance(claim.owner, Spore)}
     from_attempts, unverified = attempt_claims(attempts, known)
+    from_attached, attached_unproved = attached_claims(
+        (*attached, *older_forks, *older_sides), look, runtime_env
+    )
     claims = [
         claim
-        for claim in (*from_launches, *from_attempts)
+        for claim in (*from_launches, *from_attempts, *from_attached)
         if (claim.harness, claim.session) not in doubtful
     ]
     sessions, conflicts = rows(claims, look)
@@ -488,8 +581,14 @@ def document(clock: Path, reporter: Reporter) -> dict[str, object]:
         "problems": [
             *damaged,
             *unread,
+            *attached_damaged,
+            *fork_dir_errors,
+            *fork_problems,
+            *side_dir_errors,
+            *side_problems,
             *unnamed,
             *unverified,
+            *attached_unproved,
             *conflicts,
             *unaccounted(look.strays, sessions),
             *unseen,

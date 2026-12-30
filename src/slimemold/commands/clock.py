@@ -372,9 +372,8 @@ def run_clock(args: argparse.Namespace) -> int:
         now = int(time.time())
         before = now - _common.RETENTION
         _clock_jobs.reconcile_antigravity_ends(paths, args.config, now)
-        _clock_jobs.prune_history(store, before)
-        _clock_jobs.prune_launches(paths.state_dir / "launches", before)
-        _clock_jobs.prune_child_runs(paths.state_dir, before)
+        _clock_jobs.reconcile_attached_sessions(paths, now)
+        _clock_jobs.prune_records(paths.state_dir, store, before)
         _clock_jobs.send_alerts(paths, store, faults)
         if policy_error is None:
             _clock_jobs.send_digest(paths, _common.datetime.now())

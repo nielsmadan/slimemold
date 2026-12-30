@@ -1061,7 +1061,7 @@ def run_recorded(args: argparse.Namespace, env: Mapping[str, str]) -> int:
         print("slimemold sessions: the state home must be an absolute path", file=sys.stderr)
         return 1
     reporter = partial(reporter_answer, command)
-    print(json.dumps(recorded_sessions.document(clock_directory(root), reporter)))
+    print(json.dumps(recorded_sessions.document(clock_directory(root), reporter, env=env)))
     return 0
 
 
