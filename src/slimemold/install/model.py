@@ -1,5 +1,7 @@
+import ast
 import json
 import re
+import tomllib
 from collections.abc import Mapping, Sequence
 from collections.abc import Set as AbstractSet
 from dataclasses import dataclass
@@ -10,6 +12,8 @@ from urllib.parse import urlparse
 
 TOOL_NAME = "slimemold"
 COMMAND_NAME = "slimemold"
+ENTRY_POINT_GROUP = "console_scripts"
+ENTRY_POINT_VALUE = "slimemold.cli:main"
 COMPLETE_MARKER = ".slimemold-install-complete"
 DEPLOY_LOG = "deploy.log"
 LOCK_NAME = ".lock"
@@ -31,6 +35,7 @@ PIN_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 MARKER_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 REPO_SLUG_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+DIST_NORMALIZE_RE = re.compile(r"[-_.]+")
 
 
 class InstallError(Exception):
@@ -392,3 +397,53 @@ def ensure_zero_runtime_dependencies(pyproject_data: Mapping[str, Any], label: s
         raise InstallError(
             f"{label}: declares runtime dependencies, which this zero-dependency installer refuses"
         )
+
+
+def parse_pyproject_toml(raw: bytes, label: str) -> dict[str, Any]:
+    try:
+        return tomllib.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:
+        raise InstallError(f"{label}: invalid pyproject.toml: {exc}") from exc
+
+
+def normalize_dist_name(name: str) -> str:
+    return DIST_NORMALIZE_RE.sub("-", name).lower()
+
+
+def parse_archived_revision(source: str, label: str) -> str:
+    try:
+        tree = ast.parse(source, filename=label)
+    except SyntaxError as exc:
+        raise InstallError(f"{label}: invalid Python syntax: {exc}") from exc
+
+    store_count = sum(
+        1
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Name) and node.id == "ARCHIVED" and isinstance(node.ctx, ast.Store)
+    )
+    values: list[str] = []
+    for node in tree.body:
+        if isinstance(node, ast.Assign):
+            targets = [t for t in node.targets if isinstance(t, ast.Name) and t.id == "ARCHIVED"]
+            if not targets:
+                continue
+            if not isinstance(node.value, ast.Constant) or not isinstance(node.value.value, str):
+                raise InstallError(f"{label}: ARCHIVED must be a string literal")
+            values.extend(node.value.value for _ in targets)
+        elif (
+            isinstance(node, ast.AnnAssign)
+            and isinstance(node.target, ast.Name)
+            and node.target.id == "ARCHIVED"
+        ):
+            if (
+                node.value is None
+                or not isinstance(node.value, ast.Constant)
+                or not isinstance(node.value.value, str)
+            ):
+                raise InstallError(f"{label}: ARCHIVED must be a string literal")
+            values.append(node.value.value)
+    if store_count != 1 or len(values) != 1:
+        raise InstallError(
+            f"{label}: expected a single top-level ARCHIVED string assignment, found {store_count}"
+        )
+    return values[0]
