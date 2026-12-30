@@ -345,23 +345,26 @@ def _load_known_agents(
 
 
 def _validate_after_job_refs(
-    jobs_dir: Path, jobs: dict[str, JobDefinition], errors: list[JobError]
+    jobs_dir: Path,
+    jobs: dict[str, JobDefinition],
+    errored_jobs: Collection[str],
+    errors: list[JobError],
 ) -> None:
-    while True:
-        rejected: list[tuple[str, str]] = []
-        for name, job in jobs.items():
-            if job.trigger is None or job.trigger.after_job is None:
-                continue
-            target = job.trigger.after_job
-            if target == name:
-                rejected.append((name, f"trigger.after_job cannot reference itself ({name!r})"))
-            elif target not in jobs:
-                rejected.append((name, f"trigger.after_job references unknown job {target!r}"))
-        if not rejected:
-            return
-        for name, reason in rejected:
-            jobs.pop(name, None)
-            errors.append(JobError(name, jobs_dir / name / "job.toml", reason))
+    rejected: list[tuple[str, str]] = []
+    for name, job in jobs.items():
+        if job.trigger is None or job.trigger.after_job is None:
+            continue
+        target = job.trigger.after_job
+        if target == name:
+            rejected.append((name, f"trigger.after_job cannot reference itself ({name!r})"))
+        elif target in jobs:
+            if jobs[target].trigger is None:
+                rejected.append((name, f"trigger.after_job target {target!r} has no [trigger]"))
+        elif target not in errored_jobs:
+            rejected.append((name, f"trigger.after_job references unknown job {target!r}"))
+    for name, reason in rejected:
+        jobs.pop(name, None)
+        errors.append(JobError(name, jobs_dir / name / "job.toml", reason))
 
 
 def load_jobs(root: Path, *, agent_names: Collection[str] | None = None) -> LoadedJobs:
@@ -405,5 +408,5 @@ def load_jobs(root: Path, *, agent_names: Collection[str] | None = None) -> Load
         else:
             jobs[loaded.name] = loaded
 
-    _validate_after_job_refs(jobs_dir, jobs, errors)
+    _validate_after_job_refs(jobs_dir, jobs, {err.name for err in errors}, errors)
     return LoadedJobs(present=True, jobs=jobs, errors=tuple(errors))

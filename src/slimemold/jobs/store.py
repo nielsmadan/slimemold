@@ -1269,14 +1269,8 @@ def settled_runs_for_downstream(
 ) -> list[SettledUpstreamRun]:
     if not table_exists(db, "job_trigger_items") or not table_exists(db, "job_runs"):
         return []
-    columns = {str(row[1]) for row in db.execute("PRAGMA table_info(job_runs)")}
-    item_cols = (
-        "r.item_key, r.project"
-        if {"item_key", "project"} <= columns
-        else "'' AS item_key, NULL AS project"
-    )
     rows = db.execute(
-        f"SELECT DISTINCT r.run_id, {item_cols}, r.result_path, r.ended_at "  # noqa: S608
+        "SELECT DISTINCT r.run_id, r.item_key, r.project, r.result_path, r.ended_at "
         "FROM job_trigger_items u "
         "JOIN job_runs r ON r.run_id = u.handed_over_run_id AND r.job = u.job "
         "WHERE u.job = ? "

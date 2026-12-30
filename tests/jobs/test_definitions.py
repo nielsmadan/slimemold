@@ -469,6 +469,7 @@ def test_after_job_trigger_validation_errors(tmp_path: Path) -> None:
     root = make_root(tmp_path)
     base = 'level = "mid"\nproject = "widgets"\nlimit = 10\n'
     write_job(root, "upstream", base + '[trigger]\ncommand = ["poll"]\nevery = 5\n')
+    write_job(root, "cron-only", base + 'cron = "0 9 * * *"\n')
     write_job(
         root,
         "both-sources",
@@ -477,7 +478,7 @@ def test_after_job_trigger_validation_errors(tmp_path: Path) -> None:
     write_job(root, "no-source", base + "[trigger]\nevery = 5\n")
     write_job(root, "self-ref", base + '[trigger]\nafter_job = "self-ref"\nevery = 5\n')
     write_job(root, "unknown-ref", base + '[trigger]\nafter_job = "missing"\nevery = 5\n')
-    write_job(root, "chain-ref", base + '[trigger]\nafter_job = "unknown-ref"\nevery = 5\n')
+    write_job(root, "cron-target", base + '[trigger]\nafter_job = "cron-only"\nevery = 5\n')
     write_job(root, "bad-name", base + '[trigger]\nafter_job = "UPPER"\nevery = 5\n')
     write_job(root, "non-str-name", base + "[trigger]\nafter_job = 123\nevery = 5\n")
     write_job(
@@ -517,14 +518,14 @@ def test_after_job_trigger_validation_errors(tmp_path: Path) -> None:
     )
 
     loaded = load_jobs(root)
-    assert set(loaded.jobs) == {"upstream"}
+    assert set(loaded.jobs) == {"upstream", "cron-only"}
     reasons = {err.name: err.reason for err in loaded.errors}
     assert set(reasons) == {
         "both-sources",
         "no-source",
         "self-ref",
         "unknown-ref",
-        "chain-ref",
+        "cron-target",
         "bad-name",
         "non-str-name",
         "with-at-once",
@@ -539,7 +540,7 @@ def test_after_job_trigger_validation_errors(tmp_path: Path) -> None:
     assert "either command or after_job" in reasons["no-source"]
     assert "cannot reference itself" in reasons["self-ref"]
     assert "unknown job" in reasons["unknown-ref"]
-    assert "unknown job" in reasons["chain-ref"]
+    assert "has no [trigger]" in reasons["cron-target"]
     assert "trigger.after_job" in reasons["bad-name"]
     assert "trigger.after_job" in reasons["non-str-name"]
     assert "at_once" in reasons["with-at-once"]
@@ -549,3 +550,20 @@ def test_after_job_trigger_validation_errors(tmp_path: Path) -> None:
     assert "cannot be used with command" in reasons["cmd-max-items"]
     assert "positive integer" in reasons["bad-min-items"]
     assert "positive integer" in reasons["bool-max-wait"]
+
+
+def test_after_job_stays_loaded_when_upstream_manifest_is_invalid(tmp_path: Path) -> None:
+    root = make_root(tmp_path)
+    write_job(root, "broken-upstream", "level = [unclosed\n")
+    write_job(
+        root,
+        "downstream",
+        'level = "mid"\nproject = "widgets"\nlimit = 10\n'
+        '[trigger]\nafter_job = "broken-upstream"\nevery = 5\n',
+    )
+
+    loaded = load_jobs(root)
+    assert set(loaded.jobs) == {"downstream"}
+    assert len(loaded.errors) == 1
+    assert loaded.errors[0].name == "broken-upstream"
+    assert "TOML" in loaded.errors[0].reason
