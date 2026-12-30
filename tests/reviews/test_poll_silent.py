@@ -1317,3 +1317,25 @@ def test_agent_binding_failure_does_not_block_worker_wake_or_lead_dm(sclock: Sil
         poll_silent.agent_key("agent-bad")
         not in poll_silent.load(sclock.state / poll_silent.NAME)[0].entries
     )
+
+
+def test_preview_matches_apply_order_workers_before_agents_on_same_subscription(
+    sclock: SilentClock, capsys: pytest.CaptureFixture[str]
+) -> None:
+    sclock.add_agent("agent-old", harness="antigravity", pid=385, obs_ago=4300, mtime_ago=4300)
+    sid_worker, _ = sclock.add_worker(
+        attempt_id=ATTEMPT,
+        task="t1",
+        pid=101,
+        subscription="google",
+        pulls=(("o/r", 1),),
+        obs_ago=3900,
+        mtime_ago=3900,
+    )
+    capsys.readouterr()
+    sclock.preview()
+    shown = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    assert [e["session"] for e in shown] == [sid_worker]
+
+    assert sclock.run() == 0
+    assert [a[a.index("--urgency") + 2] for a in sclock.bellhop_sends] == [sid_worker]

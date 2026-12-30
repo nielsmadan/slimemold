@@ -597,21 +597,21 @@ def _preview_silent(
             }
             STDOUT.write(stamp(ev, now))
 
-        jobs = _common.scheduled(load_settings(sync, account_home=paths.home).schedule_file)
-        due_all = poll_silent.wakes_due(current, targets, samples, now - threshold * 60, full)
-        away = (
-            _away_agents(Services(paths.env), deadline)
-            if any(w.permanent for w, _ in due_all)
-            else frozenset()
+        cutoff = now - threshold * 60
+        worker_due = poll_silent.wakes_due(
+            current, workers, samples, cutoff, full, per_subscription=True
         )
-        wake_pool = {
-            k: w
-            for k, w in targets.items()
-            if not (w.permanent and _agent_blocked(paths, jobs, away, w.lead, now))
+        used = {w.subscription for w, _ in worker_due if w.subscription is not None}
+        agent_candidates = poll_silent.wakes_due(current, agents, samples, cutoff, full | used)
+        jobs = _common.scheduled(load_settings(sync, account_home=paths.home).schedule_file)
+        away = _away_agents(Services(paths.env), deadline) if agent_candidates else frozenset()
+        agent_pool = {
+            k: w for k, w in agents.items() if not _agent_blocked(paths, jobs, away, w.lead, now)
         }
-        for w, since in poll_silent.wakes_due(
-            current, wake_pool, samples, now - threshold * 60, full, per_subscription=True
-        ):
+        agent_due = poll_silent.wakes_due(
+            current, agent_pool, samples, cutoff, full | used, per_subscription=True
+        )
+        for w, since in (*worker_due, *agent_due):
             emit(
                 poll_silent.WAKE_KIND,
                 w.task,
@@ -621,7 +621,7 @@ def _preview_silent(
                 session=w.session,
                 subscription=w.subscription,
             )
-        for n in poll_silent.leads_due(current, targets, samples, now)[1]:
+        for n in poll_silent.leads_due(current, workers, samples, now)[1]:
             key = poll_silent.attempt(n)
             emit(
                 n.kind,
