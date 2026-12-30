@@ -3,7 +3,6 @@ import re
 import sqlite3
 import stat
 import time
-import tomllib
 from collections.abc import Callable, Mapping
 from contextlib import closing
 from dataclasses import dataclass
@@ -11,10 +10,9 @@ from datetime import datetime
 from pathlib import Path
 from uuid import uuid4
 
-from slimemold.diagnostics import resource_cases, resource_history
+from slimemold.diagnostics import resource_cases, resource_history, resource_policy
 from slimemold.diagnostics.alerts import lock
 from slimemold.runtime.launch_records import check_directory
-from slimemold.runtime.layout import valid_name
 from slimemold.scheduler.clock_io import CLOCK, JSON, ServiceError, Services, message_object, rows
 
 FRESH_SECONDS = 120
@@ -32,7 +30,6 @@ MAX_PHASES = 20_000
 MAX_REMINDERS = 1_024
 MAX_PAGES = 4_096
 MAX_NOTICE = 16
-MAX_CONFIG_BYTES = 4096
 DELIVERY_SECONDS = 5.0
 FINDING_ID = re.compile(r"resource-[0-9a-f]{32}")
 MESSAGE_ID = re.compile(r"bh_[0-9a-f]{12}")
@@ -68,6 +65,7 @@ COVERAGE = {
     "process_inventory": "the process inventory is unavailable",
     "ownership": "process ownership coverage is incomplete",
     "pressure": "memory pressure is unavailable",
+    "disk": "disk space, its available figure or its configured limits cannot be read",
     "case_schedule": "the resource case schedule is unavailable",
 }
 OWNERSHIP_GAPS = frozenset(
@@ -83,30 +81,19 @@ OWNERSHIP_GAPS = frozenset(
         "unreadable_launch_record",
     }
 )
+DISK_GAPS = frozenset({"disk_unavailable", "disk_policy_unavailable"})
 KINDS = {
     "process_cpu": "process CPU",
     "session_cpu": "session CPU",
     "memory_pressure": "memory pressure",
     "counter": "resource limit",
+    "disk": "disk space",
 }
 
 
 def monitor_name(path: Path) -> str | None:
-    try:
-        stream = os.fdopen(os.open(path, os.O_RDONLY | os.O_NONBLOCK), "rb")
-    except FileNotFoundError:
-        return None
-    with stream:
-        if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
-            raise ValueError(f"{path} must be a regular file")
-        raw = stream.read(MAX_CONFIG_BYTES + 1)
-    if len(raw) > MAX_CONFIG_BYTES:
-        raise ValueError(f"{path} is too large")
-    data = tomllib.loads(raw.decode("utf-8"))
-    monitor = data.get("monitor") if data.keys() == {"monitor"} else None
-    if not isinstance(monitor, str) or not valid_name(monitor):
-        raise ValueError(f"{path} must contain only monitor, a configured agent name")
-    return monitor
+    config = resource_policy.load(path)
+    return config.monitor if config is not None else None
 
 
 @dataclass(frozen=True)
@@ -152,6 +139,16 @@ def confirmed_resolutions(snapshot: Mapping[str, object]) -> frozenset[str]:
     )
 
 
+def available_missing(disk: object) -> bool:
+    limits = disk.get("thresholds") if isinstance(disk, dict) else None
+    return (
+        isinstance(disk, dict)
+        and disk.get("available_known") is False
+        and isinstance(limits, dict)
+        and (limits.get("available_warning_bytes") is not None or bool(limits.get("build_tiers")))
+    )
+
+
 def observe(path: Path, now: int) -> Observation:
     try:
         snapshot = resource_history.delivery_report(path)
@@ -170,6 +167,9 @@ def observe(path: Path, now: int) -> Observation:
             ownership=isinstance(issues, list)
             and OWNERSHIP_GAPS.isdisjoint(item for item in issues if isinstance(item, str)),
             pressure=latest.get("pressure") in ("normal", "warning", "critical"),
+            disk=isinstance(issues, list)
+            and DISK_GAPS.isdisjoint(item for item in issues if isinstance(item, str))
+            and not available_missing(latest.get("disk")),
         )
     try:
         tracked = resource_cases.tracked_cases(path, tuple(item.episode for item in findings))
@@ -195,7 +195,8 @@ def parse_finding(value: object) -> Finding | None:
     return Finding(
         episode,
         kind,
-        kind == "memory_pressure" and value.get("pressure") == "critical",
+        (kind == "memory_pressure" and value.get("pressure") == "critical")
+        or (kind == "disk" and value.get("severity") == "critical"),
         value.get("recovering") is True,
         memory_unavailable,
     )
@@ -339,9 +340,7 @@ def finding_signal(
     if (finding.critical and critical is None) or (
         critical_pending and (finding.critical or accepted is None)
     ):
-        return Signal(
-            episode, "critical", 0, f"Review critical memory pressure {episode}.{summary}"
-        )
+        return Signal(episode, "critical", 0, f"Review critical {label} {episode}.{summary}")
     if not finding.critical and accepted is None and (initial is None or initial.token is not None):
         return Signal(
             episode, "initial", 2, f"Review sustained {label} finding {episode}.{summary}"
@@ -656,8 +655,8 @@ def deliver(
     allowed: Callable[[str], bool],
 ) -> None:
     deadline = time.monotonic() + DELIVERY_SECONDS
-    config = config_home / "slimemold/resources.toml"
-    monitor = monitor_name(config)
+    config = config_home / "slimemold" / resource_policy.CONFIG
+    monitor = resource_policy.load_monitor(config)
     if not monitor or not services.clock_recipients or monitor not in services.clock_recipients:
         return
     if not allowed(monitor):
@@ -674,7 +673,11 @@ def deliver(
         view = observe(history, now)
         with db:
             wake = prepare(db, history, monitor, view, now)
-        if wake is not None and monitor_name(config) == monitor and allowed(monitor):
+        if (
+            wake is not None
+            and resource_policy.load_monitor(config) == monitor
+            and allowed(monitor)
+        ):
             timeout = deadline - time.monotonic()
             if timeout > 0:
                 transmit(db, services, wake, now, timeout)

@@ -25,6 +25,7 @@ from slimemold.diagnostics.resource_findings import (
     continuity,
     owner_key,
 )
+from slimemold.diagnostics.resource_policy import DiskPolicy, disk_row
 from slimemold.runtime.resource_sample import ProcessReading, Sample
 
 SCHEMA_VERSION = 1
@@ -216,6 +217,7 @@ def _reading(
     processes: dict[int, ProcessRow],
     issues: tuple[str, ...],
     previous: Reading | None,
+    disk_policy: DiskPolicy | None,
 ) -> Reading:
     ranked = sorted(processes.values(), key=lambda process: (-process["rss_bytes"], process["pid"]))
     reading: Reading = {
@@ -248,6 +250,8 @@ def _reading(
             }
             for process in sample.memory_processes
         ]
+    if sample.disk is not None:
+        reading["disk"] = disk_row(sample.disk, disk_policy)
     return reading
 
 
@@ -341,7 +345,13 @@ def _next_sequence(connection: sqlite3.Connection, sample: Sample) -> int | None
     return 1 if last is None else int(last[0]) + 1
 
 
-def record(path: Path, sample: Sample, owners: dict[int, Owner], issues: tuple[str, ...]) -> bool:
+def record(
+    path: Path,
+    sample: Sample,
+    owners: dict[int, Owner],
+    issues: tuple[str, ...],
+    disk_policy: DiskPolicy | None = None,
+) -> bool:
     if (
         not math.isfinite(sample.elapsed)
         or sample.elapsed < 0
@@ -362,7 +372,9 @@ def record(path: Path, sample: Sample, owners: dict[int, Owner], issues: tuple[s
         row = connection.execute(PROCESS_DATA).fetchone()
         previous = _snapshot(*row) if row is not None else None
         processes = _observe(connection, sample, owners, seq)
-        latest = _reading(sample, processes, issues, previous.reading if previous else None)
+        latest = _reading(
+            sample, processes, issues, previous.reading if previous else None, disk_policy
+        )
         connection.execute(
             "INSERT INTO samples VALUES (?, ?, ?, ?, ?, ?, ?)",
             (seq, sample.boot, sample.at, sample.elapsed, _json(latest), *_pack(processes)),
@@ -416,10 +428,12 @@ def delivery_report(path: Path) -> dict[str, object]:
             pressure,
             recovering,
             memory_unavailable,
+            severity,
         ) in connection.execute(
             """SELECT id, kind, json_extract(body, '$.details.pressure'),
                       json_extract(body, '$.recovering'),
-                      json_type(body, '$.details.memory_processes_unavailable') = 'true'
+                      json_type(body, '$.details.memory_processes_unavailable') = 'true',
+                      json_extract(body, '$.details.severity')
                FROM windows
                WHERE status = 'active' ORDER BY started_elapsed, id"""
         ):
@@ -431,6 +445,8 @@ def delivery_report(path: Path) -> dict[str, object]:
             }
             if memory_unavailable:
                 item["memory_processes_unavailable"] = True
+            if kind == "disk":
+                item["severity"] = severity
             active.append(item)
         resolved = [
             {"id": ident, "status": "resolved"}

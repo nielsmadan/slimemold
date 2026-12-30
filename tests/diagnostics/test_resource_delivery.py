@@ -174,6 +174,19 @@ def test_monitor_configuration_has_one_agent_name(scenario: Scenario) -> None:
         scenario.step()
 
 
+def test_monitor_name_accepts_a_disk_table(tmp_path: Path) -> None:
+    path = tmp_path / "resources.toml"
+    path.write_text(f'monitor = "{MONITOR}"\n[disk]\nfree_floor_gib = 5\n')
+    assert resource_delivery.monitor_name(path) == MONITOR
+
+
+def test_monitor_name_refuses_an_invalid_disk_table(tmp_path: Path) -> None:
+    path = tmp_path / "resources.toml"
+    path.write_text(f'monitor = "{MONITOR}"\n[disk]\nfree_floor_gib = "5"\n')
+    with pytest.raises(ValueError, match=r"disk\.free_floor_gib"):
+        resource_delivery.monitor_name(path)
+
+
 def test_delivery_rechecks_pause_and_recipient_authority(scenario: Scenario) -> None:
     scenario.findings = [cpu()]
     scenario.services = Services({}, frozenset({"other"}))
@@ -669,3 +682,54 @@ def test_memory_pressure_alert_notes_unavailable_top_processes(configured: Scena
     alert_text = launches(configured)[0][1]
     assert "Review critical memory pressure resource-" in alert_text
     assert "Machine-wide top memory processes were unavailable." in alert_text
+
+
+def disk(severity: str) -> JSON:
+    return {"id": MEMORY, "kind": "disk", "severity": severity, "recovering": False}
+
+
+@pytest.mark.parametrize(
+    ("severity", "text"),
+    [
+        pytest.param("critical", f"Review critical disk space {MEMORY}.", id="critical"),
+        pytest.param("warning", f"Review sustained disk space finding {MEMORY}.", id="warning"),
+    ],
+)
+def test_disk_finding_wakes_the_monitor(scenario: Scenario, severity: str, text: str) -> None:
+    scenario.findings = [disk(severity)]
+    scenario.step()
+    ((_, prompt),) = launches(scenario)
+    assert text in prompt
+
+
+@pytest.mark.parametrize("issue", ["disk_unavailable", "disk_policy_unavailable"])
+def test_lasting_disk_gap_wakes_the_monitor(scenario: Scenario, issue: str) -> None:
+    scenario.issues = [issue]
+    for offset in range(0, resource_delivery.OUTAGE_WAIT + 1, NUDGE):
+        scenario.step(offset)
+    ((_, prompt),) = launches(scenario)
+    assert resource_delivery.COVERAGE["disk"] in prompt
+
+
+def test_invalid_disk_table_keeps_the_monitor_reachable(scenario: Scenario) -> None:
+    config = scenario.config / "slimemold/resources.toml"
+    config.write_text(f'monitor = "{MONITOR}"\n[disk]\nextra = 1\n')
+    scenario.findings = [cpu()]
+    scenario.step()
+    ((_, prompt),) = launches(scenario)
+    assert CPU in prompt
+
+
+@pytest.mark.parametrize(
+    ("limits", "missing"),
+    [
+        pytest.param({"available_warning_bytes": 5, "build_tiers": None}, True, id="warning"),
+        pytest.param({"available_warning_bytes": None, "build_tiers": [{}]}, True, id="tiers"),
+        pytest.param({"available_warning_bytes": None, "build_tiers": None}, False, id="floor"),
+    ],
+)
+def test_unknown_available_space_is_a_gap_only_where_a_limit_needs_it(
+    limits: JSON, missing: bool
+) -> None:
+    disk = {"available_known": False, "thresholds": limits}
+    assert resource_delivery.available_missing(disk) is missing

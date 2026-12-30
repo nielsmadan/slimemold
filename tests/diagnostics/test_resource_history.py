@@ -12,7 +12,13 @@ import pytest
 from slimemold.diagnostics import resource_history
 from slimemold.diagnostics.resource_findings import Snapshot
 from slimemold.diagnostics.resource_history import history, record, report
-from slimemold.runtime.resource_sample import MemoryProcessReading, ProcessReading, Sample
+from slimemold.diagnostics.resource_policy import BuildTier, DiskPolicy
+from slimemold.runtime.resource_sample import (
+    DiskReading,
+    MemoryProcessReading,
+    ProcessReading,
+    Sample,
+)
 
 AT = 1_800_000_000
 OWNER = ("project", "native-session", "launch")
@@ -465,3 +471,155 @@ def test_delivery_report_ignores_malformed_optional_details(path: Path) -> None:
     assert set(delivered) == {"memory_pressure", "process_cpu"}
     assert "memory_processes" not in delivered["memory_pressure"]
     assert "memory_processes_unavailable" not in delivered["memory_pressure"]
+
+
+DISK_POLICY = DiskPolicy(
+    available_warning_bytes=100,
+    free_floor_bytes=10,
+    window_seconds=120,
+    build_tiers=(
+        BuildTier(
+            start_free_bytes=20,
+            stop_free_bytes=10,
+            start_available_bytes=90,
+            stop_available_bytes=80,
+        ),
+    ),
+)
+
+
+def disk_frame(seconds: int, free: int, available: int) -> Sample:
+    disk = DiskReading("/", 1_000, free, available, "macos_important")
+    return replace(frame(seconds), disk=disk)
+
+
+def record_disk(path: Path, *readings: tuple[int, int, int]) -> None:
+    for seconds, free, available in readings:
+        assert record(path, disk_frame(seconds, free, available), {}, (), DISK_POLICY)
+
+
+def test_disk_figures_and_policy_are_kept_in_history(path: Path) -> None:
+    record_disk(path, (0, 15, 100))
+    (entry,) = rows(history(path), "readings")
+    assert entry["disk"] == latest(path)["disk"]
+    assert entry["disk"] == {
+        "path": "/",
+        "total_bytes": 1_000,
+        "free_bytes": 15,
+        "available_bytes": 100,
+        "available_source": "macos_important",
+        "available_known": True,
+        "severity": None,
+        "reason": None,
+        "max_builds_to_start": 0,
+        "max_builds_to_keep_running": 1,
+        "thresholds": {
+            "available_warning_bytes": 100,
+            "free_floor_bytes": 10,
+            "window_seconds": 120,
+            "build_tiers": [
+                {
+                    "start_free_bytes": 20,
+                    "stop_free_bytes": 10,
+                    "start_available_bytes": 90,
+                    "stop_available_bytes": 80,
+                }
+            ],
+        },
+    }
+
+
+def test_disk_figures_without_a_policy_open_no_finding(path: Path) -> None:
+    assert record(path, disk_frame(0, 1, 1), {}, ())
+    assert latest(path)["disk"]["free_bytes"] == 1
+    assert report(path)["findings"] == []
+
+
+def test_free_floor_opens_a_critical_finding_at_once(path: Path) -> None:
+    record_disk(path, (0, 9, 900))
+    (finding,) = rows(report(path), "findings")
+    assert (finding["kind"], finding["status"]) == ("disk", "active")
+    assert (finding["severity"], finding["reason"]) == ("critical", "free_floor")
+    (delivered,) = rows(resource_history.delivery_report(path), "findings")
+    assert (delivered["kind"], delivered["severity"]) == ("disk", "critical")
+
+
+def test_low_available_space_opens_a_warning_after_its_window(path: Path) -> None:
+    record_disk(path, *((seconds, 50, 99) for seconds in (0, 60)))
+    assert report(path)["findings"] == []
+    record_disk(path, (120, 50, 99))
+    (finding,) = rows(report(path), "findings")
+    assert (finding["severity"], finding["reason"]) == ("warning", "available_low")
+    assert finding["duration_seconds"] == 120
+
+
+def test_disk_finding_resolves_after_two_healthy_readings(path: Path) -> None:
+    record_disk(path, (0, 9, 900), (60, 10, 100))
+    (finding,) = rows(report(path), "findings")
+    assert finding["recovering"] is True
+    record_disk(path, (120, 10, 100))
+    assert report(path)["findings"] == []
+    (closed,) = rows(report(path), "recent_findings")
+    assert (closed["id"], closed["status"], closed["reason"]) == (
+        finding["id"],
+        "resolved",
+        "healthy_readings",
+    )
+    assert closed["breach"] == {"severity": "critical", "reason": "free_floor"}
+
+
+def test_disk_finding_becomes_unknown_when_the_reading_fails(path: Path) -> None:
+    record_disk(path, (0, 9, 900))
+    assert record(path, replace(frame(60), issues=("disk_unavailable",)), {}, (), DISK_POLICY)
+    (closed,) = rows(report(path), "recent_findings")
+    assert (closed["kind"], closed["status"], closed["reason"]) == (
+        "disk",
+        "unknown",
+        "reading_unavailable",
+    )
+
+
+def test_stored_disk_data_keeps_the_shape_older_builds_load(path: Path) -> None:
+    record_disk(path, (0, 9, 900))
+    with closing(sqlite3.connect(path)) as connection:
+        assert connection.execute("PRAGMA user_version").fetchone() == (1,)
+        (body,) = connection.execute("SELECT body FROM windows").fetchone()
+    assert set(json.loads(body)) == {
+        "id",
+        "boot",
+        "started_at",
+        "started_elapsed",
+        "at",
+        "elapsed",
+        "awake",
+        "duration_seconds",
+        "status",
+        "min_usage",
+        "max_usage",
+        "details",
+        "recovering",
+    }
+
+
+def test_disk_warning_turns_critical_under_the_same_finding(path: Path) -> None:
+    record_disk(path, (0, 50, 99), (60, 50, 99), (120, 50, 99))
+    (warning,) = rows(report(path), "findings")
+    record_disk(path, (180, 9, 99))
+    (critical,) = rows(resource_history.delivery_report(path), "findings")
+    assert (critical["id"], critical["severity"]) == (warning["id"], "critical")
+
+
+def test_changed_disk_path_closes_the_old_finding(path: Path) -> None:
+    record_disk(path, (0, 9, 900))
+    moved = replace(frame(60), disk=DiskReading("/example", 1_000, 500, 900, "macos_important"))
+    assert record(path, moved, {}, (), DISK_POLICY)
+    (closed,) = rows(report(path), "recent_findings")
+    assert (closed["path"], closed["status"]) == ("/", "unknown")
+
+
+def test_missing_available_figure_does_not_resolve_a_warning(path: Path) -> None:
+    record_disk(path, (0, 50, 99), (60, 50, 99), (120, 50, 99))
+    unknown = DiskReading("/", 1_000, 50, 50, "statvfs", available_known=False)
+    assert record(path, replace(frame(180), disk=unknown), {}, (), DISK_POLICY)
+    (closed,) = rows(report(path), "recent_findings")
+    assert (closed["status"], closed["reason"]) == ("unknown", "reading_unavailable")

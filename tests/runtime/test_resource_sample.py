@@ -5,8 +5,12 @@ import socket
 import struct
 import subprocess
 import sys
+import threading
 import time
+from collections.abc import Callable
 from dataclasses import replace
+from pathlib import Path
+from typing import Any
 from unittest.mock import Mock
 
 import pytest
@@ -31,6 +35,9 @@ RECORDED_TOP = (
 )
 
 
+DISK = sampling.DiskReading("/", 1_000, 100, 400, "macos_important")
+
+
 @pytest.fixture
 def native(monkeypatch: pytest.MonkeyPatch) -> Mock:
     native = Mock(spec=sampling._Darwin)
@@ -40,6 +47,7 @@ def native(monkeypatch: pytest.MonkeyPatch) -> Mock:
     native.swap_used.return_value = 0
     native.memory_processes.return_value = ()
     monkeypatch.setattr(sampling, "_darwin", lambda: native)
+    monkeypatch.setattr(sampling, "read_disk", lambda path: replace(DISK, path=path))
     return native
 
 
@@ -182,7 +190,7 @@ def test_collect_reports_host_gaps_with_complete_local_coverage(
         b"kern.memorystatus_vm_pressure_level": 4,
     }.__getitem__
 
-    sample = sampling.collect()
+    sample = sampling.collect("/")
 
     assert sample == sampling.Sample(
         BOOT,
@@ -196,6 +204,7 @@ def test_collect_reports_host_gaps_with_complete_local_coverage(
         0,
         976.25,
         uid,
+        disk=DISK,
     )
 
 
@@ -503,3 +512,178 @@ def test_collect_keeps_ordinary_reading_when_top_memory_fails(native: Mock) -> N
     assert sample.counters == {"process_slots": (1, 100), "file_entries": (55, 200)}
     assert sample.memory_processes == ()
     assert "memory_processes_unavailable" in sample.issues
+
+
+def test_collect_reads_the_requested_volume(native: Mock) -> None:
+    native.pids.return_value = sampling._PidList((), True)
+    native.counter.return_value = 1
+    disk = sampling.collect("/example").disk
+    assert disk == replace(DISK, path="/example")
+
+
+def test_collect_reports_an_unknown_available_figure(
+    native: Mock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    native.pids.return_value = sampling._PidList((), True)
+    native.counter.return_value = 1
+    monkeypatch.setattr(sampling, "read_disk", lambda _path: replace(DISK, available_known=False))
+    assert "disk_available_unknown" in sampling.collect("/example").issues
+
+
+def test_collect_keeps_the_reading_when_the_disk_probe_fails(
+    native: Mock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    native.pids.return_value = sampling._PidList((), True)
+    native.counter.return_value = 1
+    monkeypatch.setattr(sampling, "read_disk", Mock(side_effect=OSError(errno.EIO, "failed")))
+    sample = sampling.collect("/")
+    assert sample.disk is None
+    assert "disk_unavailable" in sample.issues
+    assert sample.pressure == "normal"
+
+
+def volume(monkeypatch: pytest.MonkeyPatch, platform: str, important: int | None) -> None:
+    usage = Mock(f_blocks=1_000, f_bavail=100, f_bfree=150, f_frsize=4_096)
+    monkeypatch.setattr(os, "statvfs", {"/example": usage}.__getitem__)
+    monkeypatch.setattr(sys, "platform", platform)
+    monkeypatch.setattr(sampling, "_important_capacity", {"/example": important}.__getitem__)
+
+
+@pytest.mark.parametrize(
+    ("platform", "important", "available", "source", "known"),
+    [
+        pytest.param("darwin", 900_000, 900_000, "macos_important", True, id="purgeable-space"),
+        pytest.param("darwin", 409_600, 409_600, "macos_important", True, id="nothing-purgeable"),
+        pytest.param("darwin", 409_599, 409_600, "statvfs", True, id="below-free"),
+        pytest.param("darwin", 0, 409_600, "statvfs", False, id="no-answer-from-the-service"),
+        pytest.param("darwin", None, 409_600, "statvfs", False, id="no-value"),
+        pytest.param("darwin", 4_096_001, 409_600, "statvfs", False, id="above-total"),
+        pytest.param("linux", 900_000, 409_600, "statvfs", True, id="other-system"),
+    ],
+)
+def test_disk_available_space_includes_free_space(  # noqa: PLR0913, PLR0917
+    monkeypatch: pytest.MonkeyPatch,
+    platform: str,
+    important: int | None,
+    available: int,
+    source: str,
+    known: bool,
+) -> None:
+    volume(monkeypatch, platform, important)
+    disk = sampling.read_disk("/example")
+    assert (disk.path, disk.total_bytes, disk.free_bytes) == ("/example", 4_096_000, 409_600)
+    assert (disk.available_bytes, disk.available_source, disk.available_known) == (
+        available,
+        source,
+        known,
+    )
+
+
+def test_disk_falls_back_when_core_foundation_fails(monkeypatch: pytest.MonkeyPatch) -> None:
+    volume(monkeypatch, "darwin", 1)
+    failure = Mock(side_effect=OSError(errno.ENOTSUP, "unavailable"))
+    monkeypatch.setattr(sampling, "_important_capacity", failure)
+    disk = sampling.read_disk("/example")
+    assert (disk.available_bytes, disk.available_known) == (409_600, False)
+
+
+def test_disk_figures_come_from_the_volume_a_link_leads_to(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    target = tmp_path.resolve() / "target"
+    target.mkdir()
+    link = tmp_path / "link"
+    link.symlink_to(target)
+    monkeypatch.setattr(sys, "platform", "darwin")
+    monkeypatch.setattr(os, "statvfs", {str(target): Mock(f_blocks=9, f_bavail=3, f_frsize=1)}.get)
+    monkeypatch.setattr(sampling, "_important_capacity", {str(target): 5}.get)
+    disk = sampling.read_disk(str(link))
+    assert (disk.path, disk.free_bytes, disk.available_bytes) == (str(link), 3, 5)
+
+
+def test_disk_probe_gives_up_on_a_blocked_volume(monkeypatch: pytest.MonkeyPatch) -> None:
+    release = threading.Event()
+    monkeypatch.setattr(sampling, "_DISK_PROBE_SECONDS", 0.01)
+    monkeypatch.setattr(sampling, "_volume", lambda _path: release.wait(10))
+    try:
+        with pytest.raises(TimeoutError):
+            sampling.read_disk("/example")
+    finally:
+        release.set()
+
+
+def test_disk_probe_refuses_a_volume_without_capacity(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(sampling, "_volume", lambda path: (path, 0, 0))
+    with pytest.raises(OSError, match="no capacity"):
+        sampling.read_disk("/example")
+
+
+def test_disk_probe_reports_a_missing_path(tmp_path: Path) -> None:
+    with pytest.raises(FileNotFoundError):
+        sampling.read_disk(str(tmp_path / "missing"))
+
+
+class CoreFoundation:
+    def __init__(self, *, url: int = 11, number: int = 22, converts: bool = True) -> None:
+        self.url, self.number, self.converts = url, number, converts
+        self.released: list[int | None] = []
+
+    def bind(self, _library: object, name: str, *_types: object) -> Callable[..., int]:
+        calls: dict[str, Callable[..., int]] = {
+            "CFURLCreateFromFileSystemRepresentation": lambda *_: self.url,
+            "CFURLCopyResourcePropertyForKey": self.copy,
+            "CFNumberGetValue": self.convert,
+            "CFRelease": self.release,
+        }
+        return calls[name]
+
+    def copy(self, _url: int, _key: object, found: Any, _error: None) -> int:
+        found._obj.value = self.number
+        return 1
+
+    def convert(self, _number: object, _kind: int, value: Any) -> int:
+        value._obj.value = 5_000
+        return int(self.converts)
+
+    def release(self, item: Any) -> int:
+        self.released.append(item if isinstance(item, int) else item.value)
+        return 0
+
+
+@pytest.mark.parametrize(
+    ("library", "expected", "released"),
+    [
+        pytest.param(CoreFoundation(), 5_000, [22, 11], id="value"),
+        pytest.param(CoreFoundation(url=0), None, [], id="no-url"),
+        pytest.param(CoreFoundation(number=0), None, [11], id="no-value"),
+        pytest.param(CoreFoundation(converts=False), None, [22, 11], id="not-a-number"),
+    ],
+)
+def test_important_capacity_releases_what_it_created(
+    monkeypatch: pytest.MonkeyPatch,
+    library: CoreFoundation,
+    expected: int | None,
+    released: list[int],
+) -> None:
+    pointer = Mock(wraps=ctypes.c_void_p)
+    pointer.in_dll.return_value = 1
+    monkeypatch.setattr(ctypes, "CDLL", lambda _name: None)
+    monkeypatch.setattr(ctypes, "c_void_p", pointer)
+    monkeypatch.setattr(sampling, "_bind", library.bind)
+    assert sampling._important_capacity("/example") == expected
+    assert library.released == released
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="requires CoreFoundation")
+def test_native_disk_reading_of_the_startup_volume() -> None:
+    disk = sampling.read_disk()
+    assert 0 < disk.free_bytes <= disk.available_bytes <= disk.total_bytes
+    assert sampling._important_capacity("/missing-example-volume") is None
+
+
+@pytest.mark.host_capability
+@pytest.mark.skipif(sys.platform != "darwin", reason="requires CoreFoundation")
+def test_native_available_space_for_a_regular_file(tmp_path: Path) -> None:
+    path = tmp_path / "file"
+    path.touch()
+    assert sampling.read_disk(str(path)).available_known
