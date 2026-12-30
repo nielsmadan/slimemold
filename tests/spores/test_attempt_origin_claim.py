@@ -309,6 +309,28 @@ def test_only_the_exact_reply_to_the_challenge_nominates_a_pull_request(
     assert task.queries == []
 
 
+def test_a_claim_counts_after_queued_messages_and_an_answered_expired_prompt(
+    task: CodeTask,
+) -> None:
+    expired = task.ask()
+    old_prompt, old_line = task.site.sends[-1][5], task.line(PULL)
+    with transaction(task.directory, initialize=False) as db:
+        db.execute("UPDATE attempt_origin_claim_exchanges SET deadline=1")
+    task.ask("--retry", expired["challenge"])
+    task.worker("Ignoring a late message.", request="An earlier message from the lead.")
+    task.worker(old_line, request=old_prompt)
+    task.worker(task.line(PULL))
+    assert task.claim()["state"] == "claimed"
+    assert task.held() == {PULL: task.attempt}
+
+
+def test_a_queued_message_after_the_claim_prompt_is_not_its_answer(task: CodeTask) -> None:
+    task.ask()
+    task.worker(task.line(PULL), request="An earlier message from the lead.")
+    assert task.claim()["state"] == "waiting"
+    assert task.held() == {}
+
+
 def test_a_replaced_conversation_or_another_lead_cannot_claim(task: CodeTask) -> None:
     task.ask()
     task.worker(task.line(PULL))

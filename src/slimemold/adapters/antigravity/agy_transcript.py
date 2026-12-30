@@ -107,23 +107,31 @@ def completed(row: JSON, kind: str, source: str) -> bool:
     return (row.get("type"), row.get("source"), row.get("status")) == (kind, source, "DONE")
 
 
+def finished_input(row: JSON) -> bool:
+    return completed(row, "USER_INPUT", "USER_EXPLICIT")
+
+
 def completed_reply(
-    tail: bytes | None, envelope: str, *, bellhop_waiting: bool = False
+    tail: bytes | None, envelope: str, *, queued_messages: bool = False
 ) -> str | None:
     if tail is None or not tail.endswith(b"\n"):
         return None
     try:
         *prelude, user_line, model_line, _ = tail.rsplit(b"\n", 3)
-        if prelude and not all(finished_non_user_row(record(line)) for line in BytesIO(prelude[0])):
+        before = [record(line) for line in BytesIO(prelude[0])] if prelude else []
+        if not all(
+            finished_non_user_row(row) or (queued_messages and finished_input(row))
+            for row in before
+        ):
             return None
         user, model = record(user_line), record(model_line)
     except (TypeError, ValueError, RecursionError):
         return None
     content, reply = user.get("content"), model.get("content")
     if (
-        completed(user, "USER_INPUT", "USER_EXPLICIT")
+        finished_input(user)
         and isinstance(content, str)
-        and matching_request(content, envelope, bellhop_waiting=bellhop_waiting)
+        and matching_request(content, envelope, bellhop_waiting=queued_messages)
         and completed(model, "PLANNER_RESPONSE", "MODEL")
         and "tool_calls" not in model
         and isinstance(reply, str)

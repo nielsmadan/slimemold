@@ -90,7 +90,7 @@ A worker on this path does not run `slimemold spore claim` or `spore finish` its
    slimemold spore close "$finish_receipt"
    ```
 
-Each exchange lasts 60 seconds, so ask when the worker is idle. Every call takes one step: the first sends the prompt, a later one reads the reply. A reply the worker's transcript dates before the deadline still counts when the next call comes later, as long as nothing else was said in that conversation since. An exchange without such a reply expires and is replaced with `--retry`.
+Each exchange lasts 60 seconds, so ask when the worker is idle. Messages that were already queued reach the worker before the prompt and use up part of that time, but the reply to the prompt still counts. Every call takes one step: the first sends the prompt, a later one reads the reply. A reply the worker's transcript dates before the deadline still counts when the next call comes later, as long as nothing else was said in that conversation since. An exchange without such a reply expires and is replaced with `--retry`.
 
 ### Claim evidence
 
