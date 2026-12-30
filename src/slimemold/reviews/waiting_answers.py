@@ -18,6 +18,7 @@ VERSION = 1
 LIMIT = 4 * 1024 * 1024
 TEXT_LIMIT = 4096
 SECONDS = 30
+REAP_SECONDS = 5
 
 
 @dataclass(frozen=True)
@@ -139,7 +140,7 @@ def write(command: tuple[str, ...], env: Mapping[str, str], answer: Answer) -> s
             with contextlib.suppress(ProcessLookupError):
                 os.killpg(child.pid, signal.SIGKILL)
             with contextlib.suppress(subprocess.TimeoutExpired):
-                child.wait(timeout=1)
+                child.wait(timeout=REAP_SECONDS)
             return "answer-command-timeout"
     except (OSError, ValueError):
         return "answer-command-unavailable"
