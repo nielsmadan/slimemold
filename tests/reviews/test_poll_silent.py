@@ -449,6 +449,46 @@ def test_woken_once_then_told_once_with_preview_and_claimed_pr(
     assert "Reported problem: rate_limit." in sclock.dms[0][1]
 
 
+def test_worker_at_permission_prompt_is_reported_once_without_wake(
+    sclock: SilentClock, capsys: pytest.CaptureFixture[str]
+) -> None:
+    sclock.add_worker(phase="permission", obs_ago=899, mtime_ago=0)
+    sclock.field.native[0]["activity"]["subagents"] = 1
+    assert sclock.run() == 0 and sclock.dms == []
+
+    sclock.now += 1
+    capsys.readouterr()
+    sclock.preview()
+    shown = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    assert [(e["kind"], e["to"]) for e in shown] == [(poll_silent.KIND, ["lead"])]
+
+    assert [sclock.run(), sclock.run()] == [0, 0]
+    [(to, text)] = sclock.dms
+    assert to == "lead"
+    assert text == (
+        f"project/task (attempt {ATTEMPT}) has been waiting at a permission prompt since "
+        f"{poll_silent.iso_utc(NOW - 899)}. Answer or decline it in the worker's terminal."
+    )
+    assert sclock.bellhop_sends == []
+
+
+def test_answered_prompt_gives_no_message_and_next_prompt_counts_anew(sclock: SilentClock) -> None:
+    sid, _ = sclock.add_worker(phase="permission", obs_ago=600, mtime_ago=600)
+    assert sclock.run() == 0
+    sclock.now += 300
+    sclock.update(sid, phase="working", at=sclock.now)
+    assert sclock.run() == 0 and sclock.dms == []
+
+    sclock.update(sid, phase="permission")
+    assert sclock.run() == 0 and sclock.dms == []
+    sclock.now += 900
+    assert sclock.run() == 0 and len(sclock.dms) == 1
+
+    sclock.update(sid, at=sclock.now)
+    sclock.now += 900
+    assert sclock.run() == 0 and len(sclock.dms) == 2
+
+
 def test_not_woken_while_subscription_full_and_unreadable_pace_still_wakes(
     sclock: SilentClock,
 ) -> None:

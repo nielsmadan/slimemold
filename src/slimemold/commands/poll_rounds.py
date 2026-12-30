@@ -617,7 +617,7 @@ def _preview_silent(
             for k in poll_silent.agent_entries(paths.state_dir, ledger):
                 samples[k] = poll_silent.Sample("unknown")
         now = time.time()
-        current = poll_silent.reconcile(ledger, samples)
+        current = poll_silent.with_prompts(poll_silent.reconcile(ledger, samples), samples)
         full = poll_silent.full_subscriptions(config.parent, paths.state_dir, now)
 
         def emit(kind: str, task: str, aid: str, since: int, **extra: object) -> None:
@@ -1194,7 +1194,7 @@ def send_silent(
         for k in poll_silent.agent_entries(paths.state_dir, queue.ledger):
             samples[k] = poll_silent.Sample("unknown")
     now = time.time()
-    queue.advance(poll_silent.reconcile(queue.ledger, samples))
+    queue.advance(poll_silent.with_prompts(poll_silent.reconcile(queue.ledger, samples), samples))
     posting.pending = queue.ledger.pending
     full = poll_silent.full_subscriptions(config.parent, paths.state_dir, now)
     woken_subs: set[str] = set()

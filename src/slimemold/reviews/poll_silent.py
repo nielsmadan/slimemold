@@ -73,6 +73,7 @@ class Entry:
     silent_since: int
     woke_at: int
     told: bool = False
+    prompt: bool = False
 
 
 @dataclass(frozen=True)
@@ -116,6 +117,11 @@ def agent_wake_body(silent_since: int, now: float) -> str:
 
 
 def lead_body(task: str, attempt_id: str, entry: Entry, problem: str | None) -> str:
+    if entry.prompt:
+        return (
+            f"{task} (attempt {attempt_id}) has been waiting at a permission prompt since "
+            f"{iso_utc(entry.silent_since)}. Answer or decline it in the worker's terminal."
+        )
     text = (
         f"{task} (attempt {attempt_id}) has had no activity since {iso_utc(entry.silent_since)}. "
         f"Slime Mold tried to wake it at {iso_utc(entry.woke_at)}, without effect."
@@ -339,6 +345,8 @@ def sample(worker: Worker, report: JSON, table: Mapping[int, Process], now: floa
         or (phase != "working" and phase not in ACTIVE_PHASES)
     ):
         return Sample("unknown")
+    if phase == "permission":
+        return Sample("prompt", stamp.timestamp())
     if agents > 0 or not (phase == "working" or (phase == "idle" and problem in SILENT_PROBLEMS)):
         return Sample("active")
     raw_path = session.get("transcriptPath")
@@ -403,17 +411,33 @@ def full_subscriptions(config_dir: Path, state_dir: Path, now: float) -> frozens
     )
 
 
+def continues(entry: Entry, seen: Sample) -> bool:
+    if seen.status == "unknown":
+        return True
+    if seen.status != ("prompt" if entry.prompt else "silent"):
+        return False
+    if seen.last_activity is None:
+        return True
+    if entry.prompt:
+        return int(seen.last_activity) <= entry.silent_since
+    return seen.last_activity <= entry.woke_at + WAKE_GRACE
+
+
+def with_prompts(ledger: Ledger, samples: Mapping[str, Sample]) -> Ledger:
+    since = {
+        k: int(seen.last_activity)
+        for k, seen in samples.items()
+        if k not in ledger.entries and seen.status == "prompt" and seen.last_activity is not None
+    }
+    found = {k: Entry(at, at, prompt=True) for k, at in since.items()}
+    return replace(ledger, entries={**ledger.entries, **found})
+
+
 def reconcile(ledger: Ledger, samples: Mapping[str, Sample]) -> Ledger:
     entries = {
         k: e
         for k, e in ledger.entries.items()
-        if (seen := samples.get(k)) is not None
-        and seen.status not in ("absent", "excluded", "active")
-        and not (
-            seen.status == "silent"
-            and seen.last_activity is not None
-            and seen.last_activity > e.woke_at + WAKE_GRACE
-        )
+        if (seen := samples.get(k)) is not None and continues(e, seen)
     }
     return Ledger(entries, tuple(n for n in ledger.pending if n.message or attempt(n) in entries))
 
@@ -522,16 +546,18 @@ def load(path: Path) -> tuple[Ledger, str | None]:
         for k, v in data["entries"].items():
             checked_id(k, "attempt")
             since, woke, told = v["silent_since"], v["woke_at"], v["told"]
+            prompt = v.get("prompt", False)
             if (
                 type(since) is not int
                 or type(woke) is not int
                 or type(told) is not bool
+                or type(prompt) is not bool
                 or min(since, woke) < 0
             ):
                 raise ValueError("invalid silent entry")
             datetime.fromtimestamp(since, UTC)
             datetime.fromtimestamp(woke, UTC)
-            entries[k] = Entry(since, woke, told)
+            entries[k] = Entry(since, woke, told, prompt)
         pending = tuple(pending_notice(item) for item in data["pending"])
         for n in pending:
             key, _, stamp = n.mark.partition("-")
@@ -568,7 +594,10 @@ def save(path: Path, ledger: Ledger) -> None:
         return
     doc = {
         "version": 1,
-        "entries": {k: asdict(e) for k, e in sorted(ledger.entries.items())},
+        "entries": {
+            k: {name: v for name, v in asdict(e).items() if name != "prompt" or v}
+            for k, e in sorted(ledger.entries.items())
+        },
         "pending": [asdict(n) for n in ledger.pending],
     }
     replace_file(path, json.dumps(doc, sort_keys=True) + "\n")
