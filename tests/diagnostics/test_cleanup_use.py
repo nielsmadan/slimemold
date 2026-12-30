@@ -1,0 +1,279 @@
+import os
+import shutil
+import sqlite3
+import subprocess
+import sys
+from collections.abc import Mapping, Sequence
+from contextlib import closing
+from dataclasses import replace
+from datetime import UTC, datetime
+from pathlib import Path
+
+import pytest
+
+from fixtures.cleanup_fixture import NOTHING
+from slimemold.diagnostics import cleanup_use
+from slimemold.diagnostics.cleanup_use import (
+    InUse,
+    OpenAttempt,
+    Place,
+    Unknown,
+    check_coverage,
+    launch_generations,
+    open_attempts,
+    open_files,
+    parse_lsof,
+    path_links,
+    reason,
+    session_paths,
+)
+from slimemold.runtime.leftover_sessions import Generation
+from slimemold.runtime.self_exit import Process
+from slimemold.sessions.attached_records import AttachedRecord, write_record
+from slimemold.spores import dispatch
+
+HOME = Path("/home/me")
+PATH = HOME / "work/widget/task-1"
+LSOF = pytest.mark.skipif(
+    not (os.access(cleanup_use.LSOF, os.X_OK) or shutil.which("lsof")), reason="needs lsof"
+)
+
+
+def test_lsof_output_keeps_paths_with_their_command() -> None:
+    raw = b"p12\ncvim\nfcwd\nn/work/a\nf3\nn/work/a b\nf4\nn*:80\np13\nczsh\nfcwd\nn/work/a\n"
+
+    found = parse_lsof(raw, 1)
+
+    assert (found.pids, found.names) == (
+        frozenset({12, 13}),
+        {"/work/a": "vim", "/work/a b": "vim"},
+    )
+
+
+def test_folders_this_process_holds_open_are_not_in_use() -> None:
+    found = parse_lsof(b"p12\ncpython\nf3\nn/work/a\n", 12)
+
+    assert (found.names, found.own) == ({}, frozenset({"/work/a"}))
+
+
+@LSOF
+def test_lsof_sees_a_working_directory_and_an_open_file(tmp_path: Path) -> None:
+    root = tmp_path.resolve()
+    (root / "cwd").mkdir()
+    held = root / "held.txt"
+    held.write_text("x")
+    script = f"import sys; f = open({str(held)!r}); print('up', flush=True); sys.stdin.read()"
+    with subprocess.Popen(
+        [sys.executable, "-c", script],
+        cwd=root / "cwd",
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+    ) as child:
+        assert child.stdout is not None
+        child.stdout.readline()
+        found = open_files({"PATH": os.environ["PATH"]}, (root,))
+        child.communicate(b"")
+
+    assert child.pid in found.pids
+    assert {str(root / "cwd"), str(held)} <= found.names.keys()
+
+
+def fake_lsof(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, body: str) -> None:
+    script = tmp_path / "lsof"
+    script.write_text(f"#!/bin/sh\n{body}\n")
+    script.chmod(0o755)
+    monkeypatch.setattr(cleanup_use, "LSOF", str(script))
+
+
+@pytest.mark.parametrize(
+    ("body", "message"),
+    [
+        pytest.param("exit 1", "lsof exited 1", id="fails"),
+        pytest.param("echo p1", "does not show this process", id="incomplete"),
+        pytest.param(f"echo p{os.getpid()}", "under that name", id="other-spelling"),
+    ],
+)
+def test_lsof_that_cannot_be_trusted_is_unknown(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, body: str, message: str
+) -> None:
+    fake_lsof(tmp_path, monkeypatch, body)
+
+    with pytest.raises(Unknown, match=message):
+        open_files({"PATH": os.defpath}, (tmp_path,))
+
+
+def test_lsof_that_hangs_is_unknown(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    fake_lsof(tmp_path, monkeypatch, "exec sleep 5")
+    monkeypatch.setattr(cleanup_use, "LSOF_SECONDS", 0.2)
+
+    with pytest.raises(Unknown, match="timed out"):
+        open_files({"PATH": os.defpath}, (tmp_path,))
+
+
+def test_live_launch_that_lsof_does_not_show_is_unknown() -> None:
+    start = datetime.fromtimestamp(100, UTC)
+    table = {7: Process(1, start, "claude")}
+
+    check_coverage([Generation(7, 99)], table, frozenset(), lambda: table)
+    with pytest.raises(Unknown, match="live launch"):
+        check_coverage([Generation(7, 100)], table, frozenset(), lambda: table)
+
+
+def test_launch_that_ended_while_lsof_ran_is_no_problem() -> None:
+    table = {7: Process(1, datetime.fromtimestamp(100, UTC), "claude")}
+
+    check_coverage([Generation(7, 100)], table, frozenset(), dict)
+
+
+def attempt(task: str = "x", brief: str = "", checkout: str | None = None) -> InUse:
+    return replace(NOTHING, attempts=(OpenAttempt(task, brief, checkout),))
+
+
+def reporter(*records: Mapping[str, object], problems: Sequence[str] = (), usable: bool = True):  # type: ignore[no-untyped-def]
+    return lambda: ({("claude", "s"): list(records)}, list(problems), usable)
+
+
+def test_folders_of_running_sessions_are_listed() -> None:
+    ask = reporter(
+        {"running": True, "session": {"cwd": "/work/a"}},
+        {"running": False, "session": {"cwd": "/work/b"}},
+        {"session": {"cwd": "/work/c"}},
+    )
+
+    assert session_paths(ask) == ("/work/a", "/work/c")
+
+
+@pytest.mark.parametrize(
+    ("ask", "message"),
+    [
+        pytest.param(reporter(problems=["state unreadable"]), "state unreadable", id="problem"),
+        pytest.param(reporter(usable=False), "no usable answer", id="unusable"),
+        pytest.param(reporter({"running": True, "session": {}}), "which folder", id="no-folder"),
+    ],
+)
+def test_uncertain_session_list_is_unknown(ask: cleanup_use.Reporter, message: str) -> None:
+    with pytest.raises(Unknown, match=message):
+        session_paths(ask)
+
+
+def test_only_open_attempts_are_listed(tmp_path: Path) -> None:
+    with dispatch.transaction(tmp_path, initialize=True) as db:
+        db.execute("CREATE TABLE attempts (attempt_id TEXT PRIMARY KEY, receipt TEXT) STRICT")
+        db.execute("CREATE TABLE attempt_acceptances (attempt_id TEXT PRIMARY KEY) STRICT")
+        for number, task in ((1, "running"), (2, "accepted")):
+            db.execute(
+                "INSERT INTO requests VALUES ('widget',?,'lead','worker','brief',?)",
+                (task, f"{number:032x}"),
+            )
+            db.execute("INSERT INTO attempts VALUES (?,?)", (f"{number:032x}", f"{number:032x}"))
+        db.execute("INSERT INTO attempt_acceptances VALUES (?)", (f"{2:032x}",))
+
+    assert open_attempts(tmp_path) == (OpenAttempt("running", "brief", None),)
+
+
+def test_missing_dispatch_store_has_no_open_attempts(tmp_path: Path) -> None:
+    assert open_attempts(tmp_path) == ()
+
+
+def test_unreadable_dispatch_store_is_unknown(tmp_path: Path) -> None:
+    with closing(sqlite3.connect(tmp_path / dispatch.NAME)) as db:
+        db.execute("PRAGMA user_version = 9")
+    (tmp_path / dispatch.NAME).chmod(0o600)
+
+    with pytest.raises(Unknown, match="dispatch"):
+        open_attempts(tmp_path)
+
+
+def test_every_hop_of_a_link_on_path_counts(tmp_path: Path) -> None:
+    root = tmp_path.resolve()
+    for name in ("bin", "tree", "store"):
+        (root / name).mkdir()
+    (root / "store/tool").write_text("x")
+    (root / "tree/tool").symlink_to("../store/tool")
+    (root / "bin/tool").symlink_to("../tree/tool")
+
+    found = path_links(f"{root / 'bin'}:relative:{root / 'absent'}")
+
+    assert {str(root / "bin"), str(root / "tree/tool"), str(root / "store/tool")} <= set(found)
+
+
+@pytest.mark.parametrize(
+    ("use", "expected"),
+    [
+        pytest.param(NOTHING, None, id="free"),
+        pytest.param(replace(NOTHING, open_paths={f"{PATH}0/a": "vim"}), None, id="sibling"),
+        pytest.param(
+            replace(NOTHING, open_paths={str(PATH).upper(): "vim"}), "open_files", id="letter-case"
+        ),
+        pytest.param(replace(NOTHING, session_paths=(f"{PATH}/a",)), "live_session", id="session"),
+        pytest.param(replace(NOTHING, path_links=(f"{PATH}/bin/x",)), "on_path", id="on-path"),
+        pytest.param(attempt(task="task-1-fix"), "open_dispatch_attempt", id="longer-task-name"),
+        pytest.param(attempt(task="widget"), "open_dispatch_attempt", id="folder-around"),
+        pytest.param(attempt(task="work"), None, id="root"),
+        pytest.param(
+            attempt(brief="in ~/work/widget/task-1."), "open_dispatch_attempt", id="in-brief"
+        ),
+        pytest.param(attempt(brief="in ~/work/widget/task-12"), None, id="other-folder-in-brief"),
+        pytest.param(attempt(checkout=f"{PATH}/a"), "open_dispatch_attempt", id="checkout-inside"),
+        pytest.param(
+            attempt(checkout=str(PATH.parent)), "open_dispatch_attempt", id="checkout-around"
+        ),
+    ],
+)
+def test_reason_names_what_uses_a_folder(use: InUse, expected: str | None) -> None:
+    found = reason(use, Place(PATH, HOME, HOME / "work"))
+
+    assert (found[0] if found is not None else None) == expected
+
+
+def test_session_around_build_output_uses_it() -> None:
+    use = replace(NOTHING, session_paths=(str(PATH.parent),))
+
+    assert reason(use, Place(PATH, HOME, HOME / "work", part_of_folder=True)) is not None
+    assert reason(use, Place(PATH, HOME, HOME / "work")) is None
+
+
+@pytest.mark.parametrize(
+    "folder",
+    [
+        pytest.param(PATH / "crate", id="beside"),
+        pytest.param(Path(str(PATH.parent).upper()), id="further-out-in-other-letter-case"),
+    ],
+)
+def test_session_in_a_folder_around_build_output_uses_it(folder: Path) -> None:
+    use = replace(NOTHING, session_paths=(str(folder),))
+    place = Place(PATH / "target", HOME, HOME / "work", part_of_folder=True)
+
+    assert reason(use, place) == ("live_session", None)
+
+
+def test_running_side_session_is_a_live_launch(tmp_path: Path) -> None:
+    clock = tmp_path / "clock"
+    clock.mkdir(mode=0o700)
+    pin = Generation(41, 100)
+    record = AttachedRecord(
+        "a" * 32, "side", "lead", "lead-side", "claude", "s", None, 100, None, pin, None
+    )
+    path = write_record(clock, record)
+
+    assert launch_generations(clock) == {pin}
+
+    path.write_text("{")
+    with pytest.raises(Unknown):
+        launch_generations(clock)
+
+
+def test_unreadable_process_list_is_unknown(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def broken() -> dict[int, Process]:
+        raise ValueError("unexpected line")
+
+    monkeypatch.setattr(cleanup_use, "processes", broken)
+
+    with pytest.raises(Unknown, match="unexpected line"):
+        cleanup_use.look((tmp_path,), {}, reporter(), "", ())
+
+
+def test_path_that_lsof_would_escape_is_unsupported() -> None:
+    assert reason(NOTHING, Place(HOME / "wörk", HOME)) == ("unsupported_path", None)

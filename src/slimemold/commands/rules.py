@@ -16,6 +16,7 @@ from slimemold.config.rule_store import STORE, installed_bytes, link_target, reg
 from slimemold.config.sync import Settings, check_output_collisions
 from slimemold.diagnostics import (
     alert_copies,
+    cleanup_config,
     digest,
     leftover_alerts,
     leftover_coverage,
@@ -77,6 +78,9 @@ KINDS = {
     alert_copies.CONFIG: route_reader(alert_copies.load_agents, frozenset),
     "alerts.toml": route_reader(load_room),
     attached_idle.CONFIG: route_reader(attached_idle.load_settings),
+    cleanup_config.CONFIG: route_reader(
+        lambda path: cleanup_config.load_settings(path, home=service_policy.account_home())
+    ),
     "digest.toml": route_reader(lambda path: digest.load_settings(path, path.parent)),
     leftover_alerts.CONFIG: route_reader(leftover_alerts.enabled),
     leftover_coverage.CONFIG: route_reader(leftover_alerts.enabled),
@@ -359,6 +363,7 @@ def publish(config: Path, old: Manifest, plan: Install) -> None:
             name: plan.after[name]
             for name in (
                 recipient_list.CONFIG,
+                cleanup_config.CONFIG,
                 pace_config.CONFIG,
                 standards_config.CONFIG,
                 usage_config.CONFIG,

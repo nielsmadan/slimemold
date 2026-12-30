@@ -19,6 +19,7 @@ from slimemold.config.sync import Settings as SyncSettings
 from slimemold.config.sync import load_settings, parse_settings
 from slimemold.diagnostics import (
     alert_copies,
+    cleanup_store,
     digest_rate_limits,
     digest_stalled,
     digest_tasks,
@@ -807,8 +808,16 @@ def prune_attached_sessions(directory: Path, before: int) -> None:
         _common.to_stderr(json.dumps(_common.error_event("prune-attached-sessions", exc)))
 
 
-def prune_records(state_dir: Path, store: Path, before: int) -> None:
+def prune_cleanup_runs(state_dir: Path, now: int) -> None:
+    try:
+        cleanup_store.prune(state_dir, datetime.fromtimestamp(now).astimezone())
+    except (OSError, ValueError) as exc:
+        _common.to_stderr(json.dumps(_common.error_event("prune-cleanup-runs", exc)))
+
+
+def prune_records(state_dir: Path, store: Path, before: int, now: int) -> None:
     prune_history(store, before)
     prune_launches(state_dir / "launches", before)
     prune_child_runs(state_dir, before)
     prune_attached_sessions(state_dir / attached_records.DIRECTORY, before)
+    prune_cleanup_runs(state_dir, now)

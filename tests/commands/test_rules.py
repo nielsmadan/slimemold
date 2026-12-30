@@ -16,6 +16,7 @@ from slimemold.config.sync import load_settings
 from slimemold.diagnostics import (
     alert_copies,
     alerts,
+    cleanup_config,
     digest,
     leftover_alerts,
     leftover_coverage,
@@ -573,10 +574,12 @@ owners = ["example", "other"]
 review = "author"
 """
 READY = b'list_command = ["/opt/example/list-ready"]\nowner_field = "who"\nabsent_minutes = 5\n'
+CLEANUP = b'mode = "dry_run"\nwork_roots = ["/srv/work"]\nclone_roots = ["/srv/clones"]\n'
 SET = {
     COPIES: b'agents = ["example"]\n',
     ALERT: FIRST,
     attached_idle.CONFIG: b"idle_hours = 24\n",
+    cleanup_config.CONFIG: CLEANUP,
     "digest.toml": DIGEST,
     leftover_alerts.CONFIG: b"enabled = true\n",
     leftover_coverage.CONFIG: b"enabled = false\n",
@@ -603,6 +606,7 @@ NEXT = {
     attached_idle.CONFIG: (
         b'idle_hours = 48\nexclusion_command = ["/opt/example/check-excluded", "{session}"]\n'
     ),
+    cleanup_config.CONFIG: CLEANUP.replace(b"dry_run", b"apply"),
     "digest.toml": DIGEST.replace(b'"08:00"', b'"09:00"'),
     leftover_alerts.CONFIG: b"enabled = false\n",
     leftover_coverage.CONFIG: b"enabled = true\n",
@@ -630,6 +634,7 @@ INVALID = {
         b"idle_hours = 0\n",
         "expected idle_hours, a whole number of at least 1",
     ),
+    cleanup_config.CONFIG: (b'work_roots = ["/srv/work"]\n', "work_roots need clone_roots"),
     "digest.toml": (
         DIGEST.replace(b'order_field = "rank"\n', b""),
         f"tasks: {digest.TASKS_EXPECTED}; unexpected [], missing ['order_field']",
@@ -693,6 +698,7 @@ READERS = {
     COPIES: alert_copies.load_agents,
     ALERT: alerts.load_room,
     attached_idle.CONFIG: attached_idle.load_settings,
+    cleanup_config.CONFIG: lambda path: cleanup_config.load_settings(path, home=path.parent),
     "digest.toml": lambda path: digest.load_settings(path, path.parent),
     leftover_alerts.CONFIG: leftover_alerts.enabled,
     leftover_coverage.CONFIG: leftover_alerts.enabled,
@@ -1018,6 +1024,7 @@ def test_a_kept_file_is_checked_against_the_recipient_lists_again(
             COPIES: "unchanged",
             ALERT: "unchanged",
             attached_idle.CONFIG: "unchanged",
+            cleanup_config.CONFIG: "unchanged",
             "digest.toml": "unchanged",
             leftover_alerts.CONFIG: "unchanged",
             leftover_coverage.CONFIG: "unchanged",

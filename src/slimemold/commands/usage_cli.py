@@ -5,7 +5,6 @@ import fcntl
 import json
 import os
 import stat
-import subprocess
 import sys
 import tempfile
 import time
@@ -18,6 +17,7 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 from slimemold import __version__
+from slimemold.commands.common import spawn_detached
 from slimemold.config import clock_install, service_policy, sync
 from slimemold.diagnostics import usage_runner
 from slimemold.diagnostics.usage_aggregate import (
@@ -442,18 +442,6 @@ def _record_clean_refresh(
     )
 
 
-def _default_spawn(argv: Sequence[str], env: Mapping[str, str]) -> subprocess.Popen[bytes]:
-    return subprocess.Popen(
-        list(argv),
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-        env=dict(env),
-        start_new_session=True,
-        close_fds=True,
-    )
-
-
 def _already_refreshed(report_path: Path, settings: Settings, day: str) -> bool:
     saved, unreadable = load_saved_report(report_path)
     return (
@@ -575,7 +563,7 @@ def schedule_refresh(
     now: datetime | None = None,
 ) -> str:
     return schedule_refresh_with(
-        config_path, state_dir, home=home, env=env, now=now, spawner=_default_spawn
+        config_path, state_dir, home=home, env=env, now=now, spawner=spawn_detached
     )
 
 
@@ -586,7 +574,7 @@ def schedule_refresh_with(  # noqa: PLR0913
     home: Path,
     env: Mapping[str, str],
     now: datetime | None = None,
-    spawner: Spawner = _default_spawn,
+    spawner: Spawner = spawn_detached,
 ) -> str:
     current = datetime.now(UTC) if now is None else now
     try:

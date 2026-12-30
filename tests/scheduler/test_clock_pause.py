@@ -23,6 +23,7 @@ from slimemold.config import clock_install, service_policy
 from slimemold.config.clock_install import ClockInstallation
 from slimemold.diagnostics import (
     alert_copies,
+    cleanup_store,
     digest_rate_limits,
     leftover_alerts,
     leftover_coverage,
@@ -43,6 +44,7 @@ from slimemold.runtime.store import (
     append,
     connect,
     finished_after,
+    new_run_id,
     read,
     record_observation,
 )
@@ -2823,3 +2825,53 @@ def test_a_damaged_setting_or_ledger_is_reported_and_the_room_still_gets_its_mes
     assert (event["event"], event["status"]) == ("alert-copy", "error")
     assert (len(copying.room.keys()), copying.sent()) == (1, [])
     assert path.read_text() == "{"
+
+
+@pytest.mark.parametrize(
+    ("args", "expected"),
+    [
+        pytest.param(["poll", "--as-clock", "--apply"], 1, id="service-poll"),
+        pytest.param(["poll", "--as-clock"], 0, id="preview"),
+        pytest.param(["tick", "--as-clock", "--apply"], 0, id="tick"),
+    ],
+)
+def test_only_the_applied_service_poll_starts_the_cleanup(
+    clock_home: Path,
+    policy: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    args: list[str],
+    expected: int,
+) -> None:
+    started: list[Path] = []
+    monkeypatch.setattr(
+        "slimemold.commands.cleanup_cli.start_due",
+        lambda paths, secrets, now: started.append(paths.state_dir),
+    )
+    monkeypatch.setattr("slimemold.commands.poll.run_poll_job", lambda *_, **__: 0)
+
+    assert main(args) == 0
+    assert started == [clock_home] * expected
+
+
+def test_paused_clock_starts_no_cleanup(
+    clock_home: Path, policy: Path, marker_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    marker = marker_dir / "paused"
+    marker.touch()
+    set_marker(policy, marker)
+    monkeypatch.setattr(
+        "slimemold.commands.cleanup_cli.start_due",
+        lambda *_: pytest.fail("started during a pause"),
+    )
+
+    assert main(["poll", "--as-clock", "--apply"]) == 0
+
+
+def test_nudge_removes_old_cleanup_records(clock_home: Path, policy: Path) -> None:
+    without_nudges(clock_home)
+    old = cleanup_store.run_path(clock_home, datetime(2020, 1, 1, tzinfo=UTC), new_run_id())
+    cleanup_store.save(old, {})
+
+    main(["nudge", "--as-clock", "--apply"])
+
+    assert not old.exists()
