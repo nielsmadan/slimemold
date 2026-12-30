@@ -12,6 +12,7 @@ from slimemold.runtime.layout import LEVELS, valid_name
 
 NAME = "dispatch.sqlite3"
 MAX_BRIEF_BYTES = 16 * 1024
+READ_TRIES, READ_PAUSE = 5, 0.01
 SCHEMA = """
 CREATE TABLE requests (
     project TEXT NOT NULL,
@@ -109,6 +110,21 @@ def table_exists(db: sqlite3.Connection, table: str) -> bool:
     return found.fetchone() is not None
 
 
+def begin_read(db: sqlite3.Connection) -> None:
+    for left in reversed(range(READ_TRIES)):
+        db.execute("BEGIN")
+        try:
+            db.execute("PRAGMA user_version").fetchone()
+        except sqlite3.OperationalError as exc:
+            # A writer that rolls back at this moment looks like one that died with its journal left.
+            if left == 0 or exc.sqlite_errorcode != sqlite3.SQLITE_READONLY_ROLLBACK:
+                raise
+            db.rollback()
+            time.sleep(READ_PAUSE)
+        else:
+            return
+
+
 @contextmanager
 def transaction(
     directory: Path,
@@ -135,7 +151,7 @@ def transaction(
     ):
         db.execute("PRAGMA foreign_keys = ON")
         if read_only:
-            db.execute("BEGIN")
+            begin_read(db)
         else:
             db.execute("BEGIN EXCLUSIVE" if exclusive else "BEGIN IMMEDIATE")
         version = db.execute("PRAGMA user_version").fetchone()[0]
