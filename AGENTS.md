@@ -184,7 +184,9 @@ installed wheel build. `scripts/migrate_layout.py` converts open branches using
   `adapters/pi.ts`), `adapters/antigravity/` (including `antigravity_profile.py`), and shared
   `adapters/child_io.py`. Harness subpackages never import each other.
 - `watchdog/`: standalone Rust crate, toolchain pinned in `rust-toolchain.toml`; its launchd plist
-  and example config live beside it.
+  and example config live beside it. It builds two programs: `watchdog`, and `slimemold-fleet`
+  (`src/fleet.rs`), the administrator's command that writes and removes the pause marker as root.
+  The latter runs as root from fixed paths, so give it no override, test mode or configured command.
 - `tests/`: mirrors the workflow folders (`runtime/`, `scheduler/`, `config/`, `spores/`,
   `sessions/`, `adapters/{claude,codex,pi,antigravity}/`, `fleet_cycle/`, `providers/`, `reviews/`,
   `diagnostics/`, `jobs/`, `watches/`, `install/`, `commands/`), plus shared helpers in `tests/fixtures/` and root cross-cutting

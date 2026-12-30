@@ -2,7 +2,7 @@ use std::ffi::OsStr;
 use std::fs::{self, File, OpenOptions};
 use std::io::{ErrorKind, Read, Write};
 use std::os::fd::OwnedFd;
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use rustix::fs::{AtFlags, Mode, OFlags, Stat, fstat, open, openat, stat, statat, unlinkat};
@@ -213,6 +213,14 @@ pub(crate) fn remove_marker(path: &Path) -> Result<MarkerRemoval, String> {
 }
 
 fn write_atomic(path: &Path, text: &str) -> Result<(), String> {
+    write_atomic_as(path, text, None)
+}
+
+pub(crate) fn write_atomic_as(
+    path: &Path,
+    text: &str,
+    exact_mode: Option<u32>,
+) -> Result<(), String> {
     let dir = path
         .parent()
         .ok_or_else(|| format!("{}: no directory", path.display()))?;
@@ -220,7 +228,7 @@ fn write_atomic(path: &Path, text: &str) -> Result<(), String> {
         .file_name()
         .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
     let tmp = dir.join(format!(".{name}.{}.tmp", std::process::id()));
-    let written = write_new(&tmp, text)
+    let written = write_new(&tmp, text, exact_mode)
         .and_then(|()| fs::rename(&tmp, path).map_err(|err| format!("{}: {err}", path.display())));
     if written.is_err() {
         let _ = fs::remove_file(&tmp);
@@ -231,7 +239,7 @@ fn write_atomic(path: &Path, text: &str) -> Result<(), String> {
         .map_err(|err| format!("{}: {err}", dir.display()))
 }
 
-fn write_new(tmp: &Path, text: &str) -> Result<(), String> {
+fn write_new(tmp: &Path, text: &str, exact_mode: Option<u32>) -> Result<(), String> {
     let fail = |err: std::io::Error| format!("{}: {err}", tmp.display());
     let _ = fs::remove_file(tmp);
     let mut file = OpenOptions::new()
@@ -240,6 +248,10 @@ fn write_new(tmp: &Path, text: &str) -> Result<(), String> {
         .mode(0o644)
         .open(tmp)
         .map_err(fail)?;
+    if let Some(mode) = exact_mode {
+        file.set_permissions(fs::Permissions::from_mode(mode))
+            .map_err(fail)?;
+    }
     file.write_all(text.as_bytes()).map_err(fail)?;
     file.sync_all().map_err(fail)
 }

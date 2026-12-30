@@ -123,7 +123,7 @@ fn load_as(path: &Path, uid: u32) -> Result<Config, String> {
     })
 }
 
-fn pause_marker_from(policy: &str) -> Result<PathBuf, String> {
+pub(crate) fn pause_marker_from(policy: &str) -> Result<PathBuf, String> {
     let table: toml::Table = toml::from_str(policy).map_err(|err| err.to_string())?;
     let marker = table
         .get("pause_marker")
