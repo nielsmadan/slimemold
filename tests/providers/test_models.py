@@ -1,3 +1,4 @@
+import time
 import urllib.request
 from dataclasses import replace
 from typing import Any, Self
@@ -410,9 +411,46 @@ def test_serialize_round_trip_and_rejects_bad_state() -> None:
         b'{"schema_version": 2, "attempted": true, "fetched_at": null, "index_version": null, "problem": null, "models": []}',
         b'{"schema_version": 1, "attempted": false, "fetched_at": null, "index_version": null, "problem": null, "models": []}',
         b'{"schema_version": 1, "attempted": true, "fetched_at": true, "index_version": null, "problem": null, "models": []}',
+        b'{"schema_version": 1, "attempted": true, "fetched_at": 1800000000000, "index_version": null, "problem": null, "models": []}',
+        (
+            b'{"schema_version": 1, "attempted": true, "fetched_at": 1700000000, '
+            b'"index_version": null, "problem": null, "models": ['
+            b'{"name": "Acme", "slug": "acme", "release_slug": "acme", "creator": "acme", '
+            b'"effort": "high", "score": '
+            + str(10**330).encode()
+            + b', "cost_per_task_usd": 0.5}]}'
+        ),
+        (
+            b'{"schema_version": 1, "attempted": true, "fetched_at": 1700000000, '
+            b'"index_version": null, "problem": null, "models": ['
+            b'{"name": "Acme", "slug": "acme", "release_slug": "acme", "creator": "acme", '
+            b'"effort": "high", "score": 50.0, "cost_per_task_usd": '
+            + str(10**330).encode()
+            + b"}]}"
+        ),
     ):
         with pytest.raises(models.ModelsError):
             models.deserialize_state(bad)
+
+
+def test_flatten_api_and_version_treat_huge_int_as_none() -> None:
+    huge = 10**330
+    rec = models.flatten_api(
+        {
+            "slug": "acme-huge-high",
+            "effort": {"slug": "high"},
+            "evaluations": {"artificial_analysis_intelligence_index": huge},
+            "artificial_analysis_intelligence_index_cost": {"cost_per_task": {"total_cost": huge}},
+        }
+    )
+    assert rec.score is None
+    assert rec.cost_per_task_usd is None
+    _, _, versions = models._parse_page(
+        b'{"intelligence_index_version": '
+        + str(huge).encode()
+        + b', "data": [], "pagination": {"has_more": false}}'
+    )
+    assert versions == set()
 
 
 def test_parse_page_extracts_per_record_version_and_rejects_bad_pagination() -> None:
@@ -450,10 +488,15 @@ def test_fetch_models_enforces_total_timeout_and_max_pages(
     class _FakeResponse:
         def __init__(self, payload: bytes, length: int | None = None) -> None:
             self._payload = payload
+            self._pos = 0
             self.length = length
 
-        def read(self, _limit: int) -> bytes:
-            return self._payload
+        def read(self, limit: int) -> bytes:
+            if self._pos >= len(self._payload):
+                return b""
+            chunk = self._payload[self._pos : self._pos + limit]
+            self._pos += len(chunk)
+            return chunk
 
         def __enter__(self) -> Self:
             return self
@@ -462,16 +505,15 @@ def test_fetch_models_enforces_total_timeout_and_max_pages(
             return None
 
     class _FakeOpener:
-        def __init__(self, response: _FakeResponse) -> None:
-            self._response = response
+        def __init__(self, payload: bytes, length: int | None = None) -> None:
+            self._payload = payload
+            self._length = length
 
         def open(self, _req: object, timeout: float) -> _FakeResponse:
-            return self._response
+            return _FakeResponse(self._payload, self._length)
 
     more = b'{"intelligence_index_version": "v1", "data": [], "pagination": {"has_more": true}}'
-    monkeypatch.setattr(
-        urllib.request, "build_opener", lambda *_handlers: _FakeOpener(_FakeResponse(more))
-    )
+    monkeypatch.setattr(urllib.request, "build_opener", lambda *_handlers: _FakeOpener(more))
     with pytest.raises(models.ModelsError, match="exceeded 2 pages"):
         models.fetch_models(
             "placeholder",
@@ -483,7 +525,7 @@ def test_fetch_models_enforces_total_timeout_and_max_pages(
     monkeypatch.setattr(
         urllib.request,
         "build_opener",
-        lambda *_handlers: _FakeOpener(_FakeResponse(b"{}", length=10)),
+        lambda *_handlers: _FakeOpener(b"{}", length=10),
     )
     with pytest.raises(models.ModelsError, match="incomplete"):
         models.fetch_models(
@@ -495,7 +537,7 @@ def test_fetch_models_enforces_total_timeout_and_max_pages(
     monkeypatch.setattr(
         urllib.request,
         "build_opener",
-        lambda *_handlers: _FakeOpener(_FakeResponse(b"x" * (models.MAX_PAGE_BYTES + 1))),
+        lambda *_handlers: _FakeOpener(b"x" * (models.MAX_PAGE_BYTES + 1)),
     )
     with pytest.raises(models.ModelsError, match="size limit"):
         models.fetch_models(
@@ -516,15 +558,102 @@ def test_fetch_models_enforces_total_timeout_and_max_pages(
         raise ValueError("invalid header")
 
     monkeypatch.setattr(_FakeOpener, "open", _raise_bad_header)
-    monkeypatch.setattr(
-        urllib.request, "build_opener", lambda *_handlers: _FakeOpener(_FakeResponse(b""))
-    )
+    monkeypatch.setattr(urllib.request, "build_opener", lambda *_handlers: _FakeOpener(b""))
     with pytest.raises(models.ModelsError, match="could not be built"):
         models.fetch_models(
             "bad\r\nkey",
             base_url="http://127.0.0.1:9/api",
             allow_insecure_local=True,
         )
+
+
+def test_fetch_models_rejects_late_last_page(monkeypatch: pytest.MonkeyPatch) -> None:
+    clock = [0.0, 0.5, 0.6, 0.7, 1.5]
+    calls = 0
+
+    def fake_monotonic() -> float:
+        nonlocal calls
+        value = clock[min(calls, len(clock) - 1)]
+        calls += 1
+        return value
+
+    monkeypatch.setattr(time, "monotonic", fake_monotonic)
+
+    class _LastPageResponse:
+        length = None
+
+        def __init__(self) -> None:
+            self._done = False
+
+        def read(self, _limit: int) -> bytes:
+            if self._done:
+                return b""
+            self._done = True
+            return (
+                b'{"intelligence_index_version": "v1", "data": [], '
+                b'"pagination": {"has_more": false}}'
+            )
+
+        def __enter__(self) -> Self:
+            return self
+
+        def __exit__(self, *_args: object) -> None:
+            return None
+
+    class _Opener:
+        def open(self, _req: object, timeout: float) -> _LastPageResponse:
+            return _LastPageResponse()
+
+    monkeypatch.setattr(urllib.request, "build_opener", lambda *_handlers: _Opener())
+    with pytest.raises(models.ModelsError, match="timed out"):
+        models.fetch_models(
+            "placeholder",
+            base_url="http://127.0.0.1:9/api",
+            total_timeout=1.0,
+            allow_insecure_local=True,
+        )
+
+
+def test_fetch_models_stops_slow_chunked_read(monkeypatch: pytest.MonkeyPatch) -> None:
+    clock = [0.0, 0.5, 0.6, 1.5]
+    calls = 0
+    reads = 0
+
+    def fake_monotonic() -> float:
+        nonlocal calls
+        value = clock[min(calls, len(clock) - 1)]
+        calls += 1
+        return value
+
+    monkeypatch.setattr(time, "monotonic", fake_monotonic)
+
+    class _ChunkedResponse:
+        length = None
+
+        def read(self, _limit: int) -> bytes:
+            nonlocal reads
+            reads += 1
+            return b'{"data": ['
+
+        def __enter__(self) -> Self:
+            return self
+
+        def __exit__(self, *_args: object) -> None:
+            return None
+
+    class _Opener:
+        def open(self, _req: object, timeout: float) -> _ChunkedResponse:
+            return _ChunkedResponse()
+
+    monkeypatch.setattr(urllib.request, "build_opener", lambda *_handlers: _Opener())
+    with pytest.raises(models.ModelsError, match="timed out"):
+        models.fetch_models(
+            "placeholder",
+            base_url="http://127.0.0.1:9/api",
+            total_timeout=1.0,
+            allow_insecure_local=True,
+        )
+    assert reads == 1
 
 
 def test_validate_base_url_enforces_https_unless_local_test() -> None:

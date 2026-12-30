@@ -484,6 +484,53 @@ def test_models_show_rejects_non_private_store_file(
     assert doc["problem"] is not None
 
 
+@pytest.mark.parametrize(
+    "payload",
+    [
+        json.dumps(
+            {
+                "schema_version": 1,
+                "attempted": True,
+                "fetched_at": 1800000000000,
+                "index_version": "v1.0",
+                "problem": None,
+                "models": [],
+            }
+        ),
+        (
+            '{"schema_version": 1, "attempted": true, "fetched_at": 1700000000, '
+            '"index_version": "v1.0", "problem": null, "models": ['
+            '{"name": "Acme", "slug": "acme-alpha-high", "release_slug": "acme-alpha", '
+            '"creator": "acme", "effort": "high", "score": '
+            + str(10**330)
+            + ', "cost_per_task_usd": 0.5}]}'
+        ),
+    ],
+)
+def test_models_show_treats_out_of_range_store_values_as_unread(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], payload: str
+) -> None:
+    config, state_dir = _write_installation(tmp_path)
+    state_dir.mkdir(mode=0o700, parents=True)
+    store = state_dir / models.NAME
+    store.write_text(payload, encoding="utf-8")
+    store.chmod(0o600)
+
+    assert (
+        cli.main(["models", "--json", "--config", str(config), "--state-dir", str(state_dir)]) == 0
+    )
+    doc = json.loads(capsys.readouterr().out)
+    assert doc["status"] == "unread"
+    assert doc["fetched_at"] is None
+    assert doc["problem"] is not None
+    assert all(row["score"] is None for row in doc["profiles"])
+
+    assert cli.main(["models", "--config", str(config), "--state-dir", str(state_dir)]) == 0
+    table = capsys.readouterr().out
+    assert "Status: unread" in table
+    assert "no value" in table
+
+
 def test_clock_service_example_models_refresh_job_parses(tmp_path: Path) -> None:
     example = Path(__file__).resolve().parents[2] / "docs" / "clock-service.example.toml"
     text = example.read_text(encoding="utf-8")

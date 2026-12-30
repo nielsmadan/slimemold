@@ -1221,7 +1221,7 @@ Profiles are listed in `profiles.toml` order, with one row per level assignment 
 
 Attribution: benchmark data comes from [Artificial Analysis](https://artificialanalysis.ai) (internal use only with attribution). Costs are API prices of a benchmark task, not subscription costs.
 
-Schedule `slimemold models refresh` once a day with a `[[timed_jobs]]` entry and `optional_secrets = ["ARTIFICIAL_ANALYSIS_KEY"]` in `clock-service.toml`; see [docs/clock-service.example.toml](docs/clock-service.example.toml).
+Schedule `slimemold models refresh` once a day with a `[[timed_jobs]]` entry and `optional_secrets = ["ARTIFICIAL_ANALYSIS_KEY"]` in `clock-service.toml`; see [docs/clock-service.example.toml](docs/clock-service.example.toml). A refresh stops once its 90-second deadline passes (including between response chunks and after the last page), and the timed job's `timeout_secs` remains the hard limit.
 
 ## Daily digest
 

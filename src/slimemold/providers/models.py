@@ -10,6 +10,7 @@ import urllib.parse
 import urllib.request
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import IO, override
 
@@ -28,6 +29,7 @@ TIMEOUT = 30.0
 TOTAL_TIMEOUT = 90.0
 MAX_PAGES = 50
 MAX_PAGE_BYTES = 16 * 1024 * 1024
+CHUNK_BYTES = 65536
 MAX_STORE_BYTES = 16 * 1024 * 1024
 MAX_PROBLEM_LEN = 300
 LOCK_WAIT_SECONDS = 5.0
@@ -86,9 +88,12 @@ def _clean_text(value: object) -> str | None:
 
 
 def _finite_number(value: object) -> Number | None:
-    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
-    return value
+    try:
+        return value if math.isfinite(value) else None
+    except OverflowError:
+        return None
 
 
 def _clean_version(value: object) -> str | None:
@@ -413,8 +418,13 @@ def deserialize_state(raw: bytes) -> ModelsState:
     if data["attempted"] is not True:
         raise ModelsError("Stored models data has an invalid attempted marker.")
     fetched_at = data["fetched_at"]
-    if fetched_at is not None and type(fetched_at) is not int:
-        raise ModelsError("Stored models data has an invalid fetched_at timestamp.")
+    if fetched_at is not None:
+        if type(fetched_at) is not int:
+            raise ModelsError("Stored models data has an invalid fetched_at timestamp.")
+        try:
+            datetime.fromtimestamp(fetched_at, tz=UTC).strftime("%Y-%m-%d %H:%M UTC")
+        except (OverflowError, OSError, ValueError) as exc:
+            raise ModelsError("Stored models data has an invalid fetched_at timestamp.") from exc
     index_version = data["index_version"]
     if index_version is not None and not isinstance(index_version, str):
         raise ModelsError("Stored models data has an invalid index_version.")
@@ -524,7 +534,11 @@ def _parse_page(raw: bytes) -> tuple[list[ModelRecord], bool, set[str]]:
 
 
 def _fetch_page(
-    opener: urllib.request.OpenerDirector, url: str, api_key: str, timeout: float
+    opener: urllib.request.OpenerDirector,
+    url: str,
+    api_key: str,
+    timeout: float,
+    deadline: float,
 ) -> bytes:
     headers = {
         "x-api-key": api_key,
@@ -534,12 +548,19 @@ def _fetch_page(
     try:
         request = urllib.request.Request(url, headers=headers)  # noqa: S310
         with opener.open(request, timeout=timeout) as response:
-            reply = bytes(response.read(MAX_PAGE_BYTES + 1))
-            if len(reply) > MAX_PAGE_BYTES:
-                raise ModelsError("Artificial Analysis response exceeded the size limit.")
+            reply = bytearray()
+            while True:
+                if time.monotonic() >= deadline:
+                    raise ModelsError("Artificial Analysis refresh timed out.")
+                chunk = response.read(min(CHUNK_BYTES, MAX_PAGE_BYTES + 1 - len(reply)))
+                if not chunk:
+                    break
+                reply.extend(chunk)
+                if len(reply) > MAX_PAGE_BYTES:
+                    raise ModelsError("Artificial Analysis response exceeded the size limit.")
             if getattr(response, "length", None):
                 raise ModelsError("Artificial Analysis response was incomplete.")
-            return reply
+            return bytes(reply)
     except urllib.error.HTTPError as exc:
         with contextlib.suppress(Exception):
             exc.close()
@@ -581,15 +602,17 @@ def fetch_models(
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             raise ModelsError("Artificial Analysis refresh timed out.")
-        reply = _fetch_page(opener, _page_url(base_url, page), api_key, min(TIMEOUT, remaining))
+        reply = _fetch_page(
+            opener, _page_url(base_url, page), api_key, min(TIMEOUT, remaining), deadline
+        )
         page_records, has_more, page_versions = _parse_page(reply)
+        if time.monotonic() >= deadline:
+            raise ModelsError("Artificial Analysis refresh timed out.")
         records.extend(page_records)
         versions.update(page_versions)
         if not has_more:
             index_version = next(iter(versions)) if len(versions) == 1 else None
             return FetchResult(tuple(records), index_version)
-        if time.monotonic() >= deadline:
-            raise ModelsError("Artificial Analysis refresh timed out.")
         if page >= max_pages:
             raise ModelsError(f"Artificial Analysis pagination exceeded {max_pages} pages.")
         page += 1
