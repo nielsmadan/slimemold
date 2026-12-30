@@ -245,6 +245,7 @@ class _ServiceTomlOptions:
     poll_interval: int = 1
     poll_timeout: int = 10
     drain_limit_secs: int = 15
+    resources_nice: int = 0
     extra_toml: str = ""
 
 
@@ -297,7 +298,7 @@ def _write_clock_service_toml(path: Path, opts: _ServiceTomlOptions) -> Path:
             "[jobs.resources]",
             "interval_secs = 1",
             "timeout_secs = 10",
-            "nice = 5",
+            f"nice = {opts.resources_nice}",
             "low_priority_io = true",
             "",
             "[jobs.waiting]",
@@ -373,6 +374,7 @@ def _stop_process(proc: subprocess.Popen[str]) -> tuple[str, str]:
     return stdout, stderr
 
 
+@pytest.mark.host_capability
 def test_secret_isolation_nice_and_live_status_end_to_end(tmp_path: Path) -> None:
     home = tmp_path / "home"
     config_home = tmp_path / "xdg-config"
@@ -405,6 +407,7 @@ def test_secret_isolation_nice_and_live_status_end_to_end(tmp_path: Path) -> Non
             store_path=store,
             poll_required=["GH_TOKEN", "GH_TOKEN_EXAMPLE"],
             waiting_required=["GH_TOKEN", "GH_TOKEN_EXAMPLE"],
+            resources_nice=5,
         ),
     )
 
@@ -752,6 +755,7 @@ def test_waiting_refresh_answered_while_poll_hangs(tmp_path: Path) -> None:
     assert proc.returncode == 0, stderr
 
 
+@pytest.mark.host_capability
 def test_extra_timed_job_runs_with_own_secrets_log_and_nice(tmp_path: Path) -> None:
     home = tmp_path / "home"
     config_home = tmp_path / "xdg-config"

@@ -16,6 +16,8 @@ just setup            # uv sync --all-groups and lefthook install
 just check            # check-python (check-static + coverage) and check-watchdog
 just check-static     # ruff lint, ruff format check, strict mypy
 just test             # pytest -n 6 --dist loadgroup -q (SLIMEMOLD_TEST_WORKERS or just workers=N test)
+just test-sandbox     # parallel suite excluding host_capability tests (runs inside an outer OS sandbox)
+just test-host        # only host_capability tests (nested sandbox-exec and os.setpriority; run unsandboxed)
 just coverage         # parallel suite with combined branch coverage; fails under 80%
 just check-watchdog   # cargo fmt --check, clippy -D warnings, cargo test (in watchdog/)
 just format           # ruff format and cargo fmt (writes)

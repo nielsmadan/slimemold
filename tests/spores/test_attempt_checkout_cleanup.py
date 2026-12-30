@@ -4,7 +4,6 @@ import os
 import shutil
 import subprocess
 import sys
-import tempfile
 import time
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
@@ -14,6 +13,7 @@ from uuid import uuid4
 import pytest
 
 from fixtures.dispatch_fixture import STAMP, Worker, ready_worker, request_shutdown
+from fixtures.non_temp import non_temp_dir
 from slimemold import cli
 from slimemold.commands import common as _cmd_common
 from slimemold.diagnostics import queries
@@ -55,8 +55,7 @@ class SandboxEnv:
 
 @pytest.fixture
 def sandbox_env(tmp_path: Path) -> Iterator[SandboxEnv]:
-    with tempfile.TemporaryDirectory(prefix="spore-cleanup-", dir="/var/tmp") as storage:
-        base = Path(storage).resolve()
+    with non_temp_dir("spore-cleanup-") as base:
         root = base / "checkouts"
         root.mkdir(mode=0o700)
         state = tmp_path / "clock"

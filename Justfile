@@ -19,6 +19,12 @@ setup:
 test:
     @env -i PATH="$PATH" HOME="$HOME" TMPDIR="${TMPDIR:-/tmp}" uv run --locked pytest {{_xdist_args}} -q
 
+test-sandbox:
+    @env -i PATH="$PATH" HOME="$HOME" TMPDIR="${TMPDIR:-/tmp}" uv run --locked pytest {{_xdist_args}} -m "not host_capability" -q
+
+test-host:
+    @env -i PATH="$PATH" HOME="$HOME" TMPDIR="${TMPDIR:-/tmp}" uv run --locked pytest {{_xdist_args}} -m host_capability -q
+
 coverage:
     @env -i PATH="$PATH" HOME="$HOME" TMPDIR="${TMPDIR:-/tmp}" uv run --locked pytest {{_xdist_args}} --cov --cov-report=term-missing -q
 
