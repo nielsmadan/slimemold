@@ -8,7 +8,7 @@ import stat
 import subprocess
 import sys
 import tempfile
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, replace
 from pathlib import Path
 from uuid import UUID
@@ -259,7 +259,79 @@ def squash_on_origin(checkout: Path, origin: Path) -> str:
     (metadata / "MERGE_RR").touch()
     (metadata / "rr-cache").mkdir()
     (metadata / "gc.log").write_text("previous garbage collection\n")
+    (metadata / "curtains").mkdir()
+    (metadata / "curtains/passes.jsonl").write_text("{}\n")
     return merged
+
+
+def _record_passes(checkout: Path) -> Path:
+    record = checkout / ".git/curtains/passes.jsonl"
+    record.parent.mkdir()
+    record.write_text("{}\n")
+    return record
+
+
+@pytest.mark.parametrize(
+    ("change", "named"),
+    [
+        (lambda record: None, None),
+        (lambda record: record.with_name("prepared.json").touch(), "curtains/prepared.json"),
+        (lambda record: record.with_name(".passes-1.tmp").touch(), "curtains/.passes-1.tmp"),
+        (
+            lambda record: record.with_name("copy").hardlink_to(record),
+            "curtains/copy, curtains/passes.jsonl",
+        ),
+        (
+            lambda record: record.parent.with_name("description").hardlink_to(record),
+            "curtains/passes.jsonl",
+        ),
+        (lambda record: (record.unlink(), record.symlink_to("../HEAD")), "curtains/passes.jsonl"),
+        (lambda record: (record.unlink(), record.mkdir()), "curtains/passes.jsonl"),
+        (
+            lambda record: (
+                record.unlink(),
+                subprocess.run(["/usr/bin/mkfifo", record], check=True),
+            ),
+            "curtains/passes.jsonl",
+        ),
+        (lambda record: record.unlink(), "curtains"),
+        (lambda record: (shutil.rmtree(record.parent), record.parent.touch()), "curtains"),
+        (
+            lambda record: (
+                record.parent.rename(record.parents[2] / "elsewhere"),
+                record.parent.symlink_to("../elsewhere"),
+            ),
+            "curtains",
+        ),
+        (lambda record: (record.parents[1] / "unknown-tool").mkdir(), "unknown-tool"),
+    ],
+    ids=[
+        "only-the-record",
+        "prepared-release",
+        "interrupted-write",
+        "hard-link-beside",
+        "hard-link-elsewhere",
+        "linked-record",
+        "directory",
+        "special-file",
+        "empty",
+        "file-for-directory",
+        "linked-directory",
+        "unknown-tool",
+    ],
+)
+def test_only_the_plain_record_of_passes_leaves_a_checkout_removable(
+    tmp_path: Path, change: Callable[[Path], object], named: str | None
+) -> None:
+    git(tmp_path, "init", "--template=", "-b", "trunk")
+    git(tmp_path, "commit", "--allow-empty", "-m", "start")
+    change(_record_passes(tmp_path))
+    with spore_checkout.opened_directory(tmp_path / ".git") as metadata:
+        if named is None:
+            assert spore_checkout.refs(metadata)[0]
+        else:
+            with pytest.raises(ValueError, match=re.escape(f"repository state ({named})")):
+                spore_checkout.refs(metadata)
 
 
 def exit_pi(f: Fleet, checkout: Path, *command: str) -> dict[str, str]:
@@ -598,6 +670,44 @@ def test_accepted_cleanup_preserves_an_older_saved_stash(confined: Confined) -> 
         "On trunk: second",
         "On trunk: first",
     ]
+
+
+def _stash_a_note(checkout: Path) -> None:
+    (checkout / "note").write_text("only here")
+    git(checkout, "stash", "push", "--include-untracked")
+
+
+@pytest.mark.parametrize(
+    ("work", "reason"),
+    [
+        (lambda checkout: None, None),
+        (lambda checkout: (checkout / ".gitignore").write_text(""), "uncommitted changes"),
+        (lambda checkout: (checkout / "note").write_text("only here"), "uncommitted changes"),
+        (
+            lambda checkout: git(checkout, "commit", "--allow-empty", "-m", "unpushed"),
+            "refs/heads/trunk",
+        ),
+        (_stash_a_note, "refs/stash"),
+        (lambda checkout: git(checkout, "worktree", "add", "--detach", "../linked"), "worktrees"),
+    ],
+    ids=["clean", "modified", "untracked", "unpushed", "stash", "linked-worktree"],
+)
+def test_the_record_of_passes_changes_no_other_reason_to_keep_a_checkout(
+    confined: Confined, work: Callable[[Path], object], reason: str | None
+) -> None:
+    f = confined.fleet
+    request = Request("widgets", "record-of-passes", "lead", "normal", "fixture")
+    attempt = begin_attempt(f.state, record_request(f.state, request)).id
+    worker = spore_sandbox.prepare(f.state, f.path / "launcher.toml", request, attempt, f.env)
+    assert worker is not None
+    checkout = worker.checkout.path
+    work(checkout)
+    _record_passes(checkout)
+    result = spore_checkout.cleanup(f.state, attempt, f.env, accepted=True)
+    assert result is not None
+    assert result["state"] == ("removed" if reason is None else "retained")
+    assert checkout.exists() == (reason is not None)
+    assert (reason or "") in result.get("detail", "")
 
 
 def test_retirement_cleanup_preserves_an_unpushed_custom_ref(confined: Confined) -> None:
