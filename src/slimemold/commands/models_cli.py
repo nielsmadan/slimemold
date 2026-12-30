@@ -29,6 +29,11 @@ def add_parsers(
     refresh.add_argument(
         "--state-dir", type=Path, default=argparse.SUPPRESS, help="clock state directory"
     )
+    refresh.add_argument(
+        "--scheduled",
+        action="store_true",
+        help="for the clock: exit 0 when a failed fetch is recorded, and say nothing without a key",
+    )
     parser.set_defaults(default_config=config_home / "slimemold" / "config.toml")
 
 
@@ -174,21 +179,24 @@ def _run_show(args: argparse.Namespace, state_dir: Path, env: Mapping[str, str],
     return 0
 
 
-def _run_refresh(
+def _run_refresh(  # noqa: PLR0913
     state_dir: Path,
     env: Mapping[str, str],
     now: Callable[[], float],
     *,
     api_url: str = models.API_URL,
     allow_insecure_local: bool = False,
+    scheduled: bool = False,
 ) -> int:
     api_key = env.get(models.API_KEY_ENV, "").strip()
     if not api_key:
-        print(f"Models refresh is off: {models.API_KEY_ENV} is not set.")
+        if not scheduled:
+            print(f"Models refresh is off: {models.API_KEY_ENV} is not set.")
         return 0
 
     try:
-        with models.state_lock(state_dir):
+        with models.state_lock(state_dir) as lock_fd:
+            models.record_attempt(lock_fd, now())
             load_error: models.ModelsError | None = None
             previous: models.ModelsState | None = None
             try:
@@ -209,9 +217,11 @@ def _run_refresh(
                         models.apply_fetch_failure(previous, problem, secret=api_key),
                     )
                 print(f"slimemold models refresh: {printable(problem)}", file=sys.stderr)
-                return 1
+                return 0 if scheduled and load_error is None else 1
             models.save_state(state_dir, models.apply_fetch_success(result, now=int(now())))
     except BlockingIOError:
+        if scheduled:
+            return 0
         print(
             "slimemold models refresh: another models refresh is already running", file=sys.stderr
         )
@@ -232,7 +242,7 @@ def run(
     now: Callable[[], float] = time.time,
 ) -> int:
     if args.models_action == "refresh":
-        return _run_refresh(state_dir, env, now)
+        return _run_refresh(state_dir, env, now, scheduled=args.scheduled)
     return _run_show(args, state_dir, env, now())
 
 

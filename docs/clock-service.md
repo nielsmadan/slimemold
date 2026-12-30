@@ -4,13 +4,30 @@
 
 ## What it supervises
 
-`slimemold clock run` runs a single-threaded `selectors` loop with four built-in lanes plus any configured `[[timed_jobs]]`:
+`slimemold clock run` runs a single-threaded `selectors` loop with four built-in lanes, an optional fifth (`models`), plus any configured `[[timed_jobs]]`:
 
 1. **`tick` + `nudge`** (`jobs.tick`, `jobs.nudge`): runs `tick --as-clock --apply` then `nudge --as-clock --apply` sequentially in one lane. `tick` is the primary step, so a `nudge` failure does not hide `tick`'s exit status. It also wakes immediately when the pause marker changes.
 2. **`poll`** (`jobs.poll`): runs `poll --as-clock --apply` when `~/.config/slimemold/poll.toml` exists (skipped otherwise). Before starting, it waits up to `wait_for_tick_secs` (default `300`) while `tick` is due or active, then proceeds anyway (`poll-wait-expired`). A slow or hanging `poll` never delays `tick`, and a long `tick` only defers `poll` up to that cap.
 3. **`resources`** (`jobs.resources`): runs `resources sample` independently (default every `60` seconds, `45` second timeout) at `nice = 5` and `low_priority_io = true` (`setiopolicy_np` `IOPOL_THROTTLE` on macOS).
 4. **`waiting`** (`jobs.waiting`): keeps `waiting serve --as-clock` running continuously when `enabled = true`, restarting with bounded exponential backoff (`1s` to `30s`, reset after `30s` stable). `slimemold waiting refresh` is answered within seconds even while `poll` is hanging or `tick` is busy.
-5. **Extra timed jobs** (`[[timed_jobs]]`): each entry runs in its own independent lane with its own `interval_secs`, `timeout_secs`, optional fixed non-secret `env` values (such as `SSH_CONNECTION` or a custom `PATH`), `when_exists`, `nice`, `low_priority_io`, and narrow `required_secrets`/`optional_secrets`. By default its output is discarded (`DEVNULL`, not stored on disk) while its exit code and `last_duration_secs` are recorded in `slimemold clock status` (set `log_file` explicitly to capture output).
+5. **`models`** (`jobs.models`, optional): runs `models refresh --scheduled` to update the scores that `slimemold models` shows. The lane exists only when the file has a `[jobs.models]` table that names `ARTIFICIAL_ANALYSIS_KEY` (normally in `optional_secrets`). See [Model scores](#model-scores).
+6. **Extra timed jobs** (`[[timed_jobs]]`): each entry runs in its own independent lane with its own `interval_secs`, `timeout_secs`, optional fixed non-secret `env` values (such as `SSH_CONNECTION` or a custom `PATH`), `when_exists`, `nice`, `low_priority_io`, and narrow `required_secrets`/`optional_secrets`. By default its output is discarded (`DEVNULL`, not stored on disk) while its exit code and `last_duration_secs` are recorded in `slimemold clock status` (set `log_file` explicitly to capture output).
+
+### Model scores
+
+```toml
+[jobs.models]
+interval_secs = 86400  # default
+timeout_secs = 120     # default
+optional_secrets = ["ARTIFICIAL_ANALYSIS_KEY"]
+```
+
+- **When it runs:** when the last good fetch is at least `interval_secs` old, or there was none. A restart of the clock does not cause a fetch. After any attempt it waits two hours (or `interval_secs`, if shorter) before the next one, also across a restart. The last good fetch is `fetched_at` in `models.json`; the last attempt is the modification time of `models.lock`. A refresh by hand counts too.
+- **Limit of the source:** 100 requests in 24 hours, about five for each fetch. With the two-hour wait, a day of failing fetches stays at about 60. Keep `interval_secs` at two hours or more.
+- **A failed fetch** keeps the earlier values and stores the reason as `problem`, which `slimemold models` shows. The job still counts as `ok`. It fails only when it cannot record the result (for example an unreadable `models.json`), or when the injector or the time limit stops it.
+- **The key is missing from the store:** with the key in `optional_secrets`, the job starts every two hours, finds no key and ends as `ok`, without a log line. It fetches within two hours after the key is added. In `required_secrets`, a missing key is a failed run, as for every job.
+- **Paused:** with `--as-clock` it does not run while the installation is paused.
+- **An existing `[[timed_jobs]]` entry for `models refresh`** keeps working. Remove it when you add this table, otherwise both fetch. An entry that is itself named `models` cannot stand beside the table.
 
 ### Narrow per-job secret isolation
 
@@ -140,11 +157,12 @@ If you are already running the built-in clock service from an earlier build:
   - `tick.log`: supervisor lifecycle events (`supervisor-started`, `supervisor-drain`, `supervisor-pause-change`, `supervisor-config-error`, `supervisor-config-recovered`, `supervisor-config-plist-reload-needed`, `supervisor-conflict`, `supervisor-conflict-cleared`, `supervisor-lane-busy`, `supervisor-lane-cleared`, `supervisor-stopped`, `supervisor-start-error`, `job-missing-secrets`, `job-injector-failed`, `job-exec-failed`, `job-other-groups-left`), `tick`, `nudge`, `poll`, and any `[[timed_jobs]]` that explicitly set `log_file = "tick.log"`.
   - `resources.log`: `resources sample` output.
   - `waiting.log`: `waiting serve` output.
+  - `models.log`: `models refresh` output.
   - `supervisor.log`: launchd `StandardOutPath`/`StandardErrorPath` for early startup errors before the rotating log opens.
 
 ## Upgrades, pauses, and stopping
 
-- **Version upgrades and config reloads:** the supervisor checks the `slimemold` executable, `clock-service.toml` (including parent directory trust), and the pause marker once per second at rest. When an install updates the executable, or when `clock-service.toml` changes to a valid, trusted config with runtime changes, the supervisor enters `upgrade` or `config-change` drain: it stops scheduling new runs (and will not start `nudge` after a finishing `tick`), cancels the always-on `waiting` lane immediately, lets every currently running timed step (`tick`, `nudge`, `poll`, `resources`, and extra timed jobs) finish within its own timeout under the shared `drain_limit_secs`, records each finished step, and exits `0`. `launchd` (`KeepAlive = true`, `ThrottleInterval = 5`) starts the new build or config automatically.
+- **Version upgrades and config reloads:** the supervisor checks the `slimemold` executable, `clock-service.toml` (including parent directory trust), and the pause marker once per second at rest. When an install updates the executable, or when `clock-service.toml` changes to a valid, trusted config with runtime changes, the supervisor enters `upgrade` or `config-change` drain: it stops scheduling new runs (and will not start `nudge` after a finishing `tick`), cancels the always-on `waiting` lane immediately, lets every currently running timed step (`tick`, `nudge`, `poll`, `resources`, `models`, and extra timed jobs) finish within its own timeout under the shared `drain_limit_secs`, records each finished step, and exits `0`. `launchd` (`KeepAlive = true`, `ThrottleInterval = 5`) starts the new build or config automatically.
 - **Pause-marker changes:** the supervisor watches `pause_marker` from `/etc/slimemold/clock.toml`. Any appearance, disappearance, or change logs `supervisor-pause-change` and triggers the `tick` lane immediately so pause/shutdown requests and post-resume ticks run without waiting for the next 5-minute boundary.
 - **Stopping (`launchctl bootout` / `SIGTERM`):** the supervisor enters `signal` drain with the same rule — stopping `waiting` immediately, starting nothing new, and letting any currently running timed step finish within its own timeout under `drain_limit_secs` (matching launchd's `ExitTimeOut = drain_limit_secs + 30`), so neither `bootout` nor shutdown cuts off an in-flight `tick`, `nudge`, or `poll` while idle shutdowns still exit immediately. Remaining or timed-out children are ended by signalling only the still-unreaped child's own process group (`SIGTERM` then `SIGKILL` after `5s`), never signalling after reap and leaving any other process groups alone (reported via `job-other-groups-left`).
 - **Crash recovery (`SIGKILL`) without PID-record signalling:** the supervisor never signals processes based on `clock-supervisor.json`. Instead, before spawning any child it takes a per-lane exclusive `flock` (`clock-lane-<lane>.lock` in the state directory) and hands the open descriptor to the child (`pass_fds`), which holds it until exit (Slime Mold's own subprocesses close extra descriptors by default, so spawned sessions never inherit it). `waiting serve` started by the supervisor runs with `--exit-with-parent`, noticing a lost parent even during a running collection and ending both its collection and itself. If a new supervisor starts after a crash while a previous timed step is still finishing, that lane's lock cannot be acquired: the new supervisor leaves it alone, logs `supervisor-lane-busy` once, reports it in `held_lanes` (`clock status` and `health`), runs every other lane normally, and starts the held lane automatically once the previous process exits and releases its lock.
@@ -156,7 +174,8 @@ If you are already running the built-in clock service from an earlier build:
 If the older build already includes `slimemold clock run`:
 
 1. If you added `replaces = [...]` to `clock-service.toml`, remove it first (older supervised builds reject unknown top-level keys).
-2. Switch `current` back to the older build. The running supervisor notices the executable change, drains cleanly, and `launchd` starts the older build automatically.
+2. If you added `[jobs.models]`, remove that table first too (builds without this job reject unknown tables under `[jobs]`). They read the existing `models.json` as it is.
+3. Switch `current` back to the older build. The running supervisor notices the executable change, drains cleanly, and `launchd` starts the older build automatically.
 
 ### To a pre-supervisor build
 

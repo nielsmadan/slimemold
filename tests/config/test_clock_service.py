@@ -14,6 +14,7 @@ from slimemold.config.clock_service import (
     ClockServiceConfig,
     ExtraTimedJob,
     JobSecrets,
+    ModelsJob,
     conflicting_launchd_labels,
     default_config_path,
     parse_clock_service_config,
@@ -1208,4 +1209,39 @@ def test_extra_timed_job_env_and_default_discarded_output(tmp_path: Path) -> Non
             },
             home,
             "d4",
+        )
+
+
+def test_models_table_defaults_and_secrets(tmp_path: Path) -> None:
+    cfg = parse_clock_service_config(
+        {
+            "injector": {"command": ["/opt/example/bin/inject"]},
+            "jobs": {"models": {"optional_secrets": ["EXAMPLE_KEY"]}},
+        },
+        tmp_path,
+        "d",
+    )
+    secrets = JobSecrets((), ("EXAMPLE_KEY",))
+    assert cfg.models == ModelsJob(interval_secs=86400, timeout_secs=120, secrets=secrets)
+    assert cfg.job_secrets["models"] == secrets
+
+
+def _timed_job_named_models() -> dict[str, object]:
+    return {
+        "name": "models",
+        "argv": ["/opt/example/bin/slimemold", "models", "refresh"],
+        "interval_secs": 86400,
+        "timeout_secs": 120,
+    }
+
+
+def test_timed_job_named_models_stays_valid_without_the_table(tmp_path: Path) -> None:
+    cfg = parse_clock_service_config({"timed_jobs": [_timed_job_named_models()]}, tmp_path, "d")
+    assert [job.name for job in cfg.extra_jobs] == ["models"]
+
+
+def test_timed_job_named_models_collides_with_the_table(tmp_path: Path) -> None:
+    with pytest.raises(ValueError, match="collides with built-in job 'models'"):
+        parse_clock_service_config(
+            {"jobs": {"models": {}}, "timed_jobs": [_timed_job_named_models()]}, tmp_path, "d"
         )

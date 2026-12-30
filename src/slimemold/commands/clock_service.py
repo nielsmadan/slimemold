@@ -15,6 +15,7 @@ from slimemold.config import clock_install, service_policy
 from slimemold.config import clock_service as clock_service_cfg
 from slimemold.config.clock_service import ClockServiceConfig, ExtraTimedJob, JobSecrets
 from slimemold.config.launcher_file import Injector, store_environment
+from slimemold.providers import models
 from slimemold.runtime import events, process_group
 from slimemold.runtime.log_rotate import RotatingLog
 from slimemold.scheduler import supervisor
@@ -279,6 +280,41 @@ def _extra_lane(ctx: _StepBuildContext, extra: ExtraTimedJob) -> TimedLaneSpec:
     )
 
 
+def _models_lane(
+    ctx: _StepBuildContext, runtime: _RuntimeCommands, state_dir: Path
+) -> TimedLaneSpec | None:
+    job = ctx.config.models
+    if job is None or models.API_KEY_ENV not in (*job.secrets.required, *job.secrets.optional):
+        return None
+    name = clock_service_cfg.MODELS_JOB
+    state_flags = () if ctx.as_clock else ("--state-dir", str(state_dir))
+    step = _build_step(
+        ctx,
+        _StepDraft(
+            name=name,
+            target_argv=(*runtime.pinned_cmd, "models", "refresh", "--scheduled", *state_flags),
+            timeout_secs=float(job.timeout_secs),
+            log_name="models.log",
+            secrets=job.secrets,
+        ),
+    )
+    retry_secs = min(job.interval_secs, models.RETRY_SECS)
+
+    def _due_in() -> float:
+        return models.refresh_due_in(
+            state_dir, now=time.time(), interval_secs=job.interval_secs, retry_secs=retry_secs
+        )
+
+    return TimedLaneSpec(
+        name=name,
+        interval_secs=float(retry_secs),
+        steps=(step,),
+        primary_step=name,
+        skip_while_paused=ctx.as_clock,
+        due_in=_due_in,
+    )
+
+
 def _waiting_lane(
     ctx: _StepBuildContext,
     runtime: _RuntimeCommands,
@@ -414,10 +450,12 @@ def _build_lanes(
         primary_step="resources",
     )
 
+    models_lane = _models_lane(ctx, runtime, state_dir)
     timed_lanes: tuple[TimedLaneSpec, ...] = (
         tick_lane,
         poll_lane,
         resources_lane,
+        *((models_lane,) if models_lane is not None else ()),
         *(_extra_lane(ctx, extra) for extra in ctx.config.extra_jobs),
     )
     always_on_lanes: tuple[AlwaysOnLaneSpec, ...] = (

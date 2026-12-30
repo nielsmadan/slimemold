@@ -43,6 +43,9 @@ DEFAULT_RESOURCES_TIMEOUT_SECS = 45
 DEFAULT_RESOURCES_NICE = 5
 DEFAULT_RESOURCES_LOW_PRIORITY_IO = True
 DEFAULT_WAITING_ENABLED = True
+MODELS_JOB = "models"
+DEFAULT_MODELS_INTERVAL_SECS = 86400
+DEFAULT_MODELS_TIMEOUT_SECS = 120
 MIN_NICE = 0
 MAX_NICE = 20
 PLIST_THROTTLE_INTERVAL = 5
@@ -90,6 +93,7 @@ _RESOURCES_KEYS = frozenset(
     }
 )
 _WAITING_KEYS = frozenset({"enabled", "required_secrets", "optional_secrets"})
+_MODELS_KEYS = frozenset({"interval_secs", "timeout_secs", "required_secrets", "optional_secrets"})
 _EXTRA_JOB_KEYS = frozenset(
     {
         "name",
@@ -130,6 +134,13 @@ class ExtraTimedJob:
 
 
 @dataclass(frozen=True)
+class ModelsJob:
+    interval_secs: int
+    timeout_secs: int
+    secrets: JobSecrets
+
+
+@dataclass(frozen=True)
 class ClockServiceConfig:
     digest: str
     path: tuple[Path, ...]
@@ -152,6 +163,7 @@ class ClockServiceConfig:
     extra_jobs: tuple[ExtraTimedJob, ...]
     session_type: str = DEFAULT_SESSION_TYPE
     replaces: tuple[str, ...] = ()
+    models: ModelsJob | None = None
 
 
 def default_config_path(home: Path, *, as_clock: bool) -> Path:
@@ -255,7 +267,7 @@ def parse_clock_service_config(data: Table, home: Path, digest: str) -> ClockSer
     replaces = _parse_replaces(data)
     injector = parse_injector(_table(data, "injector"), home) if "injector" in data else None
     jobs = _table(data, "jobs") if "jobs" in data else {}
-    _known(jobs, set(BUILTIN_JOBS), "jobs")
+    _known(jobs, {*BUILTIN_JOBS, MODELS_JOB}, "jobs")
     tick_interval, tick_timeout, tick_secrets = _parse_tick(_table(jobs, "tick"))
     nudge_timeout, nudge_secrets = _parse_nudge(_table(jobs, "nudge"))
     poll_interval, poll_timeout, poll_wait, poll_secrets = _parse_poll(_table(jobs, "poll"))
@@ -263,13 +275,17 @@ def parse_clock_service_config(data: Table, home: Path, digest: str) -> ClockSer
         _table(jobs, "resources")
     )
     waiting_enabled, waiting_secrets = _parse_waiting(_table(jobs, "waiting"))
-    extra_jobs = _parse_extra_jobs(data, home)
+    models = _parse_models(_table(jobs, MODELS_JOB)) if MODELS_JOB in jobs else None
+    # Only a present table reserves the name, so an older timed job called "models" stays valid.
+    reserved = BUILTIN_JOBS if models is None else (*BUILTIN_JOBS, MODELS_JOB)
+    extra_jobs = _parse_extra_jobs(data, home, reserved)
     job_secrets: dict[str, JobSecrets] = {
         "tick": tick_secrets,
         "nudge": nudge_secrets,
         "poll": poll_secrets,
         "resources": res_secrets,
         "waiting": waiting_secrets,
+        **({MODELS_JOB: models.secrets} if models is not None else {}),
         **{job.name: job.secrets for job in extra_jobs},
     }
     _check_secret_collisions(job_secrets, injector, extra_jobs)
@@ -295,6 +311,7 @@ def parse_clock_service_config(data: Table, home: Path, digest: str) -> ClockSer
         extra_jobs=extra_jobs,
         session_type=session_type,
         replaces=replaces,
+        models=models,
     )
 
 
@@ -432,7 +449,22 @@ def _parse_waiting(table: Table) -> tuple[bool, JobSecrets]:
     return enabled, _job_secrets(table, "jobs.waiting")
 
 
-def _parse_extra_jobs(data: Table, home: Path) -> tuple[ExtraTimedJob, ...]:
+def _parse_models(table: Table) -> ModelsJob:
+    _known(table, _MODELS_KEYS, "jobs.models")
+    return ModelsJob(
+        interval_secs=_optional_int(
+            table, "interval_secs", DEFAULT_MODELS_INTERVAL_SECS, prefix="jobs.models"
+        ),
+        timeout_secs=_optional_int(
+            table, "timeout_secs", DEFAULT_MODELS_TIMEOUT_SECS, prefix="jobs.models"
+        ),
+        secrets=_job_secrets(table, "jobs.models"),
+    )
+
+
+def _parse_extra_jobs(
+    data: Table, home: Path, reserved: tuple[str, ...]
+) -> tuple[ExtraTimedJob, ...]:
     if "timed_jobs" not in data:
         return ()
     entries = data["timed_jobs"]
@@ -447,7 +479,7 @@ def _parse_extra_jobs(data: Table, home: Path) -> tuple[ExtraTimedJob, ...]:
         section = f"timed_jobs[{index}]"
         match raw:
             case dict():
-                job = _parse_one_extra_job(raw, home, section, seen)
+                job = _parse_one_extra_job(raw, home, section, seen, reserved)
             case _:
                 raise ValueError(f"{section}: expected a table")
         seen.add(job.name)
@@ -460,12 +492,13 @@ def _parse_one_extra_job(
     home: Path,
     section: str,
     seen: set[str],
+    reserved: tuple[str, ...],
 ) -> ExtraTimedJob:
     _known(table, _EXTRA_JOB_KEYS, section)
     name = _text(table.get("name"), f"{section}.name")
     if not valid_name(name):
         raise ValueError(f"{section}.name: expected a lowercase fleet name")
-    if name in BUILTIN_JOBS:
+    if name in reserved:
         raise ValueError(f"{section}.name: collides with built-in job {name!r}")
     if name in seen:
         raise ValueError(f"{section}.name: duplicate timed job {name!r}")
@@ -774,9 +807,11 @@ def _keyed_command_paths(
             for word in config.injector.command
             if Path(word).is_absolute()
         )
+    extra_names = {extra.name for extra in config.extra_jobs}
     if program is not None and any(
-        config.job_secrets[name].required or config.job_secrets[name].optional
-        for name in BUILTIN_JOBS
+        secrets.required or secrets.optional
+        for name, secrets in config.job_secrets.items()
+        if name not in extra_names
     ):
         paths_to_check.append(("program", program))
     for extra in config.extra_jobs:

@@ -2920,6 +2920,51 @@ def test_skip_while_paused_skips_extra_lane_until_unpaused(tmp_path: Path) -> No
     assert results == [0]
 
 
+def test_lane_with_due_in_starts_only_once_due(tmp_path: Path) -> None:
+    state_dir = tmp_path / "state"
+    entrypoint = _make_entrypoint(tmp_path / "entry")
+    ran_marker = tmp_path / "ran"
+    asked: list[bool] = []
+    wait = {"secs": 60.0}
+
+    def due_in() -> float:
+        asked.append(ran_marker.exists())
+        return wait["secs"]
+
+    spec = SupervisorSpec(
+        state_dir=state_dir,
+        log_dir=tmp_path / "logs",
+        entrypoint=entrypoint,
+        timing=_FAST_TIMING,
+        timed_lanes=(
+            TimedLaneSpec(
+                name="daily",
+                interval_secs=0.05,
+                due_in=due_in,
+                steps=(
+                    _step_spec(
+                        "daily",
+                        "import sys; from pathlib import Path; Path(sys.argv[1]).touch()",
+                        args=(str(ran_marker),),
+                        log_name="daily.log",
+                    ),
+                ),
+            ),
+        ),
+        always_on_lanes=(),
+    )
+    thread, results = _start_inproc_supervisor(spec)
+    try:
+        _eventually(lambda: len(asked) >= 3)
+        assert not any(asked[:3])
+        wait["secs"] = 0.0
+        _eventually(ran_marker.exists)
+    finally:
+        _replace_entrypoint(entrypoint)
+        thread.join(timeout=5)
+    assert results == [0]
+
+
 def test_selector_register_failure_cleans_child_and_abnormal_exit_reaps_children(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
