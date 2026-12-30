@@ -232,6 +232,12 @@ interrupted deletion can never leave a half-deleted directory eligible for activ
 
 ## Limitations
 
+- **Check startup after each switch.** Static verification can accept a correctly labelled build
+  that fails to start. As the account that normally runs Slime Mold, run
+  `<bin-dir>/slimemold --version` and check that it reports the expected version. If the command
+  fails or reports another version, use the pinned installer with the same fixed options and
+  `rollback --` to return to a working `previous` version. If there is no working predecessor,
+  use the pinned installer to install a known good version. Check the version again after recovery.
 - **Site setup stays outside:** service accounts, permissions, sudo rules, discovering in-use
   version pins from running processes, and reloading services remain the caller's or site's job.
 - **Build configuration on `main`:** pinning `src/slimemold/install/` protects the installer code
