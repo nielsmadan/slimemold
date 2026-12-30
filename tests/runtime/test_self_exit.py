@@ -132,6 +132,20 @@ def test_stop_requires_current_session_call_and_unexpired_receipt(
     assert not gate.observe({"event": "Stop", "session": "old"}, owner, when)
 
 
+def test_a_process_without_a_command_stays_in_the_table(monkeypatch: pytest.MonkeyPatch) -> None:
+    listing = (
+        "    1     0 Thu Jan  1 00:00:00 2026     /sbin/launchd\n"
+        "    2     1 Thu Jan  1 00:00:00 2026     \n"
+        "    3     2 Thu Jan  1 00:00:00 2026     /Applications/A B.app/a b\n"
+    )
+    monkeypatch.setattr(subprocess, "run", Mock(return_value=Mock(stdout=listing)))
+    assert processes() == {
+        1: Process(0, NOW, "/sbin/launchd"),
+        2: Process(1, NOW, ""),
+        3: Process(2, NOW, "/Applications/A B.app/a b"),
+    }
+
+
 @pytest.mark.skipif(sys.platform != "darwin", reason="Darwin socket ownership")
 def test_hook_connection_must_be_owned_by_the_harness_process() -> None:
     with socket.socket() as server:

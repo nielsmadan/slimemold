@@ -106,12 +106,7 @@ class JobFleet:
             timeout=30,
             check=False,
         )
-        log = self.fleet.path / "services-stderr.log"
-        details = log.read_text() if log.exists() else ""
-        message = (
-            f"{result.stderr}\n--- services stderr ---\n{details}" if details else result.stderr
-        )
-        assert result.returncode == (0 if ok else 1), message
+        assert result.returncode == (0 if ok else 1), self.fleet.explained(result.stderr)
         return {"stdout": result.stdout, "stderr": result.stderr, "returncode": result.returncode}
 
     def job_json(self, *args: str, expected_exit: int = 0) -> dict[str, Any]:

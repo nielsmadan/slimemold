@@ -164,6 +164,11 @@ class Fleet:
     env: dict[str, str]
     python: str = sys.executable
 
+    def explained(self, message: str) -> str:
+        log = self.path / "services-stderr.log"
+        details = log.read_text() if log.exists() else ""
+        return f"{message}\n--- services stderr ---\n{details}" if details else message
+
     def controller(self, *args: str, ok: bool = True) -> dict[str, Any]:
         result = subprocess.run(
             [self.python, "-I", "-c", CONTROLLER, *args],
@@ -174,12 +179,7 @@ class Fleet:
             timeout=30,
             check=False,
         )
-        log = self.path / "services-stderr.log"
-        details = log.read_text() if log.exists() else ""
-        message = (
-            f"{result.stderr}\n--- services stderr ---\n{details}" if details else result.stderr
-        )
-        assert result.returncode == (0 if ok else 1), message
+        assert result.returncode == (0 if ok else 1), self.explained(result.stderr)
         return document(result.stdout) if ok else {"error": result.stderr or result.stdout}
 
     def worker(self, *args: str, ok: bool = True) -> dict[str, Any]:
@@ -207,7 +207,7 @@ class Fleet:
             if err is not None:
                 parts.append(f"error={err!r}")
             detail = ", ".join(parts)
-            raise AssertionError(f"{detail}: {stderr}" if stderr else detail)
+            raise AssertionError(self.explained(f"{detail}: {stderr}" if stderr else detail))
         assert isinstance(stdout, str) and isinstance(stderr, str)
         return document(stdout) if ok else {"error": stderr}
 
