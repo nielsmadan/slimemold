@@ -10,7 +10,7 @@ from urllib.parse import urlparse
 
 TOOL_NAME = "slimemold"
 COMMAND_NAME = "slimemold"
-COMPLETE_MARKER = ".studio-tool-complete"
+COMPLETE_MARKER = ".slimemold-install-complete"
 DEPLOY_LOG = "deploy.log"
 LOCK_NAME = ".lock"
 SOURCE_CACHE_NAME = ".src.git"

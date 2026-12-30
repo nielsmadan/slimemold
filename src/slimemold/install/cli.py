@@ -332,16 +332,21 @@ def standalone_main(
     prog: str = "slimemold-install",
 ) -> int:
     raw_argv = list(sys.argv[1:] if argv is None else argv)
-    previous_sigterm = signal.getsignal(signal.SIGTERM)
+    handled_signals = [signal.SIGTERM]
+    if hasattr(signal, "SIGHUP"):
+        handled_signals.append(signal.SIGHUP)
+    previous_handlers: dict[int, object] = {}
     previous_umask = os.umask(0o022)
 
-    def _on_sigterm(_signum: int, _frame: FrameType | None) -> None:
+    def _on_signal(_signum: int, _frame: FrameType | None) -> None:
         raise KeyboardInterrupt
 
     try:
-        signal.signal(signal.SIGTERM, _on_sigterm)
+        for signum in handled_signals:
+            previous_handlers[signum] = signal.getsignal(signum)
+            signal.signal(signum, _on_signal)
     except ValueError:
-        previous_sigterm = None
+        previous_handlers.clear()
 
     try:
         parsed = _parse_cli(raw_argv, prog=prog)
@@ -370,5 +375,5 @@ def standalone_main(
         return 130
     finally:
         os.umask(previous_umask)
-        if previous_sigterm is not None:
-            signal.signal(signal.SIGTERM, previous_sigterm)
+        for sig, prev in previous_handlers.items():
+            signal.signal(sig, prev)  # type: ignore[arg-type]

@@ -7,14 +7,15 @@ and nothing expanded by `git archive`.
 It runs in three identical ways:
 
 1. **Unpacked standalone folder (separately pinnable by git tree hash, no outer files or installed `slimemold` required):**
-   `python3 -I /path/to/install [FIXED_OPTIONS] <command> [-- CALLER_OPERANDS...]`
+   `python3 -I -B /path/to/install [FIXED_OPTIONS] <command> [-- CALLER_OPERANDS...]`
 2. **Directly from an unpacked trusted release source archive or checkout (first-time bootstrap):**
-   `python3 -I slimemold-X.Y.Z/src/slimemold/install --prefix /example/prefix install -- X.Y.Z`
+   `python3 -I -B slimemold-X.Y.Z/src/slimemold/install --prefix /example/prefix install -- X.Y.Z`
 3. **From an installed Slime Mold build:**
    `slimemold self [FIXED_OPTIONS] <command> [-- CALLER_OPERANDS...]` (or `<versions-dir>/previous/bin/slimemold self ...` when `current` is damaged).
 
-Accounts, privileges, ownership, configured sources, wrappers, and service restarts remain outside
-this tool and belong to your machine setup.
+Pass `-B` when invoking a pinned read-only installer directory so Python does not write `__pycache__`
+files into it. Accounts, privileges, ownership, configured sources, wrappers, and service restarts
+remain outside this tool and belong to your machine setup.
 
 ## Prerequisites
 
@@ -26,23 +27,23 @@ this tool and belong to your machine setup.
 
 Download and verify a release source archive (`slimemold-X.Y.Z.tar.gz`) against the release's
 `SHA256SUMS` (or unpack a trusted checkout), then invoke `src/slimemold/install` directly with
-`python3 -I`:
+`python3 -I -B`:
 
 ```sh
 tar -xzf slimemold-0.6.1.tar.gz
-python3 -I slimemold-0.6.1/src/slimemold/install \
+python3 -I -B slimemold-0.6.1/src/slimemold/install \
   --prefix /example/prefix \
   install -- 0.6.1
 ```
 
-Running `python3 -I` on the installer directory loads only `src/slimemold/install/` and never
+Running `python3 -I -B` on the installer directory loads only `src/slimemold/install/` and never
 imports any installed `slimemold` package. It creates `/example/prefix/tools/slimemold/0.6.1`,
 verifies `slimemold --version`, writes the completion marker last, links `current` and
 `/example/prefix/bin/slimemold`, and appends one line to `deploy.log`.
 
 Add `/example/prefix/bin` to `PATH`, or invoke `/example/prefix/bin/slimemold` directly.
 
-## Layout
+## Layout and command symlink takeover
 
 When given `--versions-dir V` and `--bin-dir B` (or `--prefix P`, which sets
 `V = P/tools/slimemold` and `B = P/bin`), the installer writes only inside `V` and `B`:
@@ -61,9 +62,13 @@ When given `--versions-dir V` and `--bin-dir B` (or `--prefix P`, which sets
   previous -> <version>          # relative symlink to prior version
   <version>/
     bin/slimemold
-    .studio-tool-complete        # default completion marker (configurable via --complete-marker)
+    .slimemold-install-complete  # default completion marker (override with --complete-marker)
 ```
 
+- **Command symlink takeover:** if `<bin-dir>/slimemold` is already a symlink (for example from a
+  previous installer or layout), `install`, `activate`, and `rollback` atomically replace it so it
+  points to `<versions-dir>/current/bin/slimemold`. If `<bin-dir>/slimemold` is a regular file or
+  directory instead of a symlink, the command refuses before switching `current`.
 - Unrelated files or directories inside `<versions-dir>` and sibling tools outside it are left alone.
 - Every switch atomically replaces `current` (and `previous`), appends one UTC line
   (`<ISO-8601Z> <SUDO_USER-or-user> slimemold <old-or-none> -> <new>`) to `deploy.log`, and prunes old builds.
@@ -82,7 +87,7 @@ operand — caller arguments after `--` can never override any fixed option.
   - `--prefix PATH` (shorthand for `--versions-dir PATH/tools/slimemold --bin-dir PATH/bin`).
 - `--python PATH` — Python 3.13+ interpreter used to create version virtualenvs (refuses interpreters inside `--versions-dir`).
 - `--build-requirements PATH` — hash-pinned build requirements file for commits on `main` (default: `build-requirements.txt` inside `src/slimemold/install/`).
-- `--complete-marker NAME` — completion marker filename inside each version folder (default: `.studio-tool-complete`).
+- `--complete-marker NAME` — completion marker filename inside each version folder (default: `.slimemold-install-complete`; pass an existing site's marker name explicitly when sharing a layout with an earlier installer).
 - `--repo OWNER/REPO` — GitHub repository slug (defaults to `pyproject.toml` or package metadata when present; pass explicitly when running `src/slimemold/install/` unpacked alone).
 - `--github-url URL`, `--github-api-url URL`, `--git-url URL` — source overrides (`https://` or local `file://`/path).
 - `--build-find-links DIR` — local wheelhouse for offline main-commit builds (`--no-index --find-links DIR`).
@@ -95,12 +100,12 @@ directory, and pass fixed site options before `--` with only the caller's target
 after `--`:
 
 ```sh
-python3 -I /example/pinned/install \
+python3 -I -B /example/pinned/install \
   --versions-dir /example/tools/slimemold \
   --bin-dir /example/bin \
   --python /example/python3 \
-  --build-requirements /example/build-requirements.txt \
-  --complete-marker .studio-tool-complete \
+  --build-requirements /example/pinned/install/build-requirements.txt \
+  --complete-marker .slimemold-install-complete \
   --repo owner/slimemold \
   install -- 0.6.1 --keep=0.5.0
 ```
@@ -109,7 +114,8 @@ python3 -I /example/pinned/install \
 
 ### `install [--main] [-- [VERSION_OR_COMMIT] [--keep=VERSION ...]]`
 
-- **Exact release (`X.Y.Z`):** canonical `MAJOR.MINOR.PATCH` only. Fetches release metadata,
+- **Exact release (`X.Y.Z`):** canonical `MAJOR.MINOR.PATCH` only. Fetches release metadata over
+  verified HTTPS using system trust roots (no inherited proxy or `SSL_CERT_FILE`/`SSL_CERT_DIR`),
   cross-checks `SHA256SUMS` when published, downloads both `slimemold-X.Y.Z-py3-none-any.whl` and
   `slimemold-X.Y.Z.tar.gz`, verifies their SHA-256 digests, verifies `pyproject.toml` name,
   version, and zero runtime dependencies inside the sdist, installs the wheel offline into an
@@ -125,7 +131,8 @@ python3 -I /example/pinned/install \
   `slimemold X.Y.Z+<12-char sha>` (matching the [health contract](health-contract.md)), writes the
   completion marker last, and switches `current`.
 - **Idempotent:** if the target version already exists with its completion marker and executable,
-  reuses it without downloading or rebuilding (and repairs a missing `bin/slimemold` symlink).
+  reuses it without downloading or rebuilding (and ensures `<bin-dir>/slimemold` points through
+  `current`).
 
 ### `restore [--main] [-- <VERSION_OR_COMMIT>]`
 
@@ -159,13 +166,17 @@ after a switch retains:
 - `.src.git`, dotfiles, unrelated files/directories, and sibling tools.
 
 Incomplete version directories (lacking the completion marker) are pruned on the next switch.
+Before deleting any version directory during pruning, its completion marker is unlinked first so an
+interrupted deletion can never leave a half-deleted directory eligible for activation.
 
 ## Environment, locking, and exit codes
 
 - **Isolated environment:** sets `umask 022`, `PATH=/usr/bin:/bin:/usr/sbin:/sbin`,
   `HOME=<versions-dir>/.home`, `XDG_CACHE_HOME=<versions-dir>/.cache`, ignores user and system
-  `git`/`pip` configs, and takes no settings from the caller's environment (only `SUDO_USER` for
-  the `deploy.log` user column). Runs with `python3 -I` from any working directory.
+  `git`/`pip` configs, disables environment proxies (`HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY`),
+  uses compiled-in OpenSSL trust roots (ignoring `SSL_CERT_FILE`/`SSL_CERT_DIR`), and takes no
+  settings from the caller's environment (only `SUDO_USER` for the `deploy.log` user column). Runs
+  with `python3 -I -B` from any working directory.
 - **Locking:** uses an atomic `mkdir` lock at `<versions-dir>/.lock`, compatible with external
   `mkdir`-based tools. Never steals or removes an existing `.lock`; if `.lock` is present, refuses
   with a diagnostic naming the exact `.lock` path so a live writer is never clobbered.
@@ -178,23 +189,25 @@ Incomplete version directories (lacking the completion marker) are pruned on the
   `current`/`previous` symlink targets (anything other than a bare version name like `0.6.1` or
   `main-<12-char sha>`) are refused before any switch or replacement begins; read-only `status`
   and offline `restore` of missing versions remain usable for absent or dangling canonical links.
-  On any error or `SIGINT`/`SIGTERM`, partial version directories, `.work.*`
-  directories, and `.lock` are cleaned up while `current` stays active and usable. After an abrupt
-  crash (`SIGKILL`), remove the diagnosed `.lock` once confirmed no writer is running; the next
-  `install` or `restore` cleans up abandoned `.work.*` directories and rebuilds any unprotected
-  incomplete target cleanly.
+  `SIGINT`, `SIGTERM`, and `SIGHUP` are deferred across the short `current`, `previous`, and
+  `deploy.log` update so a switch never loses its predecessor or retention record, while pruning
+  remains interruptible. On any pre-switch error or `SIGINT`/`SIGTERM`/`SIGHUP`, partial version
+  directories, `.work.*` directories, and `.lock` are cleaned up while `current` stays active and
+  usable. After an abrupt crash (`SIGKILL`), remove the diagnosed `.lock` once confirmed no writer
+  is running; the next `install` or `restore` cleans up abandoned `.work.*` directories and
+  rebuilds any unprotected incomplete target cleanly.
 - **Exit codes:**
   - `0` — requested version is active (`install`/`activate`/`rollback`), materialized (`restore`), or printed (`status`).
   - `1` — operational, verification, lock, or filesystem error (`current` is unchanged; if an unexpected post-switch bookkeeping error occurs, stderr explicitly reports that `current` was switched).
   - `2` — invalid arguments, abbreviated option, disallowed option after `--`, or invalid version/ref/`--keep` value (`current` unchanged).
-  - `130` — interrupted (`SIGINT`/`SIGTERM`), partial state cleaned up (`current` unchanged; if interrupted after `current` was already switched, stderr explicitly identifies the active version).
+  - `130` — interrupted (`SIGINT`/`SIGTERM`/`SIGHUP`), partial state cleaned up (`current` unchanged; if interrupted after `current` was already switched, stderr explicitly identifies the active version).
 
 ## Updating the installer and recovering without a working `current`
 
 - **Pinned standalone folder (recommended for protected sites):** update by advancing the pinned
   git tree hash of `src/slimemold/install/` and unpacking it to your protected installer folder.
-  Because it does not run from `current`, `status`, `activate`, and `rollback` always work offline
-  even if `current` is missing or broken.
+  Invoke it with `python3 -I -B`. Because it does not run from `current`, `status`, `activate`, and
+  `rollback` always work offline even if `current` is missing or broken.
 - **Using an installed build:** running `<bin-dir>/slimemold self ... install` creates the new
   version from the base Python interpreter (never chaining the new virtualenv onto an older
   Slime Mold virtualenv), so pruning older versions later never breaks newer builds. If `current`
@@ -204,7 +217,7 @@ Incomplete version directories (lacking the completion marker) are pruned on the
     --versions-dir /example/tools/slimemold --bin-dir /example/bin rollback --
   ```
 - **Without any working installed `slimemold`:** unpack a verified release sdist or trusted
-  checkout and run `python3 -I slimemold-X.Y.Z/src/slimemold/install ... rollback --` (or `install -- X.Y.Z`).
+  checkout and run `python3 -I -B slimemold-X.Y.Z/src/slimemold/install ... rollback --` (or `install -- X.Y.Z`).
 
 ## Limitations
 

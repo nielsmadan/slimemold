@@ -1,6 +1,7 @@
 import hashlib
 import os
 import shutil
+import ssl
 import subprocess
 import tarfile
 import tempfile
@@ -75,6 +76,29 @@ def validate_git_url(url: str) -> None:
     raise InstallError(f"unsupported git repository URL '{url}'; expected https, file, or path")
 
 
+def default_ssl_context() -> ssl.SSLContext:
+    # Use OpenSSL's compiled-in trust roots only; ignore SSL_CERT_FILE and SSL_CERT_DIR.
+    paths = ssl.get_default_verify_paths()
+    cafile = (
+        paths.openssl_cafile
+        if paths.openssl_cafile and Path(paths.openssl_cafile).is_file()
+        else None
+    )
+    capath = (
+        paths.openssl_capath
+        if paths.openssl_capath and Path(paths.openssl_capath).is_dir()
+        else None
+    )
+    if cafile is None and capath is None:
+        raise InstallError("no system TLS CA trust store found")
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+    ctx.verify_mode = ssl.CERT_REQUIRED
+    ctx.check_hostname = True
+    ctx.load_verify_locations(cafile=cafile, capath=capath)
+    return ctx
+
+
 def fetch_url(
     url: str,
     dest: Path,
@@ -101,7 +125,11 @@ def fetch_url(
             raise
         return
 
-    opener = urllib.request.build_opener(_HttpsOnlyRedirectHandler())
+    opener = urllib.request.build_opener(
+        urllib.request.ProxyHandler({}),
+        _HttpsOnlyRedirectHandler(),
+        urllib.request.HTTPSHandler(context=default_ssl_context()),
+    )
     last_error: Exception | None = None
     for attempt in range(retries + 1):
         fd, tmp_name = tempfile.mkstemp(dir=dest.parent, prefix=".fetch.")

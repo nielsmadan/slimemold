@@ -1,3 +1,4 @@
+import re
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -5,6 +6,7 @@ import pytest
 
 from slimemold.install.fetch import validate_fetch_url, validate_git_url
 from slimemold.install.model import (
+    COMPLETE_MARKER,
     CallerOperands,
     InstallError,
     PrunePolicy,
@@ -27,6 +29,7 @@ from slimemold.install.model import (
     validate_pin,
     validate_release_version,
 )
+from slimemold.install.ops import default_build_requirements
 
 SHA_A = "a" * 64
 SHA_B = "b" * 64
@@ -91,11 +94,30 @@ def test_validate_pin_rejects_invalid_names(pin: str) -> None:
 
 
 def test_validate_marker_name() -> None:
-    assert validate_marker_name(".studio-tool-complete") == ".studio-tool-complete"
+    assert COMPLETE_MARKER == ".slimemold-install-complete"
+    assert validate_marker_name(COMPLETE_MARKER) == ".slimemold-install-complete"
     assert validate_marker_name(".custom-marker") == ".custom-marker"
     for bad in ("", ".", "..", "a/b", "bad marker"):
         with pytest.raises(UsageError):
             validate_marker_name(bad)
+
+
+def test_shipped_build_requirements_pins_have_valid_64_hex_sha256() -> None:
+    pin_re = re.compile(r"^([A-Za-z0-9._-]+)==([A-Za-z0-9._+-]+) --hash=sha256:([0-9a-f]{64})$")
+    text = default_build_requirements().read_text(encoding="utf-8")
+    packages: dict[str, tuple[str, str]] = {}
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        match = pin_re.fullmatch(line)
+        assert match is not None, f"malformed build-requirements pin: {line!r}"
+        name, version, digest = match.groups()
+        assert name not in packages, f"duplicate pin for {name}"
+        packages[name] = (version, digest)
+    assert {"hatchling", "packaging", "pathspec", "pluggy", "tomlkit", "trove-classifiers"} <= set(
+        packages
+    )
 
 
 def test_parse_caller_operands_enforces_strict_boundary() -> None:

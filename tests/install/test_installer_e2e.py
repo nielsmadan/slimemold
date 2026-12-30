@@ -397,7 +397,7 @@ def test_standalone_unpacked_folder_bootstrap_and_idempotent_install(tmp_path: P
     assert boot.returncode == 0, boot.stderr
     assert boot.stdout.strip() == "slimemold now at 0.4.0 (was nothing)"
 
-    paths = InstallPaths(versions_dir, bin_dir)
+    paths = InstallPaths(versions_dir, bin_dir, complete_marker_name=".studio-tool-complete")
     assert os.readlink(paths.current_link) == "0.4.0"
     assert not paths.previous_link.exists()
     assert os.readlink(paths.bin_link) == str(versions_dir / "current" / "bin" / "slimemold")

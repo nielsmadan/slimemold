@@ -19,13 +19,13 @@ Slime Mold is the code that wires separate tools into a working fleet. Each of t
 
 ## Installing and updating
 
-Slime Mold installs and rolls back its own versions using Python 3.13+ (plus `git` for commits on `main`). The standalone, stdlib-only folder `src/slimemold/install/` runs directly with `python3 -I` from an unpacked release archive or a pinned standalone copy, without an existing install:
+Slime Mold installs and rolls back its own versions using Python 3.13+ (plus `git` for commits on `main`). The standalone, stdlib-only folder `src/slimemold/install/` runs directly with `python3 -I -B` from an unpacked release archive or a pinned standalone copy, without an existing install:
 
 ```sh
-python3 -I slimemold-0.6.1/src/slimemold/install --prefix /example/prefix install -- 0.6.1
+python3 -I -B slimemold-0.6.1/src/slimemold/install --prefix /example/prefix install -- 0.6.1
 ```
 
-Once installed, manage versions with `slimemold self` (`install`, `restore`, `activate`, `rollback`, `status`) — or run a pinned standalone copy or `previous/bin/slimemold self` offline if `current` is missing or broken. Fixed options (`--versions-dir`, `--bin-dir` or `--prefix`, `--python`, `--build-requirements`, `--complete-marker`, `--repo`) stay before `--` and cannot be overridden by caller operands (`<version-or-commit>` and `--keep=<version>`) after `--`. Release installs verify wheel and sdist SHA-256 digests (`SHA256SUMS` and release metadata); commits on `main` verify `origin/main` ancestry, build via `git archive` (`export-subst`) with hash-pinned build requirements, and verify `--version` before switching. See [docs/install.md](docs/install.md) for the full contract, layout, retention, recovery, and limitations.
+Once installed, manage versions with `slimemold self` (`install`, `restore`, `activate`, `rollback`, `status`) — or run a pinned standalone copy or `previous/bin/slimemold self` offline if `current` is missing or broken. Fixed options (`--versions-dir`, `--bin-dir` or `--prefix`, `--python`, `--build-requirements`, `--complete-marker`, `--repo`) stay before `--` and cannot be overridden by caller operands (`<version-or-commit>` and `--keep=<version>`) after `--`. An existing `<bin-dir>/slimemold` symlink is atomically taken over to point through `current` (non-symlinks are refused). Release installs verify wheel and sdist SHA-256 digests (`SHA256SUMS` and release metadata) using compiled-in system TLS trust roots without environment proxies; commits on `main` verify `origin/main` ancestry, build via `git archive` (`export-subst`) with hash-pinned build requirements, and verify `--version` before switching. See [docs/install.md](docs/install.md) for the full contract, layout, retention, recovery, and limitations.
 
 ## Sync agent definitions
 

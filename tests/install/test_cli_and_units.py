@@ -2,6 +2,9 @@ import hashlib
 import io
 import json
 import os
+import shutil
+import signal
+import ssl
 import stat
 import sys
 import tarfile
@@ -18,6 +21,7 @@ from slimemold.cli import main as slimemold_main
 from slimemold.install.cli import standalone_main
 from slimemold.install.fetch import (
     _HttpsOnlyRedirectHandler,
+    default_ssl_context,
     fetch_url,
     resolve_git_binary,
     safe_extract_sdist_metadata,
@@ -245,12 +249,33 @@ def test_fetch_https_redirect_and_error_handling(
                 )
             return _FakeResponse(b"hello-https")
 
-    monkeypatch.setattr(urllib.request, "build_opener", lambda *_args: _FakeOpener())
+    captured_handlers: list[object] = []
+
+    def _capture_opener(*handlers: object) -> _FakeOpener:
+        captured_handlers.clear()
+        captured_handlers.extend(handlers)
+        return _FakeOpener()
+
+    monkeypatch.setenv("HTTPS_PROXY", "http://attacker.invalid:8080")
+    monkeypatch.setenv("HTTP_PROXY", "http://attacker.invalid:8080")
+    monkeypatch.setenv("SSL_CERT_FILE", "/nonexistent/attacker.pem")
+    monkeypatch.setenv("SSL_CERT_DIR", "/nonexistent/attacker-certs")
+    monkeypatch.setattr(urllib.request, "build_opener", _capture_opener)
     monkeypatch.setattr("slimemold.install.fetch.time.sleep", lambda _s: None)
     dest = tmp_path / "downloaded"
     fetch_url("https://example.test/a", dest, retries=1)
     assert dest.read_bytes() == b"hello-https"
     assert attempts["count"] == 2
+
+    proxy_handlers = [h for h in captured_handlers if isinstance(h, urllib.request.ProxyHandler)]
+    assert len(proxy_handlers) == 1 and getattr(proxy_handlers[0], "proxies", None) == {}
+    https_handlers = [h for h in captured_handlers if isinstance(h, urllib.request.HTTPSHandler)]
+    assert len(https_handlers) == 1
+    ctx = default_ssl_context()
+    assert ctx.verify_mode == ssl.CERT_REQUIRED
+    assert ctx.check_hostname is True
+    assert ctx.minimum_version >= ssl.TLSVersion.TLSv1_2
+    assert ctx.cert_store_stats()["x509_ca"] > 0
 
     class _NotFoundOpener:
         def open(self, _req: Any, timeout: float = 60.0) -> _FakeResponse:
@@ -656,3 +681,129 @@ def test_noncanonical_links_refused_before_mutation_while_dangling_canonical_rem
 
     assert standalone_main(["--prefix", str(dangling_prefix), "activate", "--", "0.2.0"]) == 0
     assert capsys.readouterr().out.strip() == "slimemold now at 0.2.0 (was 0.9.9)"
+
+
+@pytest.mark.parametrize("sig", [signal.SIGTERM, signal.SIGHUP])
+def test_switch_defers_signal_across_previous_and_log_and_sighup_cleans_up(
+    sig: signal.Signals,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    prefix = tmp_path / f"sig-{sig.name}"
+    paths = InstallPaths.from_prefix(prefix)
+    for idx, ver in enumerate(("0.1.0", "0.2.0", "0.3.0", "0.4.0", "0.5.0")):
+        _make_complete_dummy(paths, ver)
+        os.utime(paths.version_dir(ver), (1_000_000 + idx * 100, 1_000_000 + idx * 100))
+
+    assert standalone_main(["--prefix", str(prefix), "activate", "--", "0.4.0"]) == 0
+    capsys.readouterr()
+
+    # Add an old prunable build after initial setup so step 2 proves prune was skipped.
+    _make_complete_dummy(paths, "0.1.0")
+    os.utime(paths.version_dir("0.1.0"), (500_000, 500_000))
+
+    real_replace = os.replace
+
+    # 1. Pre-switch signal on bin_link aborts before touching current and releases lock.
+    def _signal_before_switch(src: str | os.PathLike[str], dst: str | os.PathLike[str]) -> None:
+        if Path(dst) == paths.bin_link:
+            os.kill(os.getpid(), sig)
+        real_replace(src, dst)
+
+    paths.bin_link.unlink()
+    monkeypatch.setattr(os, "replace", _signal_before_switch)
+    rc_pre = standalone_main(["--prefix", str(prefix), "activate", "--", "0.5.0"])
+    err_pre = capsys.readouterr().err
+    assert rc_pre == 130
+    assert "current unchanged" in err_pre
+    assert os.readlink(paths.current_link) == "0.4.0"
+    assert not paths.lock_dir.exists()
+
+    # 2. Signal during current replace is deferred until previous and deploy.log finish,
+    # skipping prune and reporting active target 0.5.0.
+    sent = {"once": False}
+
+    def _signal_during_current(src: str | os.PathLike[str], dst: str | os.PathLike[str]) -> None:
+        real_replace(src, dst)
+        if Path(dst) == paths.current_link and not sent["once"]:
+            sent["once"] = True
+            os.kill(os.getpid(), sig)
+
+    monkeypatch.setattr(os, "replace", _signal_during_current)
+    rc_mid = standalone_main(["--prefix", str(prefix), "activate", "--", "0.5.0"])
+    err_mid = capsys.readouterr().err
+    assert rc_mid == 130
+    assert "interrupted after current was switched to 0.5.0" in err_mid
+    assert os.readlink(paths.current_link) == "0.5.0"
+    assert os.readlink(paths.previous_link) == "0.4.0"
+    assert "0.4.0 -> 0.5.0" in paths.deploy_log.read_text(encoding="utf-8")
+    assert paths.version_dir("0.1.0").is_dir()  # prune was skipped on deferred interrupt
+    assert not paths.lock_dir.exists()
+
+    # Rollback to preserved predecessor 0.4.0 still works offline.
+    monkeypatch.setattr(os, "replace", real_replace)
+    assert standalone_main(["--prefix", str(prefix), "rollback", "--"]) == 0
+    assert os.readlink(paths.current_link) == "0.4.0"
+
+
+def test_prune_invalidates_completion_marker_before_rmtree_and_remains_interruptible(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    prefix = tmp_path / "prune-interrupt"
+    paths = InstallPaths.from_prefix(prefix)
+    for idx, ver in enumerate(("0.1.0", "0.2.0", "0.3.0", "0.4.0", "0.5.0")):
+        _make_complete_dummy(paths, ver)
+        os.utime(paths.version_dir(ver), (1_000_000 + idx * 100, 1_000_000 + idx * 100))
+
+    assert standalone_main(["--prefix", str(prefix), "activate", "--", "0.4.0"]) == 0
+    capsys.readouterr()
+
+    # Re-create 0.1.0 as an old prunable build before switching to 0.5.0.
+    _make_complete_dummy(paths, "0.1.0")
+    os.utime(paths.version_dir("0.1.0"), (500_000, 500_000))
+
+    seen_marker_gone: list[bool] = []
+    real_rmtree = shutil.rmtree
+
+    def _interrupt_in_rmtree(path: str | os.PathLike[str], *args: Any, **kwargs: Any) -> None:
+        target = Path(path)
+        if target == paths.version_dir("0.1.0"):
+            seen_marker_gone.append(not paths.complete_marker("0.1.0").exists())
+            os.kill(os.getpid(), signal.SIGHUP)
+        real_rmtree(path, *args, **kwargs)
+
+    monkeypatch.setattr(shutil, "rmtree", _interrupt_in_rmtree)
+    rc = standalone_main(["--prefix", str(prefix), "activate", "--", "0.5.0"])
+    err = capsys.readouterr().err
+    assert rc == 130
+    assert "interrupted after current was switched to 0.5.0" in err
+    assert seen_marker_gone == [True]
+    assert not paths.complete_marker("0.1.0").exists()
+    assert os.readlink(paths.current_link) == "0.5.0"
+    assert os.readlink(paths.previous_link) == "0.4.0"
+    assert "0.4.0 -> 0.5.0" in paths.deploy_log.read_text(encoding="utf-8")
+
+    # Interrupted pruned version 0.1.0 is no longer eligible for activation.
+    monkeypatch.setattr(shutil, "rmtree", real_rmtree)
+    rc_act = standalone_main(["--prefix", str(prefix), "activate", "--", "0.1.0"])
+    assert rc_act == 1
+    assert "is not installed" in capsys.readouterr().err
+
+    # Rollback to 0.4.0 works and finishes pruning incomplete 0.1.0.
+    assert standalone_main(["--prefix", str(prefix), "rollback", "--"]) == 0
+    assert os.readlink(paths.current_link) == "0.4.0"
+    assert not paths.version_dir("0.1.0").exists()
+
+
+def test_command_symlink_takeover(tmp_path: Path) -> None:
+    prefix = tmp_path / "takeover"
+    paths = InstallPaths.from_prefix(prefix)
+    _make_complete_dummy(paths, "0.4.0")
+    paths.bin_dir.mkdir(parents=True, exist_ok=True)
+    os.symlink("/old/prefix/bin/slimemold", paths.bin_link)
+
+    assert standalone_main(["--prefix", str(prefix), "activate", "--", "0.4.0"]) == 0
+    assert os.readlink(paths.bin_link) == str(paths.versions_dir / "current" / "bin" / "slimemold")

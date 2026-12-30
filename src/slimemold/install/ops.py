@@ -4,6 +4,7 @@ import importlib.metadata
 import os
 import secrets
 import shutil
+import signal
 import stat
 import subprocess
 import sys
@@ -13,6 +14,7 @@ from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
+from types import FrameType
 from typing import TextIO
 
 from .fetch import (
@@ -618,6 +620,35 @@ def _materialize_locked(
         shutil.rmtree(work_dir, ignore_errors=True)
 
 
+def _interrupt_signals() -> tuple[int, ...]:
+    sigs = [signal.SIGINT, signal.SIGTERM]
+    if hasattr(signal, "SIGHUP"):
+        sigs.append(signal.SIGHUP)
+    return tuple(sigs)
+
+
+@contextlib.contextmanager
+def _defer_switch_interrupts() -> Iterator[list[int]]:
+    deferred: list[int] = []
+    previous: dict[int, object] = {}
+
+    def _record(signum: int, _frame: FrameType | None) -> None:
+        deferred.append(signum)
+
+    try:
+        for signum in _interrupt_signals():
+            previous[signum] = signal.getsignal(signum)
+            signal.signal(signum, _record)
+    except ValueError:
+        previous.clear()
+
+    try:
+        yield deferred
+    finally:
+        for signum, handler in previous.items():
+            signal.signal(signum, handler)  # type: ignore[arg-type]
+
+
 def _prune_locked(paths: InstallPaths, options: SwitchOptions, now: datetime) -> tuple[str, ...]:
     current = _read_version_link(paths.current_link)
     previous = _read_version_link(paths.previous_link)
@@ -646,6 +677,8 @@ def _prune_locked(paths: InstallPaths, options: SwitchOptions, now: datetime) ->
     )
     to_prune = select_prune_targets(entries, policy)
     for name in to_prune:
+        # Invalidate completion marker first so an interrupted delete never leaves a broken version activatable.
+        paths.complete_marker(name).unlink(missing_ok=True)
         shutil.rmtree(paths.version_dir(name))
     return to_prune
 
@@ -664,12 +697,18 @@ def _switch_locked(paths: InstallPaths, version: str, options: SwitchOptions) ->
     now = options.now or datetime.now(UTC)
     actor = options.actor or os.environ.get("SUDO_USER") or getpass.getuser()
     try:
-        atomic_relink(paths.current_link, version)
-        if was:
-            atomic_relink(paths.previous_link, was)
-        with paths.deploy_log.open("a", encoding="utf-8") as log:
-            log.write(format_deploy_log_entry(now, actor, was, version))
+        with _defer_switch_interrupts() as deferred:
+            atomic_relink(paths.current_link, version)
+            if was:
+                atomic_relink(paths.previous_link, was)
+            with paths.deploy_log.open("a", encoding="utf-8") as log:
+                log.write(format_deploy_log_entry(now, actor, was, version))
+                log.flush()
+        if deferred:
+            raise InterruptedAfterSwitch(version)
         pruned = _prune_locked(paths, options, now)
+    except InterruptedAfterSwitch:
+        raise
     except KeyboardInterrupt as exc:
         if _read_link_target(paths.current_link) == version:
             raise InterruptedAfterSwitch(version) from exc
