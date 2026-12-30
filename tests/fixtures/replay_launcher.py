@@ -115,7 +115,7 @@ elif name == 'opencode':
         'instructions': [expected_inputs['prompt']],
     }
     cwd = expected_inputs['cwd']
-    expected = ['--standalone', '--auto', '--prompt', MESSAGE, *([cwd] if cwd is not None else [])]
+    expected = ['--standalone', '--prompt', MESSAGE, *([cwd] if cwd is not None else [])]
 else:
     uri = expected_inputs['uri']
     assert Path(uri.removeprefix('unix://')).parent.resolve() == root / 'runtime'

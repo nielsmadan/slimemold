@@ -50,7 +50,8 @@ Codex, whose command line takes none.
   `-`; `none` selects `MODEL` verbatim and any other value selects `MODEL#EFFORT`. `PROMPT_FILE`
   must be an absolute path to an existing regular UTF-8 file (`O_NOFOLLOW`), optional `--cwd DIR`
   must be an absolute path without `..` traversal, and `MESSAGE` must be non-empty without NUL
-  bytes. The launcher executes `opencode --standalone --auto --prompt MESSAGE [DIR]` and sets
+  bytes. The launcher executes `opencode --standalone --prompt MESSAGE [DIR]`, leaving permission
+  policy to the installation's OpenCode configuration, and sets
   `OPENCODE_CONFIG_DIR` from `[opencode].home` alongside `OPENCODE_CONFIG_CONTENT`
   (`{"model": ..., "instructions": [PROMPT_FILE]}`), `OPENCODE_DISABLE_CLAUDE_CODE=1`,
   `OPENCODE_DISABLE_EXTERNAL_SKILLS=1`, and `OPENCODE_DISABLE_AUTOUPDATE=1` in the child

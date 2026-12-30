@@ -920,7 +920,7 @@ def test_opencode_plan_without_cwd_and_with_variant(tmp_path: Path, check: objec
         home=tmp_path,
     )
     assert plan.role == "opencode"
-    assert plan.argv == ("opencode", "--standalone", "--auto", "--prompt", MESSAGE)
+    assert plan.argv == ("opencode", "--standalone", "--prompt", MESSAGE)
     assert plan.prompt_file == prompt
     assert plan.native_session_id is None
     assert plan.dispatch_handle is None
@@ -956,7 +956,6 @@ def test_opencode_plan_with_cwd_and_effort_none(tmp_path: Path, check: object) -
     assert plan.argv == (
         "opencode",
         "--standalone",
-        "--auto",
         "--prompt",
         "-starts-with-dash\nline2",
         str(cwd),

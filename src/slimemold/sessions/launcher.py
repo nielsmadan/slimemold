@@ -735,7 +735,6 @@ def _opencode_plan(
     argv = (
         "opencode",
         "--standalone",
-        "--auto",
         "--prompt",
         message,
         *((cwd,) if cwd is not None else ()),

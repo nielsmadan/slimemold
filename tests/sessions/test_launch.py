@@ -159,10 +159,9 @@ def test_pi_loads_the_packaged_adapter_and_its_own_fixed_variables(site: Install
 
 def test_opencode_gets_its_command_isolation_env_and_db(site: Installation) -> None:
     result = site.launch("opencode")
-    assert result.argv[-5:] == [
+    assert result.argv[-4:] == [
         str(site.home / "bin/opencode"),
         "--standalone",
-        "--auto",
         "--prompt",
         MESSAGE,
     ]
@@ -184,10 +183,9 @@ def test_opencode_gets_its_command_isolation_env_and_db(site: Installation) -> N
     )
     assert done.returncode == 0, done.stderr
     with_cwd = Result(**json.loads(done.stdout))
-    assert with_cwd.argv[-6:] == [
+    assert with_cwd.argv[-5:] == [
         str(site.home / "bin/opencode"),
         "--standalone",
-        "--auto",
         "--prompt",
         MESSAGE,
         str(work),
