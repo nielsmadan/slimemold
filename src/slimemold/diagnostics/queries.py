@@ -98,6 +98,9 @@ def outcome_class(raw: str) -> str:
         "worker-ledger-unread",
         "worker-ledger-unwritten",
         "worker-idle-error",
+        "worker-silent-error",
+        "worker-silent-unread",
+        "worker-wake-failed",
         "stale-nudge-error",
         "stalled-task-error",
         "ready-task-error",
@@ -120,6 +123,7 @@ def outcome_class(raw: str) -> str:
         return "skipped"
     fine = (
         "sent",
+        "worker-wake",
         "fired",
         "ended",
         "back",

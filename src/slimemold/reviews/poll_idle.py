@@ -3,11 +3,11 @@ import subprocess
 import time
 import tomllib
 from collections.abc import Mapping, Sequence
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from datetime import datetime
 from pathlib import Path
 
-from slimemold.reviews import poll_worker
+from slimemold.reviews import poll_silent, poll_worker
 from slimemold.reviews.poll_delivery import TRIES
 from slimemold.reviews.poll_memory import Notice, pending_notice
 from slimemold.reviews.poll_worker_live import Gone, running
@@ -28,7 +28,7 @@ LEDGER_BYTES = 16 * 1024 * 1024
 ERRORS = (OSError, ValueError, TypeError, KeyError, OverflowError, subprocess.SubprocessError)
 
 
-def settings(path: Path) -> int | None:
+def thresholds(path: Path) -> tuple[int, int] | None:
     raw = read_file(path, 4096, follow=True)
     if raw is None:
         return None
@@ -36,12 +36,19 @@ def settings(path: Path) -> int | None:
         data = tomllib.loads(raw.decode("utf-8"))
     except ValueError:
         raise ValueError(f"{path}: invalid TOML") from None
-    minutes = data.get("idle_minutes", 15)
-    if data.keys() - {"idle_minutes"}:
-        raise ValueError(f"{path}: only idle_minutes is supported")
-    if type(minutes) is not int or minutes < 1:
+    if data.keys() - {"idle_minutes", "silent_minutes"}:
+        raise ValueError(f"{path}: only idle_minutes and silent_minutes are supported")
+    idle, silent = data.get("idle_minutes", 15), data.get("silent_minutes", 60)
+    if type(idle) is not int or idle < 1:
         raise ValueError(f"{CONFIG}: expected a positive integer idle_minutes")
-    return minutes
+    if type(silent) is not int or silent < 1:
+        raise ValueError(f"{CONFIG}: expected a positive integer silent_minutes")
+    return idle, silent
+
+
+def settings(path: Path) -> int | None:
+    found = thresholds(path)
+    return None if found is None else found[0]
 
 
 @dataclass(frozen=True)
@@ -49,6 +56,7 @@ class Sample:
     status: str
     notice: Notice | None = None
     minutes: int = 0
+    problem: str | None = None
 
 
 def valid_task(task: str) -> bool:
@@ -92,7 +100,8 @@ def activity(row: JSON, native: JSON, threshold: int, now: float) -> Sample:
     if not valid_task(task) or not valid_name(lead):
         return Sample("unknown")
     mark = f"{attempt}-{int(stamp.timestamp() * 1_000_000)}"
-    return Sample("idle", Notice(lead, KIND, task, None, mark), minutes)
+    problem = poll_silent.clean_problem(native["activity"].get("problem"))
+    return Sample("idle", Notice(lead, KIND, task, None, mark), minutes, problem)
 
 
 def eligible(row: JSON) -> bool:
@@ -112,6 +121,7 @@ class Watch:
     deadline: float
     version: Version
     attempts: Mapping[str, JSON]
+    origins: Mapping[str, poll_silent.Worker] = field(default_factory=dict)
 
     @classmethod
     def open(cls, directory: Path, env: Mapping[str, str], deadline: float) -> "Watch | None":
@@ -120,32 +130,39 @@ class Watch:
         snapshot = read_snapshot(directory)
         if snapshot is None or snapshot["version"]["incarnation"] == "absent":
             return None
-        return cls(
-            directory,
-            env,
-            deadline,
-            snapshot["version"],
-            {r["attempt"]: r for r in snapshot["attempts"] if eligible(r)},
-        )
+        ready = poll_silent.ready_workers(directory, snapshot=snapshot)
+        if ready is None or snapshot["version"] != read_version(directory):
+            return None
+        ordinary = {r["attempt"] for r in snapshot["attempts"] if r["launch_key"] is not None}
+        attempts = {r["attempt"]: r for r in snapshot["attempts"] if eligible(r)}
+        origins = {k: w for k, w in ready.items() if k not in ordinary and not w.has_pulls}
+        return cls(directory, env, deadline, snapshot["version"], attempts, origins)
 
     def current(self) -> bool:
         return self.version == read_version(self.directory)
 
     def observe(
-        self,
-        recipients: frozenset[str],
-        threshold: int,
-        *,
-        only: str | None = None,
+        self, recipients: frozenset[str], threshold: int, *, only: str | None = None
     ) -> dict[str, Sample] | None:
         if self.deadline - time.monotonic() < PROBE_SECONDS or not self.current():
             return None
-        attempts = self.attempts if only is None else {only: self.attempts[only]}
+        attempts = (
+            self.attempts
+            if only is None
+            else ({only: self.attempts[only]} if only in self.attempts else {})
+        )
+        origins = (
+            self.origins
+            if only is None
+            else ({only: self.origins[only]} if only in self.origins else {})
+        )
         samples = {
-            key: Sample("excluded") for key, r in attempts.items() if r["lead"] not in recipients
+            **{k: Sample("excluded") for k, r in attempts.items() if r["lead"] not in recipients},
+            **{k: Sample("excluded") for k, w in origins.items() if w.lead not in recipients},
         }
-        candidates = [r for key, r in attempts.items() if key not in samples]
-        if candidates:
+        candidates = [r for k, r in attempts.items() if k not in samples]
+        origin_candidates = [w for k, w in origins.items() if k not in samples]
+        if candidates or origin_candidates:
             live = self.live()
             now = time.time()
             for row in candidates:
@@ -156,6 +173,22 @@ class Watch:
                 except ERRORS:
                     result = Sample("unknown")
                 samples[row["attempt"]] = result
+            for w in origin_candidates:
+                try:
+                    native = poll_silent.matched_row(w, live[0], live[1]) if live else None
+                    row_data: JSON = {"task": w.task, "lead": w.lead, "attempt": w.attempt}
+                    result = (
+                        Sample("unknown")
+                        if not live
+                        else Sample("absent")
+                        if native is None
+                        else activity(row_data, native, threshold, now)
+                    )
+                except Gone:
+                    result = Sample("absent")
+                except ERRORS:
+                    result = Sample("unknown")
+                samples[w.attempt] = result
         return samples if self.current() else None
 
     def live(self) -> tuple[JSON, Mapping[int, Process]] | None:
@@ -267,5 +300,6 @@ def save(path: Path, ledger: Ledger) -> None:
     )
 
 
-def body(notice: Notice, minutes: int) -> str:
-    return f"{notice.repo} (attempt {attempt(notice)}) has been idle for {minutes} minutes."
+def body(notice: Notice, minutes: int, problem: str | None = None) -> str:
+    base = f"{notice.repo} (attempt {attempt(notice)}) has been idle for {minutes} minutes."
+    return f"{base} Reported problem: {problem}." if problem else base

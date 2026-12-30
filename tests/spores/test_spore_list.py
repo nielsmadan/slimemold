@@ -313,8 +313,8 @@ def test_list_missing_store_returns_empty_without_creating_files(
     assert not missing.exists()
 
 
-def _seed_old_store(db_path: Path) -> tuple[str, str]:
-    old_receipt, old_attempt = uuid4().hex, uuid4().hex
+def _seed_old_store(db_path: Path) -> tuple[str, str, str]:
+    old_receipt, old_attempt, old_session = uuid4().hex, uuid4().hex, str(uuid4())
     with closing(sqlite3.connect(db_path)) as db, db:
         db.execute("PRAGMA foreign_keys = ON")
         db.execute(SCHEMA)
@@ -364,10 +364,10 @@ def _seed_old_store(db_path: Path) -> tuple[str, str]:
         )
         db.execute(
             "INSERT INTO attempt_readiness VALUES (?,?,?,?,?,?,?)",
-            (old_attempt, 1_700_000_300, "SECRET_CHALLENGE_OLD", str(uuid4()), 1, 1, None),
+            (old_attempt, 1_700_000_300, "SECRET_CHALLENGE_OLD", old_session, 1, 1, None),
         )
     db_path.chmod(0o600)
-    return old_receipt, old_attempt
+    return old_receipt, old_attempt, old_session
 
 
 def _seed_new_dispatches(tmp_path: Path) -> tuple[str, dict[str, str]]:
@@ -538,7 +538,7 @@ def _seed_attempt_states(db_path: Path, attempts: dict[str, str]) -> None:
 
 def test_list_covers_old_rows_all_outcomes_and_omits_sensitive_fields(tmp_path: Path) -> None:
     db_path = tmp_path / NAME
-    old_receipt, old_attempt = _seed_old_store(db_path)
+    old_receipt, old_attempt, old_session = _seed_old_store(db_path)
     r_waiting, attempts = _seed_new_dispatches(tmp_path)
     _seed_attempt_states(db_path, attempts)
 
@@ -561,7 +561,11 @@ def test_list_covers_old_rows_all_outcomes_and_omits_sensitive_fields(tmp_path: 
     # Random ids can contain a pid's digits by chance, so they are left out of this search.
     without_ids = json.dumps(
         [
-            {key: value for key, value in row.items() if key not in ("receipt", "attempt")}
+            {
+                key: value
+                for key, value in row.items()
+                if key not in ("receipt", "attempt", "session")
+            }
             for row in doc["dispatches"]
         ]
     )
@@ -574,6 +578,7 @@ def test_list_covers_old_rows_all_outcomes_and_omits_sensitive_fields(tmp_path: 
         "task": "old-task",
         "receipt": old_receipt,
         "attempt": old_attempt,
+        "session": old_session,
         "caller": {"agent": "lead-old", "harness": None, "model": None, "effort": None},
         "profile": "routine",
         "worker": {"harness": "claude", "model": None, "effort": None},
@@ -589,6 +594,7 @@ def test_list_covers_old_rows_all_outcomes_and_omits_sensitive_fields(tmp_path: 
         "task": "never-started",
         "receipt": r_waiting,
         "attempt": None,
+        "session": None,
         "caller": {
             "agent": "lead-a",
             "harness": "pi",
@@ -619,6 +625,10 @@ def test_list_covers_old_rows_all_outcomes_and_omits_sensitive_fields(tmp_path: 
     assert by_task["merged-task"]["pulls"] == [{"repo": "acme/widgets", "number": 42}]
     assert by_task["dropped-task"]["outcome"] == "dropped"
     assert by_task["origin-diagnosed"]["outcome"] == "diagnosed"
+    assert (
+        isinstance(by_task["origin-diagnosed"]["session"], str)
+        and by_task["origin-diagnosed"]["session"]
+    )
     assert by_task["origin-diagnosed"]["worker"] == {
         "harness": "antigravity",
         "model": "gemini-4-neon-medium",
