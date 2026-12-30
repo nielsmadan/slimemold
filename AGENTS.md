@@ -188,7 +188,8 @@ installed wheel build. `scripts/migrate_layout.py` converts open branches using
   suites (`test_layout_rules.py`, `test_kept_entrypoints.py`, `test_installation_independence.py`,
   `test_release.py`, `test_tool_isolation.py`). `tests/adapters/pi/pi-adapter.test.mjs` and
   `tests/adapters/pi/pi-join.test.mjs` run from `tests/adapters/test_lifecycle_recovery.py` and are
-  skipped without Node 22.18+. `tests/fixtures/pty_driver.py` runs code on a pseudo-terminal and
+  skipped without Node 22.18+. `tests/install/test_cli_and_units.py` requires the `openssl` CLI on
+  `PATH` for its private TLS verification fixture. `tests/fixtures/pty_driver.py` runs code on a pseudo-terminal and
   reads the screen through a small emulator that fails on any text written past the last column.
 
 ## Conventions and gotchas
