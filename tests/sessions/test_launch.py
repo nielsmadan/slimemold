@@ -798,11 +798,13 @@ def test_a_wrapper_can_name_the_file(site: Installation) -> None:
 
 
 @pytest.mark.parametrize(("language", "launch"), [("sh", "claude"), ("python", "antigravity")])
-def test_the_wrappers_in_the_readme_start_their_harness(
+def test_the_wrappers_in_the_reference_start_their_harness(
     tmp_path: Path, runtime: Path, language: str, launch: str
 ) -> None:
     site = Installation(tmp_path, runtime)
-    blocks = re.findall(rf"```{language}\n(.*?)```", (ROOT / "README.md").read_text(), re.DOTALL)
+    blocks = re.findall(
+        rf"```{language}\n(.*?)```", (ROOT / "docs/reference.md").read_text(), re.DOTALL
+    )
     [text] = [block for block in blocks if "slimemold.launch" in block]
     link = tmp_path / "current"
     link.symlink_to(runtime)
@@ -1386,14 +1388,16 @@ example = "https://git.example.test/team/widgets.git"
     assert current == baseline
 
 
-def _readme_exit_hooks(site: Installation) -> dict[str, object]:
-    readme = (Path(__file__).resolve().parents[2] / "README.md").read_text(encoding="utf-8")
+def _reference_exit_hooks(site: Installation) -> dict[str, object]:
+    reference = (Path(__file__).resolve().parents[2] / "docs/reference.md").read_text(
+        encoding="utf-8"
+    )
     marker = '  ```json\n  "slimemold-exit": {'
-    start = readme.index(marker) + len("  ```json\n")
-    end = readme.index("\n  ```", start)
+    start = reference.index(marker) + len("  ```json\n")
+    end = reference.index("\n  ```", start)
     block = (
         "{"
-        + readme[start:end].replace(
+        + reference[start:end].replace(
             "/path/to/slimemold/current/bin/python", str(site.current / "bin/python")
         )
         + "}"
@@ -1405,7 +1409,7 @@ def _readme_exit_hooks(site: Installation) -> dict[str, object]:
 def _add_exit_hooks(site: Installation, *, skip: str | None = None) -> None:
     hooks_path = site.app / ".gemini/config/hooks.json"
     hooks = json.loads(hooks_path.read_text())
-    group = _readme_exit_hooks(site)
+    group = _reference_exit_hooks(site)
     if skip is not None:
         group.pop(skip, None)
     hooks["90-exit"] = group

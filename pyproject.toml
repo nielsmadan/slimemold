@@ -12,7 +12,7 @@ license = "MIT"
 authors = [{ name = "Niels Madan" }]
 dependencies = []
 classifiers = [
-    "Development Status :: 1 - Planning",
+    "Development Status :: 2 - Pre-Alpha",
     "Environment :: Console",
     "Intended Audience :: Developers",
     "Operating System :: MacOS",
@@ -65,6 +65,7 @@ ignore = ["E501", "S603", "S607"]
 
 [tool.ruff.lint.per-file-ignores]
 "tests/*" = ["S101", "SLF001", "PLR2004"]
+"assets/source/*" = ["PLR0913", "PLR0915", "PLR0917"]
 
 [tool.mypy]
 python_version = "3.13"
@@ -73,6 +74,9 @@ strict = true
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/slimemold"]
+
+[tool.hatch.build.targets.sdist]
+exclude = ["/assets"]
 
 [tool.uv]
 python-preference = "only-managed"

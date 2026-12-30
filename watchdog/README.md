@@ -74,7 +74,7 @@ sudo slimemold-fleet start
 sudo slimemold-fleet check                       # is it set up? changes nothing
 ```
 
-It only writes and removes the pause marker. The clock does the rest at its next runs: while the request stands it asks the sessions on its recipient list to save and exit, and once the marker is gone it starts the recorded ones ([a shutdown on request](../README.md#a-shutdown-on-request)). A session outside that list is not asked and goes on. As the fleet's user, `slimemold cycle status` shows how far it is. The command does not check that the sessions have ended, so look before you power the machine off.
+It only writes and removes the pause marker. The clock does the rest at its next runs: while the request stands it asks the sessions on its recipient list to save and exit, and once the marker is gone it starts the recorded ones ([a shutdown on request](../docs/reference.md#a-shutdown-on-request)). A session outside that list is not asked and goes on. As the fleet's user, `slimemold cycle status` shows how far it is. The command does not check that the sessions have ended, so look before you power the machine off.
 
 - `stop` pauses starts and requests a shutdown, with a new request ID each time. It replaces any pause that stands and says so, so a later `stop --until-boot` also shortens an indefinite pause. The reason takes at most 500 characters and the whole marker at most 4096 bytes.
 - `start` removes the marker, whoever wrote it. Without one it prints `not paused` and exits 0. If another `stop` comes in while it waits for its turn, that newer pause stays and `start` exits 1.

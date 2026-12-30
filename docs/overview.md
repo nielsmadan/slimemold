@@ -5,7 +5,8 @@ Slime Mold runs a fleet of coding agents on one Mac. It has two parts: the `slim
 scheduler clock, nudge, run history, health and self-check; and the deploy watchdog
 (`watchdog/`), a separate Rust service that judges each deploy and holds the kill switch.
 
-- [README](../README.md): what Slime Mold is and the user-facing contract of every command.
+- [README](../README.md): what Slime Mold is, its state and plan, and the parts of the factory.
+- [Reference](reference.md): the user-facing contract of every command.
 - [Installing and rolling back](install.md): bootstrapping from a source archive, verified release and `main` installs, offline `activate` and `rollback`, retention, and recovery.
 - [Clock service](clock-service.md): how `slimemold clock` supervises `tick`, `poll`, `resources`, `waiting serve`, and the optional `models` refresh, with install, switchover, inspection, and rollback steps; [the clock-service file](clock-service.example.toml) with every key.
 - [Health contract](health-contract.md): the commands and documents the watchdog reads; the only

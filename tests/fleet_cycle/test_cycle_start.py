@@ -19,7 +19,7 @@ HEAD = "Start after shutdown abcdef01 of 2026-12-17 08:00 UTC: alder, birch." + 
 ALL_BACK = "Start after shutdown abcdef01: all 2 agents are running."
 NEXT = (
     " Run this again once it is clear. An agent whose state stays unclear has to be "
-    "checked and started by hand; the README says how."
+    "checked and started by hand; docs/reference.md says how."
 )
 RUN = "5" * 32
 
