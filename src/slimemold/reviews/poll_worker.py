@@ -19,7 +19,7 @@ from slimemold.spores.attempt_snapshot import Snapshot
 
 NAME = "poll-workers.json"
 VERSION = 1
-KINDS = ("changes", "red", "conflict")
+KINDS = ("changes", "red", "conflict", "commit-identity")
 RUNS = 3
 LEAD, WORKER, DEFER, WAIT, SKIP = "lead", "worker", "defer", "wait", "skip"
 ENDED = ("finish_requested", "verified_exit")
@@ -245,8 +245,8 @@ def key(nonce: str) -> str:
     return f"slimemold-poll-{nonce}"
 
 
-def text(notice: Notice) -> str:
-    return f"{HEAD}\n- {line(notice, TO_AGENT)}"
+def text(notice: Notice, detail: str | None = None) -> str:
+    return f"{HEAD}\n- {line(notice, TO_AGENT, detail)}"
 
 
 def reused(warnings: object) -> bool:

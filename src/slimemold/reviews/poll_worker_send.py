@@ -153,10 +153,12 @@ def still_there(reach: Reach, holder: Holder, step: Step) -> Step:
     return step
 
 
-def sent(reach: Reach, holder: Holder, found: Entry, notice: Notice) -> tuple[Step, Entry]:
+def sent(
+    reach: Reach, holder: Holder, found: Entry, notice: Notice, detail: str | None = None
+) -> tuple[Step, Entry]:
     asked = key(found.nonce or "")
     try:
-        reply = reach.send(holder.session, text(notice), asked)
+        reply = reach.send(holder.session, text(notice, detail), asked)
         message = reply.get("message")
     except ServiceError as exc:
         reply = exc.payload
@@ -173,8 +175,14 @@ def sent(reach: Reach, holder: Holder, found: Entry, notice: Notice) -> tuple[St
     return (still_there(reach, holder, step) if step.to == WORKER else step), after
 
 
-def fresh(
-    reach: Reach, snapshot: Snapshot | None, ledger: Ledger, found: Entry, notice: Notice
+def fresh(  # noqa: PLR0913
+    reach: Reach,
+    snapshot: Snapshot | None,
+    ledger: Ledger,
+    found: Entry,
+    notice: Notice,
+    *,
+    detail: str | None = None,
 ) -> tuple[Step, Entry]:
     now = route(snapshot, notice)
     if now.holder is None or snapshot is None:
@@ -191,11 +199,16 @@ def fresh(
         reach.keep({**ledger, slot(notice): keyed})
     except (OSError, ValueError) as exc:
         return Step(LEAD, f"the count file could not be written: {exc}", holder.handle), found
-    return sent(reach, holder, keyed, notice)
+    return sent(reach, holder, keyed, notice, detail)
 
 
 def advance(
-    reach: Reach, snapshot: Snapshot | None, ledger: Ledger, notice: Notice
+    reach: Reach,
+    snapshot: Snapshot | None,
+    ledger: Ledger,
+    notice: Notice,
+    *,
+    detail: str | None = None,
 ) -> tuple[Step, Ledger]:
     found = ledger.get(slot(notice), Entry())
     if found.runs >= RUNS:
@@ -203,7 +216,7 @@ def advance(
     if found.told is not None:
         step, after = earlier(reach, snapshot, found, found.told, notice)
     else:
-        step, after = fresh(reach, snapshot, ledger, found, notice)
+        step, after = fresh(reach, snapshot, ledger, found, notice, detail=detail)
     if step.to == DEFER:
         after = replace(after, runs=after.runs + 1)
         if after.runs >= RUNS:

@@ -15,6 +15,7 @@ from slimemold.reviews.poll import (
     Seen,
     Settings,
     Snapshot,
+    commits_cut_lines,
     forgotten,
     in_turn,
     main_recipients,
@@ -31,6 +32,7 @@ from slimemold.runtime.files import replace_file
 
 NAME = "poll.json"
 CANCELLED_NAME = "poll-cancelled.json"
+IDENTITY_NAME = "poll-identity.json"
 VERSION = 1
 OUTAGE = 3600
 TEXT, FLAG, COUNT = (str,), (bool,), (int,)
@@ -101,6 +103,7 @@ class Memory:
     unreachable_since: int | None = None
     outage_told: bool = False
     faults: Mapping[str, str] = field(default_factory=dict)
+    identity_pending: tuple[Notice, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -162,7 +165,7 @@ def verdict(
         and repo.lead is None
         and claimant is None
         and before.finding_targets is None
-        and notice.kind in {"red", "conflict", "changes"}
+        and notice.kind in {"red", "conflict", "changes", "commit-identity"}
         and notice.number is not None
         and notice.to is not None
         and repo.owned_by(notice.to)
@@ -320,6 +323,7 @@ def surveyed(
             done.lines.append(withheld)
         if (unread := status_unread_line(repo, snapshot)) is not None:
             done.lines.append(unread)
+        done.lines.extend(commits_cut_lines(repo, settings, snapshot))
         if snapshot.merges_cut or snapshot.out_of_time:
             done.resume = done.resume or repo.slug
         if before is None:
@@ -346,7 +350,17 @@ def advance(  # noqa: PLR0913
     done = surveyed(settings, known, claims, reader, finding_targets=finding_targets)
     told = replace(known, outage_told=known.outage_told and not done.answered)
     after, late = outage(told, done.answered, done.silent, now)
-    waiting = queued(known.pending, [*done.found, *late])
+    stored_identity = {
+        (n.repo, n.number, n.mark)
+        for n in known.identity_pending
+        if n.kind == "commit-identity" and n.message is not None
+    }
+    fresh_found = [
+        n
+        for n in done.found
+        if not (n.kind == "commit-identity" and (n.repo, n.number, n.mark) in stored_identity)
+    ]
+    waiting = queued(known.pending, [*fresh_found, *late])
     found = judged(settings, done.views, claims, after.unreachable_since, waiting)
     written = tuple(notice for notice in found[GONE] if notice.message)
     dropped = [n for n in (*found[GONE], *found[MOVED]) if n not in written]
@@ -355,7 +369,7 @@ def advance(  # noqa: PLR0913
         if notice in found[GONE] and notice.repo in done.repos:
             done.repos[notice.repo] = forgotten(done.repos[notice.repo], as_event(notice))
     pending, ready = (*found[YES], *found[WAIT], *written), found[YES]
-    pending = tuple(n for n in waiting if n in pending)
+    pending = tuple(n for n in waiting if n in pending and n.kind != "commit-identity")
     remembered = replace(
         after,
         repos=done.repos,
@@ -363,6 +377,7 @@ def advance(  # noqa: PLR0913
         pending=pending,
         resume=done.resume,
         faults=done.faults,
+        identity_pending=known.identity_pending if settings.commit_emails else (),
     )
     return Round(
         remembered, tuple(done.lines), done.failed, ready, {s: v[1] for s, v in done.views.items()}
@@ -390,6 +405,19 @@ def told(memory: Memory, notice: Notice) -> Memory:
     return replace(memory, repos={**memory.repos, notice.repo: told_of(known, as_event(notice))})
 
 
+def remember_identity(memory: Memory, notice: Notice) -> Memory:
+    if notice.kind != "commit-identity" or notice.number is None:
+        return memory
+    known = memory.repos.get(notice.repo)
+    if known is None:
+        return memory
+    current = known.identity_told.get(notice.number, frozenset())
+    updated = {**known.identity_told, notice.number: current | {notice.mark}}
+    return replace(
+        memory, repos={**memory.repos, notice.repo: replace(known, identity_told=updated)}
+    )
+
+
 def withdrawn(notice: Notice) -> Line:
     return {
         "event": "poll",
@@ -412,7 +440,9 @@ def encode(memory: Memory) -> Line:
             for slug, repo in memory.repos.items()
         },
         "turns": dict(memory.turns),
-        "pending": [asdict(notice) for notice in memory.pending],
+        "pending": [
+            asdict(notice) for notice in memory.pending if notice.kind != "commit-identity"
+        ],
         "resume": memory.resume,
         "unreachable_since": memory.unreachable_since,
         "outage_told": memory.outage_told,
@@ -516,6 +546,66 @@ def load_cancelled(path: Path) -> dict[str, frozenset[str]]:
     return result
 
 
+def load_identity(path: Path) -> tuple[dict[str, dict[int, frozenset[str]]], tuple[Notice, ...]]:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, TypeError):
+        return {}, ()
+    if not isinstance(data, dict) or data.get("version") != VERSION:
+        return {}, ()
+    repos = data.get("repos")
+    result: dict[str, dict[int, frozenset[str]]] = {}
+    if isinstance(repos, dict):
+        for slug, pulls in repos.items():
+            if not isinstance(slug, str) or not isinstance(pulls, dict):
+                continue
+            parsed: dict[int, frozenset[str]] = {}
+            for number, commits in pulls.items():
+                if (
+                    isinstance(number, str)
+                    and number.isascii()
+                    and number.isdecimal()
+                    and isinstance(commits, list)
+                    and all(isinstance(c, str) for c in commits)
+                    and commits
+                ):
+                    parsed[int(number)] = frozenset(commits)
+            if parsed:
+                result[slug] = parsed
+    pending_raw = data.get("pending", [])
+    pending: list[Notice] = []
+    if isinstance(pending_raw, list):
+        for item in pending_raw:
+            with suppress(TypeError, ValueError):
+                notice = pending_notice(item)
+                if notice.kind == "commit-identity" and notice.message is not None:
+                    pending.append(notice)
+    return result, tuple(pending)
+
+
+def save_identity(
+    path: Path,
+    repos: Mapping[str, Mapping[int, frozenset[str]]],
+    pending: tuple[Notice, ...] = (),
+) -> None:
+    payload = {
+        slug: {str(number): sorted(commits) for number, commits in sorted(pulls.items()) if commits}
+        for slug, pulls in sorted(repos.items())
+    }
+    payload = {slug: pulls for slug, pulls in payload.items() if pulls}
+    kept_pending = [
+        asdict(n) for n in pending if n.kind == "commit-identity" and n.message is not None
+    ]
+    with suppress(OSError):
+        if payload or kept_pending:
+            doc: dict[str, object] = {"version": VERSION, "repos": payload}
+            if kept_pending:
+                doc["pending"] = kept_pending
+            replace_file(path, json.dumps(doc, sort_keys=True) + "\n")
+        elif path.exists():
+            path.unlink()
+
+
 def load(path: Path) -> Memory | None:
     try:
         text = path.read_text(encoding="utf-8")
@@ -528,13 +618,18 @@ def load(path: Path) -> Memory | None:
             f"{path}: unreadable poll memory; nothing sent and the file left alone"
         ) from None
     cancelled = load_cancelled(path.with_name(CANCELLED_NAME))
-    if not cancelled:
+    identity, identity_pending = load_identity(path.with_name(IDENTITY_NAME))
+    if not cancelled and not identity and not identity_pending:
         return memory
     repos = {
-        slug: replace(repo, cancelled=cancelled.get(slug, frozenset()))
+        slug: replace(
+            repo,
+            cancelled=cancelled.get(slug, frozenset()),
+            identity_told=identity.get(slug, {}),
+        )
         for slug, repo in memory.repos.items()
     }
-    return replace(memory, repos=repos)
+    return replace(memory, repos=repos, identity_pending=identity_pending)
 
 
 def save(path: Path, memory: Memory) -> None:
@@ -551,3 +646,8 @@ def save(path: Path, memory: Memory) -> None:
             )
         elif cancelled_path.exists():
             cancelled_path.unlink()
+    save_identity(
+        path.with_name(IDENTITY_NAME),
+        {slug: repo.identity_told for slug, repo in memory.repos.items() if repo.identity_told},
+        memory.identity_pending,
+    )
