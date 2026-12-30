@@ -6,6 +6,44 @@ User-facing changes to slimemold. While it is on `0.x`, a minor release may brea
 Don't edit this file by hand or add an `Unreleased` section; `curtains` refuses to release while
 one is present.
 
+## 0.6.2 - 2026-12-30
+
+### Features
+
+- Wake silent dispatched workers and notify leads (#372)
+- Wake permanent agents that stopped at a limit or an error (#373)
+- Give side sessions and forks short numbered names (#354)
+- Report unexpected commit identities in GitHub poll (#359)
+- Report subscription surplus in pace and daily digest (#367)
+- Support {session_dir} placeholder in spore sandbox commands (#370)
+- Add self-installer and offline rollback for Slime Mold versions
+- Add OpenCode harness support to managed launcher (#378)
+- Add after_job downstream batching trigger (#379)
+- Count one-shot Pratfall runs for the session that started them (#385)
+- Show pushes that wait for the maintainer in slimemold work (#384)
+- Add slimemold-fleet, the administrator's command to stop and start the fleet (#374)
+- Add Codex trusted_clone_roots handling to managed launcher (#382)
+- Record side sessions and forks in sessions --recorded (#362)
+- Report free and available disk space and gate builds on it (#388)
+- End idle side sessions and forks from the clock (#363)
+- Credit side sessions and forks to their agent in daily usage reports (#393)
+- Add models and models refresh commands (#390)
+
+### Fixes
+
+- Wait for non-empty pid files before parsing in tests (#371)
+- Name the reason when a sandboxed worker's start fails at once (#365)
+- Let an Antigravity worker claim a pull request its lead claimed first (#369)
+- Read the dispatch store while another command rolls back (#360)
+- Harden Antigravity worker shutdown and exit verification (#358)
+- Keep direct-collected waiting PRs when an older poll saves last (#366)
+- Dismiss Antigravity quota dialog and end idle workers with Ctrl-D (#377)
+- Verify installed versions statically without running installed code (#380)
+- Keep a process without a command in the process list (#386)
+- Remove a worker checkout that holds Curtaincall's record of passed checks (#361)
+- Accept an Antigravity claim or finish reply after queued messages (#389)
+- Format after_job triggers in plain-text job show output (#394)
+
 ## 0.6.1 - 2026-12-29
 
 ### Features
