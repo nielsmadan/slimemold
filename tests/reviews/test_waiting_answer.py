@@ -197,19 +197,29 @@ def test_disabled_and_legacy_installation(waits: Waits, capsys: pytest.CaptureFi
     assert not (waits.fleet.state / waiting_answers.NAME).exists()
 
 
-@pytest.mark.parametrize("failure", ["fail", "hang"])
+@pytest.mark.parametrize(
+    ("failure", "seconds", "error"),
+    [
+        pytest.param("fail", 30, "answer-command-failed", id="fail"),
+        pytest.param("hang", 0.3, "answer-command-timeout", id="hang"),
+    ],
+)
 def test_retry_retains_private_input_until_written(
-    waits: Waits, capsys: pytest.CaptureFixture[str], failure: str
+    waits: Waits,
+    capsys: pytest.CaptureFixture[str],
+    *,
+    failure: str,
+    seconds: float,
+    error: str,
 ) -> None:
     configure(waits, trial())
-    waits.patch.setattr(waiting_answers, "SECONDS", 0.3)
     trigger = waits.fleet.root / failure
     trigger.touch()
     note = "private feedback 🎯\n".encode()
-    first = answer(waits, capsys, note)
-    assert first["error"] == (
-        "answer-command-failed" if failure == "fail" else "answer-command-timeout"
-    )
+    with waits.patch.context() as patch:
+        patch.setattr(waiting_answers, "SECONDS", seconds)
+        first = answer(waits, capsys, note)
+    assert first["error"] == error
     journal = waits.fleet.state / waiting_answers.NAME
     assert journal.stat().st_mode & 0o777 == 0o600
     assert waiting_answers.load(waits.fleet.state)[first["id"]].text == note.decode()
@@ -217,7 +227,9 @@ def test_retry_retains_private_input_until_written(
     trigger.unlink()
     waits.clock += 60
     assert answer(waits, capsys, note)["id"] == first["id"]
-    assert len(calls(waits)) == 2 and calls(waits)[0] == calls(waits)[1]
+    recorded = json.loads((waits.fleet.root / "recorded").read_text())
+    assert (recorded["id"], recorded["text"]) == (first["id"], note.decode())
+    assert recorded == calls(waits)[0]
     assert b"private feedback" not in journal.read_bytes()
     assert keys(waits.shown(capsys)) == []
 
