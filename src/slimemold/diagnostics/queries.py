@@ -101,6 +101,7 @@ def outcome_class(raw: str) -> str:
         "worker-silent-error",
         "worker-silent-unread",
         "worker-wake-failed",
+        "worker-wake-no-effect",
         "stale-nudge-error",
         "stalled-task-error",
         "ready-task-error",

@@ -67,6 +67,26 @@ def name(value: object) -> str:
     return value
 
 
+def callboard_roster(services: Services, timeout: float) -> dict[str, JSON]:
+    try:
+        reply = services.call("callboard", "--as", CLOCK, "who", timeout=timeout)
+        if (
+            type(reply.get("schema_version")) is not int
+            or reply["schema_version"] != 1
+            or warnings(reply)
+        ):
+            raise ValueError("unverifiable Callboard roster")
+        participants: dict[str, JSON] = {}
+        for row in rows(reply, "participants"):
+            handle = name(row.get("handle"))
+            if handle in participants or "route" not in row or "away" not in row:
+                raise ValueError("invalid Callboard participant")
+            participants[handle] = row
+        return participants
+    except SOURCE_ERRORS as exc:
+        raise Unavailable("Callboard roster unavailable") from exc
+
+
 def candidate(row: JSON) -> Candidate:
     away = row.get("away")
     created = row.get("created_at")
@@ -252,24 +272,7 @@ class Recovery:
         return sorted(messages, key=lambda item: item.created)
 
     def roster(self) -> dict[str, JSON]:
-        timeout = min(READ_SECONDS, self.remaining())
-        try:
-            reply = self.services.call("callboard", "--as", CLOCK, "who", timeout=timeout)
-            if (
-                type(reply.get("schema_version")) is not int
-                or reply["schema_version"] != 1
-                or warnings(reply)
-            ):
-                raise ValueError("unverifiable Callboard roster")
-            participants: dict[str, JSON] = {}
-            for row in rows(reply, "participants"):
-                handle = name(row.get("handle"))
-                if handle in participants or "route" not in row or "away" not in row:
-                    raise ValueError("invalid Callboard participant")
-                participants[handle] = row
-            return participants
-        except SOURCE_ERRORS as exc:
-            raise Unavailable("Callboard roster unavailable") from exc
+        return callboard_roster(self.services, min(READ_SECONDS, self.remaining()))
 
     def routed(self, agent: str, roster: Mapping[str, JSON]) -> bool:
         participant = roster.get(agent, {})
