@@ -1170,32 +1170,43 @@ def test_permanent_agent_provider_hold_skipped(sclock: SilentClock) -> None:
 def test_subscription_slot_falls_through_when_older_candidate_drops_out(
     sclock: SilentClock,
 ) -> None:
-    sid_agent, _ = sclock.add_agent(
-        "agent-old", harness="antigravity", pid=375, obs_ago=4200, mtime_ago=4200
+    # Two workers on sub-a and two agents on google: the older of each drops out at its recheck.
+    sid_old_w, _ = sclock.add_worker(
+        attempt_id=ATTEMPT_2,
+        task="t-old",
+        pid=102,
+        subscription="sub-a",
+        pulls=(("o/r", 2),),
+        obs_ago=4200,
+        mtime_ago=4200,
     )
-    sid_worker, _ = sclock.add_worker(
+    sid_new_w, _ = sclock.add_worker(
         attempt_id=ATTEMPT,
-        task="t1",
+        task="t-new",
         pid=101,
-        subscription="google",
+        subscription="sub-a",
         pulls=(("o/r", 1),),
         obs_ago=3600,
         mtime_ago=3600,
     )
-    fired = False
+    sid_old_a, _ = sclock.add_agent(
+        "agent-old", harness="antigravity", pid=375, obs_ago=4200, mtime_ago=4200
+    )
+    sid_new_a, _ = sclock.add_agent(
+        "agent-new", harness="antigravity", pid=376, obs_ago=3600, mtime_ago=3600
+    )
 
-    def drop_agent_during_probe() -> None:
-        nonlocal fired
-        if len(sclock.field.probes) == 2 and not fired:
-            fired = True
-            next(r for r in sclock.field.native if r["session"]["id"] == sid_agent)["activity"] = {}
+    def drop_older_during_recheck() -> None:
+        if len(sclock.field.probes) == 2:
+            next(r for r in sclock.field.native if r["session"]["id"] == sid_old_w)["activity"] = {}
+        elif len(sclock.field.probes) == 4:
+            next(r for r in sclock.field.native if r["session"]["id"] == sid_old_a)["activity"] = {}
 
-    sclock.field.on_probe = drop_agent_during_probe
+    sclock.field.on_probe = drop_older_during_recheck
     assert sclock.run() == 0
-    assert fired
-    assert [a[a.index("--urgency") + 2] for a in sclock.bellhop_sends] == [sid_worker]
+    assert [a[a.index("--urgency") + 2] for a in sclock.bellhop_sends] == [sid_new_w, sid_new_a]
     entries = poll_silent.load(sclock.state / poll_silent.NAME)[0].entries
-    assert ATTEMPT in entries and poll_silent.agent_key("agent-old") not in entries
+    assert set(entries) == {ATTEMPT, poll_silent.agent_key("agent-new")}
 
 
 def test_permanent_agent_probe_failure_does_not_block_worker_behind_it(sclock: SilentClock) -> None:
@@ -1226,3 +1237,83 @@ def test_permanent_agent_probe_failure_does_not_block_worker_behind_it(sclock: S
     assert [a[a.index("--urgency") + 2] for a in sclock.bellhop_sends] == [sid_worker]
     entries = poll_silent.load(sclock.state / poll_silent.NAME)[0].entries
     assert ATTEMPT in entries and poll_silent.agent_key("agent-first") not in entries
+
+
+def test_callboard_who_timeout_across_many_agents_does_not_starve_worker(
+    sclock: SilentClock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    for i in range(18):
+        sclock.add_agent(
+            f"agent-{i:02d}",
+            harness="antigravity",
+            pid=400 + i,
+            obs_ago=4200 + i,
+            mtime_ago=4200 + i,
+        )
+    sid_worker, _ = sclock.add_worker(
+        attempt_id=ATTEMPT,
+        task="t1",
+        pid=101,
+        subscription="sub-a",
+        pulls=(("o/r", 1),),
+        obs_ago=3600,
+        mtime_ago=3600,
+    )
+    mono = [1000.0]
+    monkeypatch.setattr(time, "monotonic", lambda: mono[0])
+    who_calls = 0
+    orig_call = sclock._call
+
+    def slow_who(*args: str, timeout: float = 12) -> dict[str, Any]:
+        nonlocal who_calls
+        if args[:1] == ("callboard",) and args[-1:] == ("who",):
+            who_calls += 1
+            mono[0] += timeout
+            raise ServiceError("timed out")
+        return orig_call(*args, timeout=timeout)
+
+    monkeypatch.setattr(Services, "call", staticmethod(slow_who))
+    assert sclock.run() == 0
+    assert [a[a.index("--urgency") + 2] for a in sclock.bellhop_sends] == [sid_worker]
+    assert who_calls == 1
+    assert set(poll_silent.load(sclock.state / poll_silent.NAME)[0].entries) == {ATTEMPT}
+
+
+def test_agent_binding_failure_does_not_block_worker_wake_or_lead_dm(sclock: SilentClock) -> None:
+    sclock.add_worker(
+        attempt_id=ATTEMPT_2,
+        task="t2",
+        pid=102,
+        subscription="sub-b",
+        pulls=(("o/r", 2),),
+        obs_ago=3600,
+        mtime_ago=3600,
+    )
+    assert sclock.run() == 0 and len(sclock.bellhop_sends) == 1
+
+    sclock.now += 15 * 60
+    sclock.add_agent("agent-bad", harness="antigravity", pid=380, obs_ago=4200, mtime_ago=4200)
+    sid_w1, _ = sclock.add_worker(
+        attempt_id=ATTEMPT,
+        task="t1",
+        pid=101,
+        subscription="sub-a",
+        pulls=(("o/r", 1),),
+        obs_ago=3600,
+        mtime_ago=3600,
+    )
+
+    def break_agent_binding() -> None:
+        bpath = sclock.root / "xdg-state" / BINDINGS_FILE
+        if bpath.exists():
+            with closing(sqlite3.connect(bpath)) as db, db:
+                db.execute("UPDATE bindings SET state='failed' WHERE agent='agent-bad'")
+
+    sclock.field.on_probe = break_agent_binding
+    assert sclock.run() == 0
+    assert [a[a.index("--urgency") + 2] for a in sclock.bellhop_sends[1:]] == [sid_w1]
+    assert len(sclock.dms) == 1 and f"project/t2 (attempt {ATTEMPT_2})" in sclock.dms[0][1]
+    assert (
+        poll_silent.agent_key("agent-bad")
+        not in poll_silent.load(sclock.state / poll_silent.NAME)[0].entries
+    )

@@ -1020,11 +1020,11 @@ def _recheck_silent(
     if permanent:
         away = _away_agents(delivery.services, posting.deadline) if w is not None else frozenset()
         configured = poll_silent.configured_agents(sync, paths.home)
-        valid = (
-            terminal.bindings_unchanged(store, bver)
-            and configured is not None
-            and (w is None or (away is not None and w.lead in configured and w.lead not in away))
-        )
+        valid = False
+        if configured is not None and away is not None and terminal.bindings_unchanged(store, bver):
+            valid = True
+            if w is not None and (w.lead not in configured or w.lead in away):
+                w = None
     else:
         valid = read_version(paths.state_dir) == wver
     if not valid:
@@ -1034,7 +1034,12 @@ def _recheck_silent(
             queue.advance(poll_silent.disabled(queue.ledger))
             posting.pending = queue.ledger.pending
         return None
-    return workers, w, fresh.get(key), idle_recipients(paths, delivery.services.clock_recipients)
+    return (
+        workers,
+        w,
+        fresh.get(key) if w is not None else None,
+        idle_recipients(paths, delivery.services.clock_recipients),
+    )
 
 
 def _wake_due(
@@ -1042,11 +1047,11 @@ def _wake_due(
     found: tuple[int, int],
     queue: IdleQueue[poll_silent.Ledger],
     posting: Posting,
-    due: Sequence[tuple[poll_silent.Worker, int]],
+    state: tuple[Sequence[tuple[poll_silent.Worker, int]], set[str]],
 ) -> bool:
     delivery, paths = posting.delivery, posting.delivery.paths
     switch = config.with_name(poll_idle.CONFIG)
-    woken_subs: set[str] = set()
+    due, woken_subs = state
     for w, _ in due:
         if posting.out_of_time():
             return True
@@ -1054,8 +1059,6 @@ def _wake_due(
             continue
         checked = _recheck_silent(switch, found, queue, posting, (w.attempt, w.permanent))
         if checked is None:
-            if w.permanent:
-                continue
             return True
         _, fresh_w, fresh_sample, allowed = checked
         if fresh_w is None or fresh_sample is None:
@@ -1092,7 +1095,7 @@ def _post_silent_leads(
     queue: IdleQueue[poll_silent.Ledger],
     posting: Posting,
     state: tuple[Mapping[str, poll_silent.Worker], dict[str, poll_silent.Sample]],
-) -> None:
+) -> bool:
     delivery = posting.delivery
     workers, samples = state
     current, ready = poll_silent.leads_due(queue.ledger, workers, samples, time.time())
@@ -1102,12 +1105,12 @@ def _post_silent_leads(
         key = poll_silent.attempt(notice)
         checked = _recheck_silent(switch, found, queue, posting, (key, False))
         if checked is None:
-            break
+            return True
         fresh_workers, fresh_w, fresh_sample, allowed = checked
         hold = poll_send_gate(delivery, notice.to, allowed)
         if hold == "paused":
             posting.note(hold, target=notice.to)
-            break
+            return True
         if hold == "recipient-removed":
             samples[key] = poll_silent.Sample("excluded")
         elif fresh_w is None or fresh_sample is None:
@@ -1127,6 +1130,7 @@ def _post_silent_leads(
             notice.repo, key, queue.ledger.entries[key], samples[key].problem
         )
         posting.post(Letter(notice.to, (notice,), text))
+    return False
 
 
 def send_silent(
@@ -1156,10 +1160,19 @@ def send_silent(
     queue.advance(poll_silent.reconcile(queue.ledger, samples))
     posting.pending = queue.ledger.pending
     full = poll_silent.full_subscriptions(config.parent, paths.state_dir, now)
-    due = poll_silent.wakes_due(queue.ledger, targets, samples, now - found[1] * 60, full)
-    if _wake_due(config, found, queue, posting, due):
+    woken_subs: set[str] = set()
+    worker_due = poll_silent.wakes_due(queue.ledger, workers, samples, now - found[1] * 60, full)
+    if _wake_due(config, found, queue, posting, (worker_due, woken_subs)):
         return
-    for w in poll_silent.no_effect_due(queue.ledger, targets, samples, time.time()):
+    if _post_silent_leads(switch, found, queue, posting, (workers, samples)):
+        return
+    agent_due = poll_silent.wakes_due(
+        queue.ledger, agents, samples, now - found[1] * 60, full | woken_subs
+    )
+    _wake_due(config, found, queue, posting, (agent_due, woken_subs))
+    if poll_idle.thresholds(switch) != found:
+        return
+    for w in poll_silent.no_effect_due(queue.ledger, agents, samples, time.time()):
         entry = queue.ledger.entries[w.attempt]
         entries = {**queue.ledger.entries, w.attempt: replace(entry, told=True)}
         queue.advance(replace(queue.ledger, entries=entries))
@@ -1172,7 +1185,6 @@ def send_silent(
             woke_at=poll_silent.iso_utc(entry.woke_at),
             **({"problem": p} if p else {}),
         )
-    _post_silent_leads(switch, found, queue, posting, (targets, samples))
 
 
 @dataclass(frozen=True)
