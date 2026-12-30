@@ -13,6 +13,7 @@
     "diagnostics",
     "jobs",
     "watches",
+    "install",
     "commands"
   ],
   "adapter_subfolders": [
@@ -42,7 +43,8 @@
     "pi_shutdown": "adapters.pi.pi_shutdown"
   },
   "kept_assets": [
-    "adapters/pi.ts"
+    "adapters/pi.ts",
+    "install/build-requirements.txt"
   ],
   "src_modules": {
     "_build": "runtime._build",
@@ -601,6 +603,7 @@
       "providers",
       "reviews"
     ],
+    "install": [],
     "commands": [
       "runtime",
       "scheduler",
@@ -613,7 +616,8 @@
       "reviews",
       "diagnostics",
       "jobs",
-      "watches"
+      "watches",
+      "install"
     ]
   },
   "allowed_exceptions": [
