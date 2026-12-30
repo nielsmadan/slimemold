@@ -18,6 +18,7 @@ from slimemold.commands import pace_cli, resource_cli, standards_cli, usage_cli
 from slimemold.commands import poll as _poll
 from slimemold.commands import providers as _providers
 from slimemold.commands import restart as _restart
+from slimemold.commands import self_install as _self_install
 from slimemold.commands import sessions as _sessions
 from slimemold.commands import spores as _spores
 from slimemold.commands import sync as _sync
@@ -41,6 +42,7 @@ def build_parser() -> argparse.ArgumentParser:
     commands.add_parser("exit", help="request graceful shutdown of the calling bound session")
     config_home = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
     _sync.add_sync(commands, config_home)
+    _self_install.add_self(commands)
     _clock_service.add_clock(commands)
     clock = commands.add_parser("tick", help="preview due slots or dispatch one scheduler tick")
     source = clock.add_mutually_exclusive_group()
@@ -105,6 +107,9 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    if raw_argv and raw_argv[0] == "self":
+        return _self_install.run_self_argv(raw_argv[1:])
     parser = build_parser()
     args = parser.parse_args(argv)
     claim = args.command == "spore" and args.spore_action == "claim"

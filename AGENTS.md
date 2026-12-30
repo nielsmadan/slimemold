@@ -51,7 +51,7 @@ installed wheel build. `scripts/migrate_layout.py` converts open branches using
   Command handlers live in `commands/` (`common.py`, `sync.py`, `clock.py`, `clock_jobs.py`,
   `clock_service.py`, `clock_exec.py`, `cycle.py`, `restart.py`, `providers.py`, `sessions.py`,
   `spores.py`, `jobs.py`, `poll.py`, `poll_rounds.py`, `work.py`, `diagnostics.py`, `pace_cli.py`,
-  `resource_cli.py`, `rules.py`, `usage_cli.py`, `standards_cli.py`, `watches.py`).
+  `resource_cli.py`, `rules.py`, `self_install.py`, `usage_cli.py`, `standards_cli.py`, `watches.py`).
 - `runtime/`: zero-dependency runtime, storage and process primitives (`_build.py`, `bindings.py`,
   `bounded_run.py`, `callboard_routes.py`, `events.py`, `files.py`, `launch_records.py`,
   `launch_stages.py`, `layout.py`, `leftover_sessions.py`, `log_rotate.py`, `process_group.py`,
@@ -172,6 +172,10 @@ installed wheel build. `scripts/migrate_layout.py` converts open branches using
   GraphQL GitHub reads via `reviews/github.py` without raw output or ambient credentials, and
   `scheduler.py` wires `installed-version`/expiry/keyed Bellhop delivery into `commands/clock.py`
   and bounded GitHub watch evaluation into applied `commands/poll.py`.
+- `install/`: standalone zero-dependency version installer and offline recovery (`model.py`,
+  `fetch.py`, `ops.py`, `cli.py`, `__main__.py`, and hash-pinned `build-requirements.txt`),
+  separately pinnable by git tree hash and runnable directly via `python3 -I <dir>` with no outer
+  files or installed `slimemold` (`commands/self_install.py` exposes it as `slimemold self`).
 - `adapters/`: harness-specific hosts, hooks, capture, spawn and transport code in
   `adapters/claude/`, `adapters/codex/`, `adapters/pi/` (plus the shipped Pi extension
   `adapters/pi.ts`), `adapters/antigravity/` (including `antigravity_profile.py`), and shared
@@ -180,11 +184,12 @@ installed wheel build. `scripts/migrate_layout.py` converts open branches using
   and example config live beside it.
 - `tests/`: mirrors the workflow folders (`runtime/`, `scheduler/`, `config/`, `spores/`,
   `sessions/`, `adapters/{claude,codex,pi,antigravity}/`, `fleet_cycle/`, `providers/`, `reviews/`,
-  `diagnostics/`, `jobs/`, `watches/`, `commands/`), plus shared helpers in `tests/fixtures/` and root cross-cutting
+  `diagnostics/`, `jobs/`, `watches/`, `install/`, `commands/`), plus shared helpers in `tests/fixtures/` and root cross-cutting
   suites (`test_layout_rules.py`, `test_kept_entrypoints.py`, `test_installation_independence.py`,
   `test_release.py`, `test_tool_isolation.py`). `tests/adapters/pi/pi-adapter.test.mjs` and
   `tests/adapters/pi/pi-join.test.mjs` run from `tests/adapters/test_lifecycle_recovery.py` and are
-  skipped without Node 22.18+. `tests/fixtures/pty_driver.py` runs code on a pseudo-terminal and
+  skipped without Node 22.18+. `tests/install/test_cli_and_units.py` requires the `openssl` CLI on
+  `PATH` for its private TLS verification fixture. `tests/fixtures/pty_driver.py` runs code on a pseudo-terminal and
   reads the screen through a small emulator that fails on any text written past the last column.
 
 ## Conventions and gotchas

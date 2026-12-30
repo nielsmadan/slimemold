@@ -6,16 +6,26 @@ Run a fleet of coding agents on one machine: long-lived agents with their own me
 
 Slime Mold is the code that wires separate tools into a working fleet. Each of those tools does one job and is usable on its own; this repo connects them and adds what a fleet needs on top: rendering agent definitions into launch entries, a built-in scheduler clock supervisor (`slimemold clock`) that runs ticks, nudges, polls, resource sampling, and waiting-list refresh, and a deploy watchdog with a kill switch.
 
-**Long-term goal:** someone can install Slime Mold on their own machine and have a working fleet within a few hours. It isn't there yet. It runs on one Mac, version 0.x, and parts still assume that machine: the watchdog's example config and install steps, and the deploy tooling it relies on, which live outside this repo.
+**Long-term goal:** someone can install Slime Mold on their own machine and have a working fleet within a few hours. It isn't there yet. It runs on one Mac, version 0.x, and parts still assume that machine: the watchdog's example config and install steps, and the site wrappers and service setup it relies on, which live outside this repo.
 
-**In this repo:** the `slimemold` CLI (sync, launcher, and the clock service and scheduler), the watchdog in [`watchdog/`](watchdog/), and the [health contract](docs/health-contract.md) between them.
+**In this repo:** the `slimemold` CLI (version installation and rollback, sync, launcher, and the clock service and scheduler), the standalone installer folder [`src/slimemold/install/`](src/slimemold/install/), the watchdog in [`watchdog/`](watchdog/), and the [health contract](docs/health-contract.md) between them.
 
 **Not in this repo:**
 
 - **Your agents.** What each agent is (instructions, model, schedule) and what the long-lived agents remember belong in your own repos, kept private if they say anything about you or your work. `sync` reads a local checkout of the definitions.
 - **The tools it builds on:** the harness CLIs (Claude Code, Codex, Pi), [bellhop](https://github.com/nielsmadan/bellhop) to start agents and deliver messages into their sessions, and [callboard](https://github.com/nielsmadan/callboard) for messages between agents.
-- **Machine setup:** users, the small wrappers that call [the launcher](#the-launcher), and deployment. The sections below say what each command expects you to supply.
+- **Machine setup:** users, privileges, actual paths, local tool inventory, and the small wrappers that call [the launcher](#the-launcher). The sections below say what each command expects you to supply.
 - **Anything private.** No hostnames, personal paths, account names or client details; examples use made-up names.
+
+## Installing and updating
+
+Slime Mold installs and rolls back its own versions using Python 3.13+ (plus `git` for commits on `main`). The standalone, stdlib-only folder `src/slimemold/install/` runs directly with `python3 -I -B` from an unpacked release archive or a pinned standalone copy, without an existing install:
+
+```sh
+python3 -I -B slimemold-0.6.1/src/slimemold/install --prefix /example/prefix install -- 0.6.1
+```
+
+Once installed, manage versions with `slimemold self` (`install`, `restore`, `activate`, `rollback`, `status`) — or run a pinned standalone copy or `previous/bin/slimemold self` offline if `current` is missing or broken. Fixed options (`--versions-dir`, `--bin-dir` or `--prefix`, `--python`, `--build-requirements`, `--complete-marker`, `--repo`) stay before `--` and cannot be overridden by caller operands (`<version-or-commit>` and `--keep=<version>`) after `--`. An existing `<bin-dir>/slimemold` symlink is atomically taken over to point through `current` (non-symlinks are refused). Release installs verify wheel and sdist SHA-256 digests (`SHA256SUMS` and release metadata) using compiled-in system TLS trust roots without environment proxies; commits on `main` verify `origin/main` ancestry, build via `git archive` (`export-subst`) with hash-pinned build requirements, and verify `--version` before switching. See [docs/install.md](docs/install.md) for the full contract, layout, retention, recovery, and limitations.
 
 ## Sync agent definitions
 
