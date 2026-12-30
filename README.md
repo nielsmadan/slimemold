@@ -34,7 +34,7 @@ Once installed, manage versions with `slimemold self` (`install`, `restore`, `ac
 ```toml
 agents_dir = "~/example/definitions"
 prompt_dir = "~/example/prompts"
-wrapper_dir = "~/example/bin"
+launcher_file = "~/.config/slimemold/launcher.toml"
 bellhop_config = "~/.config/bellhop/config.toml"
 default_cwd = "~/example/work"
 
@@ -49,7 +49,13 @@ Paths in this config can also be relative to its directory. A leading `~` or `~/
 
 A directory containing `agent.toml` defines one agent. Its basename must be unique. Set `harness`, `model` (including the provider for Pi), and `effort`. Optional fields are `cwd`, `restart` (daily, local 24-hour `HH:MM`), `restart_only_idle` (boolean, default `false`; needs `restart`), `keepalive` (boolean, default `false`), `wake` (daily, local 24-hour `HH:MM`), `wake_days` (limits `wake` to these days), and [`strength`](#when-a-provider-runs-out), a row of `strengths.toml`. Each `AGENTS.md` from the checkout root down to that directory contributes a layer to the prompt. If `agents_dir` itself holds `APPROVAL.md`, it is a layer directly after that directory's `AGENTS.md`, for every agent and every dispatched worker, so that the rules on approval can be a file with its own owner. It must be a regular file: a symlink or a directory of that name is refused. A file of that name anywhere else, including a repository root above `agents_dir`, is not read. A Slime Mold build without this support renders every prompt without the file and says nothing, so check the prompts after rolling back to an earlier one. An older build refuses a definition or `strengths.toml` row with `harness = "antigravity"` and refuses `homes.antigravity`: remove them before rolling back. For a permanent Antigravity agent, the launcher writes a private `.gemini/config/agents/<name>.md` file with `tools: [read_file, edit_file, write_file, run_command, search_web, schedule, send_message, manage_task, generate_image, define_subagent, invoke_subagent, manage_subagents]` (verified with `agy` 1.6.2; an unknown tool name such as `swarm` makes the start hang). `slimemold exit` does not end an agent while one of its subagents or background commands still works; wait for it, or ask again afterwards.
 
-Each launch entry calls `fleet-<harness> MODEL EFFORT PROMPT_FILE` from `wrapper_dir`. For Codex's server command an additional `app-server` argument follows the prompt file. Supply these wrappers and prepare the working directories separately. Resync replaces only the marked block of bellhop entries; keep hand-written entries outside it. Removing a definition removes its entry but leaves its old prompt file on disk. Sync refuses output destinations whose resolved paths match after Unicode NFD normalization and case folding (including through links in existing parent directories) before writing any output; on case-sensitive filesystems this also refuses names or parent directories that differ only in case, normalization, or case folding. Different mounts, bind mounts, or macOS firmlinks of the same directory may not be recognized as aliases; use one path for all sync outputs. If the check cannot compare destinations, sync reports their paths and stops.
+Each launch entry calls `slimemold launch --config LAUNCHER_FILE <harness> MODEL EFFORT PROMPT_FILE`, so the [launcher file](#the-launcher) named by `launcher_file` is all that a start needs. The entry names the `slimemold` executable by the path you ran `sync` with, else the one on `PATH`, else the one of the running installation. Links in that path stay as they are, so an entry that goes through a link follows the next deploy. Set `program` to choose the path yourself, for example when something runs `sync` by a versioned path:
+
+```toml
+program = "/opt/example/bin/slimemold"
+```
+
+If you have start programs of your own, set `wrapper_dir` to their folder: each entry then calls `fleet-<harness> MODEL EFFORT PROMPT_FILE` from it, also when `launcher_file` is set. The config needs at least one of the two. For Codex's server command an additional `app-server` argument follows the prompt file. Prepare the working directories separately. Resync replaces only the marked block of bellhop entries; keep hand-written entries outside it. Removing a definition removes its entry but leaves its old prompt file on disk. Sync refuses output destinations whose resolved paths match after Unicode NFD normalization and case folding (including through links in existing parent directories) before writing any output; on case-sensitive filesystems this also refuses names or parent directories that differ only in case, normalization, or case folding. Different mounts, bind mounts, or macOS firmlinks of the same directory may not be recognized as aliases; use one path for all sync outputs. If the check cannot compare destinations, sync reports their paths and stops.
 
 ### Installing clock rules
 
@@ -249,8 +255,8 @@ Dispatched workers can start under an installation's sandbox command in a dedica
 [Sandbox dispatched workers](docs/launcher.md#sandbox-dispatched-workers)
 
 Set `launcher_file` at the top level of the sync config when using a launcher file elsewhere.
-Fork and sandboxed worker starts use this file. Managed wrappers select their file with
-`--config`. [Fork a session](#fork-a-session)
+Fork and sandboxed worker starts always use this file. So do agents and all other workers, unless
+the sync config sets `wrapper_dir`. [Fork a session](#fork-a-session)
 
 ```toml
 launcher_file = "/opt/example/launcher.toml"
@@ -258,7 +264,15 @@ launcher_file = "/opt/example/launcher.toml"
 
 A build from before this key refuses the whole sync config with it, and with a [`[fork]` table](#attaching-to-a-copy-of-an-agent). So add either after deploying a build that knows it, and take both out before a rollback.
 
-**The wrappers** are the `fleet-claude`, `fleet-codex`, `fleet-pi`, `fleet-antigravity` and `fleet-opencode` programs in the sync config's `wrapper_dir`. Each passes on the arguments it gets:
+**Starting a harness by hand** goes through the same command that the launch entries use. `slimemold launch --help` prints its operands and starts nothing:
+
+```sh
+slimemold launch --config /opt/example/launcher.toml claude MODEL EFFORT PROMPT_FILE [harness arguments]
+```
+
+Without `--config` it reads `~/.config/slimemold/launcher.toml`. It restarts its Python isolated from the environment, so no wrapper has to do that.
+
+**Wrappers of your own** are optional. They are the `fleet-claude`, `fleet-codex`, `fleet-pi`, `fleet-antigravity` and `fleet-opencode` programs in the sync config's `wrapper_dir`. Each passes on the arguments it gets:
 
 ```sh
 #!/bin/sh
@@ -289,9 +303,9 @@ os.execv(command[0], (*command, *sys.argv[1:]))
 
 The injector's own failures keep their exit status. If `current` leads nowhere, the wrapper itself fails before the launcher runs: no hold is recorded, and the shell wrapper exits 126 or 127. An Antigravity worker also needs `callboard` on `PATH`, because its startup hook delivers the role while it joins. The hold log is `hold_log` in the file, by default `~/.local/state/slimemold/launch-holds.log`. A hold from before the launcher file is read, or caused by the file itself, is always recorded in the default place.
 
-**Moving to it** goes one harness at a time: write the file, then replace that harness's wrapper. The other wrappers can stay as they are. For Antigravity, also register the startup hook that the file names in the home's `.gemini/config/hooks.json`, in a group whose name sorts after the Hooklinesinker group, and point `launcher_source` at the new wrapper.
+**Moving to it** from older wrappers goes one harness at a time: write the file, then replace that harness's wrapper. The other wrappers can stay as they are. For Antigravity, also register the startup hook that the file names in the home's `.gemini/config/hooks.json`, in a group whose name sorts after the Hooklinesinker group, and point `launcher_source` at the new wrapper. Once every harness is in the file, you can drop the wrappers: take `wrapper_dir` and `launcher_source` out of the sync config, make sure that `bootstrap_python` is the Python of the Slime Mold installation, and run `slimemold sync`. Programs that only the wrapper folder held, such as `agy` or `tmux`, must then be on the `PATH` of whoever starts workers.
 
-**Rolling back.** To return to an older wrapper, put it back; the launcher file can stay. Before you roll Slime Mold back to a build without `slimemold.launch`, first restore the older wrappers, and for Antigravity also the older `launcher_source` and startup hook, then move `current`. With the new wrappers on such a build nothing starts. Keep a runtime on disk while a session started from it still runs.
+**Rolling back.** A build from before `slimemold launch` needs `wrapper_dir` and the `fleet-<harness>` wrappers, and refuses `program`. Before you roll back to one, restore the wrappers, `wrapper_dir` and `launcher_source`, take `program` out, and run `slimemold sync`, so that the launch entries call the wrappers again. To return to an older wrapper, put it back; the launcher file can stay. Before you roll Slime Mold back to a build without `slimemold.launch`, first restore the older wrappers, and for Antigravity also the older `launcher_source` and startup hook, then move `current`. With the new wrappers on such a build nothing starts. Keep a runtime on disk while a session started from it still runs.
 
 [How the launcher works](docs/launcher.md) covers the steps and the Python API for wrappers that need their own code.
 
