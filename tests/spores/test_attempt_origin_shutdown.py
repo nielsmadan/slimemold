@@ -15,7 +15,21 @@ from slimemold.spores import attempt_origin_shutdown as close
 from slimemold.spores.attempt_origin_finish import SCHEMA
 from slimemold.spores.attempt_snapshot import inventory
 from slimemold.spores.dispatch import Request, begin_attempt, record_request, transaction
-from slimemold.spores.origin_control import prompt_row
+from slimemold.spores.origin_control import (
+    OWNERSHIP_REASONS,
+    Control,
+    QuitOutcome,
+    Refused,
+    SendState,
+    UncertainSend,
+    guard,
+    has_quota_dialog,
+    post_escape_reason,
+    post_send_refusal,
+    prompt_line,
+    prompt_row,
+    quota_dialog,
+)
 from slimemold.spores.origin_terminal import Identity, Pane, TerminalWitness
 
 NATIVE_INPUT = close.Input({}, lambda _: None)
@@ -184,7 +198,7 @@ FOOTERS = (
     "? for shortcuts   Gemini 3.6 Flash · medium",
     "AG | example-model medium | 3%",
     "",
-    "Keyboard: ↑/↓ status\nesc note\nAG | example-model medium | 3%",
+    "status line 1\nesc note\nAG | example-model medium | 3%",
 )
 
 
@@ -357,9 +371,12 @@ def test_post_send_error_carries_submission_result(
     leads = iter(["lead", "other"])
     observed = [close.Processes("live", "live", "live")]
 
-    def send_and_exit(*_: object, claim: Callable[[], str | None], **_checks: object) -> None:
+    def send_and_exit(
+        *_: object, claim: Callable[[], str | None], **_checks: object
+    ) -> QuitOutcome:
         assert claim() is None
         observed[0] = close.Processes("gone", "gone", "gone")
+        return QuitOutcome()
 
     monkeypatch.setattr(close, "request_quit", send_and_exit)
     monkeypatch.setattr(close, "EXIT_SECONDS", 0)
@@ -370,3 +387,322 @@ def test_post_send_error_carries_submission_result(
     assert (result.attempt_id, result.submission, result.exited) == (attempt, "submitted", False)
     assert result.processes == close.Processes("gone", "gone", "gone")
     assert "quit was sent" in result.detail
+
+
+QUOTA_FIXTURES = Path(__file__).resolve().parents[1] / "fixtures" / "quota_dialog"
+
+
+@pytest.mark.parametrize(
+    ("name", "expected", "prompt_y"),
+    [
+        ("without-wait", (49, 29), 16),
+        ("with-wait", (39, 29), 15),
+        ("with-wait-cursor-left", (0, 13), 15),
+    ],
+)
+def test_quota_dialog_matches_all_real_fixtures(
+    name: str, expected: tuple[int, int], prompt_y: int
+) -> None:
+    screen = (QUOTA_FIXTURES / f"{name}.screen").read_bytes()
+    cx, cy, cflag = (QUOTA_FIXTURES / f"{name}.cursor").read_text().strip().split("|")[:3]
+    cursor = f"{cx}|{cy}|{cflag}\n".encode("ascii")
+    visible_prompt_cursor = f"2|{prompt_y}|1\n".encode("ascii")
+    assert has_quota_dialog(screen) is True
+    assert prompt_row(screen, cursor) is None
+    assert prompt_row(screen, visible_prompt_cursor) is None
+    assert quota_dialog(screen, cursor) == expected
+    assert quota_dialog(screen, visible_prompt_cursor) is None
+
+
+def test_prompt_row_rejects_partial_or_reselected_quota_dialog_with_visible_cursor() -> None:
+    screen = (QUOTA_FIXTURES / "with-wait.screen").read_text(encoding="utf-8")
+    reselected = screen.replace("> Add AI credits", "  Add AI credits", 1).replace(
+        "  Not now", "> Not now", 1
+    )
+    assert reselected != screen
+    assert prompt_row(reselected.encode(), b"2|15|1\n") is None
+    partial = "\n".join(screen.splitlines()[:19]) + "\n"
+    assert "Antigravity CLI" in partial
+    assert prompt_row(partial.encode(), b"2|15|1\n") is None
+
+
+def test_quota_dialog_rejects_visible_cursor_and_mismatches() -> None:
+    screen = (QUOTA_FIXTURES / "with-wait.screen").read_text(encoding="utf-8")
+
+    def mutate(old: str, new: str) -> bytes:
+        assert old in screen
+        return screen.replace(old, new, 1).encode()
+
+    assert quota_dialog(screen.encode(), b"39|29|1\n") is None
+    assert quota_dialog(screen.encode(), b"2|15|1\n") is None
+    assert quota_dialog(mutate("> Add AI credits", "  Add AI credits"), b"39|29|0\n") is None
+    switched = screen.replace("> Add AI credits", "  Add AI credits", 1).replace(
+        "  Switch model", "> Switch model", 1
+    )
+    assert switched != screen
+    assert quota_dialog(switched.encode(), b"39|29|0\n") is None
+    assert quota_dialog(mutate("  Not now", "> Not now"), b"39|29|0\n") is None
+    assert quota_dialog(mutate("  Not now\n", ""), b"39|29|0\n") is None
+    assert (
+        quota_dialog(mutate("\x1b[90mClose\x1b[39m", "\x1b[90mGo Back\x1b[39m"), b"39|29|0\n")
+        is None
+    )
+    assert (
+        quota_dialog(
+            mutate(
+                "\x1b[38;5;69mAntigravity CLI\x1b[39m",
+                "\n\x1b[38;5;69mAntigravity CLI\x1b[39m",
+            ),
+            b"39|29|0\n",
+        )
+        is None
+    )
+    assert (
+        quota_dialog(
+            mutate(
+                "\x1b[90mAuto mode: edits & safe commands auto-approved (shift+tab to cycle)\x1b[39m",
+                "draft text",
+            ),
+            b"39|29|0\n",
+        )
+        is None
+    )
+    spoofed = f"{screen}\n{'─' * 100}\n>\n{'─' * 100}\n"
+    assert quota_dialog(spoofed.encode(), b"39|29|0\n") is None
+
+
+def test_dialog_closed_detail_on_submitted(
+    tmp_path: Path, terminal: tuple[str, TerminalWitness], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    attempt, _ = terminal
+
+    def close_and_send(
+        *_: object, claim: Callable[[], str | None], **_checks: object
+    ) -> QuitOutcome:
+        assert claim() is None
+        return QuitOutcome(None, dialog_closed=True, escape_sent=True)
+
+    monkeypatch.setattr(close, "request_quit", close_and_send)
+    monkeypatch.setattr(close, "EXIT_SECONDS", 0)
+    monkeypatch.setattr(close, "observe", lambda _: close.Processes("live", "live", "live"))
+    result = close.shutdown(tmp_path, close.Action(attempt, "retire"), lambda: "lead", NATIVE_INPUT)
+    assert (result.submission, result.exited) == ("submitted", False)
+    assert result.detail.startswith("closed the quota dialog; the quit was sent")
+
+
+def test_dialog_closed_detail_on_post_send_error(
+    tmp_path: Path, terminal: tuple[str, TerminalWitness], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    attempt, _ = terminal
+    observed = [close.Processes("live", "live", "live")]
+    leads = iter(["lead", "other"])
+
+    def close_send_and_exit(
+        *_: object, claim: Callable[[], str | None], **_checks: object
+    ) -> QuitOutcome:
+        assert claim() is None
+        observed[0] = close.Processes("gone", "gone", "gone")
+        return QuitOutcome(None, dialog_closed=True, escape_sent=True)
+
+    monkeypatch.setattr(close, "request_quit", close_send_and_exit)
+    monkeypatch.setattr(close, "EXIT_SECONDS", 0)
+    monkeypatch.setattr(close, "observe", lambda _: observed[0])
+    with pytest.raises(close.PostSendError) as exc_info:
+        close.shutdown(tmp_path, close.Action(attempt, "retire"), lambda: next(leads), NATIVE_INPUT)
+    assert exc_info.value.result.detail.startswith(
+        "closed the quota dialog; the quit was sent and original terminal processes exited"
+    )
+
+
+def test_post_escape_uncertain_send_keeps_dialog_closed_detail(
+    tmp_path: Path, terminal: tuple[str, TerminalWitness], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    attempt, _ = terminal
+
+    def lose_quit_after_dialog(
+        *_: object, claim: Callable[[], str | None], **_checks: object
+    ) -> QuitOutcome:
+        assert claim() is None
+        raise UncertainSend("reply lost", dialog_closed=True)
+
+    monkeypatch.setattr(close, "request_quit", lose_quit_after_dialog)
+    monkeypatch.setattr(close, "EXIT_SECONDS", 0)
+    monkeypatch.setattr(close, "observe", lambda _: close.Processes("live", "live", "live"))
+    result = close.shutdown(tmp_path, close.Action(attempt, "retire"), lambda: "lead", NATIVE_INPUT)
+    assert (result.submission, result.exited) == ("submitting", False)
+    assert result.detail.startswith("closed the quota dialog; a quit may already have been sent")
+
+
+def test_post_escape_lead_verification_error_releases_claim(
+    tmp_path: Path, terminal: tuple[str, TerminalWitness], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    attempt, _ = terminal
+    calls = 0
+
+    def flaky_lead() -> str:
+        nonlocal calls
+        calls += 1
+        if calls == 3:
+            raise ValueError("bindings unreadable")
+        return "lead"
+
+    def post_escape_ready_check(
+        *_: object,
+        busy: Callable[[], str | None],
+        claim: Callable[[], str | None],
+    ) -> QuitOutcome:
+        assert busy() is None
+        assert claim() is None
+        reason = busy()
+        assert reason is not None
+        return QuitOutcome(
+            post_escape_reason(reason, dialog_closed=True),
+            dialog_closed=True,
+            escape_sent=True,
+        )
+
+    monkeypatch.setattr(close, "request_quit", post_escape_ready_check)
+    monkeypatch.setattr(close, "EXIT_SECONDS", 0)
+    monkeypatch.setattr(close, "observe", lambda _: close.Processes("live", "live", "live"))
+    result = close.shutdown(tmp_path, close.Action(attempt, "retire"), flaky_lead, NATIVE_INPUT)
+    assert (result.submission, result.exited) == ("pending", False)
+    assert result.detail.startswith(
+        "closed the quota dialog; the calling lead could not be verified"
+    )
+
+
+def test_claim_release_failure_after_escape_says_no_quit_sent(
+    tmp_path: Path, terminal: tuple[str, TerminalWitness], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    attempt, _ = terminal
+    advance = close.Request.advance
+
+    def refuse_after_escape(
+        *_: object, claim: Callable[[], str | None], **_checks: object
+    ) -> QuitOutcome:
+        assert claim() is None
+        return QuitOutcome(
+            "closed the quota dialog; holds a draft", dialog_closed=True, escape_sent=True
+        )
+
+    def fail_release(
+        request: close.Request, before: close.Submission, after: close.Submission, timeout: float
+    ) -> bool:
+        if after == "pending":
+            raise OSError("store locked")
+        return advance(request, before, after, timeout)
+
+    monkeypatch.setattr(close, "request_quit", refuse_after_escape)
+    monkeypatch.setattr(close.Request, "advance", fail_release)
+    monkeypatch.setattr(close, "EXIT_SECONDS", 0)
+    monkeypatch.setattr(close, "observe", lambda _: close.Processes("live", "live", "live"))
+    result = close.shutdown(tmp_path, close.Action(attempt, "retire"), lambda: "lead", NATIVE_INPUT)
+    assert result.submission == "submitting"
+    assert "No Ctrl-D was sent" in result.detail
+    assert "No input was sent" not in result.detail
+
+
+def test_post_escape_reason_replaces_no_input_sent() -> None:
+    replaced = post_escape_reason(OWNERSHIP_REASONS["mismatch"], dialog_closed=True)
+    assert replaced.startswith("closed the quota dialog; ")
+    assert "; no Ctrl-D sent;" in replaced
+    assert "; no input sent;" not in replaced
+    without_close = post_escape_reason(OWNERSHIP_REASONS["mismatch"], dialog_closed=False)
+    assert "; no Ctrl-D sent;" in without_close
+    assert not without_close.startswith("closed the quota dialog")
+    after_first = post_send_refusal(
+        OWNERSHIP_REASONS["mismatch"], SendState(dialog_closed=True, exit_started=True)
+    )
+    assert after_first.startswith("closed the quota dialog; first Ctrl-D was sent")
+    assert "; no second Ctrl-D sent;" in after_first
+    assert "; no Ctrl-D sent;" not in after_first
+    assert "; no input sent;" not in after_first
+
+
+def test_refusal_after_first_ctrl_d_keeps_submitting(
+    tmp_path: Path, terminal: tuple[str, TerminalWitness], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    attempt, _ = terminal
+
+    def fail_second_ctrl_d(
+        *_: object, claim: Callable[[], str | None], **_checks: object
+    ) -> QuitOutcome:
+        assert claim() is None
+        return QuitOutcome(
+            "first Ctrl-D was sent, then refused before the second Ctrl-D: a client is attached",
+            dialog_closed=False,
+            escape_sent=False,
+            exit_started=True,
+        )
+
+    monkeypatch.setattr(close, "request_quit", fail_second_ctrl_d)
+    monkeypatch.setattr(close, "EXIT_SECONDS", 0)
+    monkeypatch.setattr(close, "observe", lambda _: close.Processes("live", "live", "live"))
+    result = close.shutdown(tmp_path, close.Action(attempt, "retire"), lambda: "lead", NATIVE_INPUT)
+    assert (result.submission, result.exited) == ("submitting", False)
+    assert "first Ctrl-D was sent" in result.detail
+
+
+def test_control_send_rejects_eagain_as_refusal(monkeypatch: pytest.MonkeyPatch) -> None:
+    r_fd, w_fd = os.pipe()
+    try:
+        os.set_blocking(w_fd, False)
+        control = Control.__new__(Control)
+        control.input = w_fd
+        control.output = r_fd
+        control.deadline = time.monotonic() + 5
+        control.buffer = b""
+
+        def raise_eagain(_fd: int, _data: bytes) -> int:
+            raise BlockingIOError(errno.EAGAIN, "temporarily unavailable")
+
+        monkeypatch.setattr(os, "write", raise_eagain)
+        with pytest.raises(Refused, match="could not be verified"):
+            control.send("display-message -p ok")
+    finally:
+        os.close(r_fd)
+        os.close(w_fd)
+
+
+def test_control_send_partial_write_stays_oserror(monkeypatch: pytest.MonkeyPatch) -> None:
+    r_fd, w_fd = os.pipe()
+    try:
+        os.set_blocking(w_fd, False)
+        control = Control.__new__(Control)
+        control.input = w_fd
+        control.output = r_fd
+        control.deadline = time.monotonic() + 5
+        control.buffer = b""
+        monkeypatch.setattr(os, "write", lambda _fd, _data: 3)
+        with pytest.raises(OSError, match="partial private terminal control write"):
+            control.send("display-message -p ok")
+    finally:
+        os.close(r_fd)
+        os.close(w_fd)
+
+
+def test_prompt_row_rejects_keyboard_selection_below_box_and_prompt_line_compares_bytes() -> None:
+    rule = "─" * 100
+    prefix = "\n" * 15
+    hint = f"{prefix}{rule}\n\x1b[94m>\x1b[39m \x1b[90mAuto mode\x1b[39m\n{rule}\nSTATUS\n".encode()
+    grey_draft = (
+        f"{prefix}{rule}\n\x1b[94m>\x1b[39m \x1b[90mpending draft text\x1b[39m\n{rule}\nSTATUS\n"
+    ).encode()
+    switch_model = (
+        f"{prefix}{rule}\n\x1b[94m>\x1b[39m \x1b[90mAuto mode\x1b[39m\n{rule}\n"
+        "Switch Model\nKeyboard: ↑/↓ Navigate  enter Select  esc Go Back\n"
+    ).encode()
+    assert prompt_row(hint, b"2|16|1\n") == 16
+    assert prompt_row(switch_model, b"2|16|1\n") is None
+    assert quota_dialog(switch_model, b"2|16|1\n") is None
+    assert prompt_line(hint, 16) != prompt_line(grey_draft, 16)
+
+
+def test_guard_hidden_cursor_and_mutual_exclusion(terminal: tuple[str, TerminalWitness]) -> None:
+    _, witness = terminal
+    expr = guard(witness, attached=1, cursor=(39, 29, 0))
+    assert "#{==:#{cursor_flag},0}" in expr
+    assert "#{==:#{cursor_x},39}" in expr
+    assert "#{==:#{cursor_y},29}" in expr
+    with pytest.raises(ValueError, match="either row or cursor"):
+        guard(witness, attached=1, row=1, cursor=(39, 29, 0))

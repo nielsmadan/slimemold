@@ -133,7 +133,7 @@ def add_dispatch(commands: "argparse._SubParsersAction[argparse.ArgumentParser]"
         help="request and verify a spore's graceful exit",
         description=(
             "Request exit of a finished spore and verify it. For a configured Antigravity "
-            "attempt the command itself types /quit once into the idle worker's terminal. "
+            "attempt the command itself sends Ctrl-D twice into the idle worker's terminal. "
             "Retry with the same receipt to check progress."
         ),
     )
@@ -147,7 +147,7 @@ def add_dispatch(commands: "argparse._SubParsersAction[argparse.ArgumentParser]"
             "Record retirement for a pinned Codex, Pi or Claude attempt, or a configured Antigravity attempt, after readiness or terminal startup failure. Recording it blocks new finish, "
             "drop, acceptance and claim records. The running host or adapter must support "
             "retirement to queue the close. For a configured Antigravity attempt the command "
-            "itself types /quit once into the idle worker's terminal. Retry with the same attempt "
+            "itself sends Ctrl-D twice into the idle worker's terminal. Retry with the same attempt "
             "ID to check progress."
         ),
     )

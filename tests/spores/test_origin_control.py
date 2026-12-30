@@ -25,27 +25,63 @@ pytestmark = pytest.mark.skipif(
 )
 
 NATIVE_STUB = """
-import select, sys, time
+import os, select, sys, termios, time, tty
 from pathlib import Path
 rule = '─' * 40
 print(rule, '>' + sys.argv[1], rule, 'AG | example-model medium | 3%', sep='\\n')
 sys.stdout.write('\\x1b[2;3H')
 sys.stdout.flush()
-Path('ready').touch()
-hidden = False
-dialog = False
-while not select.select([sys.stdin], [], [], 0.01)[0]:
-    if not hidden and Path('hide-cursor').is_file():
-        sys.stdout.write('\\x1b[?25l')
-        sys.stdout.flush()
-        hidden = True
-    if not dialog and Path('open-dialog').is_file():
-        sys.stdout.write('\\x1b[1;1H──── Select an option ' + '─' * 18 + '\\x1b[2;3H')
-        sys.stdout.flush()
-        dialog = True
-Path('received').write_text(sys.stdin.readline())
-while not Path('exit-stub').is_file():
-    time.sleep(0.01)
+fd = sys.stdin.fileno()
+old = termios.tcgetattr(fd)
+tty.setcbreak(fd)
+try:
+    Path('ready').touch()
+    hidden = False
+    dialog = False
+    ctrl_d = 0
+    buf = ''
+    while True:
+        if not hidden and Path('hide-cursor').is_file():
+            sys.stdout.write('\\x1b[?25l')
+            sys.stdout.flush()
+            hidden = True
+        if not dialog and Path('open-dialog').is_file():
+            sys.stdout.write('\\x1b[1;1H──── Select an option ' + '─' * 18 + '\\x1b[2;3H')
+            sys.stdout.flush()
+            dialog = True
+        if not select.select([fd], [], [], 0.01)[0]:
+            continue
+        data = os.read(fd, 64)
+        if not data:
+            break
+        done = False
+        for byte in data:
+            if byte == 4:
+                ctrl_d += 1
+                if ctrl_d == 2:
+                    Path('received').write_text('C-d C-d\\n')
+                    done = True
+                    break
+            elif byte in (10, 13):
+                Path('received').write_text(buf + '\\n')
+                done = True
+                break
+            elif byte in (8, 127):
+                if buf:
+                    buf = buf[:-1]
+                    sys.stdout.write('\\b \\b')
+                    sys.stdout.flush()
+            elif 32 <= byte <= 126:
+                ch = chr(byte)
+                buf += ch
+                sys.stdout.write(ch)
+                sys.stdout.flush()
+        if done:
+            break
+    while not Path('exit-stub').is_file():
+        time.sleep(0.01)
+finally:
+    termios.tcsetattr(fd, termios.TCSADRAIN, old)
 """
 
 
@@ -107,7 +143,7 @@ class Fixture:
         try:
             return request_quit(
                 self.witness, self.env, time.monotonic() + 3, busy=lambda: busy, claim=claim
-            )
+            ).refused
         except OSError as exc:
             pytest.fail(
                 f"request_quit raised {type(exc).__name__}: {exc} "
@@ -216,7 +252,7 @@ def test_owned_control_connection_submits_quit(hint: str) -> None:
         assert terminal.quit(None, lambda: None) is None
         (terminal.home / "exit-stub").touch()
         assert terminal.root.wait(timeout=2) == 0
-        assert (terminal.home / "received").read_text() == "/quit\n"
+        assert (terminal.home / "received").read_text() == "C-d C-d\n"
 
 
 def unexpected_claim() -> None:
@@ -306,5 +342,5 @@ def test_hidden_cursor_is_refused() -> None:
     with private_terminal("\x1b[?25l") as terminal:
         wait_for(lambda: terminal.fmt("#{cursor_flag}") == b"0")
         reason = terminal.quit(None, unexpected_claim)
-        assert reason is not None and "/quit" in reason
+        assert reason is not None and "press Ctrl-D twice" in reason
         terminal.assert_no_quit()

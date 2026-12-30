@@ -14,7 +14,12 @@ from slimemold.spores.attempt_finish import origin_finish_receipt
 from slimemold.spores.attempt_retire import guard_writes
 from slimemold.spores.dispatch import checked_id, table_exists, transaction
 from slimemold.spores.dispatch_observation import store_identity
-from slimemold.spores.origin_control import OWNERSHIP_REASONS, request_quit
+from slimemold.spores.origin_control import (
+    DIALOG_CLOSED_PREFIX,
+    OWNERSHIP_REASONS,
+    UncertainSend,
+    request_quit,
+)
 from slimemold.spores.origin_terminal import TerminalWitness
 
 SCHEMA = """
@@ -33,7 +38,8 @@ CLAIM_SECONDS = 0.2
 RELEASE_SECONDS = 5.0
 EXITED = "original terminal processes exited"
 BY_HAND = (
-    "it will not be sent again; if the worker stays open, type /quit in its terminal and retry"
+    "it will not be sent again; if the worker stays open, press Ctrl-D twice in its terminal "
+    "and retry"
 )
 type Submission = Literal["pending", "submitting", "submitted"]
 
@@ -248,12 +254,19 @@ def send(
     environment: Mapping[str, str],
     same_lead: Callable[[], bool],
     busy: Callable[[], str | None],
-) -> tuple[Submission, str | None, Exception | None]:
+) -> tuple[Submission, str | None, bool, Exception | None]:
     witness, claimed = request.witness, False
     submission: Submission = "pending"
+    dialog_closed, escape_sent, exit_started = False, False, False
 
     def ready() -> str | None:
-        if not same_lead():
+        try:
+            same = same_lead()
+        except (OSError, ValueError, sqlite3.Error, subprocess.SubprocessError) as exc:
+            if claimed:
+                return f"the calling lead could not be verified ({exc}); retry"
+            raise
+        if not same:
             return "the calling lead changed before the quit was sent; retry"
         return busy()
 
@@ -270,20 +283,28 @@ def send(
         refused = busy()
         if refused is None:
             deadline = time.monotonic() + SEND_SECONDS
-            refused = request_quit(witness, environment, deadline, busy=ready, claim=claim)
+            outcome = request_quit(witness, environment, deadline, busy=ready, claim=claim)
+            refused = outcome.refused
+            dialog_closed = outcome.dialog_closed
+            escape_sent = outcome.escape_sent
+            exit_started = outcome.exit_started
     except (OSError, ValueError, sqlite3.Error, subprocess.SubprocessError) as exc:
         if claimed:
-            return "submitting", None, None
+            closed = isinstance(exc, UncertainSend) and exc.dialog_closed
+            return "submitting", None, closed, None
         return (
             "pending",
             (
                 f"the quit could not be prepared ({exc}); no input sent; retry, "
-                "and if it stays this way, type /quit in its terminal"
+                "and if it stays this way, press Ctrl-D twice in its terminal"
             ),
+            False,
             None,
         )
     commit_error: Exception | None = None
     if claimed:
+        if refused is not None and exit_started:
+            return "submitting", refused, dialog_closed, None
         target: Submission = "submitted" if refused is None else "pending"
         try:
             if request.advance("submitting", target, RELEASE_SECONDS):
@@ -292,25 +313,44 @@ def send(
                 commit_error = ValueError("submission state changed before recording send")
         except (OSError, ValueError, sqlite3.Error) as exc:
             if refused is not None:
+                no_send = "No Ctrl-D was sent" if escape_sent else "No input was sent"
                 return (
                     "submitting",
-                    f"{refused}. No input was sent, but that could not be saved ({exc}); {BY_HAND}",
+                    f"{refused}. {no_send}, but that could not be saved ({exc}); {BY_HAND}",
+                    dialog_closed,
                     None,
                 )
             commit_error = exc
-    return submission, refused, commit_error
+    return submission, refused, dialog_closed, commit_error
 
 
-def describe(states: Processes, submission: Submission, refused: str | None) -> str:
+def with_dialog_note(detail: str, dialog_closed: bool) -> str:
+    if not dialog_closed or detail.startswith(DIALOG_CLOSED_PREFIX):
+        return detail
+    return f"{DIALOG_CLOSED_PREFIX}; {detail}"
+
+
+def describe(
+    states: Processes,
+    submission: Submission,
+    refused: str | None,
+    *,
+    dialog_closed: bool = False,
+) -> str:
     if states.exited:
-        return EXITED
+        return with_dialog_note(EXITED, dialog_closed)
     if states.native == "gone":
-        return OWNERSHIP_REASONS["native-exited"]
-    return refused or ATTEMPTED[submission]
+        return with_dialog_note(OWNERSHIP_REASONS["native-exited"], dialog_closed)
+    return with_dialog_note(refused or ATTEMPTED[submission], dialog_closed)
 
 
 def post_send_detail(
-    states: Processes, submission: Submission, refused: str | None, exc: Exception
+    states: Processes,
+    submission: Submission,
+    refused: str | None,
+    exc: Exception,
+    *,
+    dialog_closed: bool = False,
 ) -> str:
     if states.exited:
         sent = (
@@ -321,7 +361,7 @@ def post_send_detail(
         base = f"{sent} and {EXITED}, but the exit could not be recorded; retry"
     else:
         base = refused or ATTEMPTED[submission]
-    return f"{base} (post-send check failed: {exc})"
+    return f"{with_dialog_note(base, dialog_closed)} (post-send check failed: {exc})"
 
 
 def shutdown(directory: Path, action: Action, caller: Callable[[], str], native: Input) -> Result:
@@ -349,17 +389,19 @@ def shutdown(directory: Path, action: Action, caller: Callable[[], str], native:
     if witness is None:
         return Result(attempt, receipt, submission, Processes(), False, NO_TERMINAL)
     request = Request(authority, start, witness, receipt)
-    states, refused, commit_error = observe(witness), None, None
+    states, refused, dialog_closed, commit_error = observe(witness), None, False, None
     exiting = states.native == "gone"
     if submission == "pending" and not exiting:
-        submission, refused, commit_error = send(
+        submission, refused, dialog_closed, commit_error = send(
             request, native.environment, lambda: caller() == lead, lambda: native.busy(start)
         )
         exiting = refused is None
     if not states.exited:
         states = wait_for_exit(witness, EXIT_SECONDS if exiting else 0)
     if commit_error is not None:
-        detail = post_send_detail(states, submission, refused, commit_error)
+        detail = post_send_detail(
+            states, submission, refused, commit_error, dialog_closed=dialog_closed
+        )
         raise PostSendError(
             Result(attempt, receipt, submission, states, False, detail), commit_error
         ) from commit_error
@@ -373,9 +415,9 @@ def shutdown(directory: Path, action: Action, caller: Callable[[], str], native:
     except (OSError, ValueError, sqlite3.Error, subprocess.SubprocessError) as exc:
         if submission == "pending":
             raise
-        detail = post_send_detail(states, submission, refused, exc)
+        detail = post_send_detail(states, submission, refused, exc, dialog_closed=dialog_closed)
         raise PostSendError(
             Result(attempt, receipt, submission, states, False, detail), exc
         ) from exc
-    detail = describe(states, submission, refused)
+    detail = describe(states, submission, refused, dialog_closed=dialog_closed)
     return Result(attempt, receipt, submission, states, states.exited, detail)

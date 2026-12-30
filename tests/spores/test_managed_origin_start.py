@@ -28,6 +28,7 @@ from slimemold.spores import (
     attempt_origin,
     attempt_origin_shutdown,
     attempt_start,
+    origin_control,
     spore_start,
 )
 from slimemold.spores.attempt_readiness import saved_exchange
@@ -764,13 +765,14 @@ def test_retire_reports_the_sent_quit_and_whether_the_worker_exited(
         _deadline: float,
         busy: Callable[[], str | None],
         claim: Callable[[], str | None],
-    ) -> None:
+    ) -> origin_control.QuitOutcome:
         assert target == witness
         assert busy() is None and claim() is None
         if outcome == "exited":
             births.clear()
         if outcome == "submitting":
             raise TimeoutError("reply lost")
+        return origin_control.QuitOutcome()
 
     monkeypatch.setattr(attempt_origin_shutdown, "read_process", process)
     monkeypatch.setattr(attempt_origin_shutdown, "request_quit", send)
@@ -821,11 +823,12 @@ def test_post_send_error_still_prints_json(
         _deadline: float,
         busy: Callable[[], str | None],
         claim: Callable[[], str | None],
-    ) -> None:
+    ) -> origin_control.QuitOutcome:
         assert target == witness
         assert busy() is None and claim() is None
         births.clear()
         site.caller_pid = 1
+        return origin_control.QuitOutcome()
 
     monkeypatch.setattr(attempt_origin_shutdown, "read_process", process)
     monkeypatch.setattr(attempt_origin_shutdown, "request_quit", send)
@@ -883,10 +886,11 @@ def test_post_send_commit_failure_prints_json_and_exits_nonzero(
         _deadline: float,
         busy: Callable[[], str | None],
         claim: Callable[[], str | None],
-    ) -> None:
+    ) -> origin_control.QuitOutcome:
         assert target == witness
         assert busy() is None and claim() is None
         sends.append("quit")
+        return origin_control.QuitOutcome()
 
     def fail_submitted(
         request: attempt_origin_shutdown.Request,

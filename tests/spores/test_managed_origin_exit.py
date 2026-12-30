@@ -77,10 +77,10 @@ class Worker:
         with transaction(self.directory, initialize=False) as db:
             db.execute("UPDATE attempt_origin_shutdowns SET submission=?", (value,))
 
-    def assert_exited(self, result: close.Result) -> None:
+    def assert_exited(self, result: close.Result, *, expected: str = "C-d C-d\n") -> None:
         assert (result.exited, result.processes) == (True, close.Processes("gone", "gone", "gone"))
         assert self.terminal.root.wait(timeout=2) == 0
-        assert self.received() == "/quit\n"
+        assert self.received() == expected
 
 
 @pytest.fixture
@@ -126,9 +126,9 @@ def test_idle_worker_exits_with_nobody_typing(worker: Worker, kind: close.Kind) 
     result = worker.end(action)
     worker.assert_exited(result)
     assert (result.submission, result.detail) == ("submitted", "original terminal processes exited")
-    assert len(worker.reads) == 2
+    assert len(worker.reads) == 3
     assert worker.end(action) == result
-    assert len(worker.reads) == 2
+    assert len(worker.reads) == 3
 
 
 @contextmanager
@@ -348,9 +348,9 @@ def test_attempted_send_is_never_repeated_but_a_typed_quit_is_verified(
     worker.submission(submission)
     held = worker.end()
     assert (held.submission, held.exited) == (submission, False)
-    assert "will not be sent again" in held.detail and "type /quit" in held.detail
+    assert "will not be sent again" in held.detail and "press Ctrl-D twice" in held.detail
     worker.terminal.assert_no_quit()
-    worker.terminal.command("send-keys", "-t", worker.terminal.pane, "/quit", "Enter")
+    worker.terminal.command("send-keys", "-t", worker.terminal.pane, "C-d", "C-d")
     worker.terminal.root.wait(timeout=2)
     result = worker.end()
     worker.assert_exited(result)
@@ -422,12 +422,14 @@ def test_refusal_that_could_not_be_released_keeps_its_reason(
     path = worker.directory / "dispatch.sqlite3"
     with closing(sqlite3.connect(path, check_same_thread=False)) as other:
 
-        def refuse(*_: object, claim: Callable[[], str | None], **_checks: object) -> str:
+        def refuse(
+            *_: object, claim: Callable[[], str | None], **_checks: object
+        ) -> origin_control.QuitOutcome:
             assert claim() is None
             other.execute("BEGIN IMMEDIATE")
             if held_seconds:
                 threading.Timer(held_seconds, other.rollback).start()
-            return "the worker's terminal is in copy mode"
+            return origin_control.QuitOutcome("the worker's terminal is in copy mode")
 
         with monkeypatch.context() as patch:
             patch.setattr(close, "request_quit", refuse)
@@ -473,13 +475,13 @@ def test_failed_check_after_the_claim_sends_nothing(
 
 
 def test_worker_that_exits_during_the_checks_is_reported_as_exited(worker: Worker) -> None:
-    def typed_quit(reads: int) -> None:
+    def manual_exit(reads: int) -> None:
         terminal = worker.terminal
         if reads == 1:
-            terminal.command("send-keys", "-t", terminal.pane, "/quit", "Enter")
+            terminal.command("send-keys", "-t", terminal.pane, "C-d", "C-d")
             terminal.root.wait(timeout=2)
 
-    worker.on_read = typed_quit
+    worker.on_read = manual_exit
     result = worker.end()
     worker.assert_exited(result)
     assert result.submission == "pending"
@@ -550,10 +552,13 @@ def test_send_whose_result_cannot_be_saved_stays_uncertain(
     sent: list[str] = []
     with closing(sqlite3.connect(worker.directory / "dispatch.sqlite3")) as other:
 
-        def send(*_: object, claim: Callable[[], str | None], **_checks: object) -> None:
+        def send(
+            *_: object, claim: Callable[[], str | None], **_checks: object
+        ) -> origin_control.QuitOutcome:
             assert claim() is None
             sent.append("quit")
             other.execute("BEGIN IMMEDIATE")
+            return origin_control.QuitOutcome()
 
         monkeypatch.setattr(close, "request_quit", send)
         monkeypatch.setattr(close, "RELEASE_SECONDS", 0)
@@ -611,7 +616,7 @@ def test_unidentified_conversation_waits_for_a_typed_quit(worker: Worker) -> Non
     with transaction(worker.directory, initialize=False) as db:
         db.execute("UPDATE attempt_origin_starts SET native_session_id=NULL")
     result = worker.end()
-    assert "never identified" in result.detail and "typing /quit" in result.detail
+    assert "never identified" in result.detail and "press Ctrl-D twice" in result.detail
     assert worker.reads == []
     worker.terminal.assert_no_quit()
 
@@ -672,12 +677,12 @@ def test_post_claim_prompt_query_timeout_releases_claim_and_sends_nothing(
     "obstacle",
     [unreadable_report, other_protocol, shared_directory, draft],
 )
-def test_persistent_refusals_tell_caller_to_type_quit(
+def test_persistent_refusals_tell_caller_to_press_ctrl_d(
     worker: Worker, obstacle: Callable[[Worker], AbstractContextManager[None]]
 ) -> None:
     with obstacle(worker):
         refused = worker.end()
-        assert "/quit" in refused.detail
+        assert "press Ctrl-D twice" in refused.detail
         if obstacle is other_protocol:
             assert "ten minutes" not in refused.detail
         worker.terminal.assert_no_quit()
