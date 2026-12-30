@@ -2153,7 +2153,8 @@ earliest recorded launcher start; if the evidence is unavailable, try again. Thi
 relies on the machine and GitHub clocks agreeing. It uses the same GitHub token environment
 variables as the poll. If GitHub reports that the repository has no pull request of that number,
 the claim is refused with `GitHub found no pull request owner/widgets#12`. A shared-repository pull request already claimed
-by any agent is refused. This check cannot distinguish a lead’s own
+by any agent is refused, except that a lead who asks its Antigravity worker with `--attempt` may
+have claimed it first. This check cannot distinguish a lead’s own
 pull request or another worker’s pull request opened after the attempt started, so a worker can
 still claim one by mistake.
 If interrupted while recording a shared claim, the same ready worker can retry to complete it, or its
@@ -2168,7 +2169,7 @@ the set again inside its own write, because a claim can arrive while it looks up
 The URLs have the form `https://github.com/owner/widgets/pull/12`, lower-case repository and
 no trailing slash, whatever spelling the worker or `poll.toml` used; compare against that form.
 
-An Antigravity worker cannot run this command. Its lead runs `slimemold spore claim --attempt ATTEMPT`, which asks the original conversation and accepts each new pull request that is open or already merged (refusing merely closed ones, and leaving already-merged ones out of `claims.json` so a shared repository's poll sends no notices about them); see the [configured code task](docs/origin-handoff.md#configured-code-task).
+An Antigravity worker cannot run this command. Its lead runs `slimemold spore claim --attempt ATTEMPT`, which asks the original conversation and accepts each new pull request that is open or already merged (refusing merely closed ones, and leaving already-merged ones out of `claims.json` so a shared repository's poll sends no notices about them; an entry the lead made earlier stays); see the [configured code task](docs/origin-handoff.md#configured-code-task).
 
 `slimemold pr claim <url>` does the same for a repository that has a `lead`, so a worker and an
 agent use one command for "this pull request is mine". There its `--config` only decides that

@@ -779,10 +779,27 @@ def test_merged_claim_refuses_when_claimed_by_another_attempt_or_agent_or_replac
     assert task.held() == {THIRD: task.attempt, SECOND: other}
 
     task.config.write_text(SHARED)
-    claims.save(task.directory / claims.NAME, {"EXAMPLE/EXAMPLE": {12: "lead"}})
+    claims.save(
+        task.directory / claims.NAME,
+        {"example/example": {12: "lead"}, "EXAMPLE/EXAMPLE": {12: "other"}},
+    )
     failed = task.report_claim(PULL, extra=("--retry", failed["challenge"]), code=1)
     assert "already claimed by an agent" in failed["detail"]
     assert task.held() == {THIRD: task.attempt, SECOND: other}
+
+
+@pytest.mark.parametrize("merged", [False, True])
+def test_a_pull_request_the_dispatching_lead_claimed_first_goes_to_the_worker(
+    task: CodeTask, merged: bool
+) -> None:
+    task.config.write_text(SHARED)
+    path = task.directory / claims.NAME
+    claims.save(path, {"example/example": {12: "lead"}})
+    if merged:
+        task.merge(PULL)
+    assert task.report_claim(PULL)["state"] == "claimed"
+    assert task.held() == {PULL: task.attempt}
+    assert claims.load(path) == {"example/example": {12: "lead"}}
 
 
 @pytest.mark.parametrize(
