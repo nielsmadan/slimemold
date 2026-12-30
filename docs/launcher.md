@@ -157,11 +157,22 @@ with `trust_level = "trusted"` in `[codex].home / "config.toml"`:
   exist yet), the launcher returns without writing `config.toml` or creating a lock file.
 - When entries must be added, concurrent launches serialize on a sidecar lock file
   (`.codex-trust.lock` in `[codex].home`), re-read `config.toml` under the lock, and write
-  atomically (`fsync` + `os.replace`, preserving existing file mode or `0o600` for a new file).
-- A symlinked or unparseable `config.toml` is refused rather than overwritten.
+  atomically (`fsync` + publish, preserving existing file mode or `0o600` for a new file).
+  First-time creation publishes with atomic `os.link` so it never clobbers a `config.toml`
+  created concurrently; updates to an existing file re-verify its stat identity and raw bytes
+  right before `os.replace` and retry up to three times on concurrent changes before failing
+  closed. Because POSIX has no atomic compare-and-replace against unrelated writers that do not
+  take `.codex-trust.lock`, a narrow race window still remains between the pre-replace check and
+  `os.replace`.
+- A symlinked or unparseable `config.toml` is refused rather than overwritten. If `config.toml`
+  defines `projects` as an inline table (`projects = { ... }`), TOML forbids extending it with
+  `[projects."..."]` sub-tables and the launcher fails with a diagnostic asking for a standard
+  `[projects]` table.
 
-When rolling back to a Slime Mold build that predates `trusted_clone_roots`, remove
-`trusted_clone_roots` from `launcher.toml` first: an older build rejects unknown keys.
+Removing `trusted_clone_roots` from `launcher.toml` stops future writes by the launcher, but does
+not revoke existing `[projects.*]` trust entries already written to `config.toml`. When rolling
+back to a Slime Mold build that predates `trusted_clone_roots`, remove `trusted_clone_roots` from
+`launcher.toml` first: an older build rejects unknown keys.
 
 ## Sandbox dispatched workers
 

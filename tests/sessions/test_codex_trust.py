@@ -201,6 +201,120 @@ def test_refuses_non_table_projects_value(tmp_path: Path) -> None:
         ensure_codex_trusted_clone_roots(codex_home, (root,))
 
 
+@pytest.mark.parametrize(
+    "inline_config",
+    [
+        "projects = {}\n",
+        'projects = { "/other" = { trust_level = "trusted" } }\n',
+    ],
+)
+def test_refuses_inline_projects_table_with_clear_diagnostic(
+    tmp_path: Path, inline_config: str
+) -> None:
+    codex_home = tmp_path / "codex"
+    codex_home.mkdir()
+    root = tmp_path / "repos"
+    _make_clone(root, "repo-one")
+    config_path = codex_home / CONFIG_NAME
+    config_path.write_text(inline_config, encoding="utf-8")
+
+    with pytest.raises(ValueError, match="inline table"):
+        ensure_codex_trusted_clone_roots(codex_home, (root,))
+
+    assert config_path.read_text(encoding="utf-8") == inline_config
+
+
+def test_concurrent_unrelated_edit_to_existing_config_is_preserved_on_retry(
+    tmp_path: Path,
+) -> None:
+    codex_home = tmp_path / "codex"
+    codex_home.mkdir()
+    root = tmp_path / "repos"
+    clone_a = _make_clone(root, "alpha")
+    clone_b = _make_clone(root, "beta")
+    config_path = codex_home / CONFIG_NAME
+    config_path.write_text('model = "initial"\n', encoding="utf-8")
+
+    calls = 0
+
+    def concurrent_edit() -> None:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            config_path.write_text(
+                f'model = "updated"\n\n[projects."{clone_a}"]\ntrust_level = "untrusted"\n',
+                encoding="utf-8",
+            )
+
+    ensure_codex_trusted_clone_roots(codex_home, (root,), _before_publish=concurrent_edit)
+
+    assert calls == 2
+    parsed = tomllib.loads(config_path.read_text(encoding="utf-8"))
+    assert parsed == {
+        "model": "updated",
+        "projects": {
+            str(clone_a): {"trust_level": "untrusted"},
+            str(clone_b): {"trust_level": "trusted"},
+        },
+    }
+
+
+def test_concurrent_first_creation_preserves_new_file_and_appends_missing(
+    tmp_path: Path,
+) -> None:
+    codex_home = tmp_path / "codex"
+    codex_home.mkdir()
+    root = tmp_path / "repos"
+    clone_a = _make_clone(root, "alpha")
+    clone_b = _make_clone(root, "beta")
+    config_path = codex_home / CONFIG_NAME
+
+    calls = 0
+
+    def concurrent_create() -> None:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            config_path.write_text(
+                f'model = "created"\n\n[projects."{clone_a}"]\ntrust_level = "untrusted"\n',
+                encoding="utf-8",
+            )
+
+    ensure_codex_trusted_clone_roots(codex_home, (root,), _before_publish=concurrent_create)
+
+    assert calls == 2
+    parsed = tomllib.loads(config_path.read_text(encoding="utf-8"))
+    assert parsed == {
+        "model": "created",
+        "projects": {
+            str(clone_a): {"trust_level": "untrusted"},
+            str(clone_b): {"trust_level": "trusted"},
+        },
+    }
+
+
+def test_persistent_concurrent_mutation_fails_closed_without_clobbering(tmp_path: Path) -> None:
+    codex_home = tmp_path / "codex"
+    codex_home.mkdir()
+    root = tmp_path / "repos"
+    _make_clone(root, "alpha")
+    config_path = codex_home / CONFIG_NAME
+    config_path.write_text('model = "v0"\n', encoding="utf-8")
+
+    calls = 0
+
+    def keep_mutating() -> None:
+        nonlocal calls
+        calls += 1
+        config_path.write_text(f'model = "v{calls}"\n', encoding="utf-8")
+
+    with pytest.raises(ValueError, match="changed concurrently during update"):
+        ensure_codex_trusted_clone_roots(codex_home, (root,), _before_publish=keep_mutating)
+
+    assert calls == 3
+    assert config_path.read_text(encoding="utf-8") == 'model = "v3"\n'
+
+
 def test_handles_special_characters_in_clone_path(tmp_path: Path) -> None:
     codex_home = tmp_path / "codex"
     codex_home.mkdir()
