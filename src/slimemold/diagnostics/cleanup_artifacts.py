@@ -1,8 +1,10 @@
 import json
 import os
 import re
+import sqlite3
 import stat
 from collections.abc import Callable, Iterable
+from contextlib import closing
 from fnmatch import fnmatchcase
 from pathlib import Path
 
@@ -41,7 +43,8 @@ ENVIRONMENT_FILES = ("pyvenv.cfg", CACHE_TAG, ".gitignore", ".lock")
 ENVIRONMENT_DIRECTORIES = ("bin", "etc", "include", "lib", "lib64", "share")
 CACHE_FILES = (CACHE_TAG, ".gitignore", "README.md", "missing_stubs")
 CACHE_DIRECTORIES = ("v", "[0-9]*.[0-9]*")
-SQLITE = b"SQLite format 3\0"
+COVERAGE_TABLES = {"coverage_schema", "meta", "file", "context", "line_bits", "arc", "tracer"}
+COVERAGE_INDEX = re.compile(r"sqlite_autoindex_.+_[0-9]+")
 COMPILED_PYTHON = re.compile(r".+\.pyc(?:\.[0-9]+)?")
 NODE_MARKERS = (
     ".package-lock.json",
@@ -140,11 +143,19 @@ def coverage_data(path: Path) -> bool:
     if path.name != ".coverage" and not path.name.startswith(".coverage."):
         return False
     try:
-        flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
-        with open(os.open(path, flags), "rb") as file:
-            return file.read(len(SQLITE)) == SQLITE
-    except OSError:
+        if not stat.S_ISREG(path.lstat().st_mode):
+            return False
+        # An immutable database is read without a lock or a file beside it.
+        uri = f"{path.absolute().as_uri()}?mode=ro&immutable=1"
+        with closing(sqlite3.connect(uri, uri=True)) as database:
+            found = set(database.execute("SELECT type, name FROM sqlite_master"))
+    except (OSError, sqlite3.Error):
         return False
+    tables = {name for kind, name in found if kind == "table"}
+    return tables == COVERAGE_TABLES and all(
+        kind == "table" or (kind == "index" and COVERAGE_INDEX.fullmatch(name))
+        for kind, name in found
+    )
 
 
 def unrecognized(root: Path, ignored: Iterable[str]) -> str | None:

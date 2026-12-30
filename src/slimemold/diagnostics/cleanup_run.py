@@ -173,8 +173,9 @@ def _check_leftover(candidate: Candidate, size: Measured, targets: Sequence[Exac
     left = leftover(candidate.path)
     if left.began is None:
         raise Keep("interrupted_cleanup", "nothing shows that the last check had passed")
-    pinned = {(target.path.name, (target.dev, target.ino)) for target in targets}
-    if candidate.root is None and (left.name, left.identity) not in pinned:
+    pinned = {(target.path, (target.dev, target.ino)) for target in targets}
+    held = None if left.name is None else candidate.path.parent / left.name
+    if candidate.root is None and (held, left.identity) not in pinned:
         raise Keep("interrupted_cleanup", "nothing shows that it held an exact target")
     if size.newest_file > left.began:
         raise Keep("interrupted_cleanup", "something was added after the removal began")

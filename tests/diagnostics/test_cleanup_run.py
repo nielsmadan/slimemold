@@ -18,6 +18,7 @@ from fixtures.cleanup_fixture import (
     Site,
     age,
     cargo,
+    coverage_file,
     git,
     names,
     pull,
@@ -245,7 +246,7 @@ def test_build_output_does_not_hold_a_worktree(place: Site) -> None:
     cargo(path / "crate/target")
     (path / "pkg/__pycache__").mkdir(parents=True)
     (path / "pkg/__pycache__/a.cpython-313.pyc").write_text("x")
-    (path / ".coverage.host.1").write_bytes(b"SQLite format 3\0data")
+    coverage_file(path / ".coverage.host.1")
     place.settle(path)
 
     assert names(place.run()) == ["task"]
@@ -483,15 +484,14 @@ def test_failure_after_deleting_began_is_left_to_the_next_run(
     assert [row["reason"] for row in place.run()["deleted"]] == ["interrupted_removal"]
 
 
-def stopping(parent: Path, error: type[BaseException]) -> Any:
+def stopping(parent: Path, error: type[BaseException], file: str = "*/*") -> Any:
     real = shutil.rmtree
 
     def stop(*args: Any, dir_fd: int | None = None, **more: Any) -> None:
         if dir_fd is None:
             real(*args, **more)
             return
-        file = next(at for at in parent.glob(f"{HOLDING}*/*/*") if at.is_file())
-        file.unlink()
+        next(at for at in parent.glob(f"{HOLDING}*/{file}") if at.is_file()).unlink()
         raise error
 
     stop.avoids_symlink_attacks = True  # type: ignore[attr-defined]
@@ -622,6 +622,28 @@ def test_removal_that_was_cut_off_twice_is_finished(
     assert list(holding.parent.iterdir()) == []
 
 
+@pytest.mark.parametrize(
+    ("file", "expected"),
+    [
+        pytest.param("*/task/*", [], id="marker-left"),
+        pytest.param(f"*/{REMOVING}", ["interrupted_cleanup"], id="marker-gone"),
+    ],
+)
+def test_removal_that_was_cut_off_while_deleting_twice_needs_the_inner_marker(
+    place: Site, monkeypatch: pytest.MonkeyPatch, file: str, expected: list[str]
+) -> None:
+    holding = cut_off(place, monkeypatch)
+    with monkeypatch.context() as patch:
+        patch.setattr(shutil, "rmtree", stopping(holding.parent, SystemExit, file))
+        with pytest.raises(SystemExit):
+            place.run()
+    [outer] = holding.parent.iterdir()
+    assert (outer / holding.name / "task").is_dir()
+
+    assert [row["reason"] for row in place.run()["kept"]] == expected
+    assert len(list(holding.parent.iterdir())) == len(expected)
+
+
 def test_pinned_removal_cut_off_after_the_last_file_is_finished(
     place: Site, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -685,6 +707,10 @@ def marker_link(holding: Path) -> None:
     (holding / REMOVING).symlink_to("../elsewhere")
 
 
+def marker_too_long(holding: Path) -> None:
+    (holding / REMOVING).write_text('["pinned", 1, 1]' + " " * 5000)
+
+
 def marker_text(holding: Path) -> None:
     (holding / REMOVING).write_text("mine")
 
@@ -698,7 +724,8 @@ def nothing_inside(_: Path) -> None:
 
 
 @pytest.mark.parametrize(
-    "fill", [marker_folder, marker_link, marker_text, marker_of_another, nothing_inside]
+    "fill",
+    [marker_folder, marker_link, marker_text, marker_of_another, marker_too_long, nothing_inside],
 )
 def test_unproven_holding_folder_beside_a_pinned_target_is_kept(
     place: Site, fill: Callable[[Path], None]
@@ -716,7 +743,7 @@ def test_unproven_holding_folder_beside_a_pinned_target_is_kept(
     assert (holding.is_dir(), sorted(holding.rglob("*"))) == (True, before)
 
 
-@pytest.mark.parametrize("fill", [marker_folder, marker_link, marker_text])
+@pytest.mark.parametrize("fill", [marker_folder, marker_link, marker_text, marker_too_long])
 def test_holding_folder_without_a_valid_marker_is_kept_under_a_root(
     place: Site, fill: Callable[[Path], None]
 ) -> None:
@@ -728,6 +755,84 @@ def test_holding_folder_without_a_valid_marker_is_kept_under_a_root(
 
     assert record["deleted"] == []
     assert reasons(record)[holding.name] == "interrupted_cleanup"
+
+
+def pinned_inside(outer: Path, target: Path) -> None:
+    inner = outer / f"{HOLDING}{'1' * 32}"
+    inner.mkdir()
+    info = target.stat()
+    (inner / REMOVING).write_text(json.dumps([target.name, info.st_dev, info.st_ino]))
+    os.utime(inner / REMOVING, (NOW, NOW))
+
+
+def test_removal_beside_another_exact_target_is_not_finished(place: Site) -> None:
+    path = cargo(place.root / "other/pinned")
+    beside = cargo(place.root / "beside/second")
+    settings = replace(
+        exact(place, path, "cargo_target"),
+        exact_targets=(
+            *exact(place, path, "cargo_target").exact_targets,
+            *exact(place, beside, "cargo_target").exact_targets,
+        ),
+    )
+    holding = beside.with_name(f"{HOLDING}{'0' * 32}")
+    holding.mkdir()
+    info = path.stat()
+    (holding / REMOVING).write_text(json.dumps([path.name, info.st_dev, info.st_ino]))
+
+    record = place.run(settings=settings)
+
+    assert sorted(names(record)) == ["pinned", "second"]
+    assert reasons(record) == {holding.name: "interrupted_cleanup"}
+
+
+@pytest.mark.parametrize("fill", [marker_folder, marker_link, marker_text, marker_of_another])
+@pytest.mark.parametrize("pinned", [False, True])
+def test_invalid_marker_around_another_holding_folder_keeps_both(
+    place: Site, fill: Callable[[Path], None], pinned: bool
+) -> None:
+    path = cargo(place.root / "other/pinned")
+    outer = (path.parent if pinned else place.work) / f"{HOLDING}{'0' * 32}"
+    outer.mkdir()
+    fill(outer)
+    if pinned:
+        pinned_inside(outer, path)
+    else:
+        (outer / f"{HOLDING}{'1' * 32}").mkdir()
+    before = sorted(outer.rglob("*"))
+
+    settings = replace(exact(place, path, "cargo_target"), work_roots=(place.work,))
+    record = place.run(settings=settings)
+
+    assert names(record) == ["pinned"]
+    assert reasons(record)[outer.name] == "interrupted_cleanup"
+    assert sorted(outer.rglob("*")) == before
+
+
+@pytest.mark.parametrize("fill", [marker_folder, marker_text])
+def test_invalid_marker_inside_a_valid_holding_folder_keeps_both(
+    place: Site, fill: Callable[[Path], None]
+) -> None:
+    outer = place.work / f"{HOLDING}{'0' * 32}"
+    inner = outer / f"{HOLDING}{'1' * 32}"
+    inner.mkdir(parents=True)
+    fill(inner)
+    info = inner.stat()
+    (outer / REMOVING).write_text(json.dumps([inner.name, info.st_dev, info.st_ino]))
+
+    record = place.run()
+
+    assert (record["deleted"], reasons(record)[outer.name]) == ([], "interrupted_cleanup")
+
+
+def test_marker_of_another_user_shows_nothing(place: Site, monkeypatch: pytest.MonkeyPatch) -> None:
+    holding = cut_off(place, monkeypatch)
+    assert cleanup_tree.leftover(holding).name == "task"
+
+    other = os.getuid() + 1
+    monkeypatch.setattr(os, "getuid", lambda: other)
+
+    assert cleanup_tree.leftover(holding) == cleanup_tree.Leftover(None, None, None)
 
 
 @pytest.mark.parametrize("name", ["archive", "other", "0" * 31, "0" * 33])

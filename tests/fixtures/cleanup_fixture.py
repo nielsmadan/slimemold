@@ -7,6 +7,8 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from coverage import CoverageData
+
 from slimemold.diagnostics import cleanup_github, cleanup_run
 from slimemold.diagnostics.cleanup_artifacts import CACHE_SIGNATURE, CACHE_TAG
 from slimemold.diagnostics.cleanup_config import Mode, Settings
@@ -40,6 +42,13 @@ def age(path: Path, at: float = OLD) -> None:
         for name in (*directories, *names):
             os.utime(Path(folder) / name, (at, at), follow_symlinks=False)
     os.utime(path, (at, at))
+
+
+def coverage_file(path: Path) -> None:
+    data = CoverageData(basename=str(path))
+    data.add_lines({"/somewhere/module.py": [1, 2]})
+    data.write()
+    data.close()
 
 
 def cargo(path: Path) -> Path:

@@ -1,13 +1,16 @@
 import json
+import sqlite3
 from collections.abc import Callable
+from contextlib import closing
 from pathlib import Path
 
 import pytest
 
-from fixtures.cleanup_fixture import cargo
+from fixtures.cleanup_fixture import cargo, coverage_file
 from slimemold.diagnostics.cleanup_artifacts import (
     CACHE_SIGNATURE,
     cargo_target,
+    coverage_data,
     quarantine,
     scratch_artifact,
     swift_build,
@@ -85,7 +88,7 @@ def tree(root: Path) -> None:
     (root / "bare/node_modules").mkdir()
     (root / "link").mkdir()
     (root / "link/.venv").symlink_to(root / ".venv")
-    (root / ".coverage").write_bytes(b"SQLite format 3\0data")
+    coverage_file(root / ".coverage")
     (root / ".coverage.notes").write_text("mine")
     for name in (".tox", ".nox", ".next", ".turbo", ".gradle"):
         (root / name).mkdir()
@@ -217,3 +220,54 @@ def test_quarantine_with_a_link_is_refused(tmp_path: Path, change: Callable[[Pat
     change(path)
 
     assert not quarantine(path)
+
+
+def statement(sql: str) -> Callable[[Path], None]:
+    def run(path: Path) -> None:
+        with closing(sqlite3.connect(path)) as database:
+            database.executescript(sql)
+
+    return run
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        statement("CREATE TABLE notes (text); INSERT INTO notes VALUES ('mine')"),
+        statement("CREATE VIEW notes AS SELECT * FROM file"),
+        statement("DROP TABLE tracer"),
+    ],
+    ids=["table", "view", "missing"],
+)
+def test_changed_coverage_data_is_not_recognized(
+    tmp_path: Path, change: Callable[[Path], None]
+) -> None:
+    coverage_file(tmp_path / ".coverage.notes")
+    change(tmp_path / ".coverage.notes")
+
+    assert not coverage_data(tmp_path / ".coverage.notes")
+
+
+def test_other_database_with_a_coverage_name_is_not_recognized(tmp_path: Path) -> None:
+    statement("CREATE TABLE notes (text)")(tmp_path / ".coverage.notes")
+
+    assert not coverage_data(tmp_path / ".coverage.notes")
+
+
+def test_link_to_coverage_data_is_not_recognized(tmp_path: Path) -> None:
+    coverage_file(tmp_path / "data")
+    (tmp_path / ".coverage").symlink_to("data")
+
+    assert not coverage_data(tmp_path / ".coverage")
+
+
+def test_looking_at_coverage_data_changes_nothing(tmp_path: Path) -> None:
+    coverage_file(tmp_path / "data")
+    statement("PRAGMA journal_mode = WAL")(tmp_path / "data")
+    path = (tmp_path / "data").rename(tmp_path / ".coverage.50%?#")
+    before = path.stat()
+
+    assert coverage_data(path)
+    after = path.stat()
+    assert (after.st_mtime_ns, after.st_ctime_ns) == (before.st_mtime_ns, before.st_ctime_ns)
+    assert list(tmp_path.iterdir()) == [path]
