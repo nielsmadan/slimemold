@@ -862,6 +862,21 @@ def _print_single_run_text(run: JobRun, attempts: tuple[dict[str, object], ...])
         print("\n" + run.result_text.rstrip())
 
 
+def _format_trigger_text(trig: Mapping[str, object]) -> str:
+    if (after_job := trig.get("after_job")) is not None:
+        parts = [f"after_job {after_job}"]
+        if isinstance(min_items := trig.get("min_items"), int):
+            parts.append(f"min_items {min_items}")
+        if isinstance(max_wait := trig.get("max_wait_minutes"), int):
+            parts.append(f"max_wait {max_wait}m")
+        if isinstance(max_items := trig.get("max_items"), int):
+            parts.append(f"max_items {max_items}")
+        return f"every {trig['every_minutes']}m ({', '.join(parts)})"
+    at_once = trig.get("at_once")
+    once = f", at_once {at_once}" if isinstance(at_once, int) else ""
+    return f"every {trig['every_minutes']}m{once} ({trig['command']})"
+
+
 def _print_job_text(
     payload: Mapping[str, object],
     runs: tuple[JobRun, ...],
@@ -879,9 +894,7 @@ def _print_job_text(
         if payload.get("cron"):
             print(f"Cron:     {payload['cron']}")
         if isinstance(trig := payload.get("trigger"), dict):
-            at_once = trig.get("at_once")
-            once = f", at_once {at_once}" if isinstance(at_once, int) else ""
-            print(f"Trigger:  every {trig['every_minutes']}m{once} ({trig['command']})")
+            print(f"Trigger:  {_format_trigger_text(trig)}")
         next_val = payload.get("next_slot")
         print(f"Next:     {_format_ts(next_val if isinstance(next_val, int) else None)}")
         if active_runs:

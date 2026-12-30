@@ -1847,3 +1847,36 @@ def test_job_list_and_show_report_active_runs_and_items(
     main(["job", "show", "queue", "--config", str(config_path), "--state-dir", str(state_dir)])
     show_text = capsys.readouterr().out
     assert "Active:   2 runs (W-1, W-2)" in show_text
+
+
+def test_job_show_text_formats_after_job_trigger(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    config_path, state_dir, agents_dir, _cfg = _setup_fleet(tmp_path)
+    _write_job(agents_dir, "queue", trigger_every=5)
+
+    for name, trigger_toml, expected in (
+        (
+            "review-default",
+            '[trigger]\nafter_job = "queue"\nevery = 5\n',
+            "Trigger:  every 5m (after_job queue, min_items 1)",
+        ),
+        (
+            "review-batched",
+            '[trigger]\nafter_job = "queue"\nevery = 15\nmin_items = 3\nmax_wait_minutes = 1440\nmax_items = 6\n',
+            "Trigger:  every 15m (after_job queue, min_items 3, max_wait 1440m, max_items 6)",
+        ),
+    ):
+        folder = agents_dir / "jobs" / name
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / "job.toml").write_text(
+            'level = "mid"\nproject = "demo"\nlimit = 30\n' + trigger_toml,
+            encoding="utf-8",
+        )
+        (folder / "brief.md").write_text(f"Brief for {name}.\n", encoding="utf-8")
+        assert (
+            main(["job", "show", name, "--config", str(config_path), "--state-dir", str(state_dir)])
+            == 0
+        )
+        text = capsys.readouterr().out
+        assert expected in text
