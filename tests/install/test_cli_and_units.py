@@ -4,15 +4,20 @@ import json
 import os
 import shutil
 import signal
+import socket
 import ssl
 import stat
+import subprocess
 import sys
 import tarfile
+import threading
 import urllib.error
 import urllib.request
 import zipfile
+from dataclasses import dataclass
 from email.message import Message
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, Self
 
 import pytest
@@ -275,7 +280,6 @@ def test_fetch_https_redirect_and_error_handling(
     assert ctx.verify_mode == ssl.CERT_REQUIRED
     assert ctx.check_hostname is True
     assert ctx.minimum_version >= ssl.TLSVersion.TLSv1_2
-    assert ctx.cert_store_stats()["x509_ca"] > 0
 
     class _NotFoundOpener:
         def open(self, _req: Any, timeout: float = 60.0) -> _FakeResponse:
@@ -286,6 +290,313 @@ def test_fetch_https_redirect_and_error_handling(
     monkeypatch.setattr(urllib.request, "build_opener", lambda *_args: _NotFoundOpener())
     with pytest.raises(InstallError, match="HTTP 404"):
         fetch_url("https://example.test/404", tmp_path / "missing404", retries=2)
+
+
+class _UnixTcpCompatSocket(socket.socket):
+    def setsockopt(self, *args: Any) -> None:
+        if len(args) >= 2 and args[0] == socket.IPPROTO_TCP and args[1] == socket.TCP_NODELAY:
+            return
+        super().setsockopt(*args)
+
+
+@dataclass(frozen=True)
+class _PrivateTlsFixture:
+    ca_cert: Path
+    capath: Path
+    trusted_server_ctx: ssl.SSLContext
+    untrusted_cert: Path
+    untrusted_capath: Path
+    untrusted_server_ctx: ssl.SSLContext
+
+
+def _run_openssl(args: list[str]) -> str:
+    proc = subprocess.run(["openssl", *args], check=True, capture_output=True, text=True)
+    return proc.stdout.strip()
+
+
+def _build_private_tls_fixture(root: Path) -> _PrivateTlsFixture:
+    root.mkdir(parents=True, exist_ok=True)
+    ca_cnf = root / "ca.cnf"
+    ca_cnf.write_text(
+        "[req]\ndistinguished_name = dn\nx509_extensions = v3_ca\nprompt = no\n"
+        "[dn]\nCN = Test Private CA\n"
+        "[v3_ca]\nbasicConstraints = critical,CA:TRUE\n"
+        "keyUsage = critical,keyCertSign,cRLSign\n"
+        "subjectKeyIdentifier = hash\nauthorityKeyIdentifier = keyid:always\n",
+        encoding="utf-8",
+    )
+    srv_cnf = root / "srv.cnf"
+    srv_cnf.write_text(
+        "[req]\ndistinguished_name = dn\nprompt = no\n"
+        "[dn]\nCN = example.test\n"
+        "[v3_srv]\nsubjectAltName = DNS:example.test\n"
+        "basicConstraints = CA:FALSE\n"
+        "keyUsage = digitalSignature,keyEncipherment\n"
+        "extendedKeyUsage = serverAuth\n"
+        "authorityKeyIdentifier = keyid\n",
+        encoding="utf-8",
+    )
+    bad_cnf = root / "bad.cnf"
+    bad_cnf.write_text(
+        "[req]\ndistinguished_name = dn\nx509_extensions = v3_bad\nprompt = no\n"
+        "[dn]\nCN = example.test\n"
+        "[v3_bad]\nsubjectAltName = DNS:example.test\n"
+        "basicConstraints = critical,CA:TRUE\n"
+        "keyUsage = critical,digitalSignature,keyEncipherment,keyCertSign\n"
+        "subjectKeyIdentifier = hash\nauthorityKeyIdentifier = keyid:always\n",
+        encoding="utf-8",
+    )
+
+    ca_key, ca_cert = root / "ca.key", root / "ca.pem"
+    srv_key, srv_csr, srv_cert = root / "srv.key", root / "srv.csr", root / "srv.pem"
+    bad_key, bad_cert = root / "bad.key", root / "bad.pem"
+
+    _run_openssl(
+        [
+            "req",
+            "-x509",
+            "-newkey",
+            "rsa:2048",
+            "-nodes",
+            "-keyout",
+            str(ca_key),
+            "-out",
+            str(ca_cert),
+            "-days",
+            "1",
+            "-config",
+            str(ca_cnf),
+        ]
+    )
+    _run_openssl(
+        [
+            "req",
+            "-newkey",
+            "rsa:2048",
+            "-nodes",
+            "-keyout",
+            str(srv_key),
+            "-out",
+            str(srv_csr),
+            "-config",
+            str(srv_cnf),
+        ]
+    )
+    _run_openssl(
+        [
+            "x509",
+            "-req",
+            "-in",
+            str(srv_csr),
+            "-CA",
+            str(ca_cert),
+            "-CAkey",
+            str(ca_key),
+            "-CAcreateserial",
+            "-out",
+            str(srv_cert),
+            "-days",
+            "1",
+            "-extfile",
+            str(srv_cnf),
+            "-extensions",
+            "v3_srv",
+        ]
+    )
+    _run_openssl(
+        [
+            "req",
+            "-x509",
+            "-newkey",
+            "rsa:2048",
+            "-nodes",
+            "-keyout",
+            str(bad_key),
+            "-out",
+            str(bad_cert),
+            "-days",
+            "1",
+            "-config",
+            str(bad_cnf),
+        ]
+    )
+
+    capath = root / "capath"
+    capath.mkdir()
+    ca_hash = _run_openssl(["x509", "-subject_hash", "-noout", "-in", str(ca_cert)])
+    (capath / f"{ca_hash}.0").symlink_to(ca_cert)
+
+    bad_capath = root / "bad-capath"
+    bad_capath.mkdir()
+    bad_hash = _run_openssl(["x509", "-subject_hash", "-noout", "-in", str(bad_cert)])
+    (bad_capath / f"{bad_hash}.0").symlink_to(bad_cert)
+
+    trusted_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    trusted_ctx.load_cert_chain(str(srv_cert), str(srv_key))
+    untrusted_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    untrusted_ctx.load_cert_chain(str(bad_cert), str(bad_key))
+    return _PrivateTlsFixture(
+        ca_cert=ca_cert,
+        capath=capath,
+        trusted_server_ctx=trusted_ctx,
+        untrusted_cert=bad_cert,
+        untrusted_capath=bad_capath,
+        untrusted_server_ctx=untrusted_ctx,
+    )
+
+
+def _serve_single_tls_http(
+    server_sock: socket.socket, server_ctx: ssl.SSLContext, body: bytes
+) -> None:
+    response = (
+        b"HTTP/1.1 200 OK\r\n"
+        + f"Content-Length: {len(body)}\r\n".encode("ascii")
+        + b"Connection: close\r\n\r\n"
+        + body
+    )
+    try:
+        with server_ctx.wrap_socket(server_sock, server_side=True) as tls_sock:
+            tls_sock.settimeout(5.0)
+            tls_sock.recv(4096)
+            tls_sock.sendall(response)
+    except OSError:
+        pass
+    finally:
+        server_sock.close()
+
+
+def _fetch_over_inprocess_tls(
+    monkeypatch: pytest.MonkeyPatch,
+    server_ctx: ssl.SSLContext,
+    url: str,
+    dest: Path,
+    *,
+    expect_error: str | None = None,
+) -> list[tuple[str, int]]:
+    seen_addrs: list[tuple[str, int]] = []
+    threads: list[threading.Thread] = []
+
+    def _fake_create_connection(
+        address: tuple[str, int],
+        timeout: float | None = None,
+        source_address: tuple[str, int] | None = None,
+    ) -> socket.socket:
+        del timeout, source_address
+        seen_addrs.append(address)
+        raw_client, server_sock = socket.socketpair()
+        client_sock = _UnixTcpCompatSocket(fileno=raw_client.detach())
+        thread = threading.Thread(
+            target=_serve_single_tls_http,
+            args=(server_sock, server_ctx, b"verified-tls-payload"),
+            daemon=True,
+        )
+        thread.start()
+        threads.append(thread)
+        return client_sock
+
+    monkeypatch.setattr(socket, "create_connection", _fake_create_connection)
+    try:
+        if expect_error is None:
+            fetch_url(url, dest, retries=0, timeout=5.0)
+        else:
+            with pytest.raises(InstallError, match=expect_error):
+                fetch_url(url, dest, retries=0, timeout=5.0)
+    finally:
+        for thread in threads:
+            thread.join(timeout=5.0)
+    return seen_addrs
+
+
+def test_default_ssl_context_and_fetch_tls_verification(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    tls = _build_private_tls_fixture(tmp_path / "tls")
+    monkeypatch.setenv("HTTPS_PROXY", "http://attacker.invalid:8080")
+    monkeypatch.setenv("HTTP_PROXY", "http://attacker.invalid:8080")
+    monkeypatch.setenv("ALL_PROXY", "http://attacker.invalid:8080")
+    monkeypatch.setenv("SSL_CERT_FILE", str(tls.untrusted_cert))
+    monkeypatch.setenv("SSL_CERT_DIR", str(tls.untrusted_capath))
+
+    def _set_openssl_paths(cafile: Path, capath: Path) -> None:
+        monkeypatch.setattr(
+            ssl,
+            "get_default_verify_paths",
+            lambda: SimpleNamespace(
+                cafile=str(tls.untrusted_cert),
+                capath=str(tls.untrusted_capath),
+                openssl_cafile_env="SSL_CERT_FILE",
+                openssl_cafile=str(cafile),
+                openssl_capath_env="SSL_CERT_DIR",
+                openssl_capath=str(capath),
+            ),
+        )
+
+    assert _fetch_over_inprocess_tls(
+        monkeypatch,
+        tls.untrusted_server_ctx,
+        "https://example.test/host-bad",
+        tmp_path / "hb",
+        expect_error="CERTIFICATE_VERIFY_FAILED",
+    ) == [("example.test", 443)]
+
+    _set_openssl_paths(tmp_path / "missing-ca.pem", tls.capath)
+    capath_ctx = default_ssl_context()
+    assert capath_ctx.cert_store_stats()["x509_ca"] == 0
+    raw_c, raw_s = socket.socketpair()
+    handshake_thread = threading.Thread(
+        target=_serve_single_tls_http,
+        args=(raw_s, tls.trusted_server_ctx, b"ok"),
+        daemon=True,
+    )
+    handshake_thread.start()
+    try:
+        with capath_ctx.wrap_socket(raw_c, server_hostname="example.test") as client_tls:
+            client_tls.sendall(b"GET / HTTP/1.1\r\nHost: example.test\r\n\r\n")
+            assert b"ok" in client_tls.recv(1024)
+    finally:
+        raw_c.close()
+        handshake_thread.join(timeout=5.0)
+    assert capath_ctx.cert_store_stats()["x509_ca"] >= 1
+
+    capath_out = tmp_path / "capath-ok"
+    assert _fetch_over_inprocess_tls(
+        monkeypatch, tls.trusted_server_ctx, "https://example.test/ok", capath_out
+    ) == [("example.test", 443)]
+    assert capath_out.read_bytes() == b"verified-tls-payload"
+
+    assert _fetch_over_inprocess_tls(
+        monkeypatch,
+        tls.trusted_server_ctx,
+        "https://wrong-host.test/ok",
+        tmp_path / "wrong-host",
+        expect_error="CERTIFICATE_VERIFY_FAILED",
+    ) == [("wrong-host.test", 443)]
+    assert _fetch_over_inprocess_tls(
+        monkeypatch,
+        tls.untrusted_server_ctx,
+        "https://example.test/bad",
+        tmp_path / "capath-bad",
+        expect_error="CERTIFICATE_VERIFY_FAILED",
+    ) == [("example.test", 443)]
+
+    _set_openssl_paths(tls.ca_cert, tmp_path / "missing-capath")
+    assert default_ssl_context().cert_store_stats()["x509_ca"] == 1
+    cafile_out = tmp_path / "cafile-ok"
+    assert _fetch_over_inprocess_tls(
+        monkeypatch, tls.trusted_server_ctx, "https://example.test/ok", cafile_out
+    ) == [("example.test", 443)]
+    assert cafile_out.read_bytes() == b"verified-tls-payload"
+    assert _fetch_over_inprocess_tls(
+        monkeypatch,
+        tls.untrusted_server_ctx,
+        "https://example.test/bad",
+        tmp_path / "cafile-bad",
+        expect_error="CERTIFICATE_VERIFY_FAILED",
+    ) == [("example.test", 443)]
+
+    _set_openssl_paths(tmp_path / "missing-ca.pem", tmp_path / "missing-capath")
+    with pytest.raises(InstallError, match="no system TLS CA trust store found"):
+        default_ssl_context()
 
 
 def test_parse_errors_for_digests_and_sha256sums(tmp_path: Path) -> None:
