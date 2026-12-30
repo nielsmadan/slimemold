@@ -15,6 +15,7 @@ from slimemold.runtime import child_runs, launch_records
 from slimemold.runtime.launch_records import Kind
 from slimemold.runtime.leftover_sessions import Generation
 from slimemold.runtime.self_exit import Process
+from slimemold.sessions import attached_records
 from slimemold.spores import attempt_origin
 from slimemold.spores.attempt_members import StartedMember, pin_launch
 from slimemold.spores.attempt_readiness import SCHEMA as READINESS
@@ -261,7 +262,10 @@ def test_a_damaged_child_run_line_is_reported_and_the_others_count(
     assert table.by_session == {("pi", "good"): Attribution("beta-lead", None)}
 
 
-@pytest.mark.parametrize("damage", ["name", "link", "folder", "size", "total", "open", "count"])
+@pytest.mark.parametrize(
+    "damage",
+    ["name", "link", "folder", "size", "total", "open", "mode", "hardlink", "count"],
+)
 def test_an_unusable_child_run_log_is_reported(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, damage: str
 ) -> None:
@@ -283,11 +287,129 @@ def test_an_unusable_child_run_log_is_reported(
             monkeypatch.setattr(child_runs, "TOTAL_BYTES", len(line))
         case "open":
             path.parent.chmod(0o755)
+        case "mode":
+            path.chmod(0o644)
+        case "hardlink":
+            (tmp_path / "elsewhere").hardlink_to(path)
         case "count":
             monkeypatch.setattr(child_runs, "LOG_LIMIT", 0)
     table = load_attribution(tmp_path)
     assert table.incomplete is True
     assert table.lookup("pi", "child") == Attribution(None, None)
+
+
+def _attach(
+    clock: Path,
+    agent: str,
+    session: str | None,
+    *,
+    kind: attached_records.AttachedKind = "side",
+    harness: str = "claude",
+) -> Path:
+    record = attached_records.AttachedRecord(
+        record_id=uuid4().hex,
+        kind=kind,
+        agent=agent,
+        name="unrelated-name",
+        harness=harness,
+        session_id=session,
+        home=None,
+        started_at=AT,
+        pane=None,
+        process=None,
+        ended_at=None,
+    )
+    return attached_records.write_record(clock, record)
+
+
+@pytest.mark.parametrize("kind", ["side", "fork"])
+def test_an_attached_session_belongs_to_the_agent_it_was_started_from(
+    tmp_path: Path, kind: attached_records.AttachedKind
+) -> None:
+    _attach(tmp_path, "alpha-lead", "attached-1", kind=kind, harness="pi")
+
+    table = load_attribution(tmp_path)
+    assert table.incomplete is False
+    assert table.by_session == {("pi", "attached-1"): Attribution("alpha-lead", None)}
+
+
+def test_an_attached_session_of_a_worker_belongs_to_its_lead_and_project(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    factory = _Factory(tmp_path)
+    monkeypatch.setattr("slimemold.spores.attempt_members.processes", lambda: factory.table)
+    attempt, _ = factory.add_spore("proj-a", "alpha-lead", "claude")
+    _attach(tmp_path, f"spore-{attempt}", "worker-fork", kind="fork")
+
+    table = load_attribution(tmp_path)
+    assert table.incomplete is False
+    assert table.lookup("claude", "worker-fork") == Attribution("alpha-lead", "proj-a")
+
+
+@pytest.mark.parametrize("agent", [f"spore-{'9' * 32}", "Not A Name"])
+def test_an_attached_session_without_a_usable_owner_stays_unowned(
+    tmp_path: Path, agent: str
+) -> None:
+    factory = _Factory(tmp_path)
+    factory.add_launch("alpha-lead", Kind.CLAUDE, "attached-1")
+    _attach(tmp_path, agent, "attached-1")
+
+    table = load_attribution(tmp_path)
+    assert table.incomplete is True
+    assert table.by_session == {("claude", "attached-1"): Attribution(None, None)}
+
+
+def test_an_attached_session_without_a_native_id_is_skipped(tmp_path: Path) -> None:
+    _attach(tmp_path, "alpha-lead", None, harness="codex")
+
+    table = load_attribution(tmp_path)
+    assert table.incomplete is False
+    assert table.by_session == {}
+
+
+@pytest.mark.parametrize("source", ["attached", "launch", "dispatch", "child-run"])
+def test_an_attached_session_claimed_by_another_owner_stays_unowned(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, source: str
+) -> None:
+    factory = _Factory(tmp_path)
+    monkeypatch.setattr("slimemold.spores.attempt_members.processes", lambda: factory.table)
+    session = "shared"
+    match source:
+        case "attached":
+            _attach(tmp_path, "beta-lead", session)
+        case "launch":
+            factory.add_launch("beta-lead", Kind.CLAUDE, session)
+        case "dispatch":
+            _, session = factory.add_spore("proj-b", "beta-lead", "claude")
+        case "child-run":
+            _log(tmp_path, f"beta-lead.{'1' * 32}.jsonl", _line("claude", session))
+    before = load_attribution(tmp_path).lookup("claude", session)
+    assert before.agent == "beta-lead"
+    _attach(tmp_path, "alpha-lead", session)
+
+    table = load_attribution(tmp_path)
+    assert table.incomplete is False
+    assert table.lookup("claude", session) == Attribution(None, None)
+
+
+@pytest.mark.parametrize("damage", ["malformed", "mode", "symlink"])
+def test_a_damaged_attached_record_is_reported_and_the_others_count(
+    tmp_path: Path, damage: str
+) -> None:
+    _attach(tmp_path, "alpha-lead", "good")
+    path = _attach(tmp_path, "beta-lead", "bad")
+    match damage:
+        case "malformed":
+            path.write_text("{not json", encoding="utf-8")
+        case "mode":
+            path.chmod(0o644)
+        case "symlink":
+            path.rename(tmp_path / "elsewhere")
+            path.symlink_to(tmp_path / "elsewhere")
+
+    table = load_attribution(tmp_path)
+    assert table.incomplete is True
+    assert table.by_session == {("claude", "good"): Attribution("alpha-lead", None)}
 
 
 def test_load_agent_groups_discovers_folders_and_tolerates_unreadable_or_ambiguous(
