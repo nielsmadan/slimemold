@@ -1,4 +1,5 @@
 import json
+import time
 import tomllib
 from pathlib import Path
 
@@ -13,6 +14,7 @@ from slimemold.config.sync import (
     load_settings,
     merge_config,
 )
+from slimemold.providers import provider_out
 from slimemold.runtime.layout import load_agents, parse_agent
 from slimemold.runtime.store import NAME, read
 
@@ -756,6 +758,37 @@ def test_the_program_defaults_to_the_command_that_was_called(
     without_wrappers(config)
 
     assert rendered(config)["reviewer"]["command"] == built_in(config, program, "pi", "reviewer")
+
+
+def test_an_automatic_render_keeps_the_program_of_the_last_sync(
+    config: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    program = stable_program(config.parent)
+    monkeypatch.setattr("sys.argv", [str(program)])
+    without_wrappers(config)
+    before = rendered(config)
+
+    monkeypatch.setattr("sys.argv", [str(program.resolve())])
+    until = int(time.time()) + 3600
+    provider_out.take_out(provider_out.Source(config, time.time), "elsewhere", until, "clock")
+
+    after = tomllib.loads((config.parent / "bellhop.toml").read_text())["agents"]
+    assert after == before
+    assert str(program.resolve()) not in (config.parent / "provider-out.sides.json").read_text()
+
+
+def test_an_automatic_render_without_a_recorded_program_asks_for_a_sync(
+    config: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("sys.argv", [str(stable_program(config.parent))])
+    without_wrappers(config)
+    before = rendered(config)
+    (config.parent / provider_out.PROGRAM).unlink()
+
+    until = int(time.time()) + 3600
+    with pytest.raises(provider_out.Moved, match="run `slimemold sync` first"):
+        provider_out.take_out(provider_out.Source(config, time.time), "elsewhere", until, "clock")
+    assert tomllib.loads((config.parent / "bellhop.toml").read_text())["agents"] == before
 
 
 def test_the_program_is_found_on_the_path(config: Path, monkeypatch: pytest.MonkeyPatch) -> None:
