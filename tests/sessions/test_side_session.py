@@ -1,3 +1,4 @@
+import concurrent.futures
 import json
 import os
 import re
@@ -8,7 +9,7 @@ import sys
 import tempfile
 import time
 from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
-from contextlib import closing, suppress
+from contextlib import closing, nullcontext, suppress
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -47,7 +48,7 @@ from slimemold.sessions import (
 )
 from slimemold.sessions.attach_start import FAILED, PAUSED, REFUSED, Stop
 from slimemold.sessions.fork_attach import Edges, Original
-from slimemold.sessions.fork_pane import read_record
+from slimemold.sessions.fork_pane import ForkRecord, PaneStart, read_record
 from slimemold.sessions.terminal import Opened
 
 TMUX = shutil.which("tmux")
@@ -287,23 +288,27 @@ def sides(runtime: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Ite
 
 
 def test_session_name_format_and_constraints() -> None:
-    named = side_session.session_name("lead-a", "backups", suffix="k3x2")
-    assert named == "lead-a-backups-k3x2"
-    plain = side_session.session_name("lead-a", None, suffix="k3x2")
-    assert plain == "lead-a-k3x2"
-    punct = side_session.session_name("lead-a", "!!! ---", suffix="k3x2")
-    assert punct == "lead-a-k3x2"
-    underscored = side_session.session_name("lead_a", 'Check #{pane_id} "quotes"', suffix="a1b2")
-    assert underscored == "lead-a-check-pane-id-quotes-a1b2"
+    named = side_session.session_name("lead-a", 4, "backups")
+    assert named == "lead-a-go-4-backups"
+    plain = side_session.session_name("lead-a", 4, None)
+    assert plain == "lead-a-go-4"
+    punct = side_session.session_name("lead-a", 4, "!!! ---")
+    assert punct == "lead-a-go-4"
+    underscored = side_session.session_name("lead_a", 1, 'Check #{pane_id} "quotes"')
+    assert underscored == "lead-a-go-1-check-pane-id-quotes"
     long_name = side_session.session_name(
         "very-long-agent-name-over-twenty-five-chars",
+        42,
         "very-long-topic-about-backups-and-restores",
-        suffix="z9y8",
     )
+    assert "-go-42-" in long_name
     for item in (named, plain, punct, underscored, long_name):
         assert len(item) <= 40
         assert re.fullmatch(r"[a-z0-9][a-z0-9-]{0,39}", item)
         assert valid_name(item)
+    assert side_session.session_title(named, "backups") == "lead-a-go-4-backups: backups"
+    assert side_session.session_title(plain, None) == "lead-a-go-4"
+    assert side_session._visible_side_number("lead-a", "lead-a-go-5-go-10") == 5
 
 
 @pytest.mark.parametrize(
@@ -339,7 +344,7 @@ def test_hostile_printable_topics_are_kept_safely_and_escaped_for_tmux() -> None
     for raw in ("fix \"quotes\" and 'single'", "check #{pane_id} #(id)", "--dangerously-skip"):
         cleaned = side_session.clean_topic(raw)
         assert cleaned == raw
-        name = side_session.session_name("lead-a", cleaned, suffix="ab12")
+        name = side_session.session_name("lead-a", 1, cleaned)
         assert re.fullmatch(r"[a-z0-9][a-z0-9-]{0,39}", name)
         msg = side_session.first_message("lead-a", name, cleaned)
         assert not msg.startswith(("-", "@"))
@@ -564,9 +569,8 @@ def test_two_side_sessions_open_while_agent_runs_and_stopped_without_touching_cl
     second = sides.open_claude(AGENT, topic=None, now=1_800_000_200.0)
     first_name = first.place[1].lstrip("=")
     second_name = second.place[1].lstrip("=")
-    assert first_name != second_name
-    assert re.fullmatch(r"lead-a-backups-[a-z0-9]{4}", first_name)
-    assert re.fullmatch(r"lead-a-[a-z0-9]{4}", second_name)
+    assert first_name == "lead-a-go-1-backups"
+    assert second_name == "lead-a-go-2"
     assert first.line == f"Side session {first_name} of {AGENT}. Topic: backups"
     assert second.line == f"Side session {second_name} of {AGENT}."
     assert set(sides.sessions()) == {first_name, second_name}
@@ -574,11 +578,15 @@ def test_two_side_sessions_open_while_agent_runs_and_stopped_without_touching_cl
     prompt_text = sides.prompt.read_text().strip()
     runs = sides.runs("claude")
     assert len(runs) == 2
-    for run, expected_name in zip(runs, (first_name, second_name), strict=True):
+    expected_runs = (
+        (first_name, f"{first_name}: backups"),
+        (second_name, second_name),
+    )
+    for run, (expected_name, expected_title) in zip(runs, expected_runs, strict=True):
         argv = run["argv"]
         assert isinstance(argv, list)
         assert "--resume" not in argv
-        assert "--name" in argv and argv[argv.index("--name") + 1] == expected_name
+        assert "--name" in argv and argv[argv.index("--name") + 1] == expected_title
         assert argv[-2] == "--"
         prompt_file = Path(argv[argv.index("--append-system-prompt-file") + 1])
         delivered = prompt_file.read_text()
@@ -726,13 +734,13 @@ def test_coming_back_by_name_picker_and_numbered_menu_with_real_callboard_collis
     assert len(side_first) == 1
     assert (side_first[0]["side_of"], side_first[0]["title"], side_first[0]["state"]) == (
         AGENT,
-        "backups",
+        f"{first_name}: backups",
         "idle",
     )
     by_name = {item["name"]: item for item in doc["sessions"]}
     assert (by_name[AGENT]["managed"], by_name[AGENT]["side_of"]) == (True, None)
     assert "side-handle" not in by_name
-    assert (by_name[second_name]["side_of"], by_name[second_name]["title"]) == (AGENT, None)
+    assert (by_name[second_name]["side_of"], by_name[second_name]["title"]) == (AGENT, second_name)
 
     execs: list[list[str]] = []
     monkeypatch.setattr(os, "execvp", lambda prog, argv: execs.append([prog, *argv]))
@@ -958,7 +966,8 @@ def test_choose_name_skips_tmux_sessions_leftover_files_and_exhaustion(
     sides: Sides, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     directory = sides.side_dir()
-    directory.mkdir(parents=True, exist_ok=True)
+    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    directory.chmod(0o700)
     server = fork_start.running_server(sides.socket, sides.env())
     assert server is not None
 
@@ -988,7 +997,7 @@ def test_codex_and_pi_side_sessions_start_cleanly(
     codex_orig = Original("birch", CODEX_MODEL, "high", sides.prompt, Path("work"), "codex", "")
     codex_opened = sides.open_original(codex_orig, topic="db")
     codex_name = codex_opened.place[1].lstrip("=")
-    assert re.fullmatch(r"birch-db-[a-z0-9]{4}", codex_name)
+    assert codex_name == "birch-go-1-db"
     codex_runs = sides.runs("codex")
     assert len(codex_runs) == 1
     codex_argv = codex_runs[0]["argv"]
@@ -1007,14 +1016,14 @@ def test_codex_and_pi_side_sessions_start_cleanly(
     pi_orig = Original("cedar", PI_MODEL, "high", sides.prompt, sides.cwd, "pi", PI_PROVIDER)
     pi_opened = sides.open_original(pi_orig, topic="api")
     pi_name = pi_opened.place[1].lstrip("=")
-    assert re.fullmatch(r"cedar-api-[a-z0-9]{4}", pi_name)
+    assert pi_name == "cedar-go-1-api"
     pi_runs = sides.runs("pi")
     assert len(pi_runs) == 1
     pi_argv = pi_runs[0]["argv"]
     assert isinstance(pi_argv, list)
     assert "--session" not in pi_argv
     assert "--slimemold-exact-model" in pi_argv
-    assert "--name" in pi_argv and pi_argv[pi_argv.index("--name") + 1] == pi_name
+    assert "--name" in pi_argv and pi_argv[pi_argv.index("--name") + 1] == f"{pi_name}: api"
     pi_prompt_file = Path(pi_argv[pi_argv.index("--append-system-prompt") + 1])
     pi_delivered = pi_prompt_file.read_text()
     assert prompt_text in pi_delivered
@@ -1033,7 +1042,8 @@ def test_hostile_topic_end_to_end_never_becomes_option_or_tmux_format(sides: Sid
     hostile = f'--flag "quoted" #{{pane_id}} #(touch {sentinel})'
     opened = sides.open_claude(AGENT, topic=hostile)
     name = opened.place[1].lstrip("=")
-    assert re.fullmatch(r"lead-a-[a-z0-9-]+-[a-z0-9]{4}", name)
+    assert name.startswith("lead-a-go-1-")
+    assert re.fullmatch(r"[a-z0-9][a-z0-9-]{0,39}", name)
     assert len(name) <= 40
     assert opened.line == f"Side session {name} of {AGENT}. Topic: {hostile}"
     escaped = terminal.saying(opened.line)[-1]
@@ -1170,8 +1180,8 @@ def test_tmux_server_restart_omits_old_records_until_next_side_cleans_them(sides
 def test_non_ascii_max_length_topic_renders_clean_table_columns() -> None:
     topic = ("バックアップ確認と障害対応の記録・" * 10)[: side_session.TOPIC_CHARS]
     assert side_session.clean_topic(topic) == topic
-    name = side_session.session_name("lead-a", topic, suffix="k3x2")
-    assert name == "lead-a-k3x2"
+    name = side_session.session_name("lead-a", 1, topic)
+    assert name == "lead-a-go-1"
     rows = [
         terminal.Row("lead-a", "claude", "idle", True, title="main"),
         terminal.Row(name, "claude", "idle", True, title=topic, managed=False, side_of="lead-a"),
@@ -1363,3 +1373,346 @@ def test_attach_side_names_an_agent_added_while_it_waited(
     assert "cedar" in seen[0] and "lead-a" in seen[0]
     target = execs[0][execs[0].index("-t") + 1]
     assert target.startswith("=lead-a-side")
+
+
+def test_side_counter_never_reuses_ended_number_and_handles_missing_or_damaged(
+    sides: Sides,
+) -> None:
+    keeper_pane = sides.tmux("list-panes", "-t", "keeper", "-F", "#{pane_id}").strip()
+    sides.write_bindings((AGENT, "live", f"-S {sides.socket} keeper:{keeper_pane}"))
+
+    first = sides.open_claude(AGENT, topic="alpha")
+    first_name = first.place[1].lstrip("=")
+    assert first_name == "lead-a-go-1-alpha"
+
+    sides.tmux("kill-session", "-t", f"={first_name}")
+    side_records.remove_side_files(sides.side_dir(), first_name)
+
+    second = sides.open_claude(AGENT, topic="alpha")
+    second_name = second.place[1].lstrip("=")
+    assert second_name == "lead-a-go-2-alpha"
+
+    # Missing counter starts after highest visible number in tmux and records
+    (sides.side_dir() / fork_start.COUNTERS_FILE).unlink()
+    sides.tmux("new-session", "-d", "-s", "lead-a-go-7-manual", "sleep", "60")
+    third = sides.open_claude(AGENT, topic="beta")
+    assert third.place[1].lstrip("=") == "lead-a-go-8-beta"
+
+    # Damaged counter is refused clearly and not silently overwritten
+    counters_path = sides.side_dir() / fork_start.COUNTERS_FILE
+    counters_path.write_text("{broken json", encoding="utf-8")
+    counters_path.chmod(0o600)
+    with pytest.raises(Stop) as info:
+        sides.open_claude(AGENT, topic="gamma")
+    assert info.value.code == REFUSED
+    assert "counter file" in str(info.value) and "damaged" in str(info.value)
+    assert counters_path.read_text(encoding="utf-8") == "{broken json"
+
+
+def test_two_side_starts_at_once_get_different_numbers(
+    sides: Sides, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    keeper_pane = sides.tmux("list-panes", "-t", "keeper", "-F", "#{pane_id}").strip()
+    sides.write_bindings((AGENT, "live", f"-S {sides.socket} keeper:{keeper_pane}"))
+    monkeypatch.setattr(fork_attach, "interruptible", nullcontext)
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+        f1 = pool.submit(sides.open_claude, AGENT, topic="same")
+        f2 = pool.submit(sides.open_claude, AGENT, topic="same")
+        names = sorted(f.result().place[1].lstrip("=") for f in (f1, f2))
+
+    assert names == ["lead-a-go-1-same", "lead-a-go-2-same"]
+
+
+def test_long_agent_and_long_topic_never_truncates_number() -> None:
+    agent = "very-long-agent-name-that-is-over-thirty-characters"
+    topic = "a-very-long-topic-about-backups-and-replication-checks"
+    for number in (1, 42, 1234, 99999):
+        name = side_session.session_name(agent, number, topic)
+        assert len(name) <= side_session.NAME_CHARS
+        assert valid_name(name)
+        assert f"-go-{number}-" in name
+        plain = side_session.session_name(agent, number, None)
+        assert len(plain) <= side_session.NAME_CHARS
+        assert valid_name(plain)
+        assert plain.endswith(f"-go-{number}")
+
+
+def test_old_side_session_name_remains_attachable(
+    sides: Sides, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    keeper_pane = sides.tmux("list-panes", "-t", "keeper", "-F", "#{pane_id}").strip()
+    sides.write_bindings((AGENT, "live", f"-S {sides.socket} keeper:{keeper_pane}"))
+    sides.write_sync_config(AGENT)
+    monkeypatch.setenv("HOME", str(sides.site.home))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(sides.site.home / ".config"))
+    monkeypatch.setenv("XDG_STATE_HOME", str(sides.site.home / ".local/state"))
+
+    old_name = "lead-a-backups-0r74"
+    server = fork_start.running_server(sides.socket, sides.env())
+    assert server is not None
+    directory = sides.side_dir()
+    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    directory.chmod(0o700)
+    record_path, meta_path, notice_path, _ = side_records.side_file_paths(directory, old_name)
+    mark = "c" * 32
+    rec = ForkRecord(
+        f"side:{old_name}",
+        str(server.socket),
+        server.file,
+        server.identity,
+        mark,
+        PaneStart(str(sides.claude_home), str(sides.cwd), ("/bin/sleep", "60"), ()),
+    )
+    notice_path.write_text("old notice", encoding="utf-8")
+    meta_path.write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "agent": AGENT,
+                "name": old_name,
+                "harness": "claude",
+                "topic": "backups",
+                "started_at": 1_800_000_000.0,
+            }
+        ),
+        encoding="utf-8",
+    )
+    meta_path.chmod(0o600)
+    fork_start.write_json_record(directory, record_path.name, rec.fields())
+    server.ask(
+        *("new-session", "-d", "-s", old_name, "sleep", "60"),
+        *(
+            ";",
+            "set-option",
+            "-F",
+            "-p",
+            "-t",
+            f"={old_name}:",
+            fork_start.MARK,
+            f"{mark}:#{{pane_pid}}",
+        ),
+    )
+
+    execs: list[list[str]] = []
+    monkeypatch.setattr(os, "execvp", lambda prog, argv: execs.append([prog, *argv]))
+    cli.main(["attach", old_name])
+    assert execs == [
+        ["tmux", "tmux", "-S", str(sides.socket), "attach-session", "-t", f"={old_name}", "-E"]
+    ]
+
+
+def test_lost_counter_respects_callboard_handles_including_pruned_and_unrouted(
+    sides: Sides,
+) -> None:
+    keeper_pane = sides.tmux("list-panes", "-t", "keeper", "-F", "#{pane_id}").strip()
+    sides.write_bindings((AGENT, "live", f"-S {sides.socket} keeper:{keeper_pane}"))
+
+    first = sides.open_claude(AGENT, topic="backups")
+    first_name = first.place[1].lstrip("=")
+    assert first_name == "lead-a-go-1-backups"
+
+    # End session, clean records, lose counters.json, but keep handles in Callboard (unrouted + pruned)
+    sides.tmux("kill-session", "-t", f"={first_name}")
+    side_records.remove_side_files(sides.side_dir(), first_name)
+    (sides.side_dir() / fork_start.COUNTERS_FILE).unlink()
+    data_home = sides.site.home / ".local/share"
+    _write_callboard_store(
+        data_home,
+        (first_name, "agent", None, None, None),
+        ("lead-a-go-3-backups", "agent", None, "2026-12-29T00:00:00Z", None),
+    )
+
+    second = sides.open_claude(AGENT, topic="backups")
+    assert second.place[1].lstrip("=") == "lead-a-go-4-backups"
+
+    # Even with an intact counter, a handle already in Callboard is skipped
+    _write_callboard_store(
+        data_home,
+        ("lead-a-go-5-fork1", "agent", None, "2026-12-29T00:00:00Z", None),
+    )
+    third = sides.open_claude(AGENT, topic="fork-1")
+    assert third.place[1].lstrip("=") == "lead-a-go-6-fork1"
+
+
+def test_unreadable_callboard_store_allowed_with_counter_and_refused_without(
+    sides: Sides,
+) -> None:
+    keeper_pane = sides.tmux("list-panes", "-t", "keeper", "-F", "#{pane_id}").strip()
+    sides.write_bindings((AGENT, "live", f"-S {sides.socket} keeper:{keeper_pane}"))
+
+    first = sides.open_claude(AGENT, topic="ok")
+    assert first.place[1].lstrip("=") == "lead-a-go-1-ok"
+
+    cb_path = sides.site.home / ".local/share/callboard/callboard.sqlite"
+    cb_path.parent.mkdir(parents=True, exist_ok=True)
+    cb_path.write_bytes(b"corrupt sqlite")
+    cb_path.chmod(0o600)
+
+    # Intact counter: goes on despite unreadable Callboard store
+    second = sides.open_claude(AGENT, topic="ok")
+    assert second.place[1].lstrip("=") == "lead-a-go-2-ok"
+
+    # Missing counter: refuses clearly because Callboard cannot be read
+    (sides.side_dir() / fork_start.COUNTERS_FILE).unlink()
+    with pytest.raises(Stop) as info:
+        sides.open_claude(AGENT, topic="ok")
+    assert info.value.code == REFUSED
+    assert "Callboard's store could not be read" in str(info.value)
+
+
+def test_long_agents_sharing_prefix_share_counter_alternately_and_concurrently(
+    sides: Sides, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    keeper_pane = sides.tmux("list-panes", "-t", "keeper", "-F", "#{pane_id}").strip()
+    agent_a = "a" * 36 + "1"
+    agent_b = "a" * 36 + "2"
+    assert len(agent_a) == 37 and len(agent_b) == 37
+    sides.write_bindings(
+        (agent_a, "live", f"-S {sides.socket} keeper:{keeper_pane}"),
+        (agent_b, "live", f"-S {sides.socket} keeper:{keeper_pane}"),
+    )
+
+    n1 = sides.open_claude(agent_a, topic="backups").place[1].lstrip("=")
+    n2 = sides.open_claude(agent_b, topic="backups").place[1].lstrip("=")
+    n3 = sides.open_claude(agent_a, topic=None).place[1].lstrip("=")
+    prefix = "a" * 24
+    assert [n1, n2, n3] == [
+        f"{prefix}-go-1-backups",
+        f"{prefix}-go-2-backups",
+        f"{prefix}-go-3",
+    ]
+
+    monkeypatch.setattr(fork_attach, "interruptible", nullcontext)
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+        f1 = pool.submit(sides.open_claude, agent_a, topic="same")
+        f2 = pool.submit(sides.open_claude, agent_b, topic="same")
+        concurrent_names = sorted(f.result().place[1].lstrip("=") for f in (f1, f2))
+    assert concurrent_names == [f"{prefix}-go-4-same", f"{prefix}-go-5-same"]
+
+
+def test_missing_counter_counts_highest_number_across_different_topics(sides: Sides) -> None:
+    keeper_pane = sides.tmux("list-panes", "-t", "keeper", "-F", "#{pane_id}").strip()
+    sides.write_bindings((AGENT, "live", f"-S {sides.socket} keeper:{keeper_pane}"))
+
+    first = sides.open_claude(AGENT, topic="backups")
+    first_name = first.place[1].lstrip("=")
+    assert first_name == "lead-a-go-1-backups"
+
+    # End and clean first session, lose counter, keep lead-a-go-1-backups only in Callboard
+    sides.tmux("kill-session", "-t", f"={first_name}")
+    side_records.remove_side_files(sides.side_dir(), first_name)
+    (sides.side_dir() / fork_start.COUNTERS_FILE).unlink()
+    _write_callboard_store(
+        sides.site.home / ".local/share",
+        ("lead-a-go-1-backups", "agent", None, "2026-12-29T00:00:00Z", None),
+    )
+
+    # A different topic must not reuse number 1; it must get 2
+    second = sides.open_claude(AGENT, topic="new")
+    assert second.place[1].lstrip("=") == "lead-a-go-2-new"
+
+
+def test_side_session_and_fork_never_collide_on_same_final_name_in_either_order_or_concurrently(
+    sides: Sides,
+) -> None:
+    assert side_session.session_name("alpha", 1, "fork-1") == "alpha-go-1-fork1"
+    assert side_session.session_name("alpha", 1, "backup-fork-2") == "alpha-go-1-backup-fork2"
+    # Topic ending in fork-<digits> only after being truncated to fit 40 chars
+    cut_fork = side_session.session_name("alpha", 1, f"{'a' * 20}-fork-12345")
+    assert cut_fork == f"alpha-go-1-{'a' * 20}-fork123"
+    assert not re.search(r"-fork-[0-9]+$", cut_fork)
+
+    keeper_pane = sides.tmux("list-panes", "-t", "keeper", "-F", "#{pane_id}").strip()
+    sides.write_bindings(
+        ("alpha", "live", f"-S {sides.socket} keeper:{keeper_pane}"),
+        ("alpha-go-1", "live", f"-S {sides.socket} keeper:{keeper_pane}"),
+    )
+    env = sides.env()
+    side_dir = sides.side_dir()
+    fork_dir = side_dir.parent / fork_start.DIRECTORY
+    side_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    fork_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    server = fork_start.running_server(sides.socket, env)
+    assert server is not None
+
+    # Order 1: side alpha (topic "fork-1") first, then fork alpha-go-1
+    side_first = side_session._choose_name(side_dir, server, "alpha", "fork-1", env=env)
+    fork_second = fork_start.reserve_fork_name(fork_dir, sides.socket, "alpha-go-1", env)
+    assert side_first == "alpha-go-1-fork1"
+    assert fork_second == "alpha-go-1-fork-1"
+
+    # Order 2 (fresh state): fork alpha-go-1 first, then side alpha (topic "fork-1")
+    for path in (side_dir / fork_start.COUNTERS_FILE, fork_dir / fork_start.COUNTERS_FILE):
+        path.unlink(missing_ok=True)
+    fork_first = fork_start.reserve_fork_name(fork_dir, sides.socket, "alpha-go-1", env)
+    side_second = side_session._choose_name(side_dir, server, "alpha", "fork-1", env=env)
+    assert fork_first == "alpha-go-1-fork-1"
+    assert side_second == "alpha-go-1-fork1"
+
+    # Concurrent (fresh state): both started at once get disjoint names
+    for path in (side_dir / fork_start.COUNTERS_FILE, fork_dir / fork_start.COUNTERS_FILE):
+        path.unlink(missing_ok=True)
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+        f_side = pool.submit(
+            side_session._choose_name, side_dir, server, "alpha", "fork-1", env=env
+        )
+        f_fork = pool.submit(
+            fork_start.reserve_fork_name, fork_dir, sides.socket, "alpha-go-1", env
+        )
+        got = {f_side.result(), f_fork.result()}
+    assert got == {"alpha-go-1-fork1", "alpha-go-1-fork-1"}
+
+
+def test_side_and_fork_names_map_uniquely_to_agent_key_kind_and_number() -> None:
+    agents = ("alpha", "alpha_go_2", "alpha-fork-1", "alpha_go_1_fork_2", "a" * 30)
+    topics: tuple[str | None, ...] = (
+        "go-1",
+        "go-1-backups",
+        "go 1 go 2",
+        "fork-1",
+        "go-1-fork-2",
+        None,
+    )
+    seen: dict[str, tuple[str, str, int]] = {}
+    for agent in agents:
+        key = fork_start.agent_counter_key(agent)
+        for number in range(1, 5):
+            fork_name = fork_start.session_name(agent, number)
+            fork_id = (key, "fork", number)
+            assert seen.setdefault(fork_name, fork_id) == fork_id
+            for topic in topics:
+                side_name = side_session.session_name(agent, number, topic)
+                side_id = (key, "side", number)
+                assert seen.setdefault(side_name, side_id) == side_id
+
+
+def test_unreadable_callboard_with_intact_counter_keeps_alpha_and_alpha_go_2_distinct(
+    sides: Sides,
+) -> None:
+    keeper_pane = sides.tmux("list-panes", "-t", "keeper", "-F", "#{pane_id}").strip()
+    sides.write_bindings(
+        ("alpha", "live", f"-S {sides.socket} keeper:{keeper_pane}"),
+        ("alpha_go_2", "live", f"-S {sides.socket} keeper:{keeper_pane}"),
+    )
+    # Advance alpha's counter to 1 so its next side session is number 2
+    first = sides.open_claude("alpha", topic="init")
+    assert first.place[1].lstrip("=") == "alpha-go-1-init"
+    # Advance alpha_go_2's counter to 1 (retained name alpha-go-2-go-1), then end & clean it
+    retained = sides.open_claude("alpha_go_2", topic=None)
+    retained_name = retained.place[1].lstrip("=")
+    assert retained_name == "alpha-go-2-go-1"
+    sides.tmux("kill-session", "-t", f"={retained_name}")
+    side_records.remove_side_files(sides.side_dir(), retained_name)
+
+    # Make Callboard store unreadable while counters remain intact
+    cb_path = sides.site.home / ".local/share/callboard/callboard.sqlite"
+    cb_path.parent.mkdir(parents=True, exist_ok=True)
+    cb_path.write_bytes(b"corrupt sqlite")
+    cb_path.chmod(0o600)
+
+    # Opening alpha with topic "go-1" at number 2 succeeds and differs from alpha-go-2-go-1
+    second = sides.open_claude("alpha", topic="go-1")
+    second_name = second.place[1].lstrip("=")
+    assert second_name == "alpha-go-2-go1"
+    assert second_name != "alpha-go-2-go-1"

@@ -26,9 +26,7 @@ from slimemold.sessions.launcher import (
 from slimemold.sessions.private_terminal import binary
 from slimemold.sessions.terminal import Opened
 
-TOPIC_CHARS, NAME_CHARS, AGENT_CAP, SUFFIX_CHARS = 120, 40, 24, 4
-ALPHABET = "abcdefghijklmnopqrstuvwxyz0123456789"
-MAX_NAME_TRIES = 16
+TOPIC_CHARS, NAME_CHARS = 120, 40
 KIND = "side session"
 NOTICE = """\
 You are a fresh side session of "{original}", not {original} itself. Where this notice and any \
@@ -69,19 +67,31 @@ def clean_topic(raw: str | None) -> str | None:
     return topic
 
 
-def _slug(value: str) -> str:
-    return re.sub(r"[^a-z0-9]+", "-", value.lower()).strip("-")
-
-
-def session_name(agent: str, topic: str | None, *, suffix: str | None = None) -> str:
-    agent_slug, topic_slug = _slug(agent), _slug(topic) if topic else ""
-    tag = suffix or "".join(secrets.choice(ALPHABET) for _ in range(SUFFIX_CHARS))
+def session_name(agent: str, number: int, topic: str | None = None) -> str:
+    if number < 1:
+        raise ValueError("side session number must be positive")
+    agent_part = fork_start.agent_counter_key(agent)
+    prefix = f"{agent_part}-go-{number}"
+    topic_slug = fork_start.slug(topic) if topic else ""
     if topic_slug:
-        limit = AGENT_CAP if len(agent_slug) + SUFFIX_CHARS + 3 > NAME_CHARS else len(agent_slug)
-        agent_part = agent_slug[:limit].rstrip("-")
-        if topic_part := topic_slug[: NAME_CHARS - len(agent_part) - 2 - SUFFIX_CHARS].rstrip("-"):
-            return f"{agent_part}-{topic_part}-{tag}"
-    return f"{agent_slug[: NAME_CHARS - 1 - SUFFIX_CHARS].rstrip('-')}-{tag}"
+        room = NAME_CHARS - len(prefix) - 1
+        if room > 0 and (topic_part := topic_slug[:room].rstrip("-")):
+            topic_part = re.sub(r"(^|-)(go|fork)-(?=[0-9]+(?:-|$))", r"\1\2", topic_part)
+            return f"{prefix}-{topic_part}"
+    return prefix
+
+
+def session_title(name: str, topic: str | None) -> str:
+    return f"{name}: {topic}" if topic is not None else name
+
+
+def _visible_side_number(agent: str, name: str) -> int | None:
+    prefix = f"{fork_start.agent_counter_key(agent)}-go-"
+    if not name.startswith(prefix):
+        return None
+    rest = name.removeprefix(prefix)
+    matched = re.match(r"([1-9][0-9]*)(?:-|$)", rest)
+    return int(matched.group(1)) if matched else None
 
 
 def notice_text(original: fork_attach.Original, name: str) -> str:
@@ -105,10 +115,14 @@ def opened_line(original: str, name: str, topic: str | None) -> str:
 
 
 def _side_args(
-    original: fork_attach.Original, name: str, home: Path, notice: Path, message: str
+    original: fork_attach.Original,
+    title: str,
+    home: Path,
+    notice: Path,
+    message: str,
 ) -> tuple[str, ...]:
     if original.harness == "claude":
-        return claude_side_arguments(name, original.model, original.effort, notice, message)
+        return claude_side_arguments(title, original.model, original.effort, notice, message)
     if original.harness == "codex":
         return codex_side_arguments(
             CodexSide(
@@ -121,7 +135,7 @@ def _side_args(
             )
         )
     return pi_side_arguments(
-        name, (original.provider, original.model), original.effort, notice, message
+        title, (original.provider, original.model), original.effort, notice, message
     )
 
 
@@ -146,22 +160,40 @@ class _Placed:
     notice: Path
 
 
-def _choose_name(
+def _choose_name(  # noqa: PLR0913
     directory: Path,
     server: fork_start.Server,
     agent: str,
     topic: str | None,
+    *,
     reserved: Collection[str] = (),
+    env: Mapping[str, str] | None = None,
 ) -> str:
-    existing = set(server.ask("list-sessions", "-F", "#{session_name}").splitlines()) | set(
-        reserved
-    )
-    for _ in range(MAX_NAME_TRIES):
-        candidate = session_name(agent, topic)
-        if candidate not in existing and not any(
+    counters = fork_start.read_counters(directory, KIND)
+    tmux_names = set(server.ask("list-sessions", "-F", "#{session_name}").splitlines())
+    key = fork_start.agent_counter_key(agent)
+    cb_names = fork_start.callboard_names(env, require=key not in counters)
+    record_names = {p.stem for p in directory.glob(f"*{side_records.SIDE_META}")} | {
+        p.stem for p in directory.glob("*.json") if p.name != fork_start.COUNTERS_FILE
+    }
+    blocked = tmux_names | record_names | set(reserved) | cb_names
+    if key in counters:
+        current = counters[key]
+    else:
+        visible = [
+            num for seen in blocked if (num := _visible_side_number(agent, seen)) is not None
+        ]
+        current = max(visible, default=0)
+    number = current + 1
+    for _ in range(1024):
+        candidate = session_name(agent, number, topic)
+        if candidate not in blocked and not any(
             os.path.lexists(path) for path in side_records.side_file_paths(directory, candidate)
         ):
+            counters[key] = number
+            fork_start.write_counters(directory, counters, KIND)
             return candidate
+        number += 1
     raise Refused("state_unusable", "could not pick an unused side session name")
 
 
@@ -217,8 +249,10 @@ def _place_side(
     home = file.harnesses[resolved.harness].home.resolve()
     checked = fork_start.ready(launcher, server, home, spec.launcher_harness, kind=KIND)
     with fork_start.start_lock(directory):
+        name = _choose_name(
+            directory, server, resolved.agent, topic, reserved=target.reserved, env=edges.env
+        )
         side_records.prune_stale_sides(directory, edges.env)
-        name = _choose_name(directory, server, resolved.agent, topic, target.reserved)
         record_path, meta_path, notice, _ = side_records.side_file_paths(directory, name)
         message = first_message(resolved.agent, name, topic)
         command = (
@@ -229,7 +263,7 @@ def _place_side(
             "--config",
             str(launcher),
             spec.launcher_harness,
-            *_side_args(resolved, name, home, notice, message),
+            *_side_args(resolved, session_title(name, topic), home, notice, message),
         )
         pane_start = PaneStart(
             str(home), str(resolved.cwd), command, checked.names, spec.home_variable

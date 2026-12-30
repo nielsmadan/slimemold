@@ -217,13 +217,26 @@ if action == "locate":
     if "stderr" in entry:
         sys.stderr.write(entry["stderr"])
     sys.exit(entry.get("returncode", 0))
-given = dict(zip(rest[::2], rest[1::2]))
+given = {}
+i = 0
+while i < len(rest):
+    token = rest[i]
+    if "=" in token and token.startswith("--"):
+        k, v = token.split("=", 1)
+        given[k] = v
+        i += 1
+    elif i + 1 < len(rest):
+        given[token] = rest[i + 1]
+        i += 2
+    else:
+        i += 1
 modes = (here / "mode").read_text().splitlines() if (here / "mode").exists() else ["created"]
 mode = modes[0] if modes else "created"
 if action == "fork-checkpoint" and len(modes) > 1:
     (here / "mode").write_text("\\n".join(modes[1:]))
 seen = {
     "action": action,
+    "argv": rest,
     "given": given,
     "path": os.environ["PATH"],
     "copies": [],
@@ -269,6 +282,9 @@ elif mode == "answer lost":
     receipt("created")
 elif mode == "no answer":
     print("Traceback")
+elif mode == "old_rl_no_title":
+    print(json.dumps({"status": "refused", "error": {"code": "invalid_request", "message": "unrecognized arguments: --title"}}))
+    sys.exit(2)
 else:
     print(json.dumps({"status": "refused", "error": {"code": mode, "message": "the reason"}}))
 """
@@ -345,11 +361,25 @@ class Orchard:
         )
         monkeypatch.setattr(module, "capture", self.capture)
         monkeypatch.setattr(fork_attach, "original_socket", lambda agent, env: SOCKET)
+        self.reserved_names: list[str] = []
         monkeypatch.setattr(fork_start, "launch_path", self.launch_path)
+        monkeypatch.setattr(fork_start, "reserve_fork_name", self.reserve_fork_name)
         monkeypatch.setattr(fork_start, "start", self.start)
         monkeypatch.setattr(
             fork_start, "pane_of", lambda record, env: self.running.get(record.mark)
         )
+
+    def reserve_fork_name(
+        self,
+        directory: Path,
+        socket: Path,
+        original: str,
+        env: Mapping[str, str],
+        reserved: object = (),
+    ) -> str:
+        name = f"{original}-fork-{len(self.reserved_names) + 1}"
+        self.reserved_names.append(name)
+        return name
 
     @property
     def folder(self) -> Path:
@@ -480,6 +510,7 @@ def test_the_notice_follows_the_role_and_says_who_is_at_the_terminal(orchard: Or
     order = [
         "You keep the {orchard}.",
         'You are a fork: a copy of the session "alder"',
+        'Your name towards other agents is "alder-fork-1".',
         "A person opened this fork and sits at this terminal. Ask them directly",
         "Rules for working unattended do not apply here.",
         "Workers, reminders and messages of alder are not yours.",
@@ -494,8 +525,10 @@ def test_the_age_of_the_copy_is_said_to_the_person_and_to_the_fork(orchard: Orch
 
     at = datetime.fromisoformat(THROUGH).astimezone().strftime("%Y-%m-%d %H:%M")
     age = f"The copy ends with the turn completed at {at}, 25 min ago."
-    assert opened.line == f"Fork of alder. {age}"
-    assert age in orchard.starts[0][1].message
+    assert opened.line == f"Fork fork-alder-1 of alder. {age}"
+    message = orchard.starts[0][1].message
+    assert age in message
+    assert 'fork "alder-fork-1" of "alder"' in message
 
 
 @pytest.mark.parametrize(
@@ -537,7 +570,9 @@ def test_the_same_command_returns_to_the_running_fork(orchard: Orchard) -> None:
 
     made = datetime.fromtimestamp(NOW).astimezone().strftime("%Y-%m-%d %H:%M")
     assert (again.place, again.tmux) == (first.place, first.tmux)
-    assert again.line == f"Back in the fork of alder made at {made}. --new makes another one."
+    assert (
+        again.line == f"Back in fork fork-alder-1 of alder made at {made}. --new makes another one."
+    )
     assert (len(orchard.starts), len(orchard.captures)) == (1, 1)
 
 
@@ -1107,7 +1142,8 @@ def test_a_pi_fork_runs_through_capture_ringleader_and_start(pi_orchard: Orchard
     assert pi_orchard.said == ["slimemold attach: copying the conversation of alder"]
     at = datetime.fromisoformat(THROUGH).astimezone().strftime("%Y-%m-%d %H:%M")
     assert (
-        opened.line == f"Fork of alder. The copy ends with the turn completed at {at}, 25 min ago."
+        opened.line
+        == f"Fork fork-alder-1 of alder. The copy ends with the turn completed at {at}, 25 min ago."
     )
     assert not pi_orchard.captures[0].parent.exists()
 
@@ -1133,7 +1169,9 @@ def test_a_pi_fork_returns_to_running_and_new_makes_another(pi_orchard: Orchard)
 
     made = datetime.fromtimestamp(NOW).astimezone().strftime("%Y-%m-%d %H:%M")
     assert (again.place, again.tmux) == (first.place, first.tmux)
-    assert again.line == f"Back in the fork of alder made at {made}. --new makes another one."
+    assert (
+        again.line == f"Back in fork fork-alder-1 of alder made at {made}. --new makes another one."
+    )
     assert (len(pi_orchard.starts), len(pi_orchard.captures)) == (1, 1)
 
     second = pi_orchard.open(new=True)
@@ -2303,6 +2341,7 @@ def _real_capture_setup(
     monkeypatch.setattr(session_capture, "processes", lambda: {100: Process(1, BEGAN, harness)})
     monkeypatch.setattr(fork_attach, "original_socket", lambda agent, env: SOCKET)
     monkeypatch.setattr(fork_start, "launch_path", lambda *a: f"{first}:/usr/bin:/bin")
+    monkeypatch.setattr(fork_start, "reserve_fork_name", lambda *a, **k: "alder-fork-1")
     monkeypatch.setattr(fork_start, "start", lambda r, o, e: {"tmux_session": "fork-alder-1"})
     monkeypatch.setattr(fork_start, "pane_of", lambda r, e: None)
     orig = (
@@ -2470,7 +2509,9 @@ def test_a_codex_fork_runs_end_to_end_with_provider_from_capture(codex_orchard: 
     opened = codex_orchard.open()
 
     assert opened.place == (str(SOCKET), "=fork-alder-1")
-    assert opened.line.startswith("Fork of alder. The copy ends with the turn completed at ")
+    assert opened.line.startswith(
+        "Fork fork-alder-1 of alder. The copy ends with the turn completed at "
+    )
     assert opened.line.endswith(", 25 min ago.")
     assert codex_orchard.said == ["slimemold attach: copying the conversation of alder"]
     [call] = codex_orchard.calls()
@@ -2491,6 +2532,7 @@ def test_a_codex_fork_runs_end_to_end_with_provider_from_capture(codex_orchard: 
     )
     assert "You keep the {orchard}." in options.notice
     assert "You are a fork:" in options.notice
+    assert 'Your name towards other agents is "alder-fork-1".' in options.notice
 
 
 @pytest.mark.parametrize("bad_provider", [None, "", "bad provider"])
@@ -2510,7 +2552,7 @@ def test_coming_back_and_new_work_for_codex(codex_orchard: Orchard) -> None:
     first = codex_orchard.open()
     again = codex_orchard.open()
     assert again.place == first.place
-    assert again.line.startswith("Back in the fork of alder made at ")
+    assert again.line.startswith("Back in fork fork-alder-1 of alder made at ")
     assert len(codex_orchard.starts) == 1
 
     codex_orchard.now += 60
@@ -2968,6 +3010,7 @@ def _real_codex_setup(
     monkeypatch.setattr(session_capture, "processes", lambda: {100: Process(1, BEGAN, "codex")})
     monkeypatch.setattr(fork_attach, "original_socket", lambda agent, env: SOCKET)
     monkeypatch.setattr(fork_start, "launch_path", lambda *a: f"{first}:/usr/bin:/bin")
+    monkeypatch.setattr(fork_start, "reserve_fork_name", lambda *a, **k: "alder-fork-1")
     monkeypatch.setattr(fork_start, "start", lambda r, o, e: {"tmux_session": "fork-alder-1"})
     monkeypatch.setattr(fork_start, "pane_of", lambda r, e: None)
     orig = Original("alder", CODEX_MODEL, "high", prompt, cwd, "codex", "", bellhop_sqlite)
@@ -3320,11 +3363,17 @@ class FallbackYard:
         monkeypatch.setattr(
             fork_attach, "_server_runs", lambda sock, _env: sock in self.live_servers
         )
+        self._reserved_count = 0
         monkeypatch.setattr(fork_start, "launch_path", self._launch_path)
+        monkeypatch.setattr(fork_start, "reserve_fork_name", self._reserve_fork_name)
         monkeypatch.setattr(fork_start, "start", self._start)
         monkeypatch.setattr(
             fork_start, "pane_of", lambda rec, _env: self.running_forks.get(rec.mark)
         )
+
+    def _reserve_fork_name(self, *_a: object, **_k: object) -> str:
+        self._reserved_count += 1
+        return f"alder-fork-{self._reserved_count}"
 
     def _launch_path(
         self, _config: Path, _socket: Path, _home: Path, _env: object, _harness: str = "claude"
@@ -3422,7 +3471,7 @@ def test_running_with_completed_turn_gives_exact_same_answer_as_before(
     at = datetime.fromisoformat(THROUGH).astimezone().strftime("%Y-%m-%d %H:%M")
     expected_age = f"The copy ends with the turn completed at {at}, 25 min ago."
     assert yard.said == ["slimemold attach: copying the conversation of alder"]
-    assert opened.line == f"Fork of alder. {expected_age}"
+    assert opened.line == f"Fork fork-alder-1 of alder. {expected_age}"
     assert "previous session" not in opened.line
     assert "newer session" not in yard.starts[0][1].message
     assert yard.locate_calls() == []
@@ -3494,7 +3543,7 @@ def test_running_without_completed_turn_falls_back_to_previous_session(
         f"slimemold attach: alder has not completed a turn yet; copying its previous session, which ended at {ended_str}"
     ]
     assert opened.line == (
-        f"Fork of alder, from its previous session. "
+        f"Fork fork-alder-1 of alder, from its previous session. "
         f"The copy ends with the turn completed at {ended_str}, 4 h ago."
     )
     assert (
@@ -3558,12 +3607,12 @@ def test_not_running_copies_newest_ended_session_using_failed_binding_socket(
     opened = yard.open()
 
     assert yard.said == ["slimemold attach: alder is not running; copying its previous session"]
-    assert opened.line.startswith("Fork of alder, from its previous session.")
+    assert opened.line.startswith("Fork fork-alder-1 of alder, from its previous session.")
     assert opened.place == (str(SOCKET), "=fork-alder-1")
     # Coming back to the running fork still works while original is off.
     again = yard.open()
     assert again.place == opened.place
-    assert again.line.startswith("Back in the fork of alder made at ")
+    assert again.line.startswith("Back in fork fork-alder-1 of alder made at ")
     assert len(yard.starts) == 1
 
 
@@ -3630,7 +3679,7 @@ def test_session_ending_during_copy_is_taken_as_newest_ended_even_without_ended_
 
     opened = yard.open()
 
-    assert opened.line.startswith("Fork of alder, from its previous session.")
+    assert opened.line.startswith("Fork fork-alder-1 of alder, from its previous session.")
     assert yard.said == [
         (
             "slimemold attach: alder's running session ended or changed during the copy; "
@@ -3674,7 +3723,7 @@ def test_newest_ended_without_completed_turn_skips_to_the_one_before(
 
     opened = yard.open()
 
-    assert opened.line.startswith("Fork of alder, from an earlier session.")
+    assert opened.line.startswith("Fork fork-alder-1 of alder, from an earlier session.")
     assert "skipped 1 session without a completed turn" in yard.said[0]
     calls = [json.loads(line) for line in (yard.bins / "calls").read_text().splitlines()]
     assert calls[0]["given"]["--source-id"] == OLDEST_SESSION
@@ -3722,7 +3771,7 @@ def test_missing_current_codex_rollout_skips_to_an_earlier_session(
 
     opened = yard.open()
 
-    assert opened.line.startswith("Fork of alder, from an earlier session.")
+    assert opened.line.startswith("Fork fork-alder-1 of alder, from an earlier session.")
     assert "skipped 1 session without a usable transcript" in yard.said[0]
     calls = [json.loads(line) for line in (yard.bins / "calls").read_text().splitlines()]
     assert calls[0]["given"]["--source-id"] == OLDEST_SESSION
@@ -3760,7 +3809,7 @@ def test_unreadable_pi_sessions_directory_skips_to_an_earlier_session(
 
     opened = yard.open()
 
-    assert opened.line.startswith("Fork of alder, from an earlier session.")
+    assert opened.line.startswith("Fork fork-alder-1 of alder, from an earlier session.")
     assert "skipped 1 session without a usable transcript" in yard.said[0]
     calls = [json.loads(line) for line in (yard.bins / "calls").read_text().splitlines()]
     assert calls[0]["given"]["--source-id"] == OLDEST_SESSION
@@ -3803,7 +3852,7 @@ def test_earlier_session_on_another_harness_uses_agent_engine_and_skips_antigrav
 
     opened = yard.open()
 
-    assert opened.line.startswith("Fork of alder, from an earlier session.")
+    assert opened.line.startswith("Fork fork-alder-1 of alder, from an earlier session.")
     assert "skipped 1 session on antigravity" in yard.said[0]
     [(receipt, options)] = yard.starts
     assert (receipt.harness, receipt.model, receipt.provider, options.effort) == (
@@ -3851,7 +3900,7 @@ def test_earlier_session_without_matching_engine_is_skipped_and_noted(
 
     opened = yard.open()
 
-    assert opened.line.startswith("Fork of alder, from an earlier session.")
+    assert opened.line.startswith("Fork fork-alder-1 of alder, from an earlier session.")
     assert "1 session on codex with no engine in definition" in yard.said[0]
     assert yard.starts[0][0].harness == "claude-code"
 
@@ -3926,7 +3975,7 @@ def test_excluded_running_session_is_final_and_excluded_ended_session_is_skipped
     finally:
         tx_excl.chmod(0o600)
 
-    assert opened.line.startswith("Fork of alder, from an earlier session.")
+    assert opened.line.startswith("Fork fork-alder-1 of alder, from an earlier session.")
     assert "skipped 1 excluded session" in yard.said[0]
     assert tx_excl not in opened_paths
     calls = [json.loads(line) for line in (yard.bins / "calls").read_text().splitlines()]
@@ -3955,7 +4004,7 @@ def test_reporter_problems_falls_back_to_ended_session(
 
     opened = yard.open()
 
-    assert opened.line.startswith("Fork of alder, from its previous session.")
+    assert opened.line.startswith("Fork fork-alder-1 of alder, from its previous session.")
     assert "hooklinesinker reported problems" in yard.said[0]
 
 
@@ -4037,7 +4086,7 @@ def test_archived_session_is_found_via_ringleader_locate_with_home_env_and_exclu
 
     opened = yard.open()
 
-    assert opened.line.startswith("Fork of alder, from its previous session.")
+    assert opened.line.startswith("Fork fork-alder-1 of alder, from its previous session.")
     locate_calls = yard.locate_calls()
     assert len(locate_calls) == 2
     assert locate_calls[0]["argv"] == ["--source", "codex", OLDER_SESSION, "--json"]
@@ -4080,7 +4129,7 @@ def test_locate_exit_2_continues_without_archive_and_exit_1_refuses_immediately(
     # Exit 2 (older rl without session locate): skips archived and copies older local session.
     (yard.bins / "locate").write_text(json.dumps({"*": {"returncode": 2}}))
     opened = yard.open()
-    assert opened.line.startswith("Fork of alder, from an earlier session.")
+    assert opened.line.startswith("Fork fork-alder-1 of alder, from an earlier session.")
 
     # Exit 1 with error doc: refuses immediately without opening anything.
     (yard.bins / "locate").write_text(
@@ -4239,7 +4288,7 @@ def test_locate_excluded_ended_session_is_skipped_unopened_and_noted(
 
     opened = yard.open()
 
-    assert opened.line.startswith("Fork of alder, from an earlier session.")
+    assert opened.line.startswith("Fork fork-alder-1 of alder, from an earlier session.")
     assert "skipped 1 excluded session" in yard.said[0]
     assert [c["argv"][2] for c in yard.exclusion_calls()] == [f"claude-code:{OLDEST_SESSION}"]  # type: ignore[index]
 
@@ -4285,7 +4334,7 @@ def test_other_live_capture_failures_fall_back_to_previous_session_on_pi_engine(
 
     opened = yard.open()
 
-    assert opened.line.startswith("Fork of alder, from its previous session.")
+    assert opened.line.startswith("Fork fork-alder-1 of alder, from its previous session.")
     assert expected_why in yard.said[0]
     [(receipt, options)] = yard.starts
     assert (receipt.harness, receipt.provider, receipt.model, options.effort) == (
@@ -4334,7 +4383,9 @@ def test_running_on_another_harness_than_config_copies_live_session_with_its_eng
     opened = yard.open()
 
     assert yard.said == ["slimemold attach: copying the conversation of alder"]
-    assert opened.line.startswith("Fork of alder. The copy ends with the turn completed at ")
+    assert opened.line.startswith(
+        "Fork fork-alder-1 of alder. The copy ends with the turn completed at "
+    )
     [(receipt, options)] = yard.starts
     assert (receipt.harness, receipt.model, receipt.provider, options.effort) == (
         "codex",
@@ -4382,7 +4433,7 @@ def test_running_on_another_harness_falls_back_when_live_has_no_turn_or_no_engin
     )
 
     opened = yard.open()
-    assert opened.line.startswith("Fork of alder, from its previous session.")
+    assert opened.line.startswith("Fork fork-alder-1 of alder, from its previous session.")
     assert "has not completed a turn yet" in yard.said[0]
     assert yard.starts[0][0].harness == "claude-code"
 
@@ -4440,7 +4491,7 @@ def test_antigravity_config_or_live_session_falls_back_to_earlier_or_refuses_as_
         home=yard_off.homes["claude"],
     )
     opened = yard_off.open()
-    assert opened.line.startswith("Fork of alder, from its previous session.")
+    assert opened.line.startswith("Fork fork-alder-1 of alder, from its previous session.")
     assert "alder's sessions on antigravity cannot be copied" in yard_off.said[0]
     assert yard_off.starts[0][0].harness == "claude-code"
 
@@ -4464,7 +4515,7 @@ def test_antigravity_config_or_live_session_falls_back_to_earlier_or_refuses_as_
         home=yard_live.homes["claude"],
     )
     opened_live = yard_live.open()
-    assert opened_live.line.startswith("Fork of alder, from its previous session.")
+    assert opened_live.line.startswith("Fork fork-alder-1 of alder, from its previous session.")
     assert "alder's sessions on antigravity cannot be copied" in yard_live.said[0]
 
     # 4) Antigravity config with no earlier Claude/Codex/Pi session -> refuses as today.
@@ -4520,7 +4571,7 @@ def test_antigravity_config_or_live_session_falls_back_to_earlier_or_refuses_as_
     ]
     opened_agy_live = yard_agy_live_claude.open()
     assert yard_agy_live_claude.said == ["slimemold attach: copying the conversation of alder"]
-    assert opened_agy_live.line.startswith("Fork of alder. The copy ends with")
+    assert opened_agy_live.line.startswith("Fork fork-alder-1 of alder. The copy ends with")
 
 
 def test_ten_session_limit_counts_only_tried_sessions_not_antigravity_or_missing_engine(
@@ -4568,7 +4619,70 @@ def test_ten_session_limit_counts_only_tried_sessions_not_antigravity_or_missing
 
     opened = yard.open()
 
-    assert opened.line.startswith("Fork of alder, from an earlier session.")
+    assert opened.line.startswith("Fork fork-alder-1 of alder, from an earlier session.")
     assert "12 sessions on antigravity" in yard.said[0]
     assert "3 sessions on codex with no engine in definition" in yard.said[0]
     assert yard.starts[0][0].harness == "claude-code"
+
+
+def test_fork_attach_passes_title_flag_as_single_arg_and_falls_back_for_older_ringleader(
+    orchard: Orchard,
+) -> None:
+    orchard.open()
+    [first_call] = orchard.calls()
+    first_argv = first_call["argv"]
+    assert isinstance(first_argv, list)
+    assert "--title=alder-fork-1" in first_argv
+    assert orchard.starts[0][1].name == "alder-fork-1"
+
+    # Older Ringleader refuses --title=... with exit 2 + invalid_request:
+    # retries once with the same operation_id and without --title=...
+    orchard.answers("old_rl_no_title", "created")
+    orchard.open(new=True)
+    calls = orchard.calls()[1:]
+    assert len(calls) == 2
+    assert isinstance(calls[0]["argv"], list) and "--title=alder-fork-2" in calls[0]["argv"]
+    assert isinstance(calls[1]["argv"], list) and not any(
+        isinstance(arg, str) and arg.startswith("--title=") for arg in calls[1]["argv"]
+    )
+    assert isinstance(calls[0]["given"], dict) and isinstance(calls[1]["given"], dict)
+    assert calls[0]["given"]["--operation-id"] == calls[1]["given"]["--operation-id"]
+
+    # Older Ringleader + registry_busy after fallback: retry omits --title=... with same op id
+    orchard.answers("old_rl_no_title", "registry_busy", "created")
+    orchard.open(new=True)
+    busy_calls = orchard.calls()[3:]
+    assert len(busy_calls) == 3
+    assert (
+        isinstance(busy_calls[0]["argv"], list) and "--title=alder-fork-3" in busy_calls[0]["argv"]
+    )
+    for retry in busy_calls[1:]:
+        assert isinstance(retry["argv"], list) and not any(
+            isinstance(arg, str) and arg.startswith("--title=") for arg in retry["argv"]
+        )
+    op_ids = [
+        item["given"]["--operation-id"] for item in busy_calls if isinstance(item["given"], dict)
+    ]
+    assert len(op_ids) == 3 and len(set(op_ids)) == 1
+
+    # New Ringleader + registry_busy: retry keeps --title=... with same op id
+    orchard.answers("registry_busy", "created")
+    orchard.open(new=True)
+    new_busy_calls = orchard.calls()[6:]
+    assert len(new_busy_calls) == 2
+    for item in new_busy_calls:
+        assert isinstance(item["argv"], list) and "--title=alder-fork-4" in item["argv"]
+    assert isinstance(new_busy_calls[0]["given"], dict) and isinstance(
+        new_busy_calls[1]["given"], dict
+    )
+    assert (
+        new_busy_calls[0]["given"]["--operation-id"] == new_busy_calls[1]["given"]["--operation-id"]
+    )
+
+    # Non-exit-2 invalid_request does NOT fall back
+    orchard.answers("invalid_request")
+    code, reason = orchard.refused(new=True)
+    assert code == attach_start.REFUSED
+    assert "invalid_request" in reason
+    # 8 prior calls + 1 checkpoint + 1 discard = 10 (no fallback retry)
+    assert len(orchard.calls()) == 10

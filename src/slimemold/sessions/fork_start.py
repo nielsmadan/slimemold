@@ -26,8 +26,9 @@ from slimemold.config.launcher_file import (
 )
 from slimemold.config.service_policy import service_home
 from slimemold.config.sync import load_settings
+from slimemold.runtime import callboard_routes
 from slimemold.runtime.files import acquire_lock, read_file, replace_file
-from slimemold.runtime.launch_records import check_directory, clock_directory
+from slimemold.runtime.launch_records import check_directory, clock_directory, state_home
 from slimemold.runtime.self_exit import ancestors, processes
 from slimemold.scheduler.clock_io import child_environment
 from slimemold.sessions import launch
@@ -58,13 +59,15 @@ from slimemold.sessions.private_terminal import (
 from slimemold.spores.attempt_origin import unique_fields
 
 DIRECTORY = "fork-starts"
+COUNTERS_FILE = "counters.json"
+COUNTERS_BYTES = 1024 * 1024
 SYNC_CONFIG = ".config/slimemold/config.toml"
 RECEIPT_BYTES = 1024 * 1024
 NOTICE_BYTES = 256 * 1024
 READY_BYTES = 32
 READY_PID = re.compile(rb"[1-9][0-9]{0,9}\n")
 ORIGINAL_CHARS = 100
-NAME_CHARS = 40
+AGENT_CAP = 24
 LOCK_SECONDS = 30.0
 TMUX_SECONDS = 15.0
 START_SECONDS = 30.0
@@ -109,6 +112,8 @@ You are a fork: a copy of the session "{original}", made from its history. The t
 separate since the copy was made. Where this notice and any other instruction disagree, this \
 notice counts.
 
+- Your name towards other agents is "{name}". Use that name if you join or message other agents, \
+and never join, answer or send as {original}.
 - You are not {original}. The copied history names the handle that {original} uses towards other \
 agents and people. Never join, answer or send as that handle.
 - {original} is still doing its own work. Do not carry that work on here unless you are asked to.
@@ -116,9 +121,10 @@ agents and people. Never join, answer or send as that handle.
 it, such as its task list or a file it reads, and say where you wrote it.
 """
 MESSAGE = (
-    'You are a fork of "{original}", not {original} itself. Never join, answer or send as its '
-    "handle. It does not hear what is said here, so write down what is decided where it will find "
-    "it. Reply with one short line and wait for the next message."
+    'You are fork "{name}" of "{original}", not {original} itself. Your name towards other agents '
+    'is "{name}"; never join, answer or send as {original}\'s handle. {original} does not hear '
+    "what is said here, so write down what is decided where it will find it. Reply with one short "
+    "line and wait for the next message."
 )
 
 
@@ -154,7 +160,7 @@ class HarnessSpec:
     valid_provider: Callable[[str], bool]
     valid_model: Callable[[str], bool]
     valid_native: Callable[[Path, Path, str, Path], bool]
-    arguments: Callable[[Receipt, str, Path, str], tuple[str, ...]]
+    arguments: Callable[[Receipt, str, Path, str, str], tuple[str, ...]]
 
 
 @dataclass(frozen=True)
@@ -165,6 +171,17 @@ class Options:
     config: Path
     socket: Path
     message: str
+    reserved: Collection[str] = ()
+    name: str | None = None
+
+
+@dataclass(frozen=True)
+class LiveFork:
+    name: str
+    harness: str
+    record: ForkRecord
+    pane: "ForkPane"
+    agent: str | None = None
 
 
 @dataclass(frozen=True)
@@ -277,11 +294,15 @@ def codex_migration_target(home: Path, model: str) -> str | None:
     return _cached_codex_migration(home / "models_cache.json", model)
 
 
-def _claude_args(receipt: Receipt, effort: str, notice: Path, message: str) -> tuple[str, ...]:
-    return fork_arguments(receipt.session, receipt.model, effort, notice, message)
+def _claude_args(
+    receipt: Receipt, effort: str, notice: Path, message: str, name: str
+) -> tuple[str, ...]:
+    return fork_arguments(receipt.session, receipt.model, effort, notice, message, name=name)
 
 
-def _codex_args(receipt: Receipt, effort: str, notice: Path, message: str) -> tuple[str, ...]:
+def _codex_args(
+    receipt: Receipt, effort: str, notice: Path, message: str, _name: str
+) -> tuple[str, ...]:
     return codex_fork_arguments(
         CodexFork(
             session=receipt.session,
@@ -296,9 +317,11 @@ def _codex_args(receipt: Receipt, effort: str, notice: Path, message: str) -> tu
     )
 
 
-def _pi_args(receipt: Receipt, effort: str, notice: Path, message: str) -> tuple[str, ...]:
+def _pi_args(
+    receipt: Receipt, effort: str, notice: Path, message: str, name: str
+) -> tuple[str, ...]:
     return pi_fork_arguments(
-        receipt.native_path, (receipt.provider, receipt.model), effort, notice, message
+        receipt.native_path, (receipt.provider, receipt.model), effort, notice, message, name=name
     )
 
 
@@ -345,6 +368,9 @@ HARNESSES: Mapping[str, HarnessSpec] = {
 }
 LAUNCHER_HARNESSES: Mapping[str, HarnessSpec] = {
     spec.launcher_harness: spec for spec in HARNESSES.values()
+}
+HOME_HARNESSES: Mapping[str, str] = {
+    spec.home_variable: spec.launcher_harness for spec in HARNESSES.values()
 }
 
 
@@ -441,9 +467,7 @@ def read_options(args: argparse.Namespace, env: Mapping[str, str], account: Path
     original = args.original.strip()
     if not (original and original.isprintable() and len(original) <= ORIGINAL_CHARS):
         raise Refused("invalid_request", "--original: expected one short printable line", 2)
-    notice = NOTICE.format(original=original)
-    if args.notice_file is not None:
-        notice = f"{standing_text(args.notice_file).rstrip()}\n\n{notice}"
+    standing = standing_text(args.notice_file).rstrip() if args.notice_file is not None else ""
     config = args.config or launcher_path(account)
     if not config.is_absolute():
         raise Refused("invalid_request", "--config: expected an absolute path", 2)
@@ -456,8 +480,7 @@ def read_options(args: argparse.Namespace, env: Mapping[str, str], account: Path
             "--socket",
             2,
         )
-    message = MESSAGE.format(original=original)
-    return Options(original, args.effort, notice, config, socket.resolve(), message)
+    return Options(original, args.effort, standing, config, socket.resolve(), "")
 
 
 def launcher_path(account: Path) -> Path:
@@ -709,10 +732,25 @@ def ready(
     return Ready(python, names, path)
 
 
-def plan_pane(receipt: Receipt, options: Options, server: Server, notice: Path) -> PaneStart:
+def _notice_for(options: Options, name: str) -> str:
+    if options.name is not None or options.message:
+        return options.notice
+    body = NOTICE.format(original=options.original, name=name)
+    return f"{options.notice}\n\n{body}" if options.notice else body
+
+
+def _message_for(options: Options, name: str) -> str:
+    if options.name is not None or options.message:
+        return options.message
+    return MESSAGE.format(original=options.original, name=name)
+
+
+def plan_pane(
+    receipt: Receipt, options: Options, server: Server, notice: Path, name: str
+) -> PaneStart:
     spec = HARNESSES[receipt.harness]
     checked = ready(options.config, server, receipt.home, spec.launcher_harness)
-    arguments = spec.arguments(receipt, options.effort, notice, options.message)
+    arguments = spec.arguments(receipt, options.effort, notice, _message_for(options, name), name)
     module = ("-I", "-m", "slimemold.launch", "--config", str(options.config))
     command = (str(checked.python), *module, spec.launcher_harness, *arguments)
     return PaneStart(
@@ -736,8 +774,142 @@ def launch_path(
         raise Refused("tmux_unavailable", f"tmux at {socket} could not be used") from None
 
 
-def session_name(original: str, operation: str) -> str:
-    return f"fork-{re.sub(r'[^A-Za-z0-9_-]', '-', original)[:NAME_CHARS]}-{operation}"
+def slug(value: str) -> str:
+    return re.sub(r"[^a-z0-9]+", "-", value.lower()).strip("-")
+
+
+def agent_counter_key(agent: str) -> str:
+    return slug(agent)[:AGENT_CAP].rstrip("-") or "session"
+
+
+def callboard_names(env: Mapping[str, str] | None, *, require: bool) -> frozenset[str]:
+    if env is None:
+        return frozenset()
+    try:
+        handles = callboard_routes.known_handles(env)
+    except (OSError, ValueError) as exc:
+        if require:
+            raise Refused(
+                "state_unusable",
+                "cannot choose a new name without a counter because Callboard's store could not "
+                f"be read: {exc}",
+            ) from None
+        return frozenset()
+    return handles or frozenset()
+
+
+def read_counters(directory: Path, kind: str) -> dict[str, int]:
+    path = directory / COUNTERS_FILE
+    try:
+        raw = read_file(path, COUNTERS_BYTES, private=True)
+    except RECORD_ERRORS as exc:
+        raise Refused(
+            "state_unusable", f"the {kind} counter file {path} is damaged: {exc}"
+        ) from None
+    if raw is None:
+        return {}
+    try:
+        data = json.loads(raw, object_pairs_hook=unique_fields)
+    except (ValueError, RecursionError):
+        raise Refused(
+            "state_unusable", f"the {kind} counter file {path} is damaged: expected valid JSON"
+        ) from None
+    if (
+        not isinstance(data, dict)
+        or set(data) != {"schema_version", "counters"}
+        or type(data["schema_version"]) is not int
+        or data["schema_version"] != 1
+        or not isinstance(entries := data["counters"], dict)
+        or not all(
+            isinstance(key, str) and bool(key) and type(val) is int and val >= 1
+            for key, val in entries.items()
+        )
+    ):
+        raise Refused(
+            "state_unusable",
+            f"the {kind} counter file {path} is damaged: expected schema_version 1 with positive integer counters",
+        )
+    return dict(entries)
+
+
+def write_counters(directory: Path, counters: Mapping[str, int], kind: str) -> None:
+    path = directory / COUNTERS_FILE
+    payload = json.dumps({"schema_version": 1, "counters": dict(counters)}, sort_keys=True)
+    try:
+        replace_file(path, payload, durable=True)
+    except (OSError, ValueError):
+        raise Refused("state_unusable", f"could not write the {kind} counter file {path}") from None
+
+
+def session_name(original: str, number: int) -> str:
+    if number < 1:
+        raise ValueError("fork number must be positive")
+    return f"{agent_counter_key(original)}-fork-{number}"
+
+
+def _visible_fork_number(original: str, name: str) -> int | None:
+    prefix = f"{agent_counter_key(original)}-fork-"
+    if not name.startswith(prefix):
+        return None
+    rest = name.removeprefix(prefix)
+    return int(rest) if re.fullmatch(r"[1-9][0-9]*", rest) else None
+
+
+def _fork_name_from_record(record: ForkRecord) -> str | None:
+    cmd = record.pane.command
+    if not cmd:
+        return None
+    for i, arg in enumerate(cmd):
+        if arg == "--":
+            break
+        if arg == "--name" and i + 1 < len(cmd):
+            return cmd[i + 1]
+    matched = re.search(r'You are fork "([a-z0-9-]+)" of ', cmd[-1])
+    return matched.group(1) if matched else None
+
+
+def _recorded_fork_names(directory: Path) -> set[str]:
+    names: set[str] = set()
+    for path in directory.glob("*.json"):
+        if path.name == COUNTERS_FILE:
+            continue
+        try:
+            record = read_record(path)
+        except RECORD_ERRORS:
+            continue
+        if record is not None and (found := _fork_name_from_record(record)):
+            names.add(found)
+    return names
+
+
+def choose_fork_name(
+    directory: Path,
+    server: Server,
+    original: str,
+    reserved: Collection[str] = (),
+    env: Mapping[str, str] | None = None,
+) -> str:
+    counters = read_counters(directory, "fork")
+    tmux_names = set(server.ask("list-sessions", "-F", "#{session_name}").splitlines())
+    key = agent_counter_key(original)
+    cb_names = callboard_names(env, require=key not in counters)
+    blocked = tmux_names | _recorded_fork_names(directory) | set(reserved) | cb_names
+    if key in counters:
+        current = counters[key]
+    else:
+        visible = [
+            num for seen in blocked if (num := _visible_fork_number(original, seen)) is not None
+        ]
+        current = max(visible, default=0)
+    number = current + 1
+    for _ in range(1024):
+        candidate = session_name(original, number)
+        if candidate not in blocked:
+            counters[key] = number
+            write_counters(directory, counters, "fork")
+            return candidate
+        number += 1
+    raise Refused("state_unusable", "could not pick an unused fork name")
 
 
 def open_pane(server: Server, name: str, mark: str, record: Path) -> None:
@@ -762,7 +934,9 @@ def write_json_record(directory: Path, filename: str, fields: Mapping[str, objec
         os.close(fd)
 
 
-def write_record(directory: Path, receipt: Receipt, options: Options, server: Server) -> ForkRecord:
+def write_record(
+    directory: Path, receipt: Receipt, options: Options, server: Server, name: str
+) -> ForkRecord:
     notice = notice_path(directory, receipt)
     record = ForkRecord(
         receipt.digest,
@@ -770,10 +944,10 @@ def write_record(directory: Path, receipt: Receipt, options: Options, server: Se
         server.file,
         server.identity,
         secrets.token_hex(16),
-        plan_pane(receipt, options, server, notice),
+        plan_pane(receipt, options, server, notice, name),
     )
     try:
-        replace_file(notice, options.notice, durable=True)
+        replace_file(notice, _notice_for(options, name), durable=True)
         write_json_record(directory, record_path(directory, receipt).name, record.fields())
     except OSError:
         raise Refused("state_unusable", "could not write the fork's record") from None
@@ -857,6 +1031,25 @@ def keep_no_longer(server: Server, pane: ForkPane) -> None:
     server.ask("set-option", "-p", "-t", pane.pane, "remain-on-exit", "off")
 
 
+def reserve_fork_name(
+    directory: Path,
+    socket: Path,
+    original: str,
+    env: Mapping[str, str],
+    reserved: Collection[str] = (),
+) -> str:
+    try:
+        with start_lock(directory):
+            server = running_server(socket, env)
+            if server is None:
+                raise no_server(socket)
+            return choose_fork_name(directory, server, original, reserved, env)
+    except BlockingIOError:
+        raise Refused("busy", "another fork is being started; try again") from None
+    except (*RECORD_ERRORS, subprocess.SubprocessError):
+        raise Refused("tmux_unavailable", f"tmux at {socket} could not be used") from None
+
+
 def placed(
     directory: Path, receipt: Receipt, options: Options, env: Mapping[str, str]
 ) -> tuple[str, Server, ForkRecord, ForkPane]:
@@ -869,9 +1062,100 @@ def placed(
         return "already_running", server, record, only_pane(server, record, gone())
     if server is None:
         raise no_server(options.socket)
-    record = write_record(directory, receipt, options, server)
-    open_pane(server, session_name(options.original, receipt.operation), record.mark, path)
+    name = (
+        options.name
+        if options.name is not None
+        else choose_fork_name(directory, server, options.original, options.reserved, env)
+    )
+    record = write_record(directory, receipt, options, server, name)
+    open_pane(server, name, record.mark, path)
     return "started", server, record, only_pane(server, record, failed_start())
+
+
+def _fork_source_agent(path: Path) -> str | None:
+    try:
+        raw = read_file(path.with_suffix(".source"), 1024 * 1024, private=True)
+        if raw is None:
+            return None
+        data = json.loads(raw, object_pairs_hook=unique_fields)
+    except RECORD_ERRORS:
+        return None
+    if (
+        isinstance(data, dict)
+        and data.get("schema_version") == 1
+        and isinstance(agent := data.get("agent"), str)
+    ):
+        return agent
+    return None
+
+
+def _panes_by_mark(server: Server) -> dict[str, list[ForkPane]]:
+    by_mark: dict[str, dict[str, ForkPane]] = {}
+    for raw_line in server.ask("list-panes", "-a", "-F", PANES).splitlines():
+        line = PANE_LINE.fullmatch(raw_line)
+        if not line or line[3] not in (line[5], "" if line[2] == "1" else line[5]):
+            continue
+        by_mark.setdefault(line[4], {})[line[1]] = ForkPane(
+            line[1], int(line[5]), line[6], dead=line[2] == "1"
+        )
+    return {mark: list(panes.values()) for mark, panes in by_mark.items()}
+
+
+def live_forks(env: Mapping[str, str]) -> tuple[list[LiveFork], list[str]]:
+    root = state_home(env)
+    directory = None if root is None else clock_directory(root) / DIRECTORY
+    if directory is None or not directory.exists():
+        return [], []
+    try:
+        check_directory(directory)
+        files = sorted(path for path in directory.glob("*.json") if path.name != COUNTERS_FILE)
+    except (OSError, ValueError) as exc:
+        return [], [f"forks unavailable: {exc}"]
+    live: list[LiveFork] = []
+    problems: list[str] = []
+    servers: dict[str, tuple[Server | None, dict[str, list[ForkPane]] | None, str | None]] = {}
+    for path in files:
+        try:
+            record = read_record(path)
+        except RECORD_ERRORS as exc:
+            problems.append(f"fork {path.stem} unavailable: {exc}")
+            continue
+        if record is None:
+            continue
+        if record.socket not in servers:
+            try:
+                srv = running_server(Path(record.socket), env)
+                marks = None if srv is None else _panes_by_mark(srv)
+                servers[record.socket] = (srv, marks, None)
+            except (*RECORD_ERRORS, subprocess.SubprocessError) as exc:
+                servers[record.socket] = (None, None, str(exc))
+        srv, marks, err = servers[record.socket]
+        if err is not None:
+            problems.append(f"fork {path.stem} unavailable: {err}")
+            continue
+        if (
+            srv is None
+            or marks is None
+            or (record.socket_file, record.server) != (srv.file, srv.identity)
+        ):
+            continue
+        panes = marks.get(record.mark, ())
+        if len(panes) > 1:
+            problems.append(
+                f"fork {path.stem} unavailable: more than one pane carries the fork's mark"
+            )
+            continue
+        if panes and not panes[0].dead:
+            harness = HOME_HARNESSES.get(record.pane.home_variable, "unknown")
+            live.append(
+                LiveFork(panes[0].session, harness, record, panes[0], _fork_source_agent(path))
+            )
+    return live, problems
+
+
+def find_live_fork(name: str, env: Mapping[str, str]) -> LiveFork | None:
+    live, _ = live_forks(env)
+    return next((item for item in live if item.name == name), None)
 
 
 def pane_of(record: ForkRecord, env: Mapping[str, str], *, release: bool = True) -> ForkPane | None:
@@ -900,10 +1184,16 @@ def start(receipt: Receipt, options: Options, env: Mapping[str, str]) -> dict[st
         raise Refused("busy", "another fork is being started; try again") from None
     except (*RECORD_ERRORS, subprocess.SubprocessError):
         if os.path.lexists(record_path(directory, receipt)):
+            try:
+                saved = read_record(record_path(directory, receipt))
+            except RECORD_ERRORS:
+                saved = None
+            saved_name = None if saved is None else _fork_name_from_record(saved)
+            label = f"named {saved_name}" if saved_name else f"that ends in {receipt.operation}"
             raise Refused(
                 "unsure",
                 "this fork was started, but its pane could not be confirmed; nothing more was "
-                f"started. Look for a tmux session that ends in {receipt.operation}",
+                f"started. Look for a tmux session {label}",
             ) from None
         raise Refused("tmux_unavailable", f"tmux at {options.socket} could not be used") from None
     return {

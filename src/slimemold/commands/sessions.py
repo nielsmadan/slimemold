@@ -3,6 +3,7 @@ import subprocess
 import sys
 import time
 from collections.abc import Callable, Mapping
+from dataclasses import replace
 from functools import partial
 from pathlib import Path
 from uuid import uuid4
@@ -200,7 +201,12 @@ def fork_attached(agent: str, *, new: bool) -> terminal.Opened:
     paths, settings, edges, look, agent = _attach_setup(agent, side=False)
     data_home = Path(os.environ.get("XDG_DATA_HOME") or paths.home / ".local/share")
     tools = fork_attach.tools(settings, paths.home, data_home)
-    return fork_attach.open_fork(agent, tools, edges, lambda: look()[0], new=new)
+
+    def resolve() -> fork_attach.Original:
+        orig, fresh = look()
+        return replace(orig, reserved=fresh)
+
+    return fork_attach.open_fork(agent, tools, edges, resolve, new=new)
 
 
 def fork_for_attach(agent: str, new: bool) -> terminal.Opened | int:

@@ -1,16 +1,18 @@
+import concurrent.futures
 import io
 import json
 import os
 import re
 import shlex
 import shutil
+import sqlite3
 import subprocess
 import sys
 import tempfile
 import time
 from argparse import Namespace
 from collections.abc import Callable, Iterator, Mapping
-from contextlib import suppress
+from contextlib import closing, suppress
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -21,9 +23,10 @@ import pytest
 from fixtures.launch_fixture import SECRETS, Installation, build_runtime
 from slimemold import cli
 from slimemold.runtime.files import acquire_lock
+from slimemold.runtime.layout import Agent
 from slimemold.runtime.self_exit import Process
-from slimemold.sessions import fork_start
-from slimemold.sessions.fork_pane import ForkRecord, pane_environment, read_record
+from slimemold.sessions import fork_start, terminal
+from slimemold.sessions.fork_pane import ForkRecord, PaneStart, pane_environment, read_record
 from slimemold.sessions.fork_start import (
     Refused,
     pi_project_folder,
@@ -466,7 +469,7 @@ def without_injector(site: Installation) -> None:
 def test_the_receipts_session_starts_in_a_pane_of_its_own(forks: Forks) -> None:
     result = forks.start()
 
-    name = f"fork-enki-{OPERATION}"
+    name = "enki-fork-1"
     assert result == {
         "version": 1,
         "status": "started",
@@ -481,11 +484,26 @@ def test_the_receipts_session_starts_in_a_pane_of_its_own(forks: Forks) -> None:
     argv = run["argv"]
     assert isinstance(argv, list)
     assert argv[:-1] == [
-        *("--fallback-model", "", "--resume", FORK, "--model", MODEL, "--effort", "high"),
+        *(
+            "--fallback-model",
+            "",
+            "--resume",
+            FORK,
+            "--name",
+            name,
+            "--model",
+            MODEL,
+            "--effort",
+            "high",
+        ),
         *("--append-system-prompt-file", str(forks.records / f"{OPERATION}.notice.md")),
         *("--system-prompt-snapshot", "off", "--"),
     ]
-    assert 'You are a fork of "enki"' in argv[-1]
+    assert f'You are fork "{name}" of "enki"' in argv[-1]
+    assert (
+        f'Your name towards other agents is "{name}"'
+        in (forks.records / f"{OPERATION}.notice.md").read_text()
+    )
     assert run["cwd"] == str(forks.cwd)
 
 
@@ -855,7 +873,7 @@ def test_the_pane_of_a_failed_start_is_found_until_it_is_closed(forks: Forks) ->
 
     pane = fork_start.pane_of(recorded(forks), env)
     assert pane is not None
-    assert (pane.session, pane.dead) == (f"fork-enki-{OPERATION}", True)
+    assert (pane.session, pane.dead) == ("enki-fork-1", True)
 
     forks.tmux("kill-session", "-t", pane.session)
     assert fork_start.pane_of(recorded(forks), env) is None
@@ -1200,7 +1218,7 @@ def test_no_variable_of_the_fleet_reaches_the_pane_even_when_named() -> None:
 def test_a_pi_receipt_starts_the_expected_command_in_its_folder_and_home(forks: Forks) -> None:
     result = forks.start_pi()
 
-    name = f"fork-enki-{OPERATION}"
+    name = "enki-fork-1"
     assert result == {
         "version": 1,
         "status": "started",
@@ -1225,11 +1243,11 @@ def test_a_pi_receipt_starts_the_expected_command_in_its_folder_and_home(forks: 
         f"{PI_PROVIDER}/{PI_MODEL}",
         "--slimemold-fork-ready",
         str(forks.records / f"{OPERATION}.notice.md.ready"),
-        *("--session", native, "--provider", PI_PROVIDER, "--model", PI_MODEL),
+        *("--session", native, "--name", name, "--provider", PI_PROVIDER, "--model", PI_MODEL),
         *("--thinking", "minimal", "--append-system-prompt", str(notice)),
         "--",
     ]
-    assert 'You are a fork of "enki"' in argv[-1]
+    assert f'You are fork "{name}" of "enki"' in argv[-1]
     assert run["cwd"] == str(forks.cwd)
 
 
@@ -1277,7 +1295,7 @@ def test_pi_model_ids_with_slash_and_colon_are_passed_verbatim(
     [run] = forks.pi_runs()
     argv = run["argv"]
     assert isinstance(argv, list)
-    assert argv[8:12] == ["--provider", provider, "--model", model]
+    assert argv[10:14] == ["--provider", provider, "--model", model]
 
 
 def test_a_pi_retry_finds_the_running_pane_also_on_already_created(forks: Forks) -> None:
@@ -1377,7 +1395,7 @@ def test_pi_efforts_off_and_max_are_accepted(forks: Forks, effort: str) -> None:
     [run] = forks.pi_runs()
     argv = run["argv"]
     assert isinstance(argv, list)
-    assert argv[12:14] == ["--thinking", effort]
+    assert argv[14:16] == ["--thinking", effort]
 
 
 def test_a_legacy_claude_record_without_home_variable_stays_readable(forks: Forks) -> None:
@@ -1587,7 +1605,7 @@ def test_fork_start_help_mentions_all_harnesses_and_efforts(
 def test_a_codex_receipt_starts_the_expected_command_in_its_folder_and_home(forks: Forks) -> None:
     result = forks.start_codex()
 
-    name = f"fork-enki-{OPERATION}"
+    name = "enki-fork-1"
     assert result == {
         "version": 1,
         "status": "started",
@@ -1625,7 +1643,8 @@ def test_a_codex_receipt_starts_the_expected_command_in_its_folder_and_home(fork
         "--",
         FORK,
     ]
-    assert 'You are a fork of "enki"' in argv[-1]
+    assert f'You are fork "{name}" of "enki"' in argv[-1]
+    assert f'Your name towards other agents is "{name}"' in notice
     assert run["cwd"] == str(forks.cwd)
     assert "You are a fork:" not in forks.record.read_text()
 
@@ -1945,3 +1964,261 @@ def test_codex_paths_that_do_not_exist_or_match_are_refused(
     changes = damage(home, cwd, native)
 
     receipt_refusal(json.dumps({**codex_receipt, **changes}).encode())
+
+
+def _claude_session_file(forks: Forks, session_id: str) -> str:
+    folder = forks.claude_home / "projects" / project_folder(forks.cwd)
+    folder.mkdir(parents=True, exist_ok=True)
+    native = folder / f"{session_id}.jsonl"
+    native.write_text(MARKER)
+    return str(native)
+
+
+def test_fork_counter_never_reuses_ended_number_and_handles_missing_or_damaged(
+    forks: Forks,
+) -> None:
+    first = forks.start(operation_id="a" * 32)
+    assert first["tmux_session"] == "enki-fork-1"
+    # Retry of the same receipt keeps its name and does not consume a new number
+    again = forks.start(operation_id="a" * 32, status="already_created")
+    assert again["tmux_session"] == "enki-fork-1"
+    assert again["status"] == "already_running"
+
+    # Kill the first fork and remove its record; next fork still gets number 2
+    forks.tmux("kill-session", "-t", "=enki-fork-1")
+    (forks.records / f"{'a' * 32}.{FORK}.json").unlink()
+    sid2 = "22222222-2222-2222-2222-222222222222"
+    second = forks.start(
+        operation_id="b" * 32, session_id=sid2, native_path=_claude_session_file(forks, sid2)
+    )
+    assert second["tmux_session"] == "enki-fork-2"
+
+    # Missing counter starts after highest visible number in tmux and records
+    (forks.records / fork_start.COUNTERS_FILE).unlink()
+    forks.tmux("new-session", "-d", "-s", "enki-fork-9", "sleep", "60")
+    sid3 = "33333333-3333-3333-3333-333333333333"
+    third = forks.start(
+        operation_id="c" * 32, session_id=sid3, native_path=_claude_session_file(forks, sid3)
+    )
+    assert third["tmux_session"] == "enki-fork-10"
+
+    # Damaged counter is refused clearly and not silently reset
+    counters_path = forks.records / fork_start.COUNTERS_FILE
+    counters_path.write_text('{"schema_version": 1, "counters": {"enki": 0}}', encoding="utf-8")
+    counters_path.chmod(0o600)
+    sid4 = "44444444-4444-4444-4444-444444444444"
+    code, message = forks.refused(
+        operation_id="d" * 32, session_id=sid4, native_path=_claude_session_file(forks, sid4)
+    )
+    assert code == "state_unusable"
+    assert "counter file" in message and "damaged" in message
+    assert (
+        counters_path.read_text(encoding="utf-8")
+        == '{"schema_version": 1, "counters": {"enki": 0}}'
+    )
+
+
+def test_two_fork_starts_at_once_get_different_numbers(forks: Forks) -> None:
+    sid1 = "11111111-1111-1111-1111-111111111111"
+    sid2 = "22222222-2222-2222-2222-222222222222"
+    path1 = _claude_session_file(forks, sid1)
+    path2 = _claude_session_file(forks, sid2)
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+        f1 = pool.submit(forks.start, operation_id="1" * 32, session_id=sid1, native_path=path1)
+        f2 = pool.submit(forks.start, operation_id="2" * 32, session_id=sid2, native_path=path2)
+        names = sorted(str(f.result()["tmux_session"]) for f in (f1, f2))
+
+    assert names == ["enki-fork-1", "enki-fork-2"]
+
+
+def test_codex_fork_title_is_replaced_in_sessions_and_old_fork_name_stays_attachable(
+    forks: Forks,
+) -> None:
+    started = forks.start_codex()
+    fork_name = str(started["tmux_session"])
+    fork_pane = str(started["tmux_pane"])
+    assert fork_name == "enki-fork-1"
+    # Simulate a .source file as written by attach --fork
+    (forks.records / f"{OPERATION}.{FORK}.source").write_text(
+        json.dumps({"schema_version": 1, "agent": "enki", "made": 1_800_000_000.0}),
+        encoding="utf-8",
+    )
+    (forks.records / f"{OPERATION}.{FORK}.source").chmod(0o600)
+
+    # Also seed an old-style running fork record (without "name" field)
+    old_name = f"fork-enki-{'f' * 32}"
+    base_env = {"HOME": str(forks.site.home), "PATH": os.environ["PATH"]}
+    server = fork_start.running_server(forks.socket, base_env)
+    assert server is not None
+    old_mark = "e" * 32
+    old_rec = ForkRecord(
+        "d" * 64,
+        str(server.socket),
+        server.file,
+        server.identity,
+        old_mark,
+        PaneStart(str(forks.codex_home), str(forks.cwd), ("/bin/sleep", "60"), (), "CODEX_HOME"),
+    )
+    fork_start.write_json_record(forks.records, f"{'f' * 32}.{FORK}.json", old_rec.fields())
+    server.ask(
+        *("new-session", "-d", "-s", old_name, "sleep", "60"),
+        *(
+            ";",
+            "set-option",
+            "-F",
+            "-p",
+            "-t",
+            f"={old_name}:",
+            fork_start.MARK,
+            f"{old_mark}:#{{pane_pid}}",
+        ),
+    )
+
+    env = {**base_env, "XDG_STATE_HOME": str(forks.site.home / ".local/state")}
+    # Hooklinesinker reports Codex's Ringleader title "Fork of <uuid>"
+    codex_outside = [
+        terminal.Row(
+            fork_name,
+            "codex",
+            "idle",
+            True,
+            session_id=FORK,
+            tmux=terminal.Target(str(forks.socket), fork_name, fork_pane),
+            title=f"Fork of {FORK}",
+            managed=False,
+        )
+    ]
+    agents = [Agent("enki", "codex", CODEX_MODEL, "high", str(forks.cwd), "enki.md")]
+    rows, problems = terminal.merge_fork_sessions(agents, [], codex_outside, env, [])
+    assert problems == []
+    by_name = {item.name: item for item in rows}
+    assert fork_name in by_name
+    assert by_name[fork_name].title == fork_name
+    assert by_name[fork_name].fork_of == "enki"
+    assert by_name[fork_name].kind == "fork"
+    assert old_name in by_name
+    assert by_name[old_name].title == old_name
+
+    # Old fork name is still directly attachable via _named_lookup
+    found, miss, _ = terminal._named_lookup(old_name, env)
+    assert miss == ""
+    assert found == terminal.SidePlace((str(forks.socket), f"={old_name}"))
+
+
+def test_reserve_fork_name_advances_counter_and_start_uses_reserved_name(
+    forks: Forks, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    env = {"HOME": str(forks.site.home), "PATH": os.environ["PATH"]}
+    forks.records.mkdir(mode=0o700, parents=True, exist_ok=True)
+    first = fork_start.reserve_fork_name(forks.records, forks.socket, "enki", env)
+    assert first == "enki-fork-1"
+    # Even if the first copy fails, the next reservation gets 2
+    second = fork_start.reserve_fork_name(forks.records, forks.socket, "enki", env)
+    assert second == "enki-fork-2"
+    # Starting with Options(name=second) uses second without advancing counter to 3
+    receipt = fork_start.read_receipt(io.BytesIO(json.dumps(forks.receipt()).encode()))
+    options = fork_start.Options(
+        "enki",
+        "high",
+        f"notice {second}",
+        forks.site.config,
+        forks.socket,
+        f"msg {second}",
+        name=second,
+    )
+    monkeypatch.setattr(
+        fork_start,
+        "plan_pane",
+        lambda _r, _o, _s, _n, _name: PaneStart(
+            str(forks.claude_home), str(forks.cwd), ("/bin/sleep", "60"), ()
+        ),
+    )
+    with fork_start.start_lock(forks.records):
+        status, _, _record, pane = fork_start.placed(forks.records, receipt, options, env)
+    assert (status, pane.session) == ("started", "enki-fork-2")
+    assert fork_start.read_counters(forks.records, "fork")["enki"] == 2
+    assert (forks.records / f"{OPERATION}.notice.md").read_text() == "notice enki-fork-2"
+
+
+def _write_callboard_handles(
+    home: Path, *rows: tuple[str, str, str | None, str | None, str | None]
+) -> Path:
+    path = home / ".local/share/callboard/callboard.sqlite"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with closing(sqlite3.connect(path)) as db, db:
+        db.execute(
+            "CREATE TABLE IF NOT EXISTS participants (handle TEXT PRIMARY KEY, kind TEXT, "
+            "route TEXT, pruned_at TEXT, peer TEXT)"
+        )
+        db.execute("DELETE FROM participants")
+        db.executemany("INSERT INTO participants VALUES (?, ?, ?, ?, ?)", rows)
+    path.chmod(0o600)
+    return path
+
+
+def test_fork_lost_counter_respects_callboard_and_unreadable_store(forks: Forks) -> None:
+    env = {"HOME": str(forks.site.home), "PATH": os.environ["PATH"]}
+    forks.records.mkdir(mode=0o700, parents=True, exist_ok=True)
+    first = fork_start.reserve_fork_name(forks.records, forks.socket, "enki", env)
+    assert first == "enki-fork-1"
+
+    # Lose counter, but Callboard still holds enki-fork-1 (unrouted) and enki-fork-4 (pruned)
+    (forks.records / fork_start.COUNTERS_FILE).unlink()
+    cb_path = _write_callboard_handles(
+        forks.site.home,
+        ("enki-fork-1", "agent", None, None, None),
+        ("enki-fork-4", "agent", None, "2026-12-29T00:00:00Z", None),
+    )
+    second = fork_start.reserve_fork_name(forks.records, forks.socket, "enki", env)
+    assert second == "enki-fork-5"
+
+    # Even with an intact counter, Callboard handles and existing fork records are skipped
+    _write_callboard_handles(
+        forks.site.home,
+        ("enki-fork-6", "agent", None, "2026-12-29T00:00:00Z", None),
+    )
+    existing_rec = ForkRecord(
+        "d" * 64,
+        str(forks.socket),
+        (1, 2),
+        "1 2",
+        "e" * 32,
+        PaneStart(str(forks.claude_home), str(forks.cwd), ("claude", "--name", "enki-fork-7"), ()),
+    )
+    fork_start.write_json_record(forks.records, f"{'9' * 32}.{FORK}.json", existing_rec.fields())
+    skipped = fork_start.reserve_fork_name(forks.records, forks.socket, "enki", env)
+    assert skipped == "enki-fork-8"
+
+    # Unreadable Callboard store: intact counter goes on, missing counter refuses clearly
+    cb_path.write_bytes(b"corrupt sqlite")
+    cb_path.chmod(0o600)
+    third = fork_start.reserve_fork_name(forks.records, forks.socket, "enki", env)
+    assert third == "enki-fork-9"
+
+    (forks.records / fork_start.COUNTERS_FILE).unlink()
+    with pytest.raises(Refused) as info:
+        fork_start.reserve_fork_name(forks.records, forks.socket, "enki", env)
+    assert info.value.code == "state_unusable"
+    assert "Callboard's store could not be read" in str(info.value)
+
+
+def test_fork_long_agents_sharing_prefix_share_counter_alternately_and_concurrently(
+    forks: Forks,
+) -> None:
+    env = {"HOME": str(forks.site.home), "PATH": os.environ["PATH"]}
+    forks.records.mkdir(mode=0o700, parents=True, exist_ok=True)
+    agent_a = "b" * 36 + "1"
+    agent_b = "b" * 36 + "2"
+    assert len(agent_a) == 37 and len(agent_b) == 37
+    prefix = "b" * 24
+
+    n1 = fork_start.reserve_fork_name(forks.records, forks.socket, agent_a, env)
+    n2 = fork_start.reserve_fork_name(forks.records, forks.socket, agent_b, env)
+    n3 = fork_start.reserve_fork_name(forks.records, forks.socket, agent_a, env)
+    assert [n1, n2, n3] == [f"{prefix}-fork-1", f"{prefix}-fork-2", f"{prefix}-fork-3"]
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+        f1 = pool.submit(fork_start.reserve_fork_name, forks.records, forks.socket, agent_a, env)
+        f2 = pool.submit(fork_start.reserve_fork_name, forks.records, forks.socket, agent_b, env)
+        concurrent_names = sorted(f.result() for f in (f1, f2))
+    assert concurrent_names == [f"{prefix}-fork-4", f"{prefix}-fork-5"]
