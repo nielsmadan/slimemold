@@ -40,6 +40,7 @@ from slimemold.reviews import (
     updates,
     waiting,
     waiting_answers,
+    waiting_pushes,
 )
 from slimemold.reviews import poll as _poll_model
 from slimemold.reviews.github import TIMEOUT as GITHUB_TIMEOUT
@@ -1172,6 +1173,42 @@ def resolve_listed(
     )
 
 
+def read_pushes(
+    read: waiting.TaskRead,
+    paths: _common.ClockPaths,
+    snapshots: Mapping[str, Snapshot],
+    sink: Sink,
+    deadline: float,
+) -> waiting_pushes.Records | None:
+    if read.text_command is None:
+        return None if read.failed else {}
+    before: waiting.Stored | None = None
+    with contextlib.suppress(OSError, ValueError):
+        before = waiting.load(paths.state_dir / waiting.NAME)
+    # Only GitHub's answer counts: a clone named in a task text could claim any default branch.
+    branches: dict[str, str | None] = {slug: snap.branch for slug, snap in snapshots.items()}
+    with contextlib.suppress(OSError, ValueError):
+        known = poll_workflows.load(paths.state_dir / poll_workflows.NAME).repos
+        branches = {slug: state.branch for slug, state in known.items()} | {
+            slug: branch for slug, branch in branches.items() if branch
+        }
+    context = waiting_pushes.Context(
+        read.text_command,
+        paths.env,
+        {slug.lower(): branch for slug, branch in branches.items() if branch},
+        time.time(),
+    )
+    try:
+        return waiting_pushes.refreshed(
+            read.for_maintainer(), before.pushes if before else {}, context, deadline
+        )
+    except Exception as exc:  # noqa: BLE001
+        _poll_rounds.update_error(
+            sink, "waiting-pushes-error", ValueError(printable(f"{type(exc).__name__}: {exc}"))
+        )
+        return None
+
+
 def collect_waiting(
     config: Path,
     delivery: _common.PollDelivery,
@@ -1191,6 +1228,7 @@ def collect_waiting(
     if started_at is not None:
         search_keys = (waiting.ref(f.repo, f.number) for a in answers for f in a.found)
         fresh = fetch_waiting_repos(settings, paths.state_dir, deadline, extra_keys=search_keys)
+    pushes = read_pushes(task_read, paths, fresh[0] if fresh else {}, sink, deadline)
     waiting_lock = (
         alerts_lock(paths.state_dir / waiting.LOCK)
         if started_at is None
@@ -1262,6 +1300,9 @@ def collect_waiting(
                 whole=not keep_search and not search.problems and not listed.problems,
             ),
             listed_read_at,
+            waiting_pushes.without_pulled(
+                before.pushes if keep_tasks or pushes is None else pushes, pulls
+            ),
         )
         waiting.save(path, stored)
         if not keep_tasks and not task_read.failed:
