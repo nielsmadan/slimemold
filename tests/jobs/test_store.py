@@ -830,3 +830,161 @@ def test_live_prior_attempt_checks_recent_and_leftover_end_kinds(tmp_path: Path)
         }
         assert "idx_job_run_attempts_job" in indexes
         assert "idx_job_runs_leftover" in indexes
+
+
+def test_settled_runs_for_downstream_filters_deduplicates_and_orders(tmp_path: Path) -> None:
+    with store.job_transaction(tmp_path, initialize=True) as db:
+        assert (
+            store.settled_runs_for_downstream(
+                db, upstream_job="upstream", downstream_job="downstream"
+            )
+            == []
+        )
+
+        res_a = str(tmp_path / "res-a.md")
+        res_c = str(tmp_path / "res-c.md")
+        res_done = str(tmp_path / "res-done.md")
+
+        # 1. Settled succeeded run with result_path (ended at NOW + 20).
+        ok_run = store.create_run(
+            db,
+            job="upstream",
+            source="trigger",
+            limit_minutes=10,
+            created_at=NOW,
+            input_ids=["item-a"],
+            item_key="item-a",
+            project="widgets",
+        )
+        db.execute(
+            "UPDATE job_runs SET state='succeeded', ended_at=?, result_path=? WHERE run_id=?",
+            (NOW + 20, res_a, ok_run.run_id),
+        )
+        store.record_handed_over_items(db, "upstream", ok_run.run_id, ["item-a"], NOW + 20)
+
+        # 2. First-try failure without result: NOT settled yet (only in failures table).
+        fail1_run = store.create_run(
+            db,
+            job="upstream",
+            source="trigger",
+            limit_minutes=10,
+            created_at=NOW + 1,
+            input_ids=["item-b"],
+            item_key="item-b",
+            project="widgets",
+        )
+        db.execute(
+            "UPDATE job_runs SET state='failed', ended_at=? WHERE run_id=?",
+            (NOW + 10, fail1_run.run_id),
+        )
+        assert (
+            store.record_trigger_item_failures(
+                db, "upstream", ["item-b"], fail1_run.run_id, NOW + 10, limit=2
+            )
+            == []
+        )
+
+        # 3. Second failure exhausts retries -> settled with result_path=None (ended at NOW + 30).
+        fail2_run = store.create_run(
+            db,
+            job="upstream",
+            source="trigger",
+            limit_minutes=10,
+            created_at=NOW + 15,
+            input_ids=["item-b"],
+            item_key="item-b",
+            project="widgets",
+        )
+        db.execute(
+            "UPDATE job_runs SET state='failed', ended_at=? WHERE run_id=?",
+            (NOW + 30, fail2_run.run_id),
+        )
+        assert store.record_trigger_item_failures(
+            db, "upstream", ["item-b"], fail2_run.run_id, NOW + 30, limit=2
+        ) == ["item-b"]
+
+        # 4. Shared upstream run handing over multiple items -> deduplicated to one entry (ended at NOW + 15).
+        multi_run = store.create_run(
+            db,
+            job="upstream",
+            source="trigger",
+            limit_minutes=10,
+            created_at=NOW + 2,
+            input_ids=["item-c1", "item-c2"],
+        )
+        db.execute(
+            "UPDATE job_runs SET state='forced', ended_at=?, result_path=? WHERE run_id=?",
+            (NOW + 15, res_c, multi_run.run_id),
+        )
+        store.record_handed_over_items(
+            db, "upstream", multi_run.run_id, ["item-c1", "item-c2"], NOW + 15
+        )
+
+        # 5. Skipped run is excluded even if referenced in job_trigger_items.
+        skipped_run = store.create_run(
+            db,
+            job="upstream",
+            source="trigger",
+            limit_minutes=10,
+            created_at=NOW + 3,
+            state="skipped",
+            ended_at=NOW + 5,
+        )
+        store.record_handed_over_items(db, "upstream", skipped_run.run_id, ["item-skip"], NOW + 5)
+
+        # 6. Already-handed-over downstream run is excluded.
+        done_run = store.create_run(
+            db,
+            job="upstream",
+            source="trigger",
+            limit_minutes=10,
+            created_at=NOW + 4,
+            input_ids=["item-done"],
+            item_key="item-done",
+            project="widgets",
+        )
+        db.execute(
+            "UPDATE job_runs SET state='succeeded', ended_at=?, result_path=? WHERE run_id=?",
+            (NOW + 12, res_done, done_run.run_id),
+        )
+        store.record_handed_over_items(db, "upstream", done_run.run_id, ["item-done"], NOW + 12)
+        down_run = store.create_run(
+            db,
+            job="downstream",
+            source="trigger",
+            limit_minutes=10,
+            created_at=NOW + 13,
+            state="succeeded",
+            ended_at=NOW + 14,
+            input_ids=[done_run.run_id],
+        )
+        store.record_handed_over_items(
+            db, "downstream", down_run.run_id, [done_run.run_id], NOW + 14
+        )
+
+        settled = store.settled_runs_for_downstream(
+            db, upstream_job="upstream", downstream_job="downstream"
+        )
+        assert settled == [
+            store.SettledUpstreamRun(
+                run_id=multi_run.run_id,
+                item_key="",
+                project=None,
+                result_path=res_c,
+                ended_at=NOW + 15,
+            ),
+            store.SettledUpstreamRun(
+                run_id=ok_run.run_id,
+                item_key="item-a",
+                project="widgets",
+                result_path=res_a,
+                ended_at=NOW + 20,
+            ),
+            store.SettledUpstreamRun(
+                run_id=fail2_run.run_id,
+                item_key="item-b",
+                project="widgets",
+                result_path=None,
+                ended_at=NOW + 30,
+            ),
+        ]

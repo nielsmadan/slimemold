@@ -2047,3 +2047,370 @@ def test_isolation_catches_subprocess_lookup_read_checked_and_clears_schedule_er
         "trig-key",
         "good-trig",
     }
+
+
+def _write_after_job(  # noqa: PLR0913
+    agents_dir: Path,
+    name: str,
+    *,
+    after_job: str,
+    every: int = 5,
+    min_items: int | None = None,
+    max_wait_minutes: int | None = None,
+    max_items: int | None = None,
+    limit: int = 30,
+) -> Path:
+    folder = agents_dir / "jobs" / name
+    folder.mkdir(parents=True, exist_ok=True)
+    lines = [
+        'level = "mid"',
+        'project = "widgets"',
+        f"limit = {limit}",
+        "",
+        "[trigger]",
+        f'after_job = "{after_job}"',
+        f"every = {every}",
+    ]
+    if min_items is not None:
+        lines.append(f"min_items = {min_items}")
+    if max_wait_minutes is not None:
+        lines.append(f"max_wait_minutes = {max_wait_minutes}")
+    if max_items is not None:
+        lines.append(f"max_items = {max_items}")
+    (folder / "job.toml").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    (folder / "brief.md").write_text("Review settled upstream runs.\n", encoding="utf-8")
+    return folder
+
+
+def _seed_settled_upstream(  # noqa: PLR0913
+    state_dir: Path,
+    *,
+    upstream: str,
+    item_id: str,
+    ended_at: int,
+    state: str = "succeeded",
+    result_path: str | None = None,
+    project: str | None = "widgets",
+) -> str:
+    with store.job_transaction(state_dir, initialize=True) as db:
+        run = store.create_run(
+            db,
+            job=upstream,
+            source="trigger",
+            limit_minutes=10,
+            created_at=ended_at - 10,
+            input_ids=[item_id],
+            item_key=item_id,
+            project=project,
+        )
+        db.execute(
+            "UPDATE job_runs SET state=?, ended_at=?, result_path=? WHERE run_id=?",
+            (state, ended_at, result_path, run.run_id),
+        )
+        store.record_handed_over_items(db, upstream, run.run_id, [item_id], ended_at)
+        return run.run_id
+
+
+def test_after_job_batches_by_min_items_max_items_and_active_overlap(tmp_path: Path) -> None:
+    config_path, state_dir, agents_dir, _ = _setup_fleet(tmp_path)
+    _write_job(agents_dir, "queue", trigger_every=60)
+    _write_after_job(
+        agents_dir,
+        "review",
+        after_job="queue",
+        every=5,
+        min_items=2,
+        max_wait_minutes=30,
+        max_items=2,
+    )
+    with store.job_transaction(state_dir, initialize=True) as db:
+        store.save_trigger_state(db, store.TriggerState("queue", BASE_NOW + 10_000, None, None))
+
+    r1_path = str(tmp_path / "r1.md")
+    r1 = _seed_settled_upstream(
+        state_dir,
+        upstream="queue",
+        item_id="task-1",
+        ended_at=BASE_NOW - 60,
+        result_path=r1_path,
+        project="alpha",
+    )
+
+    def forbid_runner(*_a: object, **_k: object) -> list[dict[str, object]]:
+        raise AssertionError("after_job must not invoke trigger_runner")
+
+    spawned: list[list[str]] = []
+    # Only 1 settled run and age is 1m (< max_wait_minutes=30) -> nothing starts.
+    assert (
+        _tick_jobs(
+            config_path,
+            state_dir,
+            env={},
+            account_home=tmp_path,
+            as_clock=False,
+            apply=True,
+            now=BASE_NOW,
+            spawner=lambda argv, _env: spawned.append(list(argv)),
+            availability=lambda *_a: None,
+            trigger_runner=forbid_runner,
+            start_decision=_allowed,
+            localtime=_utc,
+        )
+        == []
+    )
+    assert spawned == []
+
+    # Add two more settled runs -> 3 unread, min_items=2 met, max_items=2 caps oldest-first.
+    r2 = _seed_settled_upstream(
+        state_dir,
+        upstream="queue",
+        item_id="task-2",
+        ended_at=BASE_NOW + 10,
+        state="failed",
+        result_path=None,
+        project="beta",
+    )
+    r3 = _seed_settled_upstream(
+        state_dir,
+        upstream="queue",
+        item_id="task-3",
+        ended_at=BASE_NOW + 20,
+        result_path=str(tmp_path / "r3.md"),
+        project="gamma",
+    )
+
+    events2 = _tick_jobs(
+        config_path,
+        state_dir,
+        env={},
+        account_home=tmp_path,
+        as_clock=False,
+        apply=True,
+        now=BASE_NOW + 300,
+        spawner=lambda argv, _env: spawned.append(list(argv)),
+        availability=lambda *_a: None,
+        trigger_runner=forbid_runner,
+        start_decision=_allowed,
+        localtime=_utc,
+    )
+    assert len(events2) == 1
+    assert events2[0]["job"] == "review"
+    assert events2[0]["status"] == "started"
+    batch1_run_id = str(events2[0]["run_id"])
+    with store.job_transaction(state_dir, initialize=False) as db:
+        run1 = store.get_run(db, batch1_run_id)
+        assert run1 is not None
+        assert run1.input_ids == (r1, r2)
+        assert run1.input_path is not None
+        payload = json.loads(Path(run1.input_path).read_text(encoding="utf-8"))
+        assert payload == [
+            {"id": r1, "item": "task-1", "project": "alpha", "result": r1_path},
+            {"id": r2, "item": "task-2", "project": "beta", "result": None},
+        ]
+        assert store.claim_watcher(db, batch1_run_id, 333, BASE_NOW + 300)
+
+    # A 4th upstream run settles while review is active; it waits until review finishes.
+    r4 = _seed_settled_upstream(
+        state_dir,
+        upstream="queue",
+        item_id="task-4",
+        ended_at=BASE_NOW + 350,
+        result_path=str(tmp_path / "r4.md"),
+        project="delta",
+    )
+    spawned.clear()
+    active_events = _tick_jobs(
+        config_path,
+        state_dir,
+        env={},
+        account_home=tmp_path,
+        as_clock=False,
+        apply=True,
+        now=BASE_NOW + 600,
+        spawner=lambda argv, _env: spawned.append(list(argv)),
+        proc_table=_fake_procs({333: _proc(333, BASE_NOW + 300)}),
+        availability=lambda *_a: None,
+        trigger_runner=forbid_runner,
+        start_decision=_allowed,
+        localtime=_utc,
+    )
+    assert active_events == []
+    assert spawned == []
+
+    # Finish batch 1 and hand over r1, r2; next tick picks up r3 and r4.
+    with store.job_transaction(state_dir, initialize=False) as db:
+        db.execute(
+            "UPDATE job_runs SET state='succeeded', ended_at=? WHERE run_id=?",
+            (BASE_NOW + 610, batch1_run_id),
+        )
+        store.record_handed_over_items(db, "review", batch1_run_id, [r1, r2], BASE_NOW + 610)
+
+    events3 = _tick_jobs(
+        config_path,
+        state_dir,
+        env={},
+        account_home=tmp_path,
+        as_clock=False,
+        apply=True,
+        now=BASE_NOW + 620,
+        spawner=lambda argv, _env: spawned.append(list(argv)),
+        availability=lambda *_a: None,
+        trigger_runner=forbid_runner,
+        start_decision=_allowed,
+        localtime=_utc,
+    )
+    assert len(events3) == 1
+    with store.job_transaction(state_dir, initialize=False, read_only=True) as db:
+        run2 = store.get_run(db, str(events3[0]["run_id"]))
+        assert run2 is not None
+        assert run2.input_ids == (r3, r4)
+
+
+def test_after_job_starts_partial_batch_on_max_wait_minutes(tmp_path: Path) -> None:
+    config_path, state_dir, agents_dir, _ = _setup_fleet(tmp_path)
+    _write_job(agents_dir, "queue", trigger_every=60)
+    _write_after_job(
+        agents_dir,
+        "review",
+        after_job="queue",
+        every=5,
+        min_items=3,
+        max_wait_minutes=30,
+    )
+    with store.job_transaction(state_dir, initialize=True) as db:
+        store.save_trigger_state(db, store.TriggerState("queue", BASE_NOW + 10_000, None, None))
+    r1 = _seed_settled_upstream(
+        state_dir,
+        upstream="queue",
+        item_id="task-1",
+        ended_at=BASE_NOW,
+        result_path=str(tmp_path / "r1.md"),
+        project="epsilon",
+    )
+
+    def forbid_runner(*_a: object, **_k: object) -> list[dict[str, object]]:
+        raise AssertionError("after_job must not invoke trigger_runner")
+
+    assert (
+        _tick_jobs(
+            config_path,
+            state_dir,
+            env={},
+            account_home=tmp_path,
+            as_clock=False,
+            apply=True,
+            now=BASE_NOW + 29 * 60,
+            spawner=_noop_spawn,
+            availability=lambda *_a: None,
+            trigger_runner=forbid_runner,
+            start_decision=_allowed,
+            localtime=_utc,
+        )
+        == []
+    )
+    wait_events = _tick_jobs(
+        config_path,
+        state_dir,
+        env={},
+        account_home=tmp_path,
+        as_clock=False,
+        apply=True,
+        now=BASE_NOW + 34 * 60,
+        spawner=_noop_spawn,
+        availability=lambda *_a: None,
+        trigger_runner=forbid_runner,
+        start_decision=_allowed,
+        localtime=_utc,
+    )
+    assert len(wait_events) == 1
+    assert wait_events[0]["status"] == "started"
+    with store.job_transaction(state_dir, initialize=False, read_only=True) as db:
+        run = store.get_run(db, str(wait_events[0]["run_id"]))
+        assert run is not None
+        assert run.input_ids == (r1,)
+
+
+def test_after_job_retries_downstream_failure_and_settles_after_second(tmp_path: Path) -> None:
+    config_path, state_dir, agents_dir, _ = _setup_fleet(tmp_path)
+    _write_job(agents_dir, "queue", trigger_every=60)
+    _write_after_job(agents_dir, "review", after_job="queue", every=5, min_items=1)
+    with store.job_transaction(state_dir, initialize=True) as db:
+        store.save_trigger_state(db, store.TriggerState("queue", BASE_NOW + 10_000, None, None))
+    r1 = _seed_settled_upstream(
+        state_dir,
+        upstream="queue",
+        item_id="task-1",
+        ended_at=BASE_NOW - 10,
+        result_path=str(tmp_path / "r1.md"),
+    )
+
+    def forbid_runner(*_a: object, **_k: object) -> list[dict[str, object]]:
+        raise AssertionError("after_job must not invoke trigger_runner")
+
+    # 1st downstream run starts and fails without filing a result.
+    first = _tick_jobs(
+        config_path,
+        state_dir,
+        env={},
+        account_home=tmp_path,
+        as_clock=False,
+        apply=True,
+        now=BASE_NOW,
+        spawner=_noop_spawn,
+        availability=lambda *_a: None,
+        trigger_runner=forbid_runner,
+        start_decision=_allowed,
+        localtime=_utc,
+    )
+    assert len(first) == 1
+    run1_id = str(first[0]["run_id"])
+    with store.job_transaction(state_dir, initialize=False) as db:
+        failed1 = store.fail_unspawned_run(
+            db, run1_id, ended_at=BASE_NOW + 5, reason="boom 1", expected_watcher=(None, None)
+        )
+        assert failed1 is not None
+        assert store.handed_over_items(db, "review", [r1]) == set()
+
+    # 2nd downstream run retries r1 and fails again without a result -> settles r1.
+    second = _tick_jobs(
+        config_path,
+        state_dir,
+        env={},
+        account_home=tmp_path,
+        as_clock=False,
+        apply=True,
+        now=BASE_NOW + 300,
+        spawner=_noop_spawn,
+        availability=lambda *_a: None,
+        trigger_runner=forbid_runner,
+        start_decision=_allowed,
+        localtime=_utc,
+    )
+    assert len(second) == 1
+    run2_id = str(second[0]["run_id"])
+    with store.job_transaction(state_dir, initialize=False) as db:
+        run2 = store.get_run(db, run2_id)
+        assert run2 is not None
+        assert run2.input_ids == (r1,)
+        failed2 = store.fail_unspawned_run(
+            db, run2_id, ended_at=BASE_NOW + 305, reason="boom 2", expected_watcher=(None, None)
+        )
+        assert failed2 is not None
+        assert store.handed_over_items(db, "review", [r1]) == {r1}
+
+    # 3rd tick sees r1 already settled -> nothing starts.
+    third = _tick_jobs(
+        config_path,
+        state_dir,
+        env={},
+        account_home=tmp_path,
+        as_clock=False,
+        apply=True,
+        now=BASE_NOW + 600,
+        spawner=_noop_spawn,
+        availability=lambda *_a: None,
+        trigger_runner=forbid_runner,
+        start_decision=_allowed,
+        localtime=_utc,
+    )
+    assert third == []

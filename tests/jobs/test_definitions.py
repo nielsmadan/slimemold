@@ -426,3 +426,126 @@ def test_invalid_manifest_and_brief_variants_are_rejected(tmp_path: Path) -> Non
     assert "text" in reasons["empty-brief"]
     assert "text" in reasons["nul-brief"]
     assert "utf-8" in reasons["bad-utf8-brief"]
+
+
+def test_after_job_trigger_valid_defaults_and_options(tmp_path: Path) -> None:
+    root = make_root(tmp_path)
+    base = 'level = "mid"\nproject = "widgets"\nlimit = 10\n'
+    write_job(root, "upstream", base + '[trigger]\ncommand = ["poll"]\nevery = 5\n')
+    write_job(root, "down-default", base + '[trigger]\nafter_job = "upstream"\nevery = 5\n')
+    write_job(
+        root,
+        "down-batched",
+        base
+        + '[trigger]\nafter_job = "upstream"\nevery = 10\n'
+        + "min_items = 3\nmax_wait_minutes = 60\nmax_items = 5\n",
+    )
+
+    loaded = load_jobs(root)
+    assert loaded.errors == ()
+    assert set(loaded.jobs) == {"upstream", "down-default", "down-batched"}
+
+    default_trig = loaded.jobs["down-default"].trigger
+    assert default_trig is not None
+    assert default_trig.command is None
+    assert default_trig.after_job == "upstream"
+    assert default_trig.every_minutes == 5
+    assert default_trig.at_once is None
+    assert default_trig.min_items == 1
+    assert default_trig.max_wait_minutes is None
+    assert default_trig.max_items is None
+
+    batched_trig = loaded.jobs["down-batched"].trigger
+    assert batched_trig is not None
+    assert batched_trig.command is None
+    assert batched_trig.after_job == "upstream"
+    assert batched_trig.every_minutes == 10
+    assert batched_trig.min_items == 3
+    assert batched_trig.max_wait_minutes == 60
+    assert batched_trig.max_items == 5
+
+
+def test_after_job_trigger_validation_errors(tmp_path: Path) -> None:
+    root = make_root(tmp_path)
+    base = 'level = "mid"\nproject = "widgets"\nlimit = 10\n'
+    write_job(root, "upstream", base + '[trigger]\ncommand = ["poll"]\nevery = 5\n')
+    write_job(
+        root,
+        "both-sources",
+        base + '[trigger]\ncommand = ["poll"]\nafter_job = "upstream"\nevery = 5\n',
+    )
+    write_job(root, "no-source", base + "[trigger]\nevery = 5\n")
+    write_job(root, "self-ref", base + '[trigger]\nafter_job = "self-ref"\nevery = 5\n')
+    write_job(root, "unknown-ref", base + '[trigger]\nafter_job = "missing"\nevery = 5\n')
+    write_job(root, "chain-ref", base + '[trigger]\nafter_job = "unknown-ref"\nevery = 5\n')
+    write_job(root, "bad-name", base + '[trigger]\nafter_job = "UPPER"\nevery = 5\n')
+    write_job(root, "non-str-name", base + "[trigger]\nafter_job = 123\nevery = 5\n")
+    write_job(
+        root,
+        "with-at-once",
+        base + '[trigger]\nafter_job = "upstream"\nevery = 5\nat_once = 2\n',
+    )
+    write_job(
+        root,
+        "min-gt-max",
+        base + '[trigger]\nafter_job = "upstream"\nevery = 5\nmin_items = 5\nmax_items = 3\n',
+    )
+    write_job(
+        root,
+        "cmd-min-items",
+        base + '[trigger]\ncommand = ["poll"]\nevery = 5\nmin_items = 2\n',
+    )
+    write_job(
+        root,
+        "cmd-max-wait",
+        base + '[trigger]\ncommand = ["poll"]\nevery = 5\nmax_wait_minutes = 10\n',
+    )
+    write_job(
+        root,
+        "cmd-max-items",
+        base + '[trigger]\ncommand = ["poll"]\nevery = 5\nmax_items = 10\n',
+    )
+    write_job(
+        root,
+        "bad-min-items",
+        base + '[trigger]\nafter_job = "upstream"\nevery = 5\nmin_items = 0\n',
+    )
+    write_job(
+        root,
+        "bool-max-wait",
+        base + '[trigger]\nafter_job = "upstream"\nevery = 5\nmax_wait_minutes = true\n',
+    )
+
+    loaded = load_jobs(root)
+    assert set(loaded.jobs) == {"upstream"}
+    reasons = {err.name: err.reason for err in loaded.errors}
+    assert set(reasons) == {
+        "both-sources",
+        "no-source",
+        "self-ref",
+        "unknown-ref",
+        "chain-ref",
+        "bad-name",
+        "non-str-name",
+        "with-at-once",
+        "min-gt-max",
+        "cmd-min-items",
+        "cmd-max-wait",
+        "cmd-max-items",
+        "bad-min-items",
+        "bool-max-wait",
+    }
+    assert "cannot both be set" in reasons["both-sources"]
+    assert "either command or after_job" in reasons["no-source"]
+    assert "cannot reference itself" in reasons["self-ref"]
+    assert "unknown job" in reasons["unknown-ref"]
+    assert "unknown job" in reasons["chain-ref"]
+    assert "trigger.after_job" in reasons["bad-name"]
+    assert "trigger.after_job" in reasons["non-str-name"]
+    assert "at_once" in reasons["with-at-once"]
+    assert "min_items" in reasons["min-gt-max"]
+    assert "cannot be used with command" in reasons["cmd-min-items"]
+    assert "cannot be used with command" in reasons["cmd-max-wait"]
+    assert "cannot be used with command" in reasons["cmd-max-items"]
+    assert "positive integer" in reasons["bad-min-items"]
+    assert "positive integer" in reasons["bool-max-wait"]
