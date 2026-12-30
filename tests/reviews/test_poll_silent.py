@@ -1034,17 +1034,23 @@ def test_permanent_agent_away_skipped_until_back(sclock: SilentClock) -> None:
     assert sclock.run() == 0 and len(sclock.bellhop_sends) == 3
 
 
+@pytest.mark.parametrize("fault", ["corrupt-bindings", "missing-bindings", "missing-config"])
 def test_agent_store_fault_keeps_workers_running_and_preserves_agent_ledger(
-    sclock: SilentClock, capsys: pytest.CaptureFixture[str]
+    sclock: SilentClock, capsys: pytest.CaptureFixture[str], fault: str
 ) -> None:
     sclock.add_agent("agent-a", harness="antigravity", pid=335, obs_ago=3600, mtime_ago=3600)
     assert sclock.run() == 0 and len(sclock.bellhop_sends) == 1
     agent_key = poll_silent.agent_key("agent-a")
+    woke_at = poll_silent.load(sclock.state / poll_silent.NAME)[0].entries[agent_key].woke_at
 
-    # Corrupt Bellhop binding store: workers still preview and wake; agent entry stays intact.
+    # Faulty or missing agent config/bindings: workers still run; agent entry stays intact.
     bpath = sclock.root / "xdg-state" / BINDINGS_FILE
-    good_bytes = bpath.read_bytes()
-    bpath.write_text("corrupt", encoding="utf-8")
+    target = sclock.bellhop_cfg if fault == "missing-config" else bpath
+    good_bytes = target.read_bytes()
+    if fault == "corrupt-bindings":
+        target.write_text("corrupt", encoding="utf-8")
+    else:
+        target.unlink()
     sid_worker, _ = sclock.add_worker(
         attempt_id=ATTEMPT, task="t1", pid=101, subscription="sub-a", obs_ago=3600, mtime_ago=3600
     )
@@ -1055,11 +1061,21 @@ def test_agent_store_fault_keeps_workers_running_and_preserves_agent_ledger(
 
     assert sclock.run() == 0
     assert [a[a.index("--urgency") + 2] for a in sclock.bellhop_sends[1:]] == [sid_worker]
-    assert agent_key in poll_silent.load(sclock.state / poll_silent.NAME)[0].entries
+    entries = poll_silent.load(sclock.state / poll_silent.NAME)[0].entries
+    assert agent_key in entries and entries[agent_key].woke_at == woke_at
 
-    # After binding store recovers, agent-a is NOT woken a second time for the same silence.
-    bpath.write_bytes(good_bytes)
+    # After recovery: agent-a is NOT woken a second time, and 15m no-effect timer still fires.
+    target.write_bytes(good_bytes)
+    if fault == "missing-bindings":
+        target.chmod(0o600)
     assert sclock.run() == 0 and len(sclock.bellhop_sends) == 2
+    sclock.now = woke_at + 15 * 60
+    capsys.readouterr()
+    assert sclock.run() == 0
+    events = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    assert any(
+        e.get("status") == "worker-wake-no-effect" and e.get("agent") == "agent-a" for e in events
+    )
 
 
 def test_permanent_agent_restart_slot_skipped(
@@ -1111,7 +1127,7 @@ def test_permanent_agent_full_subscription_including_pi(sclock: SilentClock) -> 
     assert sclock.run() == 0 and len(sclock.bellhop_sends) == 1
 
 
-@pytest.mark.parametrize("change", ["binding", "rule-removed"])
+@pytest.mark.parametrize("change", ["binding", "rule-removed", "away", "unconfigured"])
 def test_permanent_agent_changed_during_last_probe_sends_nothing(
     sclock: SilentClock, change: str
 ) -> None:
@@ -1126,8 +1142,12 @@ def test_permanent_agent_changed_during_last_probe_sends_nothing(
                 bpath = sclock.root / "xdg-state" / BINDINGS_FILE
                 with closing(sqlite3.connect(bpath)) as db, db:
                     db.execute("UPDATE bindings SET state='failed' WHERE agent='agent-c'")
-            else:
+            elif change == "rule-removed":
                 sclock.switch.unlink()
+            elif change == "away":
+                sclock.set_away("agent-c")
+            else:
+                sclock.bellhop_cfg.write_text("", encoding="utf-8")
 
     sclock.field.on_probe = during_last_probe
     assert sclock.run() == 0
@@ -1136,6 +1156,46 @@ def test_permanent_agent_changed_during_last_probe_sends_nothing(
         poll_silent.agent_key("agent-c")
         not in poll_silent.load(sclock.state / poll_silent.NAME)[0].entries
     )
+
+
+def test_permanent_agent_provider_hold_skipped(sclock: SilentClock) -> None:
+    sclock.add_agent("agent-a", harness="antigravity", pid=365, obs_ago=3600, mtime_ago=3600)
+    waits(sclock.sync.parent, "agent-a", until=sclock.now + 1000)
+    assert sclock.run() == 0 and sclock.bellhop_sends == []
+
+    record(sclock.sync.parent)
+    assert sclock.run() == 0 and len(sclock.bellhop_sends) == 1
+
+
+def test_subscription_slot_falls_through_when_older_candidate_drops_out(
+    sclock: SilentClock,
+) -> None:
+    sid_agent, _ = sclock.add_agent(
+        "agent-old", harness="antigravity", pid=375, obs_ago=4200, mtime_ago=4200
+    )
+    sid_worker, _ = sclock.add_worker(
+        attempt_id=ATTEMPT,
+        task="t1",
+        pid=101,
+        subscription="google",
+        pulls=(("o/r", 1),),
+        obs_ago=3600,
+        mtime_ago=3600,
+    )
+    fired = False
+
+    def drop_agent_during_probe() -> None:
+        nonlocal fired
+        if len(sclock.field.probes) == 2 and not fired:
+            fired = True
+            next(r for r in sclock.field.native if r["session"]["id"] == sid_agent)["activity"] = {}
+
+    sclock.field.on_probe = drop_agent_during_probe
+    assert sclock.run() == 0
+    assert fired
+    assert [a[a.index("--urgency") + 2] for a in sclock.bellhop_sends] == [sid_worker]
+    entries = poll_silent.load(sclock.state / poll_silent.NAME)[0].entries
+    assert ATTEMPT in entries and poll_silent.agent_key("agent-old") not in entries
 
 
 def test_permanent_agent_probe_failure_does_not_block_worker_behind_it(sclock: SilentClock) -> None:

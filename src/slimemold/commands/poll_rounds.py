@@ -541,13 +541,17 @@ def _away_agents(services: Services, deadline: float) -> frozenset[str] | None:
 
 
 def _agent_blocked(
-    jobs: Sequence[Job], state_dir: Path, away: frozenset[str] | None, agent: str, now: float
+    paths: _common.ClockPaths,
+    jobs: Sequence[Job],
+    away: frozenset[str] | None,
+    agent: str,
+    now: float,
 ) -> bool:
     if away is None or agent in away:
         return True
-    journal = Journal(state_dir)
-    return restart_near(jobs, [agent], now, journal=journal) or restart_record.under_way(
-        state_dir, agent, now
+    return (
+        _common.any_restarting(paths, jobs, [agent], now)
+        or _common.provider_held(paths.config_home / "slimemold", agent) is not None
     )
 
 
@@ -576,7 +580,6 @@ def _preview_silent(
             for k in poll_silent.agent_entries(paths.state_dir, ledger):
                 samples[k] = poll_silent.Sample("unknown")
         now = time.time()
-        away = _away_agents(Services(paths.env), deadline) if agents else frozenset()
         current = poll_silent.reconcile(ledger, samples)
         full = poll_silent.full_subscriptions(config.parent, paths.state_dir, now)
 
@@ -595,13 +598,19 @@ def _preview_silent(
             STDOUT.write(stamp(ev, now))
 
         jobs = _common.scheduled(load_settings(sync, account_home=paths.home).schedule_file)
+        due_all = poll_silent.wakes_due(current, targets, samples, now - threshold * 60, full)
+        away = (
+            _away_agents(Services(paths.env), deadline)
+            if any(w.permanent for w, _ in due_all)
+            else frozenset()
+        )
         wake_pool = {
             k: w
             for k, w in targets.items()
-            if not (w.permanent and _agent_blocked(jobs, paths.state_dir, away, w.lead, now))
+            if not (w.permanent and _agent_blocked(paths, jobs, away, w.lead, now))
         }
         for w, since in poll_silent.wakes_due(
-            current, wake_pool, samples, now - threshold * 60, full
+            current, wake_pool, samples, now - threshold * 60, full, per_subscription=True
         ):
             emit(
                 poll_silent.WAKE_KIND,
@@ -989,8 +998,8 @@ def _recheck_silent(
 ):
     delivery, paths = posting.delivery, posting.delivery.paths
     key, permanent = target
+    sync = paths.config_home / "slimemold/config.toml"
     if permanent:
-        sync = paths.config_home / "slimemold/config.toml"
         opened_a = poll_silent.open_agents(sync, paths.home, paths.env)
         if opened_a is None:
             return None
@@ -1006,12 +1015,19 @@ def _recheck_silent(
         if w is not None
         else {}
     )
-    unchanged = (
-        (store is not None and bver is not None and terminal.bindings_unchanged(store, bver))
-        if permanent
-        else read_version(paths.state_dir) == wver
-    )
-    if fresh is None or not unchanged:
+    if fresh is None:
+        return None
+    if permanent:
+        away = _away_agents(delivery.services, posting.deadline) if w is not None else frozenset()
+        configured = poll_silent.configured_agents(sync, paths.home)
+        valid = (
+            terminal.bindings_unchanged(store, bver)
+            and configured is not None
+            and (w is None or (away is not None and w.lead in configured and w.lead not in away))
+        )
+    else:
+        valid = read_version(paths.state_dir) == wver
+    if not valid:
         return None
     if (now_found := poll_idle.thresholds(switch)) != found:
         if now_found is None:
@@ -1026,15 +1042,16 @@ def _wake_due(
     found: tuple[int, int],
     queue: IdleQueue[poll_silent.Ledger],
     posting: Posting,
-    state: tuple[Sequence[tuple[poll_silent.Worker, int]], frozenset[str] | None],
+    due: Sequence[tuple[poll_silent.Worker, int]],
 ) -> bool:
     delivery, paths = posting.delivery, posting.delivery.paths
     switch = config.with_name(poll_idle.CONFIG)
-    due, away = state
     woken_subs: set[str] = set()
     for w, _ in due:
         if posting.out_of_time():
             return True
+        if w.subscription is not None and w.subscription in woken_subs:
+            continue
         checked = _recheck_silent(switch, found, queue, posting, (w.attempt, w.permanent))
         if checked is None:
             if w.permanent:
@@ -1043,20 +1060,19 @@ def _wake_due(
         _, fresh_w, fresh_sample, allowed = checked
         if fresh_w is None or fresh_sample is None:
             continue
-        if _common.held(delivery, None) == "paused":
+        hold = _common.held(delivery, fresh_w.lead if fresh_w.permanent else None)
+        if hold == "paused":
             posting.note("paused", waiting=len(posting.pending))
             return True
+        if hold is not None:
+            continue
         if delivery.as_clock:
             allowed &= recipient_list.ceiling(
                 paths.config_home / "slimemold/config.toml", service_policy.installed_policy()
             )
-        now = time.time()
         if fresh_w.lead not in allowed or posting.out_of_time():
             continue
-        if fresh_w.permanent and _agent_blocked(
-            delivery.jobs, paths.state_dir, away, fresh_w.lead, now
-        ):
-            continue
+        now = time.time()
         full = poll_silent.full_subscriptions(config.parent, paths.state_dir, now) | woken_subs
         still = poll_silent.wakes_due(
             queue.ledger, {w.attempt: fresh_w}, {w.attempt: fresh_sample}, now - found[1] * 60, full
@@ -1137,17 +1153,11 @@ def send_silent(
         for k in poll_silent.agent_entries(paths.state_dir, queue.ledger):
             samples[k] = poll_silent.Sample("unknown")
     now = time.time()
-    away = _away_agents(delivery.services, posting.deadline) if agents else frozenset()
     queue.advance(poll_silent.reconcile(queue.ledger, samples))
     posting.pending = queue.ledger.pending
     full = poll_silent.full_subscriptions(config.parent, paths.state_dir, now)
-    wake_pool = {
-        k: w
-        for k, w in targets.items()
-        if not (w.permanent and _agent_blocked(delivery.jobs, paths.state_dir, away, w.lead, now))
-    }
-    due = poll_silent.wakes_due(queue.ledger, wake_pool, samples, now - found[1] * 60, full)
-    if _wake_due(config, found, queue, posting, (due, away)):
+    due = poll_silent.wakes_due(queue.ledger, targets, samples, now - found[1] * 60, full)
+    if _wake_due(config, found, queue, posting, due):
         return
     for w in poll_silent.no_effect_due(queue.ledger, targets, samples, time.time()):
         entry = queue.ledger.entries[w.attempt]

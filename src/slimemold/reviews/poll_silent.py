@@ -131,14 +131,14 @@ def clean_problem(raw: object) -> str | None:
     return " ".join(printable(raw).split())[:PROBLEM_CHARS] or None
 
 
-def _configured_agents(sync: Path, home: Path) -> frozenset[str] | None:
+def configured_agents(sync: Path, home: Path) -> frozenset[str] | None:
     try:
         path = load_settings(sync, account_home=home).bellhop_config
         if not path.is_file():
-            return frozenset()
+            return None
         raw = read_file(path, LEDGER_BYTES, follow=True)
         if raw is None:
-            return frozenset()
+            return None
         agents = tomllib.loads(raw.decode("utf-8")).get("agents", {})
         if not isinstance(agents, dict):
             return None
@@ -149,19 +149,17 @@ def _configured_agents(sync: Path, home: Path) -> frozenset[str] | None:
 
 def open_agents(
     sync: Path, home: Path, env: Mapping[str, str]
-) -> tuple[Path | None, StoreVersion | None, dict[str, Worker]] | None:
-    configured = _configured_agents(sync, home)
-    if configured is None:
-        return None
-    if not configured:
-        return None, None, {}
+) -> tuple[Path, StoreVersion, dict[str, Worker]] | None:
+    configured = configured_agents(sync, home)
     store = binding_store(env)
-    if not store.exists():
-        return None, None, {}
+    if configured is None or not store.exists():
+        return None
     try:
         version, bindings = terminal.binding_snapshot(store)
     except (OSError, sqlite3.Error, ValueError, TypeError):
         return None
+    if not configured:
+        return store, version, {}
     history = provider_started.load(sync.parent)
     counts = Counter(b.session_id for b in bindings.values() if b.session_id)
     found: dict[str, Worker] = {}
@@ -420,12 +418,14 @@ def reconcile(ledger: Ledger, samples: Mapping[str, Sample]) -> Ledger:
     return Ledger(entries, tuple(n for n in ledger.pending if n.message or attempt(n) in entries))
 
 
-def wakes_due(
+def wakes_due(  # noqa: PLR0913
     ledger: Ledger,
     workers: Mapping[str, Worker],
     samples: Mapping[str, Sample],
     cutoff: float,
     full: frozenset[str],
+    *,
+    per_subscription: bool = False,
 ) -> list[tuple[Worker, int]]:
     ranked = sorted(
         (int(seen.last_activity), k, w)
@@ -437,6 +437,8 @@ def wakes_due(
         and seen.last_activity <= cutoff
         and w.subscription not in full
     )
+    if not per_subscription:
+        return [(w, since) for since, _, w in ranked]
     chosen, subs = [], set()
     for since, _, w in ranked:
         if w.subscription is not None and w.subscription in subs:
