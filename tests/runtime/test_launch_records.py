@@ -289,12 +289,9 @@ def test_watcher_dispatches_only_observed_lifecycle_events(
 
 
 def test_harness_child_keeps_normal_environment_only(tmp_path: Path) -> None:
-    original = metadata(tmp_path, UUID) | {"PATH": "/fixture/bin", "LANG": "C"}
-    assert records.harness_env(original) == {
-        "XDG_STATE_HOME": str(tmp_path),
-        "PATH": "/fixture/bin",
-        "LANG": "C",
-    }
+    kept = {"PATH": "/fixture/bin", "LANG": "C", "PRATFALL_RUN_LOG": "/fixture/runs.jsonl"}
+    original = metadata(tmp_path, UUID) | kept
+    assert records.harness_env(original) == {"XDG_STATE_HOME": str(tmp_path), **kept}
     assert original[records.LAUNCH] == UUID
 
 

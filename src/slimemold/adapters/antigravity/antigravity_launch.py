@@ -27,6 +27,7 @@ from slimemold.adapters.antigravity.antigravity_startup import (
     prepare_startup,
     read_role,
 )
+from slimemold.runtime.child_runs import RUN_LOG, log_path
 from slimemold.runtime.files import replace_file
 from slimemold.runtime.launch_records import (
     AGENT,
@@ -319,6 +320,13 @@ def _antigravity_argv(
     )
 
 
+def _run_log(launch: Invocation, record: Launch | None, clock: Path) -> dict[str, str]:
+    if launch.dispatched:
+        handle = launch.role.stem
+        return {RUN_LOG: str(log_path(clock, handle, handle.removeprefix("spore-")))}
+    return {} if record is None else {RUN_LOG: str(log_path(clock, record.agent, record.id))}
+
+
 def exec_antigravity(  # noqa: PLR0915
     handoff: str,
     args: Sequence[str],
@@ -382,6 +390,7 @@ def exec_antigravity(  # noqa: PLR0915
     if not launch.dispatched:
         child.setdefault("XDG_CONFIG_HOME", str(account / ".config"))
         child.setdefault("XDG_DATA_HOME", str(account / ".local/share"))
+    child.update(_run_log(launch, launch_rec, clock_directory(state)))
     child[STARTUP_FILE] = str(slot)
     argv = (
         *sandbox,

@@ -73,6 +73,7 @@ from slimemold.reviews import (
     updates,
     waiting,
 )
+from slimemold.runtime import child_runs
 from slimemold.runtime.bindings import binding_store
 from slimemold.runtime.events import CYCLE_FORCED, Sink, render, stamp
 from slimemold.runtime.files import replace_file
@@ -729,3 +730,12 @@ def prune_launches(directory: Path, before: int) -> None:
         launch_retention.prune(directory, before)
     except (OSError, ValueError, subprocess.SubprocessError) as exc:
         _common.to_stderr(json.dumps(_common.error_event("prune-launches", exc)))
+
+
+def prune_child_runs(state_dir: Path, before: int) -> None:
+    try:
+        launch_retention.prune_child_runs(
+            state_dir / child_runs.DIRECTORY, state_dir / "launches", before
+        )
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        _common.to_stderr(json.dumps(_common.error_event("prune-child-runs", exc)))

@@ -99,6 +99,61 @@ def test_a_complete_expired_codex_pair_is_pruned_as_one_launch(
     assert evidence(directory) == protected
 
 
+def child_log(directory: Path, name: str, modified: int = OLD) -> Path:
+    path = directory.parent / "child-runs" / name
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    path.write_text("{}\n")
+    os.utime(path, (modified, modified))
+    return path
+
+
+def test_child_run_logs_are_pruned_by_age_unless_their_launch_may_be_live(
+    directory: Path, table: dict[int, Process]
+) -> None:
+    for number in (1, 2, 3):
+        record(directory, number, ended=None)
+    table[fixture_pid(1)] = process()
+    damaged = directory / f"fixture.{3:032x}.pi.{3:032x}.json"
+    damaged.write_text("{")
+    kept = [
+        child_log(directory, f"fixture.{1:032x}.jsonl"),
+        child_log(directory, f"fixture.{3:032x}.jsonl"),
+        child_log(directory, f"fixture.{4:032x}.jsonl", BEFORE),
+        child_log(directory, "notes.txt"),
+    ]
+    child_log(directory, f"fixture.{2:032x}.jsonl")
+    child_log(directory, f"fixture.{5:032x}.jsonl")
+    remaining = original(kept)
+    logs = directory.parent / "child-runs"
+    launch_retention.prune_child_runs(logs, directory, BEFORE)
+    assert evidence(logs) == remaining
+
+
+def test_child_run_pruning_is_bounded_and_refuses_links(
+    directory: Path, table: dict[int, Process], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    logs = directory.parent / "child-runs"
+    launch_retention.prune_child_runs(logs, directory, BEFORE)
+    monkeypatch.setattr(launch_retention, "PRUNE_LOGS", 1)
+    target = child_log(directory, "target")
+    link = logs / f"fixture.{1:032x}.jsonl"
+    link.symlink_to(target)
+    os.utime(link, (OLD, OLD), follow_symlinks=False)
+    for number in (2, 3):
+        child_log(directory, f"fixture.{number:032x}.jsonl")
+    left = []
+    for _ in range(3):
+        launch_retention.prune_child_runs(logs, directory, BEFORE)
+        left.append(len(list(logs.iterdir())))
+    assert left == [3, 2, 2]
+    assert link.is_symlink() and target.exists()
+
+    moved = logs.rename(logs.with_name("moved"))
+    logs.symlink_to(moved)
+    with pytest.raises(ValueError, match="not private"):
+        launch_retention.prune_child_runs(logs, directory, BEFORE)
+
+
 def test_an_interrupted_pair_unlink_leaves_the_other_record_intact(
     directory: Path, table: dict[int, Process], monkeypatch: pytest.MonkeyPatch
 ) -> None:

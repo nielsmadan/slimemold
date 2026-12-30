@@ -9,6 +9,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
+from slimemold.runtime.child_runs import RUN_LOG
 from slimemold.runtime.layout import valid_name
 
 CONFIG = ".config/slimemold/launcher.toml"
@@ -43,6 +44,7 @@ RESERVED = {
     "PATH",
     "SSH_AUTH_SOCK",
     "OPENCODE_CONFIG_CONTENT",
+    RUN_LOG,
     *HOME_VARIABLES.values(),
     *TERMINAL_VARIABLES,
     *CALLER_VARIABLES,

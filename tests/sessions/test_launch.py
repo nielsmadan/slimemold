@@ -69,6 +69,10 @@ def host(site: Installation, harness: str) -> list[str]:
     return [str(site.runtime / "bin/python"), "-I", "-m", f"slimemold.{harness}_host"]
 
 
+def run_log(site: Installation, agent: str, launch_id: str) -> str:
+    return str(site.home / f"state/slimemold/clock/child-runs/{agent}.{launch_id}.jsonl")
+
+
 def secrets(*names: str) -> dict[str, str]:
     return {name: SECRETS[name] for name in names}
 
@@ -87,6 +91,7 @@ def test_claude_gets_its_command_and_environment(site: Installation) -> None:
         **shared_env(site),
         **SECRETS,
         "SLIMEMOLD_LAUNCH_AGENT": "tester",
+        "PRATFALL_RUN_LOG": run_log(site, "tester", launch_id),
     }
 
 
@@ -121,6 +126,7 @@ def test_codex_server_gets_the_prompt_and_its_secrets(site: Installation) -> Non
         **secrets("FIXTURE_GIT_TOKEN"),
         "SLIMEMOLD_LAUNCH_AGENT": "tester",
         "SLIMEMOLD_LAUNCH_ID": "0123abcd",
+        "PRATFALL_RUN_LOG": run_log(site, "tester", "0123abcd"),
         "SLIMEMOLD_CODEX_PERMANENT": "1",
     }
 
@@ -136,6 +142,7 @@ def test_codex_ui_gets_no_secret_and_needs_no_injection(site: Installation) -> N
         **shared_env(site),
         "SLIMEMOLD_LAUNCH_AGENT": "tester",
         "SLIMEMOLD_LAUNCH_ID": "0123abcd",
+        "PRATFALL_RUN_LOG": run_log(site, "tester", "0123abcd"),
     }
     assert not site.was_injected
 
@@ -148,10 +155,11 @@ def test_pi_loads_the_packaged_adapter_and_its_own_fixed_variables(site: Install
         *("--append-system-prompt", str(site.prompt), "--name", "tester"),
         *("--session-id", SESSION, MESSAGE),
     ]
-    result.env.pop("SLIMEMOLD_LAUNCH_ID")
+    launch_id = result.env.pop("SLIMEMOLD_LAUNCH_ID")
     assert result.env == {
         **shared_env(site),
         **secrets("FIXTURE_GIT_TOKEN"),
+        "PRATFALL_RUN_LOG": run_log(site, "tester", launch_id),
         "FIXTURE_FIXED": "pi only",
         "SLIMEMOLD_LAUNCH_AGENT": "tester",
     }
@@ -165,6 +173,10 @@ def test_opencode_gets_its_command_isolation_env_and_db(site: Installation) -> N
         "--prompt",
         MESSAGE,
     ]
+    log = Path(result.env.pop("PRATFALL_RUN_LOG"))
+    assert re.fullmatch(r"tester\.[0-9a-f]{32}\.jsonl", log.name)
+    assert str(log) == run_log(site, "tester", log.name.split(".")[1])
+    assert not log.parent.exists()
     assert result.env == {
         **shared_env(site),
         **secrets("FIXTURE_GIT_TOKEN"),
@@ -219,6 +231,7 @@ def test_antigravity_runs_in_its_own_home_with_the_pinned_hook_interpreter(
         "XDG_CONFIG_HOME": str(site.home / ".config"),
         "XDG_DATA_HOME": str(site.home / ".local/share"),
         "AGENT_HARNESS": "antigravity",
+        "PRATFALL_RUN_LOG": run_log(site, HANDLE, HANDLE.removeprefix("spore-")),
         "SLIMEMOLD_HOOK_PYTHON": str(site.runtime / "bin/python"),
     }
 
@@ -342,6 +355,33 @@ def test_dispatched_workers_get_their_join_hints(site: Installation) -> None:
     assert "SLIMEMOLD_CODEX_PERMANENT" not in codex
     ui = site.launch("codex-ui", dispatched=True).env
     assert not {name for name in ui if "SPORE" in name}
+
+
+@pytest.mark.parametrize("launch", ["claude", "codex-server", "pi", "opencode"])
+def test_a_worker_launch_gets_its_own_run_log_whatever_the_caller_has(
+    site: Installation, launch: str
+) -> None:
+    site.injected["PRATFALL_RUN_LOG"] = "/fixture/injected.jsonl"
+    args: tuple[str, ...]
+    if launch.startswith("codex"):
+        socket = f"unix://{site.socket_dir}/codex-{HANDLE}-0123abcd.sock"
+        args = ("codex", "model", "high", str(site.role), "app-server", "--listen", socket)
+    else:
+        args = site.args(launch, dispatched=True)
+    done = site.run(*args, env={"PRATFALL_RUN_LOG": "/fixture/caller.jsonl"})
+    assert done.returncode == 0, done.stderr
+    log = Path(json.loads(done.stdout)["env"]["PRATFALL_RUN_LOG"])
+    assert str(log) == run_log(site, HANDLE, log.name.split(".")[1])
+
+
+def test_a_launch_whose_id_no_reader_accepts_gets_no_run_log(site: Installation) -> None:
+    socket = f"unix://{site.socket_dir}/codex-tester-0123abcd0123.sock"
+    args = ("codex", "model", "high", str(site.prompt), "app-server", "--listen", socket)
+    done = site.run(*args)
+    assert done.returncode == 0, done.stderr
+    env = json.loads(done.stdout)["env"]
+    assert env["SLIMEMOLD_LAUNCH_ID"] == "0123abcd0123"
+    assert "PRATFALL_RUN_LOG" not in env
 
 
 @pytest.mark.parametrize("role", ["spores/revision/cedar.md", "spore-" + "a" * 32 + ".md"])
@@ -849,6 +889,8 @@ HOME = {"claude": {"home": "/fixture"}}
         ({"claude": {"home": "relative"}}, "claude.home: expected an absolute path"),
         ({"claude": {}}, "claude.home: expected a non-empty"),
         ({"claude": {"home": "/fixture", "model": "x"}}, "unknown keys in claude: 'model'"),
+        ({"pass": ["PRATFALL_RUN_LOG"]}, "PRATFALL_RUN_LOG is not configurable"),
+        ({"env": {"PRATFALL_RUN_LOG": "~/runs"}}, "PRATFALL_RUN_LOG is not configurable"),
         ({"pass": ["SSH_AUTH_SOCK"]}, "SSH_AUTH_SOCK is not configurable"),
         ({"env": {"SLIMEMOLD_LAUNCH_ID": "x"}}, "not configurable"),
         ({"env": {"PATH": "/fixture"}}, "PATH is not configurable"),
@@ -1002,7 +1044,12 @@ example = "https://git.example.test/team/widgets.git"
             result.argv[-1] = result.argv[-1].split("\n", 1)[1]
     elif role in {"claude", "pi"}:
         for result in (baseline, current):
-            UUID(hex=result.env.pop("SLIMEMOLD_LAUNCH_ID"))
+            launch_id = result.env.pop("SLIMEMOLD_LAUNCH_ID")
+            assert result.env.pop("PRATFALL_RUN_LOG") == run_log(site, HANDLE, launch_id)
+    elif role == "opencode":
+        for result in (baseline, current):
+            log = Path(result.env.pop("PRATFALL_RUN_LOG"))
+            assert str(log) == run_log(site, HANDLE, log.name.split(".")[1])
     assert current == baseline
 
 
@@ -1064,7 +1111,7 @@ def test_launch_permanent_antigravity_passes_permanent_settings_and_records_sess
 import json, os, subprocess, sys
 from datetime import UTC, datetime
 from pathlib import Path
-print(json.dumps({{"argv": sys.argv[1:]}}))
+print(json.dumps({{"argv": sys.argv[1:], "log": os.environ["PRATFALL_RUN_LOG"]}}))
 startup = json.loads(Path(os.environ["SLIMEMOLD_ANTIGRAVITY_STARTUP"]).read_text())
 transcript = {str(logs / "transcript.jsonl")!r}
 started = datetime.fromtimestamp(startup["process"]["started_at"], UTC)
@@ -1112,6 +1159,7 @@ print(hook.stdout, hook.stderr)
     assert record["session_id"] == conversation
     assert record["child"] is None
     assert record["home"] == str(site.app)
+    assert json.loads(lines[0])["log"] == run_log(site, "lead-a", record["launch_id"])
 
 
 def test_launch_dispatched_antigravity_omits_permanent_settings(site: Installation) -> None:

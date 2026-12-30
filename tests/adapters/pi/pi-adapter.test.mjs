@@ -123,6 +123,7 @@ test('a managed Pi start hands its home to the launch record', {timeout: 5000}, 
   Object.assign(process.env, {
     SLIMEMOLD_PYTHON: python, PI_CODING_AGENT_DIR: '/homes/pi',
     SLIMEMOLD_LAUNCH_ID: '1'.repeat(32), SLIMEMOLD_LAUNCH_AGENT: 'alder',
+    PRATFALL_RUN_LOG: '/fixture/runs.jsonl',
   });
   try {
     const handlers = {};
@@ -131,9 +132,10 @@ test('a managed Pi start hands its home to the launch record', {timeout: 5000}, 
     const deadline = Date.now() + 4000;
     while (!existsSync(seen) && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 10));
     assert.equal(readFileSync(seen, 'utf8'), '/homes/pi pi');
+    assert.equal(process.env.PRATFALL_RUN_LOG, '/fixture/runs.jsonl');
   } finally {
     for (const added of process.listeners('exit').filter(one => !exits.includes(one))) process.off('exit', added);
-    for (const name of ['SLIMEMOLD_PYTHON', 'PI_CODING_AGENT_DIR']) {
+    for (const name of ['SLIMEMOLD_PYTHON', 'PI_CODING_AGENT_DIR', 'PRATFALL_RUN_LOG']) {
       if (name in before) process.env[name] = before[name]; else delete process.env[name];
     }
     rmSync(root, {recursive: true, force: true});

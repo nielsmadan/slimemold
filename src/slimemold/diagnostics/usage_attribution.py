@@ -5,6 +5,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from uuid import UUID
 
+from slimemold.runtime import child_runs
 from slimemold.runtime.launch_records import Kind
 from slimemold.runtime.layout import load_agents, valid_name
 from slimemold.runtime.leftover_sessions import (
@@ -197,6 +198,21 @@ def load_attribution(clock_dir: Path) -> AttributionTable:
             )
         elif member.session is not None and valid_name(agent):
             claims[harness, member.session].add(Attribution(agent, None))
+
+    logs, logs_damaged = child_runs.read_logs(clock_dir)
+    incomplete = incomplete or logs_damaged
+    for (agent, _), sessions in logs.items():
+        match = recorded_sessions.SPORE.fullmatch(agent)
+        if match is None:
+            owner = Attribution(agent, None)
+        elif (record := by_attempt.get(match[1])) is not None:
+            owner = Attribution(record.lead, record.project)
+        else:
+            doubtful |= sessions
+            incomplete = True
+            continue
+        for session in sessions:
+            claims[session].add(owner)
 
     by_session = dict.fromkeys(doubtful, Attribution(None, None))
     by_session.update(

@@ -57,6 +57,7 @@ FOREIGN = {
     "BELLHOP_RUNTIME_DIR": "/fixture/bellhop",
     "BELLHOP_HOOKLINESINKER": "/fixture/hooklinesinker",
     "CALLBOARD_HANDLE": "original",
+    "PRATFALL_RUN_LOG": "/fixture/original.jsonl",
     "CLAUDE_CODE_SESSION_ID": "original",
 }
 SERVER_ENV = {

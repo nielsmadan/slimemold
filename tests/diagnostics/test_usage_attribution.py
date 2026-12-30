@@ -1,3 +1,4 @@
+import json
 import os
 from datetime import UTC, datetime
 from pathlib import Path
@@ -10,7 +11,7 @@ from slimemold.diagnostics.usage_attribution import (
     load_agent_groups,
     load_attribution,
 )
-from slimemold.runtime import launch_records
+from slimemold.runtime import child_runs, launch_records
 from slimemold.runtime.launch_records import Kind
 from slimemold.runtime.leftover_sessions import Generation
 from slimemold.runtime.self_exit import Process
@@ -183,6 +184,110 @@ def test_attribution_rejects_spore_lead_damaged_launch_and_cross_harness_conflic
     assert table.lookup("codex", codex_sid) == Attribution(None, None)
     assert table.lookup("claude", "claude-mismatch-sid") == Attribution(None, None)
     assert table.lookup("pi", "pi-ok") == Attribution("alpha-lead", None)
+
+
+def _line(harness: str, session: str | None, **changed: object) -> str:
+    row = {"schema_version": 1, "agent": harness, "native_session_id": session, "status": "success"}
+    return json.dumps({**row, **changed})
+
+
+def _log(clock: Path, name: str, *lines: str) -> Path:
+    path = clock / child_runs.DIRECTORY / name
+    path.parent.mkdir(mode=0o700, exist_ok=True)
+    path.touch(mode=0o600)
+    path.write_text("".join(f"{line}\n" for line in lines), encoding="utf-8")
+    return path
+
+
+def test_child_runs_belong_to_the_launch_that_names_their_log(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    factory = _Factory(tmp_path)
+    monkeypatch.setattr("slimemold.spores.attempt_members.processes", lambda: factory.table)
+    attempt, _ = factory.add_spore("proj-a", "alpha-lead", "claude")
+    _log(
+        tmp_path,
+        f"beta-lead.{'1' * 32}.jsonl",
+        _line("claude", "child-1", owner="gamma-lead"),
+        _line("claude", "child-1"),
+        _line("codex", None, status="timeout"),
+        _line("opencode", "ses/unsupported:1"),
+    )
+    _log(tmp_path, "beta-lead.0123abcd.jsonl", _line("antigravity", "child-2"))
+    _log(tmp_path, f"spore-{attempt}.{'2' * 32}.jsonl", _line("pi", "child-3"))
+
+    table = load_attribution(tmp_path)
+    assert table.incomplete is False
+    assert table.lookup("claude", "child-1") == Attribution("beta-lead", None)
+    assert table.lookup("antigravity", "child-2") == Attribution("beta-lead", None)
+    assert table.lookup("pi", "child-3") == Attribution("alpha-lead", "proj-a")
+    assert table.lookup("claude", "nested", "child-1") == Attribution("beta-lead", None)
+
+
+def test_a_child_run_of_two_owners_or_an_unknown_worker_stays_unowned(tmp_path: Path) -> None:
+    factory = _Factory(tmp_path)
+    factory.add_launch("alpha-lead", Kind.CLAUDE, "direct")
+    beta = f"beta-lead.{'1' * 32}.jsonl"
+    _log(tmp_path, beta, _line("claude", "direct"), _line("pi", "shared"), _line("pi", "orphan"))
+    _log(tmp_path, f"gamma-lead.{'2' * 32}.jsonl", _line("pi", "shared"))
+    assert load_attribution(tmp_path).incomplete is False
+    _log(tmp_path, f"spore-{'9' * 32}.{'3' * 32}.jsonl", _line("pi", "orphan"))
+
+    table = load_attribution(tmp_path)
+    assert table.incomplete is True
+    assert table.lookup("claude", "direct") == Attribution(None, None)
+    assert table.lookup("pi", "shared") == Attribution(None, None)
+    assert table.lookup("pi", "orphan") == Attribution(None, None)
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        "{not json",
+        "[]",
+        _line("pi", "bad", schema_version=2),
+        _line("pi", "bad", schema_version=True),
+        _line("pi", "bad", agent=7),
+        _line("pi", "../bad"),
+        '{"schema_version": 1, "agent": "pi"}',
+    ],
+)
+def test_a_damaged_child_run_line_is_reported_and_the_others_count(
+    tmp_path: Path, bad: str
+) -> None:
+    _log(tmp_path, f"beta-lead.{'1' * 32}.jsonl", bad, _line("pi", "good"))
+    table = load_attribution(tmp_path)
+    assert table.incomplete is True
+    assert table.by_session == {("pi", "good"): Attribution("beta-lead", None)}
+
+
+@pytest.mark.parametrize("damage", ["name", "link", "folder", "size", "total", "open", "count"])
+def test_an_unusable_child_run_log_is_reported(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, damage: str
+) -> None:
+    line = _line("pi", "child")
+    path = _log(tmp_path, f"beta-lead.{'1' * 32}.jsonl", line)
+    assert load_attribution(tmp_path).incomplete is False
+    match damage:
+        case "name":
+            path.rename(path.with_name("Beta.jsonl"))
+        case "link":
+            path.rename(tmp_path / "elsewhere")
+            path.symlink_to(tmp_path / "elsewhere")
+        case "folder":
+            path.unlink()
+            path.mkdir()
+        case "size":
+            monkeypatch.setattr(child_runs, "LOG_BYTES", len(line))
+        case "total":
+            monkeypatch.setattr(child_runs, "TOTAL_BYTES", len(line))
+        case "open":
+            path.parent.chmod(0o755)
+        case "count":
+            monkeypatch.setattr(child_runs, "LOG_LIMIT", 0)
+    table = load_attribution(tmp_path)
+    assert table.incomplete is True
+    assert table.lookup("pi", "child") == Attribution(None, None)
 
 
 def test_load_agent_groups_discovers_folders_and_tolerates_unreadable_or_ambiguous(

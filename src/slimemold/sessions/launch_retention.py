@@ -1,10 +1,12 @@
 import os
+import stat
 from collections import defaultdict
 from collections.abc import Iterable, Mapping, Sequence
 from itertools import islice
 from pathlib import Path
 
-from slimemold.runtime.launch_records import launch_roles
+from slimemold.runtime.child_runs import LogKey, log_key
+from slimemold.runtime.launch_records import check_directory, launch_roles
 from slimemold.runtime.leftover_sessions import (
     MEMBER_LIMIT,
     FileVersion,
@@ -14,10 +16,11 @@ from slimemold.runtime.leftover_sessions import (
     member_files,
     version,
 )
-from slimemold.runtime.self_exit import processes
+from slimemold.runtime.self_exit import Process, processes
 
 SCAN_LIMIT = 2 * MEMBER_LIMIT
 PRUNE_LAUNCHES = 200
+PRUNE_LOGS = 200
 MAX_LAUNCH_MEMBERS = 2
 
 
@@ -77,3 +80,59 @@ def prune(directory: Path, before: int) -> None:
         if unchanged(paths, files):
             for path in paths:
                 path.unlink()
+
+
+def old_logs(directory: Path, before: int) -> dict[Path, tuple[LogKey, FileVersion]]:
+    check_directory(directory)
+    found = {}
+    with os.scandir(directory) as entries:
+        for entry in entries:
+            info = entry.stat(follow_symlinks=False)
+            key = log_key(entry.name)
+            if key is not None and stat.S_ISREG(info.st_mode) and info.st_mtime < before:
+                found[Path(entry.path)] = key, version(info)
+                if len(found) == SCAN_LIMIT:
+                    break
+    return found
+
+
+def launch_files(directory: Path) -> dict[LogKey, list[Path]]:
+    try:
+        files = member_files(directory, limit=SCAN_LIMIT)
+    except FileNotFoundError:
+        return {}
+    found = {}
+    for paths in cohorts(files):
+        agent, launch_id, *_ = paths[0].name.split(".")
+        found[agent, launch_id] = paths
+    return found
+
+
+def may_be_live(paths: Iterable[Path], table: Mapping[int, Process]) -> bool:
+    try:
+        return any(pin.live(table) for path in paths for pin in member(path).generations)
+    except FileNotFoundError:
+        return False
+    except (OSError, TypeError, ValueError, RecursionError):
+        return True
+
+
+def prune_child_runs(directory: Path, launches: Path, before: int) -> None:
+    try:
+        logs = old_logs(directory, before)
+    except FileNotFoundError:
+        return
+    if not logs:
+        return
+    records = launch_files(launches)
+    table = processes()
+    if os.getpid() not in table:
+        raise ValueError("incomplete process snapshot")
+    ended = (
+        (path, seen)
+        for path, (key, seen) in logs.items()
+        if not may_be_live(records.get(key, ()), table)
+    )
+    for path, seen in islice(ended, PRUNE_LOGS):
+        if unchanged((path,), {path: seen}):
+            path.unlink()
