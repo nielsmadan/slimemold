@@ -449,6 +449,159 @@ def test_woken_once_then_told_once_with_preview_and_claimed_pr(
     assert "Reported problem: rate_limit." in sclock.dms[0][1]
 
 
+def test_worker_at_permission_prompt_is_reported_once_without_wake(
+    sclock: SilentClock, capsys: pytest.CaptureFixture[str]
+) -> None:
+    sclock.add_worker(phase="permission", obs_ago=899, mtime_ago=0)
+    sclock.field.native[0]["activity"]["subagents"] = 1
+    assert sclock.run() == 0 and sclock.dms == []
+
+    sclock.now += 1
+    capsys.readouterr()
+    sclock.preview()
+    shown = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    assert [(e["kind"], e["to"]) for e in shown] == [(poll_silent.KIND, ["lead"])]
+
+    assert [sclock.run(), sclock.run()] == [0, 0]
+    [(to, text)] = sclock.dms
+    assert to == "lead"
+    assert text == (
+        f"project/task (attempt {ATTEMPT}) has been waiting at a permission prompt since "
+        f"{poll_silent.iso_utc(NOW - 899)}. Answer or decline it in the worker's terminal."
+    )
+    assert sclock.bellhop_sends == []
+
+
+def test_answered_prompt_gives_no_message_and_next_prompt_counts_anew(sclock: SilentClock) -> None:
+    sid, _ = sclock.add_worker(phase="permission", obs_ago=600, mtime_ago=600)
+    assert sclock.run() == 0
+    sclock.now += 300
+    sclock.update(sid, phase="working", at=sclock.now)
+    assert sclock.run() == 0 and sclock.dms == []
+
+    sclock.update(sid, phase="permission")
+    assert sclock.run() == 0 and sclock.dms == []
+    sclock.now += 900
+    assert sclock.run() == 0 and len(sclock.dms) == 1
+
+
+def native_event(sclock: SilentClock, name: str) -> None:
+    row = sclock.field.native[0]
+    row["event"] = name
+    row["observedAt"] = datetime.fromtimestamp(sclock.now, UTC).isoformat()
+
+
+@pytest.mark.parametrize(
+    ("event", "event_at", "expected"),
+    [
+        pytest.param("child:SubagentStop", 600, [900], id="sibling-before-notice"),
+        pytest.param("child:SubagentStop", 1200, [900], id="sibling-after-notice"),
+        pytest.param("child:PermissionRequest", 600, [1500], id="request-before-notice"),
+        pytest.param("child:PermissionRequest", 900, [1800], id="request-when-due"),
+        pytest.param("PermissionRequest", 1200, [900, 2100], id="request-after-notice"),
+    ],
+)
+def test_only_a_new_request_restarts_the_prompt_interval(
+    sclock: SilentClock, event: str, event_at: int, expected: list[int]
+) -> None:
+    sclock.add_worker(phase="permission", obs_ago=0, mtime_ago=0)
+    native_event(sclock, "child:PermissionRequest")
+    told_at = []
+    for at in range(0, 3001, 300):
+        sclock.now = NOW + at
+        if at == event_at:
+            native_event(sclock, event)
+        before = len(sclock.dms)
+        assert sclock.run() == 0
+        told_at += [at] * (len(sclock.dms) - before)
+    assert told_at == expected
+
+
+@pytest.mark.parametrize(
+    ("phase", "obs_ago"),
+    [
+        pytest.param("permission", 900, id="before-lead-notice"),
+        pytest.param("working", 3600, id="before-wake"),
+    ],
+)
+def test_prompt_first_seen_by_the_final_recheck_keeps_its_start(
+    sclock: SilentClock, monkeypatch: pytest.MonkeyPatch, phase: str, obs_ago: int
+) -> None:
+    sid, _ = sclock.add_worker(phase=phase, obs_ago=obs_ago, mtime_ago=obs_ago)
+    observe = poll_silent.observe
+    calls: list[int] = []
+
+    def ask_after_first(*args: Any) -> dict[str, poll_silent.Sample] | None:
+        seen = observe(*args)
+        if not calls:
+            sclock.update(sid, phase="permission")
+            native_event(sclock, "child:PermissionRequest")
+        calls.append(1)
+        return seen
+
+    monkeypatch.setattr(poll_silent, "observe", ask_after_first)
+    assert sclock.run() == 0 and len(calls) == 2
+    assert sclock.dms == [] and sclock.bellhop_sends == []
+
+    sclock.now = NOW + 300
+    native_event(sclock, "child:SubagentStop")
+    assert sclock.run() == 0
+    sclock.now = NOW + 899
+    assert sclock.run() == 0 and sclock.dms == []
+    sclock.now = NOW + 900
+    assert sclock.run() == 0 and len(sclock.dms) == 1
+
+
+def test_prompt_seen_by_the_wake_recheck_survives_another_workers_notice(
+    sclock: SilentClock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sid, _ = sclock.add_worker()
+    sclock.add_worker(
+        attempt_id=ATTEMPT_2,
+        task="other",
+        pid=102,
+        subscription="sub-b",
+        phase="permission",
+        obs_ago=900,
+        mtime_ago=900,
+    )
+    observe = poll_silent.observe
+    calls: list[int] = []
+
+    def ask_after_first(*args: Any) -> dict[str, poll_silent.Sample] | None:
+        seen = observe(*args)
+        if not calls:
+            sclock.update(sid, phase="permission")
+            native_event(sclock, "child:PermissionRequest")
+        calls.append(1)
+        return seen
+
+    monkeypatch.setattr(poll_silent, "observe", ask_after_first)
+    assert sclock.run() == 0
+    assert [text.split()[0] for _, text in sclock.dms] == ["project/other"]
+
+    sclock.now = NOW + 300
+    native_event(sclock, "child:SubagentStop")
+    assert sclock.run() == 0 and len(sclock.dms) == 1
+    sclock.now = NOW + 900
+    assert sclock.run() == 0
+    assert [text.split()[0] for _, text in sclock.dms] == ["project/other", "project/task"]
+
+
+def test_stored_prompt_is_kept_apart_from_wakes(tmp_path: Path) -> None:
+    path = tmp_path / poll_silent.NAME
+    ledger = poll_silent.Ledger(
+        {
+            ATTEMPT: poll_silent.Entry(NOW - 3600, NOW),
+            ATTEMPT_2: poll_silent.Entry(NOW - 900, NOW - 900, told=True, prompt=True),
+        }
+    )
+    poll_silent.save(path, ledger)
+    assert poll_silent.load(path) == (ledger, None)
+    raw = json.loads(path.read_text(encoding="utf-8"))
+    assert raw["entries"] == {ATTEMPT: {"silent_since": NOW - 3600, "woke_at": NOW, "told": False}}
+
+
 def test_not_woken_while_subscription_full_and_unreadable_pace_still_wakes(
     sclock: SilentClock,
 ) -> None:
