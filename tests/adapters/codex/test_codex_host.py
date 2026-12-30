@@ -24,7 +24,12 @@ import pytest
 from slimemold.adapters.codex import codex_host as host
 from slimemold.adapters.codex import codex_tool, codex_transport
 from slimemold.adapters.codex.codex_dispatch import DispatchHost
-from slimemold.adapters.codex.codex_exit import CodexGeneration, capture, teardown_complete
+from slimemold.adapters.codex.codex_exit import (
+    CodexGeneration,
+    UncertainGeneration,
+    capture,
+    teardown_complete,
+)
 from slimemold.adapters.codex.codex_pane import pane_root
 from slimemold.adapters.codex.codex_tool import respond
 from slimemold.adapters.codex.codex_transport import control_path, native_tool, paired_pipes
@@ -37,6 +42,22 @@ from slimemold.spores.dispatch import Request, begin_attempt, record_request, tr
 STAMP = datetime(2026, 1, 1, tzinfo=UTC)
 REMOTE = Path("/fixture/codex-a-42.sock")
 TARGET = "-S /fixture/tmux a:%3"
+
+
+def family() -> dict[int, Process]:
+    return {
+        p: Process(parent, STAMP, exe)
+        for p, parent, exe in [
+            (1, 0, "init"),
+            (10, 1, "pane"),
+            (os.getpid(), 10, "server host"),
+            (42, os.getpid(), "codex"),
+            (50, 42, "tool"),
+            (20, 10, "terminal host"),
+            (21, 20, "codex"),
+            (60, 1, "unrelated"),
+        ]
+    }
 
 
 @pytest.fixture
@@ -52,19 +73,7 @@ def launch(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> host.Launch:
             "INSERT INTO bindings VALUES('a','codex','live','root',NULL,42,?,?,?,NULL)",
             (str(REMOTE), STAMP.isoformat(), TARGET),
         )
-    table = {
-        p: Process(parent, STAMP, exe)
-        for p, parent, exe in [
-            (1, 0, "init"),
-            (10, 1, "pane"),
-            (os.getpid(), 10, "server host"),
-            (42, os.getpid(), "codex"),
-            (50, 42, "tool"),
-            (20, 10, "terminal host"),
-            (21, 20, "codex"),
-            (60, 1, "unrelated"),
-        ]
-    }
+    table = family()
     child = Mock(spec=subprocess.Popen, pid=42, returncode=None)
     child.poll.return_value = None
     monkeypatch.setattr(host, "processes", lambda: table)
@@ -145,6 +154,40 @@ def test_server_child_cannot_pose_as_terminal(
         with pytest.raises(ValueError, match="does not belong"):
             launch.register(a, 50)
         assert launch.terminal is None
+
+
+def nameless(*pids: int) -> dict[int, Process]:
+    table = family()
+    return table | {pid: Process(table[pid].parent, STAMP, "") for pid in pids}
+
+
+def test_a_terminal_and_server_without_a_command_are_not_a_pair(
+    launch: host.Launch, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    table = nameless(21, 42)
+    monkeypatch.setattr(host, "processes", lambda: table)
+    monkeypatch.setattr(host, "peer_pid", lambda _: 20)
+    a, b = socket.socketpair()
+    with a, b:
+        with pytest.raises(ValueError, match="does not belong"):
+            launch.register(a, 21)
+        assert launch.terminal is None
+
+
+@pytest.mark.parametrize("terminal", [21, None], ids=["registered", "fallback"])
+def test_a_generation_needs_the_command_of_its_server(
+    launch: host.Launch, monkeypatch: pytest.MonkeyPatch, terminal: int | None
+) -> None:
+    exits = "slimemold.adapters.codex.codex_exit"
+    monkeypatch.setattr(f"{exits}.pane_root", lambda *_: 10)
+    monkeypatch.setattr(f"{exits}.paired_terminal", lambda *_: terminal)
+    unrelated = nameless(60)
+    monkeypatch.setattr(f"{exits}.processes", lambda: unrelated)
+    assert capture(launch.env, "a", "root").terminal == 21
+    table = nameless(21, 42)
+    monkeypatch.setattr(f"{exits}.processes", lambda: table)
+    with pytest.raises(UncertainGeneration):
+        capture(launch.env, "a", "root")
 
 
 @pytest.mark.parametrize(

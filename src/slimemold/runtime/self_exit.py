@@ -53,10 +53,17 @@ def processes(*, timeout: float = 3) -> dict[int, Process]:
     )
     table = {}
     for line in report.stdout.splitlines():
-        pid, parent, *started, exe = line.split(maxsplit=7)
+        pid, parent, *rest = line.split(maxsplit=7)
+        # A process without a command still counts: one missing from the table is taken for ended.
+        started, exe = rest[:5], "".join(rest[5:])
         stamp = datetime.strptime(" ".join(started), "%a %b %d %H:%M:%S %Y").replace(tzinfo=UTC)
         table[int(pid)] = Process(int(parent), stamp, exe)
     return table
+
+
+def same_program(first: Process, second: Process) -> bool:
+    name = Path(first.executable).name
+    return bool(name) and name == Path(second.executable).name
 
 
 def ancestors(start: int, table: Mapping[int, Process]) -> list[int]:

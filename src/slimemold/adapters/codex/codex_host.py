@@ -39,7 +39,15 @@ from slimemold.runtime.launch_records import (
     session_id,
     watch_child,
 )
-from slimemold.runtime.self_exit import Owner, Process, ancestors, caller, peer_pid, processes
+from slimemold.runtime.self_exit import (
+    Owner,
+    Process,
+    ancestors,
+    caller,
+    peer_pid,
+    processes,
+    same_program,
+)
 from slimemold.spores.attempt_readiness import RouteMismatch, harness_process
 from slimemold.spores.attempt_shutdown import (
     PendingClose,
@@ -200,7 +208,7 @@ class Launch:
             or os.getpid() in chain
             or table[pid].parent != peer
             or table[self.child.pid].parent != os.getpid()
-            or Path(table[pid].executable).name != Path(table[self.child.pid].executable).name
+            or not same_program(table[pid], table[self.child.pid])
         ):
             raise ValueError("terminal does not belong to this launch")
         dispatch = None

@@ -10,7 +10,7 @@ from pathlib import Path
 from slimemold.adapters.codex.codex_pane import inventory, pane_location, pane_root
 from slimemold.adapters.codex.codex_transport import paired_terminal
 from slimemold.runtime.bindings import binding_db, binding_store
-from slimemold.runtime.self_exit import Process, ancestors, processes
+from slimemold.runtime.self_exit import Process, ancestors, processes, same_program
 
 CODEX_EXITS = ("app server exited", "thread no longer listed")
 
@@ -64,12 +64,11 @@ def terminal_pid(table: Mapping[int, Process], server: int, root: int) -> int:
     server_chain = ancestors(server, table)
     if root not in server_chain:
         raise UncertainGeneration("Codex server is not in its bound pane")
-    executable = Path(table[server].executable).name
     candidates = [
         chain[0]
         for pid, proc in table.items()
         if pid not in server_chain
-        and Path(proc.executable).name == executable
+        and same_program(proc, table[server])
         and root in (chain := ancestors(pid, table))
         and server not in chain
     ]
@@ -101,7 +100,7 @@ def capture(env: Mapping[str, str], agent: str, sid: str) -> CodexGeneration:
             root not in server_chain
             or root not in ui_chain
             or pid in ui_chain
-            or Path(table[terminal].executable).name != Path(table[pid].executable).name
+            or not same_program(table[terminal], table[pid])
         ):
             raise UncertainGeneration("paired Codex terminal changed")
         return CodexGeneration(
