@@ -61,6 +61,11 @@ def processes(*, timeout: float = 3) -> dict[int, Process]:
     return table
 
 
+def same_program(first: Process, second: Process) -> bool:
+    name = Path(first.executable).name
+    return bool(name) and name == Path(second.executable).name
+
+
 def ancestors(start: int, table: Mapping[int, Process]) -> list[int]:
     chain: list[int] = []
     pid = start
