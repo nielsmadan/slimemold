@@ -6,7 +6,6 @@ import subprocess
 import tarfile
 import tempfile
 import time
-import tomllib
 import urllib.error
 import urllib.request
 from collections.abc import Mapping
@@ -19,6 +18,7 @@ from .model import (
     TOOL_NAME,
     InstallError,
     ensure_zero_runtime_dependencies,
+    parse_pyproject_toml,
     validate_commit_sha,
     validate_git_ref,
 )
@@ -325,10 +325,7 @@ def safe_extract_sdist_metadata(sdist_path: Path, version: str, work_dir: Path) 
     if not found:
         raise InstallError(f"{sdist_path.name} has no {wanted}")
 
-    try:
-        pyproject = tomllib.loads((out_dir / "pyproject.toml").read_text(encoding="utf-8"))
-    except (UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:
-        raise InstallError(f"{sdist_path.name}: invalid pyproject.toml: {exc}") from exc
+    pyproject = parse_pyproject_toml((out_dir / "pyproject.toml").read_bytes(), sdist_path.name)
     ensure_zero_runtime_dependencies(pyproject, sdist_path.name)
     project = pyproject["project"]
     if project.get("version") != version:

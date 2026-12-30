@@ -42,6 +42,7 @@ from slimemold.install.model import (
 from slimemold.install.ops import (
     InstallTarget,
     SwitchOptions,
+    _verify_installed_identity,
     atomic_relink,
     default_repo_slug,
     get_status,
@@ -1010,3 +1011,186 @@ def test_command_symlink_takeover(tmp_path: Path) -> None:
 
     assert standalone_main(["--prefix", str(prefix), "activate", "--", "0.4.0"]) == 0
     assert os.readlink(paths.bin_link) == str(paths.versions_dir / "current" / "bin" / "slimemold")
+
+
+@dataclass(frozen=True)
+class _StaticVenvSpec:
+    version: str = "0.6.1"
+    dist_name: str = "slimemold"
+    metadata_version: str | None = None
+    entry_point: str | None = "slimemold.cli:main"
+    build_relpath: str | None = "runtime/_build.py"
+    archived_line: str = 'ARCHIVED = "$Format:%H$"\n'
+    executable: bool = True
+    create_cmd: bool = True
+    create_cli: bool = True
+
+
+def _make_static_venv(root: Path, spec: _StaticVenvSpec | None = None) -> Path:
+    opts = spec or _StaticVenvSpec()
+    if root.exists():
+        shutil.rmtree(root)
+    if opts.create_cmd:
+        cmd = root / "bin" / "slimemold"
+        cmd.parent.mkdir(parents=True, exist_ok=True)
+        cmd.write_text("#!/bin/sh\nexit 99\n", encoding="utf-8")
+        cmd.chmod(0o755 if opts.executable else 0o644)
+    sp = root / "lib" / "python3.13" / "site-packages"
+    dist_info = sp / f"slimemold-{opts.version}.dist-info"
+    dist_info.mkdir(parents=True, exist_ok=True)
+    meta_ver = opts.metadata_version or opts.version
+    (dist_info / "METADATA").write_text(
+        f"Metadata-Version: 2.1\nName: {opts.dist_name}\nVersion: {meta_ver}\n",
+        encoding="utf-8",
+    )
+    if opts.entry_point is not None:
+        (dist_info / "entry_points.txt").write_text(
+            f"[console_scripts]\nslimemold = {opts.entry_point}\n",
+            encoding="utf-8",
+        )
+    pkg = sp / "slimemold"
+    pkg.mkdir(parents=True, exist_ok=True)
+    (pkg / "__init__.py").write_text("raise RuntimeError('must not import')\n", encoding="utf-8")
+    if opts.create_cli:
+        (pkg / "cli.py").write_text("raise RuntimeError('must not import')\n", encoding="utf-8")
+    if opts.build_relpath is not None:
+        build_path = pkg / opts.build_relpath
+        build_path.parent.mkdir(parents=True, exist_ok=True)
+        build_path.write_text(opts.archived_line, encoding="utf-8")
+    return root
+
+
+def test_verify_installed_identity_accepts_releases_legacy_and_main(tmp_path: Path) -> None:
+    commit = "a1b2c3d4e5f60123456789abcdef0123456789ab"
+    _verify_installed_identity(_make_static_venv(tmp_path / "rel-modern"), "0.6.1")
+    _verify_installed_identity(
+        _make_static_venv(
+            tmp_path / "rel-legacy-010", _StaticVenvSpec(version="0.1.0", build_relpath=None)
+        ),
+        "0.1.0",
+    )
+    _verify_installed_identity(
+        _make_static_venv(
+            tmp_path / "rel-legacy-030", _StaticVenvSpec(version="0.3.0", build_relpath="_build.py")
+        ),
+        "0.3.0",
+    )
+    _verify_installed_identity(
+        _make_static_venv(
+            tmp_path / "main-modern", _StaticVenvSpec(archived_line=f'ARCHIVED = "{commit}"\n')
+        ),
+        "0.6.1",
+        expected_commit=commit,
+    )
+    _verify_installed_identity(
+        _make_static_venv(
+            tmp_path / "main-legacy",
+            _StaticVenvSpec(
+                version="0.5.0",
+                build_relpath="_build.py",
+                archived_line=f'ARCHIVED = "{commit}"\n',
+            ),
+        ),
+        "0.5.0",
+        expected_commit=commit,
+    )
+
+
+def test_verify_installed_identity_rejects_bad_metadata_entries_and_revisions(
+    tmp_path: Path,
+) -> None:
+    commit = "a1b2c3d4e5f60123456789abcdef0123456789ab"
+    same_prefix_wrong = "a1b2c3d4e5f69999999999999999999999999999"
+
+    cases: list[tuple[str, _StaticVenvSpec, str | None, str]] = [
+        ("no-cmd", _StaticVenvSpec(create_cmd=False), None, "installed no slimemold command"),
+        ("not-exec", _StaticVenvSpec(executable=False), None, "installed no slimemold command"),
+        ("other-dist", _StaticVenvSpec(dist_name="other"), None, "has no slimemold distribution"),
+        (
+            "bad-name-case",
+            _StaticVenvSpec(dist_name="SlimeMold"),
+            None,
+            "distribution name is 'SlimeMold'",
+        ),
+        (
+            "bad-ver",
+            _StaticVenvSpec(metadata_version="0.6.0"),
+            None,
+            r"installed slimemold version is '0\.6\.0'",
+        ),
+        ("no-ep", _StaticVenvSpec(entry_point=None), None, "installed slimemold entry point"),
+        (
+            "bad-ep",
+            _StaticVenvSpec(entry_point="evil.cli:main"),
+            None,
+            r"installed slimemold entry point is 'evil\.cli:main'",
+        ),
+        ("no-cli", _StaticVenvSpec(create_cli=False), None, "has no cli module"),
+        (
+            "main-no-build",
+            _StaticVenvSpec(build_relpath=None),
+            commit,
+            r"has no runtime/_build\.py archive revision",
+        ),
+        (
+            "main-wrong-full-sha",
+            _StaticVenvSpec(archived_line=f'ARCHIVED = "{same_prefix_wrong}"\n'),
+            commit,
+            "archive revision is",
+        ),
+        ("main-unexpanded", _StaticVenvSpec(), commit, "archive revision is"),
+        (
+            "rel-with-commit",
+            _StaticVenvSpec(archived_line=f'ARCHIVED = "{commit}"\n'),
+            None,
+            "unexpectedly carries archive revision",
+        ),
+    ]
+    for label, spec, expected_commit, match in cases:
+        with pytest.raises(InstallError, match=match):
+            _verify_installed_identity(
+                _make_static_venv(tmp_path / label, spec),
+                "0.6.1",
+                expected_commit=expected_commit,
+            )
+
+    dup = _make_static_venv(tmp_path / "dup-dist")
+    shutil.copytree(
+        dup / "lib/python3.13/site-packages/slimemold-0.6.1.dist-info",
+        dup / "lib/python3.13/site-packages/slimemold-0.6.2.dist-info",
+    )
+    with pytest.raises(InstallError, match="multiple slimemold distributions"):
+        _verify_installed_identity(dup, "0.6.1")
+
+    ambig_build = _make_static_venv(tmp_path / "ambig-build")
+    (ambig_build / "lib/python3.13/site-packages/slimemold/_build.py").write_text(
+        'ARCHIVED = "$Format:%H$"\n', encoding="utf-8"
+    )
+    with pytest.raises(InstallError, match=r"multiple _build\.py files"):
+        _verify_installed_identity(ambig_build, "0.6.1")
+
+    symlink_meta = _make_static_venv(tmp_path / "symlink-meta")
+    outside = tmp_path / "outside-metadata"
+    outside.write_text("Metadata-Version: 2.1\nName: slimemold\nVersion: 0.6.1\n", encoding="utf-8")
+    meta_file = symlink_meta / "lib/python3.13/site-packages/slimemold-0.6.1.dist-info/METADATA"
+    meta_file.unlink()
+    meta_file.symlink_to(outside)
+    with pytest.raises(InstallError, match="expected regular file"):
+        _verify_installed_identity(symlink_meta, "0.6.1")
+
+    bad_root = tmp_path / "bad-pyproject-root"
+    bad_root.mkdir()
+    (bad_root / "pyproject.toml").write_text("[project\nname = 'broken'", encoding="utf-8")
+    with pytest.raises(InstallError, match=r"invalid pyproject\.toml"):
+        default_repo_slug(bad_root)
+
+    non_table_root = tmp_path / "non-table-pyproject-root"
+    non_table_root.mkdir()
+    (non_table_root / "pyproject.toml").write_text('project = "broken"\n', encoding="utf-8")
+    with pytest.raises(InstallError, match=r"\[project\] must be a table"):
+        default_repo_slug(non_table_root)
+    rc = standalone_main(
+        ["--prefix", str(tmp_path / "bad-slug-prefix"), "restore", "--", "0.1.0"],
+        source_root=non_table_root,
+    )
+    assert rc == 1

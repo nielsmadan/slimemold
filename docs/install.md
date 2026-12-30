@@ -38,7 +38,8 @@ python3 -I -B slimemold-0.6.1/src/slimemold/install \
 
 Running `python3 -I -B` on the installer directory loads only `src/slimemold/install/` and never
 imports any installed `slimemold` package. It creates `/example/prefix/tools/slimemold/0.6.1`,
-verifies `slimemold --version`, writes the completion marker last, links `current` and
+statically verifies the installed executable and package metadata (without starting or importing the
+installed program), writes the completion marker last, links `current` and
 `/example/prefix/bin/slimemold`, and appends one line to `deploy.log`.
 
 Add `/example/prefix/bin` to `PATH`, or invoke `/example/prefix/bin/slimemold` directly.
@@ -119,17 +120,26 @@ python3 -I -B /example/pinned/install \
   cross-checks `SHA256SUMS` when published, downloads both `slimemold-X.Y.Z-py3-none-any.whl` and
   `slimemold-X.Y.Z.tar.gz`, verifies their SHA-256 digests, verifies `pyproject.toml` name,
   version, and zero runtime dependencies inside the sdist, installs the wheel offline into an
-  isolated virtualenv (`--no-deps --no-index`), verifies `slimemold --version` prints
-  `slimemold X.Y.Z`, writes the completion marker last, and switches `current`.
+  isolated virtualenv (running the new virtualenv's `python -I -m pip --isolated install --no-deps --no-index`),
+  then verifies the install statically — without running the target interpreter or starting or
+  importing the installed program — checking the executable `bin/slimemold` command, installed
+  `slimemold` distribution metadata (`Name`, `Version`, `slimemold = slimemold.cli:main` entry
+  point, and `slimemold/cli.py`), and that no unexpected expanded archive revision is present
+  (legacy plain releases without `_build.py` remain supported), before writing the completion marker
+  last and switching `current`.
 - **Commit on `main` (omitted target, a commit/ref, or `--main` before `--`):** fetches only
   `refs/heads/main` (`--no-tags`) into `<versions-dir>/.src.git`, refuses any commit not on
   `origin/main`, exports with `git archive` (so `.gitattributes` `export-subst` expands the commit
   ID into `runtime/_build.py`), builds a wheel in a temporary virtualenv using the hash-pinned
   `build-requirements.txt` (`--require-hashes --only-binary=:all: --no-deps`, then
   `pip wheel --no-deps --no-build-isolation --no-index`), verifies zero runtime dependencies,
-  installs into `main-<12-char sha>`, verifies `slimemold --version` prints
-  `slimemold X.Y.Z+<12-char sha>` (matching the [health contract](health-contract.md)), writes the
-  completion marker last, and switches `current`.
+  installs into `main-<12-char sha>` using the new virtualenv's `pip`, then verifies the install
+  statically — without running the target interpreter or starting or importing the installed
+  program — checking the executable `bin/slimemold` command, installed `slimemold` distribution
+  metadata (plain package `Version`, `slimemold = slimemold.cli:main` entry point, and
+  `slimemold/cli.py`), and that `ARCHIVED` in `slimemold/runtime/_build.py` (or legacy
+  `slimemold/_build.py`) matches the full expected commit ID (matching the
+  [health contract](health-contract.md)), writes the completion marker last, and switches `current`.
 - **Idempotent:** if the target version already exists with its completion marker and executable,
   reuses it without downloading or rebuilding (and ensures `<bin-dir>/slimemold` points through
   `current`).
@@ -180,9 +190,10 @@ interrupted deletion can never leave a half-deleted directory eligible for activ
 - **Locking:** uses an atomic `mkdir` lock at `<versions-dir>/.lock`, compatible with external
   `mkdir`-based tools. Never steals or removes an existing `.lock`; if `.lock` is present, refuses
   with a diagnostic naming the exact `.lock` path so a live writer is never clobbered.
-- **Interruption and failure safety:** verification, build, and `--version` checks all finish
-  before an abandoned partial target directory is replaced, the completion marker is written, or
-  `current` is switched. Existing version directories lacking the completion marker are never
+- **Interruption and failure safety:** source verification and wheel builds finish before an
+  abandoned partial target directory is replaced, and wheel installation plus static identity
+  verification finish (without executing or importing the installed program) before the completion
+  marker is written or `current` is switched. Existing version directories lacking the completion marker are never
   deleted if still protected (`current`, `previous`, `--keep`, or active in `deploy.log` within
   48 hours): `install` and `restore` refuse and explain how to recover once unused. Non-symlink
   occupants of `current`, `previous`, or `bin/slimemold` (files or directories) and non-canonical

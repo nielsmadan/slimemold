@@ -16,7 +16,10 @@ from slimemold.install.model import (
     format_deploy_log_entry,
     is_version_dir_name,
     main_dir_name,
+    normalize_dist_name,
+    parse_archived_revision,
     parse_caller_operands,
+    parse_pyproject_toml,
     parse_recently_live,
     parse_release_digests,
     parse_repository_slug,
@@ -256,3 +259,33 @@ def test_ensure_zero_runtime_dependencies() -> None:
         bad_doc: dict[str, Any] = bad
         with pytest.raises(InstallError, match=match):
             ensure_zero_runtime_dependencies(bad_doc, "test")
+
+
+def test_parse_pyproject_toml_normalizes_errors() -> None:
+    parsed = parse_pyproject_toml(b'[project]\nname = "slimemold"\n', "ok")
+    assert parsed["project"]["name"] == "slimemold"
+    assert normalize_dist_name("Slime_Mold.Pkg") == "slime-mold-pkg"
+    with pytest.raises(InstallError, match=r"commit abc: invalid pyproject\.toml"):
+        parse_pyproject_toml(b"[project\nname = 'broken'", "commit abc")
+    with pytest.raises(InstallError, match=r"bad-utf8: invalid pyproject\.toml"):
+        parse_pyproject_toml(b"\xff\xfe", "bad-utf8")
+
+
+def test_parse_archived_revision() -> None:
+    assert parse_archived_revision(f'ARCHIVED = "{COMMIT_40}"\n', "_build.py") == COMMIT_40
+    assert parse_archived_revision(f'ARCHIVED: str = "{COMMIT_40}"\n', "_build.py") == COMMIT_40
+    assert parse_archived_revision('ARCHIVED = "$Format:%H$"\n', "_build.py") == "$Format:%H$"
+
+    for bad, match in (
+        ("def broken(:\n", "invalid Python syntax"),
+        ("OTHER = 'abc'\n", "single top-level ARCHIVED"),
+        ('ARCHIVED = "a" + "b"\n', "string literal"),
+        ("ARCHIVED: str\n", "string literal"),
+        (f'ARCHIVED = "{COMMIT_40}"\nARCHIVED = "{COMMIT_40}"\n', "single top-level ARCHIVED"),
+        (
+            f'ARCHIVED = "{COMMIT_40}"\nif True:\n    ARCHIVED = "evil"\n',
+            "single top-level ARCHIVED",
+        ),
+    ):
+        with pytest.raises(InstallError, match=match):
+            parse_archived_revision(bad, "_build.py")

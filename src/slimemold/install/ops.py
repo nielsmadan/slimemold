@@ -9,7 +9,6 @@ import stat
 import subprocess
 import sys
 import tempfile
-import tomllib
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -28,8 +27,11 @@ from .fetch import (
 )
 from .model import (
     COMMAND_NAME,
+    COMMIT_SHA_RE,
     DEFAULT_KEEP,
     DEFAULT_LIVE_HOURS,
+    ENTRY_POINT_GROUP,
+    ENTRY_POINT_VALUE,
     MIN_PYTHON,
     TOOL_NAME,
     InstallError,
@@ -43,6 +45,9 @@ from .model import (
     format_deploy_log_entry,
     is_version_dir_name,
     main_dir_name,
+    normalize_dist_name,
+    parse_archived_revision,
+    parse_pyproject_toml,
     parse_recently_live,
     parse_release_digests,
     parse_repository_slug,
@@ -154,8 +159,17 @@ def default_repo_slug(source_root: Path | None = None) -> str:
     if source_root is not None:
         pyproject_path = source_root / "pyproject.toml"
         if pyproject_path.is_file():
-            data = tomllib.loads(pyproject_path.read_text(encoding="utf-8"))
-            urls = data.get("project", {}).get("urls", {})
+            try:
+                raw = pyproject_path.read_bytes()
+            except OSError as exc:
+                raise InstallError(f"{source_root}: cannot read pyproject.toml: {exc}") from exc
+            data = parse_pyproject_toml(raw, str(source_root))
+            project = data.get("project")
+            if project is not None and not isinstance(project, Mapping):
+                raise InstallError(
+                    f"{source_root}: invalid pyproject.toml: [project] must be a table"
+                )
+            urls = project.get("urls", {}) if isinstance(project, Mapping) else {}
             if isinstance(urls, Mapping):
                 repo_url = urls.get("Repository") or urls.get("Homepage")
                 if isinstance(repo_url, str):
@@ -362,9 +376,10 @@ def _install_wheel_zero_deps(
     if not pyproject_path.is_file():
         raise InstallError(f"{source_root} has no pyproject.toml")
     try:
-        pyproject_data = tomllib.loads(pyproject_path.read_text(encoding="utf-8"))
-    except (UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:
-        raise InstallError(f"invalid pyproject.toml: {exc}") from exc
+        pyproject_raw = pyproject_path.read_bytes()
+    except OSError as exc:
+        raise InstallError(f"{wheel_path.name}: cannot read pyproject.toml: {exc}") from exc
+    pyproject_data = parse_pyproject_toml(pyproject_raw, wheel_path.name)
     ensure_zero_runtime_dependencies(pyproject_data, wheel_path.name)
 
     _run_checked(
@@ -393,23 +408,170 @@ def _install_wheel_zero_deps(
     )
 
 
-def _verify_installed_identity(
-    version_dir: Path, expected_version: str, *, env: Mapping[str, str]
+def _read_regular_text(path: Path, root: Path, label: str) -> str:
+    if path.is_symlink() or not path.is_file():
+        raise InstallError(f"{label}: expected regular file at {path}")
+    resolved_root = root.resolve()
+    resolved_path = path.resolve()
+    if not resolved_path.is_relative_to(resolved_root):
+        raise InstallError(f"{label}: path escapes installation root: {path}")
+    try:
+        return path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        raise InstallError(f"{label}: cannot read {path}: {exc}") from exc
+
+
+def _find_site_packages(version_dir: Path) -> tuple[Path, ...]:
+    resolved_root = version_dir.resolve()
+    found: list[Path] = []
+    seen: set[Path] = set()
+    for lib_name in ("lib", "lib64"):
+        lib_dir = version_dir / lib_name
+        if not lib_dir.is_dir():
+            continue
+        resolved_lib = lib_dir.resolve()
+        if not resolved_lib.is_relative_to(resolved_root):
+            continue
+        for py_dir in sorted(lib_dir.glob("python*")):
+            sp = py_dir / "site-packages"
+            if not sp.is_dir():
+                continue
+            resolved_sp = sp.resolve()
+            if resolved_sp.is_relative_to(resolved_root) and resolved_sp not in seen:
+                seen.add(resolved_sp)
+                found.append(sp)
+    return tuple(found)
+
+
+def _check_dist_info_containment(site_packages: Path, version_dir: Path) -> None:
+    resolved_root = version_dir.resolve()
+    for entry in sorted(site_packages.glob("*.dist-info")):
+        prefix = normalize_dist_name(entry.name.removesuffix(".dist-info").split("-", 1)[0])
+        if prefix != TOOL_NAME:
+            continue
+        if entry.is_symlink() or not entry.is_dir():
+            raise InstallError(f"installed {TOOL_NAME} metadata is not a directory: {entry}")
+        if not entry.resolve().is_relative_to(resolved_root):
+            raise InstallError(f"installed {TOOL_NAME} metadata escapes {version_dir}: {entry}")
+        for name in ("METADATA", "entry_points.txt"):
+            path = entry / name
+            if path.exists() or path.is_symlink():
+                if path.is_symlink() or not path.is_file():
+                    raise InstallError(f"{entry.name}: expected regular file at {path}")
+                if not path.resolve().is_relative_to(resolved_root):
+                    raise InstallError(f"{entry.name}: path escapes {version_dir}: {path}")
+
+
+def _collect_slimemold_distributions(
+    site_packages_dirs: Sequence[Path], version_dir: Path
+) -> list[tuple[Path, importlib.metadata.Distribution]]:
+    matches: list[tuple[Path, importlib.metadata.Distribution]] = []
+    for sp in site_packages_dirs:
+        _check_dist_info_containment(sp, version_dir)
+        for dist in importlib.metadata.distributions(path=[str(sp)]):
+            try:
+                raw_name = dist.name
+            except (OSError, UnicodeError, ValueError, KeyError):
+                continue
+            if isinstance(raw_name, str) and normalize_dist_name(raw_name) == TOOL_NAME:
+                matches.append((sp, dist))
+    return matches
+
+
+def _verify_archive_revision(
+    site_packages: Path,
+    version_dir: Path,
+    expected_version: str,
+    expected_commit: str | None,
 ) -> None:
-    cmd = version_dir / "bin" / COMMAND_NAME
-    if not cmd.is_file() or not os.access(cmd, os.X_OK):
-        raise InstallError(f"{TOOL_NAME} {expected_version} installed no {COMMAND_NAME} command")
-    result = _run_checked(
-        [str(cmd), "--version"],
-        env=env,
-        cwd=version_dir,
-        timeout=30.0,
-        label=f"verifying installed {COMMAND_NAME} --version",
+    pkg_dir = site_packages / TOOL_NAME
+    candidates = [
+        path
+        for path in (pkg_dir / "runtime" / "_build.py", pkg_dir / "_build.py")
+        if path.exists() or path.is_symlink()
+    ]
+    if len(candidates) > 1:
+        raise InstallError(f"installed {TOOL_NAME} has multiple _build.py files")
+    if expected_commit is not None:
+        if not candidates:
+            raise InstallError(f"installed {TOOL_NAME} has no runtime/_build.py archive revision")
+        build_path = candidates[0]
+        source = _read_regular_text(build_path, version_dir, build_path.name)
+        archived = parse_archived_revision(source, build_path.name)
+        if archived != expected_commit:
+            raise InstallError(
+                f"installed {TOOL_NAME} archive revision is {archived!r}, expected {expected_commit!r}"
+            )
+        return
+    if candidates:
+        build_path = candidates[0]
+        source = _read_regular_text(build_path, version_dir, build_path.name)
+        archived = parse_archived_revision(source, build_path.name)
+        if COMMIT_SHA_RE.fullmatch(archived) is not None:
+            raise InstallError(
+                f"installed release {TOOL_NAME} {expected_version} unexpectedly carries archive revision {archived!r}"
+            )
+
+
+def _verify_installed_identity(
+    version_dir: Path,
+    expected_version: str,
+    *,
+    expected_commit: str | None = None,
+) -> None:
+    expected_label = (
+        f"{expected_version}+{expected_commit[:12]}" if expected_commit else expected_version
     )
-    reported = result.stdout.strip()
-    expected = f"{COMMAND_NAME} {expected_version}"
-    if reported != expected:
-        raise InstallError(f"installed {COMMAND_NAME} reported '{reported}', expected '{expected}'")
+    cmd = version_dir / "bin" / COMMAND_NAME
+    if cmd.is_symlink() or not cmd.is_file() or not os.access(cmd, os.X_OK):
+        raise InstallError(f"{TOOL_NAME} {expected_label} installed no {COMMAND_NAME} command")
+    if not cmd.resolve().is_relative_to(version_dir.resolve()):
+        raise InstallError(f"{TOOL_NAME} {expected_label} command escapes {version_dir}")
+
+    site_packages_dirs = _find_site_packages(version_dir)
+    if not site_packages_dirs:
+        raise InstallError(f"installed {TOOL_NAME} has no site-packages under {version_dir}")
+
+    matches = _collect_slimemold_distributions(site_packages_dirs, version_dir)
+    if not matches:
+        raise InstallError(f"installed {TOOL_NAME} has no {TOOL_NAME} distribution metadata")
+    if len(matches) > 1:
+        raise InstallError(f"installed {TOOL_NAME} has multiple {TOOL_NAME} distributions")
+
+    site_packages, dist = matches[0]
+    try:
+        meta = dist.metadata
+        raw_names = [n.strip() for n in (meta.get_all("Name") or ()) if n.strip()]
+        raw_versions = [v.strip() for v in (meta.get_all("Version") or ()) if v.strip()]
+        console_targets = [
+            ep.value.strip()
+            for ep in dist.entry_points
+            if ep.group == ENTRY_POINT_GROUP and ep.name == COMMAND_NAME
+        ]
+    except (OSError, UnicodeError, ValueError, KeyError) as exc:
+        raise InstallError(f"installed {TOOL_NAME} metadata is unreadable: {exc}") from exc
+
+    if raw_names != [TOOL_NAME]:
+        got_name = raw_names[0] if len(raw_names) == 1 else raw_names
+        raise InstallError(f"installed distribution name is {got_name!r}, expected {TOOL_NAME!r}")
+    if raw_versions != [expected_version]:
+        got_version = raw_versions[0] if len(raw_versions) == 1 else raw_versions
+        raise InstallError(
+            f"installed {TOOL_NAME} version is {got_version!r}, expected {expected_version!r}"
+        )
+    if console_targets != [ENTRY_POINT_VALUE]:
+        got_entry = console_targets[0] if len(console_targets) == 1 else console_targets
+        raise InstallError(
+            f"installed {COMMAND_NAME} entry point is {got_entry!r}, expected {ENTRY_POINT_VALUE!r}"
+        )
+
+    cli_path = site_packages / TOOL_NAME / "cli.py"
+    if cli_path.is_symlink() or not cli_path.is_file():
+        raise InstallError(f"installed {TOOL_NAME} has no cli module at {cli_path}")
+    if not cli_path.resolve().is_relative_to(version_dir.resolve()):
+        raise InstallError(f"installed {TOOL_NAME} cli module escapes {version_dir}")
+
+    _verify_archive_revision(site_packages, version_dir, expected_version, expected_commit)
 
 
 def _is_complete_install(paths: InstallPaths, version: str) -> bool:
@@ -470,11 +632,16 @@ def _prepare_main_artifacts(commit: str, runtime: _BuildRuntime) -> tuple[Path, 
         work_dir,
         GitRunner(env=runtime.env, git_binary=sources.git_binary),
     )
-    pyproject = tomllib.loads((src_dir / "pyproject.toml").read_text(encoding="utf-8"))
+    try:
+        pyproject_raw = (src_dir / "pyproject.toml").read_bytes()
+    except OSError as exc:
+        raise InstallError(f"commit {commit}: cannot read pyproject.toml: {exc}") from exc
+    pyproject = parse_pyproject_toml(pyproject_raw, f"commit {commit}")
     ensure_zero_runtime_dependencies(pyproject, f"commit {commit}")
     pkg_version = pyproject["project"].get("version")
-    if not isinstance(pkg_version, str) or not pkg_version:
+    if not isinstance(pkg_version, str) or not pkg_version.strip():
         raise InstallError(f"commit {commit} has no [project].version")
+    pkg_version = pkg_version.strip()
 
     build_venv = work_dir / "build"
     _run_checked(
@@ -530,7 +697,7 @@ def _prepare_main_artifacts(commit: str, runtime: _BuildRuntime) -> tuple[Path, 
         raise InstallError(
             f"building {TOOL_NAME} {commit} produced {len(wheels)} wheels, expected 1"
         )
-    return src_dir, wheels[0], f"{pkg_version}+{commit[:12]}"
+    return src_dir, wheels[0], pkg_version
 
 
 def _protection_reasons(
@@ -602,14 +769,16 @@ def _materialize_locked(
     try:
         # Prepare and verify all source/wheel artifacts before removing an abandoned partial dir.
         if commit is not None:
-            meta_root, wheel_path, expected_identity = _prepare_main_artifacts(commit, runtime)
+            meta_root, wheel_path, expected_version = _prepare_main_artifacts(commit, runtime)
+            expected_commit: str | None = commit
         else:
             meta_root, wheel_path = _prepare_release_artifacts(version_name, runtime)
-            expected_identity = version_name
+            expected_version = version_name
+            expected_commit = None
         replacing_target = True
         _remove_path(target_dir)
         _install_wheel_zero_deps(meta_root, wheel_path, target_dir, runtime)
-        _verify_installed_identity(target_dir, expected_identity, env=runtime.env)
+        _verify_installed_identity(target_dir, expected_version, expected_commit=expected_commit)
         paths.complete_marker(version_name).touch()
         return version_name, False
     except BaseException:

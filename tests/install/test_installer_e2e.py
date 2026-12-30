@@ -65,22 +65,26 @@ def _unpack_standalone_installer(dest: Path) -> Path:
     return pinned
 
 
-def _build_mini_backend_wheelhouse(dest: Path) -> tuple[Path, Path]:
-    wheelhouse = dest / "wheelhouse"
+def _build_mini_backend_wheelhouse(
+    dest: Path, *, tamper_archived_tail: bool = False
+) -> tuple[Path, Path]:
+    wheelhouse = dest / ("tamper-wheelhouse" if tamper_archived_tail else "wheelhouse")
     wheelhouse.mkdir(parents=True, exist_ok=True)
     wheel_path = wheelhouse / "mini_backend-1.0.0-py3-none-any.whl"
     backend_code = textwrap.dedent(
-        """
-        import hashlib, base64, tomllib, zipfile
+        f"""
+        import hashlib, base64, re, tomllib, zipfile
         from pathlib import Path
+
+        TAMPER_ARCHIVED_TAIL = {tamper_archived_tail!r}
 
         def build_wheel(wheel_directory, config_settings=None, metadata_directory=None):
             root = Path.cwd()
             meta = tomllib.loads((root / "pyproject.toml").read_text(encoding="utf-8"))["project"]
             name = meta["name"]
             version = meta["version"]
-            wheel_name = f"{name}-{version}-py3-none-any.whl"
-            dist_info = f"{name}-{version}.dist-info"
+            wheel_name = f"{{name}}-{{version}}-py3-none-any.whl"
+            dist_info = f"{{name}}-{{version}}.dist-info"
             out = Path(wheel_directory) / wheel_name
             records = []
             with zipfile.ZipFile(out, "w", compression=zipfile.ZIP_DEFLATED) as zf:
@@ -89,26 +93,33 @@ def _build_mini_backend_wheelhouse(dest: Path) -> tuple[Path, Path]:
                     if path.is_file() and "__pycache__" not in path.parts:
                         rel = path.relative_to(src_root).as_posix()
                         data = path.read_bytes()
+                        if TAMPER_ARCHIVED_TAIL and rel == "slimemold/runtime/_build.py":
+                            text = data.decode("utf-8")
+                            match = re.search(r'ARCHIVED = "([0-9a-f]{{40}})"', text)
+                            if match:
+                                orig = match.group(1)
+                                flipped = orig[:12] + ("0" if orig[12] != "0" else "1") + orig[13:]
+                                data = text.replace(orig, flipped).encode("utf-8")
                         zf.writestr(rel, data)
                         digest = base64.urlsafe_b64encode(hashlib.sha256(data).digest()).rstrip(b"=").decode()
-                        records.append(f"{rel},sha256={digest},{len(data)}")
-                urls = meta.get("urls", {})
-                url_lines = "".join(f"Project-URL: {k}, {v}\\n" for k, v in urls.items())
-                metadata_text = f"Metadata-Version: 2.1\\nName: {name}\\nVersion: {version}\\n{url_lines}"
+                        records.append(f"{{rel}},sha256={{digest}},{{len(data)}}")
+                urls = meta.get("urls", {{}})
+                url_lines = "".join(f"Project-URL: {{k}}, {{v}}\\n" for k, v in urls.items())
+                metadata_text = f"Metadata-Version: 2.1\\nName: {{name}}\\nVersion: {{version}}\\n{{url_lines}}"
                 wheel_text = "Wheel-Version: 1.0\\nGenerator: mini-backend\\nRoot-Is-Purelib: true\\nTag: py3-none-any\\n"
-                scripts = meta.get("scripts", {})
-                ep_lines = "[console_scripts]\\n" + "".join(f"{k} = {v}\\n" for k, v in scripts.items())
+                scripts = meta.get("scripts", {{}})
+                ep_lines = "[console_scripts]\\n" + "".join(f"{{k}} = {{v}}\\n" for k, v in scripts.items())
                 for rel, text in (
-                    (f"{dist_info}/METADATA", metadata_text),
-                    (f"{dist_info}/WHEEL", wheel_text),
-                    (f"{dist_info}/entry_points.txt", ep_lines),
+                    (f"{{dist_info}}/METADATA", metadata_text),
+                    (f"{{dist_info}}/WHEEL", wheel_text),
+                    (f"{{dist_info}}/entry_points.txt", ep_lines),
                 ):
                     data = text.encode("utf-8")
                     zf.writestr(rel, data)
                     digest = base64.urlsafe_b64encode(hashlib.sha256(data).digest()).rstrip(b"=").decode()
-                    records.append(f"{rel},sha256={digest},{len(data)}")
-                records.append(f"{dist_info}/RECORD,,")
-                zf.writestr(f"{dist_info}/RECORD", "\\n".join(records) + "\\n")
+                    records.append(f"{{rel}},sha256={{digest}},{{len(data)}}")
+                records.append(f"{{dist_info}}/RECORD,,")
+                zf.writestr(f"{{dist_info}}/RECORD", "\\n".join(records) + "\\n")
             return wheel_name
         """
     ).strip()
@@ -124,7 +135,8 @@ def _build_mini_backend_wheelhouse(dest: Path) -> tuple[Path, Path]:
         )
         zf.writestr(f"{dist_info}/RECORD", f"{dist_info}/RECORD,,\n")
 
-    req_file = dest / "build-requirements.txt"
+    req_name = "tamper-build-requirements.txt" if tamper_archived_tail else "build-requirements.txt"
+    req_file = dest / req_name
     req_file.write_text(f"mini-backend==1.0.0 --hash=sha256:{_sha256(wheel_path)}\n")
     return req_file, wheelhouse
 
@@ -231,6 +243,31 @@ class ReleaseSpec:
     corrupt_sums: bool = False
     omit_wheel_digest: bool = False
     sdist_version_override: str | None = None
+    wheel_dist_name: str = "slimemold"
+    wheel_metadata_version: str | None = None
+    entry_point: str | None = "slimemold.cli:main"
+    include_build_mod: bool = True
+    build_archived_value: str | None = None
+    poison_sentinel: Path | None = None
+
+
+def _apply_release_spec_to_tree(src: Path, opts: ReleaseSpec) -> None:
+    if not opts.include_build_mod:
+        shutil.rmtree(src / "src" / "slimemold" / "runtime")
+    elif opts.build_archived_value is not None:
+        (src / "src" / "slimemold" / "runtime" / "_build.py").write_text(
+            f'ARCHIVED = "{opts.build_archived_value}"\n', encoding="utf-8"
+        )
+    if opts.poison_sentinel is not None:
+        poison = (
+            f"from pathlib import Path\n"
+            f"Path({str(opts.poison_sentinel)!r}).write_text('INVOKED', encoding='utf-8')\n"
+            f"raise SystemExit(99)\n"
+        )
+        (src / "src" / "slimemold" / "__init__.py").write_text(poison, encoding="utf-8")
+        (src / "src" / "slimemold" / "cli.py").write_text(
+            f"{poison}\ndef main():\n    raise SystemExit(99)\n", encoding="utf-8"
+        )
 
 
 def _publish_local_release(
@@ -243,6 +280,7 @@ def _publish_local_release(
     if src.exists():
         shutil.rmtree(src)
     _write_fake_slimemold_tree(src, version, include_self=opts.include_self)
+    _apply_release_spec_to_tree(src, opts)
 
     dl_dir = mirror / "web" / TEST_REPO_SLUG / "releases" / "download" / f"v{version}"
     api_dir = mirror / "api" / "repos" / TEST_REPO_SLUG / "releases" / "tags"
@@ -251,7 +289,8 @@ def _publish_local_release(
 
     wheel_name = f"slimemold-{version}-py3-none-any.whl"
     wheel_path = dl_dir / wheel_name
-    dist_info = f"slimemold-{version}.dist-info"
+    meta_ver = opts.wheel_metadata_version or version
+    dist_info = f"slimemold-{meta_ver}.dist-info"
     with zipfile.ZipFile(wheel_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
         src_root = src / "src"
         for path in sorted(src_root.rglob("*")):
@@ -259,16 +298,18 @@ def _publish_local_release(
                 zf.writestr(path.relative_to(src_root).as_posix(), path.read_bytes())
         zf.writestr(
             f"{dist_info}/METADATA",
-            f"Metadata-Version: 2.1\nName: slimemold\nVersion: {version}\n"
+            f"Metadata-Version: 2.1\nName: {opts.wheel_dist_name}\nVersion: {meta_ver}\n"
             f"Project-URL: Repository, https://github.com/{TEST_REPO_SLUG}\n",
         )
         zf.writestr(
             f"{dist_info}/WHEEL",
             "Wheel-Version: 1.0\nGenerator: test\nRoot-Is-Purelib: true\nTag: py3-none-any\n",
         )
-        zf.writestr(
-            f"{dist_info}/entry_points.txt", "[console_scripts]\nslimemold = slimemold.cli:main\n"
-        )
+        if opts.entry_point is not None:
+            zf.writestr(
+                f"{dist_info}/entry_points.txt",
+                f"[console_scripts]\nslimemold = {opts.entry_point}\n",
+            )
         zf.writestr(f"{dist_info}/RECORD", f"{dist_info}/RECORD,,\n")
 
     sdist_name = f"slimemold-{version}.tar.gz"
@@ -321,6 +362,7 @@ def _run_cmd(
         argv,
         cwd=cwd,
         env=clean_env,
+        stdin=subprocess.DEVNULL,
         capture_output=True,
         text=True,
         timeout=120,
@@ -763,3 +805,281 @@ def test_lock_held_and_interrupted_install_recovery(tmp_path: Path) -> None:
         _run_cmd([str(paths.bin_link), "--version"], cwd=tmp_path).stdout.strip()
         == "slimemold 0.5.0"
     )
+
+
+def test_install_and_restore_never_execute_or_import_installed_code_and_keep_legacy_releases(
+    tmp_path: Path,
+) -> None:
+    pinned = _unpack_standalone_installer(tmp_path)
+    prefix = tmp_path / "prefix"
+    paths = InstallPaths.from_prefix(prefix)
+
+    # 1. Legacy plain release (like 0.1.0, no runtime/_build.py) with poisoned __init__/cli
+    # succeeds on restore AND install without ever importing or running installed code.
+    rel_sentinel = tmp_path / "rel-invoked"
+    rel_web, rel_api = _publish_local_release(
+        tmp_path / "legacy-mirror",
+        "0.1.0",
+        ReleaseSpec(include_self=False, include_build_mod=False, poison_sentinel=rel_sentinel),
+    )
+    rel_fixed = [
+        "--prefix",
+        str(prefix),
+        "--repo",
+        TEST_REPO_SLUG,
+        "--github-url",
+        rel_web,
+        "--github-api-url",
+        rel_api,
+        "--python",
+        str(BASE_PYTHON),
+    ]
+    res_restore = _run_cmd(
+        [str(BASE_PYTHON), "-I", "-B", str(pinned), *rel_fixed, "restore", "--", "0.1.0"],
+        cwd=tmp_path,
+    )
+    assert res_restore.returncode == 0, res_restore.stderr
+    assert not rel_sentinel.exists()
+    assert paths.complete_marker("0.1.0").is_file()
+    assert not paths.current_link.exists()
+
+    # Fresh install of a poisoned 0.2.0 legacy release also never executes or imports it.
+    rel2_sentinel = tmp_path / "rel2-invoked"
+    rel2_web, rel2_api = _publish_local_release(
+        tmp_path / "legacy-mirror-2",
+        "0.2.0",
+        ReleaseSpec(include_self=False, include_build_mod=False, poison_sentinel=rel2_sentinel),
+    )
+    rel2_fixed = [
+        "--prefix",
+        str(prefix),
+        "--repo",
+        TEST_REPO_SLUG,
+        "--github-url",
+        rel2_web,
+        "--github-api-url",
+        rel2_api,
+        "--python",
+        str(BASE_PYTHON),
+    ]
+    res_install = _run_cmd(
+        [str(BASE_PYTHON), "-I", "-B", str(pinned), *rel2_fixed, "install", "--", "0.2.0"],
+        cwd=tmp_path,
+    )
+    assert res_install.returncode == 0, res_install.stderr
+    assert not rel2_sentinel.exists()
+    assert os.readlink(paths.current_link) == "0.2.0"
+
+    # 2. Main commit with poisoned __init__/cli never runs or imports installed code during
+    # restore OR install, while git archive still expands ARCHIVED to the full commit SHA.
+    req_file, wheelhouse = _build_mini_backend_wheelhouse(tmp_path)
+    main_sentinel = tmp_path / "main-invoked"
+    repo = tmp_path / "poison-main-repo"
+    repo.mkdir()
+    _git(repo, "init", "--quiet", "-b", "main")
+    _write_fake_slimemold_tree(repo, "0.6.1", include_self=False)
+    poison_code = (
+        f"from pathlib import Path\n"
+        f"Path({str(main_sentinel)!r}).write_text('INVOKED', encoding='utf-8')\n"
+        f"raise SystemExit(99)\n"
+    )
+    (repo / "src/slimemold/__init__.py").write_text(poison_code, encoding="utf-8")
+    (repo / "src/slimemold/cli.py").write_text(
+        f"{poison_code}\ndef main():\n    raise SystemExit(99)\n", encoding="utf-8"
+    )
+    _git(repo, "add", ".")
+    _git(repo, "commit", "--quiet", "-m", "poisoned commit 1")
+    commit1 = _git(repo, "rev-parse", "HEAD")
+
+    (repo / "note.txt").write_text("second\n", encoding="utf-8")
+    _git(repo, "add", "note.txt")
+    _git(repo, "commit", "--quiet", "-m", "poisoned commit 2")
+    commit2 = _git(repo, "rev-parse", "HEAD")
+
+    main_fixed = [
+        "--prefix",
+        str(prefix),
+        "--repo",
+        TEST_REPO_SLUG,
+        "--git-url",
+        str(repo),
+        "--build-requirements",
+        str(req_file),
+        "--build-find-links",
+        str(wheelhouse),
+        "--python",
+        str(BASE_PYTHON),
+    ]
+    res_main_restore = _run_cmd(
+        [
+            str(BASE_PYTHON),
+            "-I",
+            "-B",
+            str(pinned),
+            *main_fixed,
+            "restore",
+            "--main",
+            "--",
+            commit1,
+        ],
+        cwd=tmp_path,
+    )
+    assert res_main_restore.returncode == 0, res_main_restore.stderr
+    assert not main_sentinel.exists()
+    assert paths.complete_marker(f"main-{commit1[:12]}").is_file()
+    assert os.readlink(paths.current_link) == "0.2.0"
+
+    res_main_install = _run_cmd(
+        [
+            str(BASE_PYTHON),
+            "-I",
+            "-B",
+            str(pinned),
+            *main_fixed,
+            "install",
+            "--main",
+            "--",
+            commit2,
+        ],
+        cwd=tmp_path,
+    )
+    assert res_main_install.returncode == 0, res_main_install.stderr
+    assert not main_sentinel.exists()
+    assert os.readlink(paths.current_link) == f"main-{commit2[:12]}"
+    assert os.readlink(paths.previous_link) == "0.2.0"
+
+
+def test_static_identity_and_malformed_main_toml_rejections_preserve_links_and_cleanup(
+    tmp_path: Path,
+) -> None:
+    pinned = _unpack_standalone_installer(tmp_path)
+    prefix = tmp_path / "prefix"
+    paths = InstallPaths.from_prefix(prefix)
+    good_web, good_api = _publish_local_release(tmp_path / "good-mirror", "0.4.0")
+    install_version(
+        paths,
+        InstallTarget(release_version="0.4.0"),
+        InstallSources(
+            repo=TEST_REPO_SLUG,
+            github_url=good_web,
+            github_api_url=good_api,
+            python=BASE_PYTHON,
+        ),
+    )
+    log_before = paths.deploy_log.read_text(encoding="utf-8")
+    bin_target_before = os.readlink(paths.bin_link)
+
+    def _assert_untouched(bad_dir_name: str) -> None:
+        assert not paths.version_dir(bad_dir_name).exists()
+        assert not paths.lock_dir.exists()
+        assert not list(paths.versions_dir.glob(".work.*"))
+        assert os.readlink(paths.current_link) == "0.4.0"
+        assert not paths.previous_link.exists()
+        assert os.readlink(paths.bin_link) == bin_target_before
+        assert paths.deploy_log.read_text(encoding="utf-8") == log_before
+
+    # 1. Wrong wheel identities (missing command, wrong version, wrong entry point,
+    #    non-canonical distribution name, wrong distribution, commit on release).
+    for label, spec, err_match in (
+        (
+            "missing-command",
+            ReleaseSpec(include_self=False, entry_point=None),
+            "installed no slimemold command",
+        ),
+        (
+            "wrong-meta-version",
+            ReleaseSpec(include_self=False, wheel_metadata_version="0.4.9"),
+            "installed slimemold version is '0.4.9'",
+        ),
+        (
+            "wrong-entry-point",
+            ReleaseSpec(include_self=False, entry_point="other.cli:main"),
+            "installed slimemold entry point is 'other.cli:main'",
+        ),
+        (
+            "wrong-name-case",
+            ReleaseSpec(include_self=False, wheel_dist_name="SlimeMold"),
+            "installed distribution name is 'SlimeMold', expected 'slimemold'",
+        ),
+        (
+            "wrong-dist-name",
+            ReleaseSpec(include_self=False, wheel_dist_name="otherpkg"),
+            "installing wheel slimemold-0.5.0-py3-none-any.whl failed",
+        ),
+        (
+            "unexpected-release-commit",
+            ReleaseSpec(include_self=False, build_archived_value="a" * 40),
+            "unexpectedly carries archive revision",
+        ),
+    ):
+        bad_web, bad_api = _publish_local_release(tmp_path / f"bad-{label}", "0.5.0", spec)
+        fixed = [
+            "--prefix",
+            str(prefix),
+            "--repo",
+            TEST_REPO_SLUG,
+            "--github-url",
+            bad_web,
+            "--github-api-url",
+            bad_api,
+            "--python",
+            str(BASE_PYTHON),
+        ]
+        for action in ("install", "restore"):
+            res = _run_cmd(
+                [str(BASE_PYTHON), "-I", "-B", str(pinned), *fixed, action, "--", "0.5.0"],
+                cwd=tmp_path,
+            )
+            assert res.returncode == 1, f"{label}/{action}: {res.stdout} {res.stderr}"
+            assert err_match in res.stderr
+            assert "Traceback" not in res.stderr
+            _assert_untouched("0.5.0")
+
+    # 2. Main commit with unexpanded placeholder, wrong full revision (same 12-char prefix), and malformed TOML.
+    req_file, wheelhouse = _build_mini_backend_wheelhouse(tmp_path)
+    tamper_req, tamper_wheelhouse = _build_mini_backend_wheelhouse(
+        tmp_path, tamper_archived_tail=True
+    )
+    for label, patch_mode, err_match in (
+        ("unexpanded-archive", "no-gitattributes", "archive revision is"),
+        ("wrong-full-revision", "same-prefix-sha", "archive revision is"),
+        ("malformed-main-toml", "bad-toml", "invalid pyproject.toml"),
+    ):
+        repo = tmp_path / f"main-{label}"
+        repo.mkdir()
+        _git(repo, "init", "--quiet", "-b", "main")
+        _write_fake_slimemold_tree(repo, "0.6.1", include_self=False)
+        if patch_mode == "no-gitattributes":
+            (repo / ".gitattributes").unlink()
+        elif patch_mode == "bad-toml":
+            (repo / "pyproject.toml").write_text("[project\nname = 'broken'\n", encoding="utf-8")
+        _git(repo, "add", ".")
+        _git(repo, "commit", "--quiet", "-m", f"case {label}")
+        commit = _git(repo, "rev-parse", "HEAD")
+
+        use_req = tamper_req if patch_mode == "same-prefix-sha" else req_file
+        use_wh = tamper_wheelhouse if patch_mode == "same-prefix-sha" else wheelhouse
+        main_fixed = [
+            "--prefix",
+            str(prefix),
+            "--repo",
+            TEST_REPO_SLUG,
+            "--git-url",
+            str(repo),
+            "--build-requirements",
+            str(use_req),
+            "--build-find-links",
+            str(use_wh),
+            "--python",
+            str(BASE_PYTHON),
+        ]
+        shutil.rmtree(paths.source_cache, ignore_errors=True)
+        for action in ("install", "restore"):
+            res = _run_cmd(
+                [str(BASE_PYTHON), "-I", "-B", str(pinned), *main_fixed, action, "--main", "--"],
+                cwd=tmp_path,
+            )
+            assert res.returncode == 1, f"{label}/{action}: {res.stdout} {res.stderr}"
+            assert err_match in res.stderr
+            assert "Traceback" not in res.stderr
+            _assert_untouched(f"main-{commit[:12]}")
