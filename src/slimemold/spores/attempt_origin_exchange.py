@@ -441,7 +441,7 @@ class OriginExchange[R](ABC):
         current = agy_transcript.snapshot(path)
         envelope = f"[bellhop {mid} from slimemold] {state.body}"
         tail = current.suffix(cursor) if current else None
-        text = agy_transcript.completed_reply(tail, envelope, bellhop_waiting=True)
+        text = agy_transcript.completed_reply(tail, envelope, queued_messages=True)
         if current is None or tail is None or text is None:
             return self._commit(state, fresh, cursor)
         if deadline > state.deadline:
