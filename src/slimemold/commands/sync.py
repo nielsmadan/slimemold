@@ -21,7 +21,17 @@ from slimemold.spores import spore_levels
 def add_sync(
     commands: "argparse._SubParsersAction[argparse.ArgumentParser]", config_home: Path
 ) -> None:
-    sync = commands.add_parser("sync", help="render agent launch config")
+    sync = commands.add_parser(
+        "sync",
+        help="replace the agents' start entries, prompt files and schedule",
+        description=(
+            "Replace the agents' start entries, their prompt files and the schedule (if one is "
+            "configured) at once: the command writes the installed configuration, not a report "
+            "of it. There is no preview; the files change as soon as it runs. With "
+            "--rules-commit, install only rules from that commit and leave the start entries, "
+            "prompt files and schedule alone."
+        ),
+    )
     sync.add_argument("--config", type=Path, default=config_home / "slimemold" / "config.toml")
     sync.add_argument(
         "--rules-commit", metavar="OID", help="install only rules from this full local commit ID"
