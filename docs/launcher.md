@@ -99,8 +99,9 @@ identity and no join hints:
   `-c check_for_update_on_startup=false`, `-c tui.resume_cwd="current"`,
   `-c notice.hide_rate_limit_model_nudge=true`, and—when `--dismiss-migration TARGET` is supplied
   from the home's `models_cache.json`—`-c notice.model_migrations={MODEL = TARGET}`. It does not
-  grant folder trust (`projects`) or hide full-access warnings: those stay with the home's own
-  configuration and the person at the terminal. `--` precedes `UUID` and `MESSAGE` so a message
+  pass per-invocation folder-trust overrides or hide full-access warnings: folder trust stays in
+  `config.toml` (including any clone roots synced by `[codex].trusted_clone_roots`) and with the
+  person at the terminal. `--` precedes `UUID` and `MESSAGE` so a message
   starting with `-` is never read as an option. Tested on Codex 0.179.0.
 
 - **Pi** is chosen by `--session` right after the harness and takes these arguments in this order
@@ -129,6 +130,38 @@ environment to the allowed names (setting `CLAUDE_CONFIG_DIR`, `CODEX_HOME` or
 `PI_CODING_AGENT_DIR` from the record's `home_variable`, defaulting to `CLAUDE_CONFIG_DIR` for
 earlier Claude records) and executes the launcher. So tmux gets no text of the caller to interpret,
 and no secret appears in an argument or in the record.
+
+## Codex repository trust
+
+Codex keys a Git worktree's folder trust to its main clone's `[projects."<clone_root>"]` table in
+`CODEX_HOME/config.toml`. To start unattended Codex sessions in worktrees without a folder-trust
+prompt, set `trusted_clone_roots` under `[codex]` in `launcher.toml`:
+
+```toml
+[codex]
+home = "~/example/homes/codex"
+trusted_clone_roots = ["~/example/repos"]
+```
+
+Each entry must be an absolute path or start with `~/` (expanded against the account's home), with
+no `..` components. `trusted_clone_roots` is accepted only under `[codex]` and defaults to empty.
+
+Before executing any Codex role (`codex`, `codex-server`, `codex-ui`) when `trusted_clone_roots` is
+non-empty, the launcher scans each existing root directory for direct non-symlink subdirectories
+containing `.git` and ensures each resolved clone path has a `[projects."<resolved_path>"]` entry
+with `trust_level = "trusted"` in `[codex].home / "config.toml"`:
+
+- Existing `[projects."<path>"]` entries are never overwritten or altered, even if set to
+  `"untrusted"` or carrying additional keys; only missing entries are appended.
+- When all discovered clones are already present in `config.toml` (or no clones or root directories
+  exist yet), the launcher returns without writing `config.toml` or creating a lock file.
+- When entries must be added, concurrent launches serialize on a sidecar lock file
+  (`.codex-trust.lock` in `[codex].home`), re-read `config.toml` under the lock, and write
+  atomically (`fsync` + `os.replace`, preserving existing file mode or `0o600` for a new file).
+- A symlinked or unparseable `config.toml` is refused rather than overwritten.
+
+When rolling back to a Slime Mold build that predates `trusted_clone_roots`, remove
+`trusted_clone_roots` from `launcher.toml` first: an older build rejects unknown keys.
 
 ## Sandbox dispatched workers
 

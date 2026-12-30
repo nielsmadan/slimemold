@@ -852,6 +852,7 @@ def test_the_example_file_is_valid(tmp_path: Path) -> None:
     example.write_text(text)
     file = read_launcher_file(example, tmp_path)
     assert file.harnesses.keys() == {"claude", "codex", "pi", "antigravity", "opencode"}
+    assert file.harnesses["codex"].trusted_clone_roots == (tmp_path / "example/repos",)
 
     uncommented = "\n".join(
         line[2:]
@@ -891,6 +892,38 @@ HOME = {"claude": {"home": "/fixture"}}
         ({"claude": {"home": "/fixture", "model": "x"}}, "unknown keys in claude: 'model'"),
         ({"pass": ["PRATFALL_RUN_LOG"]}, "PRATFALL_RUN_LOG is not configurable"),
         ({"env": {"PRATFALL_RUN_LOG": "~/runs"}}, "PRATFALL_RUN_LOG is not configurable"),
+        (
+            {"claude": {"home": "/fixture", "trusted_clone_roots": ["/repos"]}},
+            "unknown keys in claude: 'trusted_clone_roots'",
+        ),
+        (
+            {"pi": {"home": "/fixture", "trusted_clone_roots": ["/repos"]}},
+            "unknown keys in pi: 'trusted_clone_roots'",
+        ),
+        (
+            {"codex": {"home": "/fixture", "trusted_clone_roots": "/repos"}},
+            "trusted_clone_roots: expected a list of strings",
+        ),
+        (
+            {"codex": {"home": "/fixture", "trusted_clone_roots": [""]}},
+            "trusted_clone_roots: expected a non-empty printable string",
+        ),
+        (
+            {"codex": {"home": "/fixture", "trusted_clone_roots": [123]}},
+            "trusted_clone_roots: expected a non-empty printable string",
+        ),
+        (
+            {"codex": {"home": "/fixture", "trusted_clone_roots": ["relative/repos"]}},
+            "codex.trusted_clone_roots: expected an absolute path",
+        ),
+        (
+            {"codex": {"home": "/fixture", "trusted_clone_roots": ["/repos/../other"]}},
+            "codex.trusted_clone_roots: path must not contain '..'",
+        ),
+        (
+            {"codex": {"home": "/fixture", "trusted_clone_roots": ["~/../other"]}},
+            "codex.trusted_clone_roots: path must not contain '..'",
+        ),
         ({"pass": ["SSH_AUTH_SOCK"]}, "SSH_AUTH_SOCK is not configurable"),
         ({"env": {"SLIMEMOLD_LAUNCH_ID": "x"}}, "not configurable"),
         ({"env": {"PATH": "/fixture"}}, "PATH is not configurable"),
@@ -971,6 +1004,90 @@ HOME = {"claude": {"home": "/fixture"}}
 def test_a_wrong_entry_is_named(data: dict[str, object], message: str) -> None:
     with pytest.raises(ValueError, match=re.escape(message)):
         parse_launcher_file({**HOME, **data}, Path("/account"), "digest")
+
+
+def test_codex_trusted_clone_roots_parses_and_expands_home() -> None:
+    parsed = parse_launcher_file(
+        {
+            "codex": {
+                "home": "~/homes/codex",
+                "trusted_clone_roots": ["~/repos", "/srv/clones", "~/repos"],
+            }
+        },
+        Path("/account"),
+        "digest",
+    )
+    assert parsed.harnesses["codex"].trusted_clone_roots == (
+        Path("/account/repos"),
+        Path("/srv/clones"),
+    )
+    default_parsed = parse_launcher_file(
+        {"codex": {"home": "~/homes/codex"}}, Path("/account"), "digest"
+    )
+    assert default_parsed.harnesses["codex"].trusted_clone_roots == ()
+
+
+@pytest.mark.parametrize("role", ["codex-server", "codex-ui"])
+def test_codex_launch_syncs_trusted_clone_roots(site: Installation, role: str) -> None:
+    repos = site.home / "repos"
+    repo_a = repos / "alpha"
+    (repo_a / ".git").mkdir(parents=True)
+    site.write(
+        site.toml().replace(
+            '[codex]\nhome = "~/homes/codex"\n',
+            '[codex]\nhome = "~/homes/codex"\ntrusted_clone_roots = ["~/repos"]\n',
+        )
+    )
+    site.launch(role)
+    config_path = site.home / "homes/codex/config.toml"
+    assert config_path.is_file()
+    text = config_path.read_text(encoding="utf-8")
+    assert f'[projects."{repo_a.resolve()}"]\ntrust_level = "trusted"\n' in text
+
+
+def test_codex_resume_launch_syncs_trusted_clone_roots(site: Installation) -> None:
+    repos = site.home / "repos"
+    repo_a = repos / "alpha"
+    (repo_a / ".git").mkdir(parents=True)
+    site.write(
+        site.toml().replace(
+            '[codex]\nhome = "~/homes/codex"\n',
+            '[codex]\nhome = "~/homes/codex"\ntrusted_clone_roots = ["~/repos"]\n',
+        )
+    )
+    done = site.run(
+        "codex",
+        "--side",
+        "--model",
+        "model",
+        "--effort",
+        "high",
+        "--cd",
+        str(repo_a),
+        "--notice-file",
+        str(site.prompt),
+        "--",
+        MESSAGE,
+    )
+    assert done.returncode == 0, done.stderr
+    config_path = site.home / "homes/codex/config.toml"
+    assert f'[projects."{repo_a.resolve()}"]\ntrust_level = "trusted"\n' in config_path.read_text(
+        encoding="utf-8"
+    )
+
+
+def test_non_codex_launch_does_not_touch_codex_config(site: Installation) -> None:
+    repos = site.home / "repos"
+    (repos / "alpha" / ".git").mkdir(parents=True)
+    site.write(
+        site.toml().replace(
+            '[codex]\nhome = "~/homes/codex"\n',
+            '[codex]\nhome = "~/homes/codex"\ntrusted_clone_roots = ["~/repos"]\n',
+        )
+    )
+    site.launch("claude")
+    assert not (site.home / "homes/codex/config.toml").exists()
+    assert not (site.home / "homes/codex/.codex-trust.lock").exists()
 
 
 def test_opencode_env_allows_and_expands_opencode_db() -> None:
