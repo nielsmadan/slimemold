@@ -20,6 +20,8 @@ SAMPLE_CLOCK_SKEW = 5
 OWNER_WAIT = 15 * 60
 OUTAGE_WAIT = 15 * 60
 OUTAGE_GAP = 15 * 60
+CRITICAL_DISK_COOLDOWN = 60 * 60
+DISK_STAGE = "disk-critical-"
 RETRY_DELAY = 5 * 60
 RETRY_WINDOW = 2 * 60 * 60
 RETENTION = 3 * 24 * 60 * 60
@@ -103,6 +105,11 @@ class Finding:
     critical: bool
     recovering: bool
     memory_processes_unavailable: bool = False
+    critical_since: int | None = None
+
+    @property
+    def critical_stage(self) -> str:
+        return f"{DISK_STAGE}{self.critical_since or 0}" if self.kind == "disk" else "critical"
 
 
 @dataclass(frozen=True)
@@ -199,6 +206,7 @@ def parse_finding(value: object) -> Finding | None:
         or (kind == "disk" and value.get("severity") == "critical"),
         value.get("recovering") is True,
         memory_unavailable,
+        since if kind == "disk" and type(since := value.get("critical_since")) is int else None,
     )
 
 
@@ -326,21 +334,31 @@ def finding_signal(
     phases: Mapping[tuple[str, str], Phase],
     tracked: frozenset[str] | None,
     now: int,
+    *,
+    cooling: bool = False,
 ) -> Signal | None:
     if finding.recovering:
         return None
     episode, label = finding.episode, KINDS[finding.kind]
-    initial, critical = (phases.get((episode, stage)) for stage in ("initial", "critical"))
+    stage = finding.critical_stage
+    initial, critical = (phases.get((episode, name)) for name in ("initial", stage))
     accepted = max(
-        (phase.accepted for phase in (initial, critical) if phase and phase.accepted is not None),
+        (
+            phase.accepted
+            for (known, name), phase in phases.items()
+            if known == episode
+            and (name in ("initial", "critical") or name.startswith(DISK_STAGE))
+            and phase.accepted is not None
+        ),
         default=None,
     )
+    held_back = finding.kind == "disk" and cooling
     critical_pending = critical is not None and critical.token is not None
     summary = _memory_summary(finding)
-    if (finding.critical and critical is None) or (
+    if (finding.critical and critical is None and not held_back) or (
         critical_pending and (finding.critical or accepted is None)
     ):
-        return Signal(episode, "critical", 0, f"Review critical {label} {episode}.{summary}")
+        return Signal(episode, stage, 0, f"Review critical {label} {episode}.{summary}")
     if not finding.critical and accepted is None and (initial is None or initial.token is not None):
         return Signal(
             episode, "initial", 2, f"Review sustained {label} finding {episode}.{summary}"
@@ -353,6 +371,17 @@ def finding_signal(
     ):
         return Signal(episode, "followup", 3, f"Check for an owner update on finding {episode}.")
     return None
+
+
+def disk_cooling(db: sqlite3.Connection, monitor: str, now: int) -> bool:
+    latest = db.execute(
+        "SELECT MAX(COALESCE(phases.accepted, wakes.created)) FROM phases "
+        "LEFT JOIN wakes ON wakes.token = phases.token "
+        "WHERE phases.monitor = ? AND phases.stage LIKE ? || '%' "
+        "AND (phases.accepted IS NOT NULL OR wakes.message IS NOT NULL)",
+        (monitor, DISK_STAGE),
+    ).fetchone()[0]
+    return latest is not None and 0 <= now - latest < CRITICAL_DISK_COOLDOWN
 
 
 def prune(db: sqlite3.Connection, now: int) -> None:
@@ -452,8 +481,8 @@ def prepare(
     seen.update(item.key for item in owner_reviews)
     db.executemany(
         "UPDATE phases SET seen = ? WHERE monitor = ? AND episode = ? "
-        "AND stage IN ('initial', 'critical', 'followup')",
-        ((now, monitor, item.episode) for item in view.findings),
+        "AND (stage IN ('initial', 'critical', 'followup') OR stage LIKE ? || '%')",
+        ((now, monitor, item.episode, DISK_STAGE) for item in view.findings),
     )
     db.execute(
         "UPDATE phases SET seen = ? WHERE monitor = ? AND episode IN (SELECT episode FROM gaps)",
@@ -464,10 +493,11 @@ def prepare(
         ((now, monitor, *key) for key in seen),
     )
     db.execute("DELETE FROM phases WHERE token IS NULL AND seen < ?", (now - RETENTION,))
+    cooling = disk_cooling(db, monitor, now)
     findings = [
         signal
         for finding in view.findings
-        if (signal := finding_signal(finding, phases, tracked, now)) is not None
+        if (signal := finding_signal(finding, phases, tracked, now, cooling=cooling)) is not None
     ]
     signals = sorted(
         [*coverage, *checks, *owner_reviews, *findings], key=lambda item: item.priority

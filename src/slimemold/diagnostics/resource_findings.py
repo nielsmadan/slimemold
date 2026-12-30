@@ -11,6 +11,7 @@ PRESSURE_SECONDS = 300
 COUNTER_SECONDS = 300
 COUNTER_LINE = 0.8
 GAP_SECONDS = 150
+DISK_HOLD_SECONDS = 15 * 60
 SLEEP_SECONDS = 1
 TOP_PROCESSES = 8
 INCOMPLETE_INVENTORY = {"process_inventory_partial", "process_inventory_unavailable"}
@@ -111,6 +112,7 @@ class Measurement:
     usage: float | None = None
     immediate: bool = False
     sustain_seconds: int | None = None
+    undetermined: bool = False
 
 
 @dataclass(frozen=True)
@@ -287,11 +289,7 @@ def machine_measurements(previous: Reading | None, current: Reading) -> dict[Sub
             and previous["pressure"] == "critical",
         )
     disk = current.get("disk")
-    if (
-        disk is not None
-        and (thresholds := disk.get("thresholds")) is not None
-        and not warning_unknown(disk)
-    ):
+    if disk is not None and (thresholds := disk.get("thresholds")) is not None:
         severity = disk["severity"]
         result[("disk", disk["path"])] = Measurement(
             severity is not None,
@@ -300,6 +298,7 @@ def machine_measurements(previous: Reading | None, current: Reading) -> dict[Sub
             else dict(disk),
             immediate=severity == "critical",
             sustain_seconds=thresholds["window_seconds"],
+            undetermined=warning_unknown(disk),
         )
     return result
 
@@ -327,6 +326,32 @@ def usage_bound(prior: float | None, now: float | None, *, lower: bool) -> float
     return min(prior, now) if lower else max(prior, now)
 
 
+def carried_details(
+    measurement: Measurement, prior: Window | None, now: Reading
+) -> dict[str, object]:
+    before = prior.details if prior is not None else {}
+    details: dict[str, object] = {
+        **{key: before[key] for key in ("breach", "critical_since") if key in before},
+        **measurement.details,
+    }
+    if details.get("severity") == "critical" and before.get("severity") != "critical":
+        details["critical_since"] = now["at"]
+    return details
+
+
+def breached_available(prior: Window) -> bool:
+    breach = cast(dict[str, object], prior.details["breach"])
+    return breach["reason"] == "available_low"
+
+
+def holds_disk(prior: Window, observed: Measurement | None, now: Reading) -> bool:
+    if now["elapsed"] - prior.elapsed > DISK_HOLD_SECONDS:
+        return False
+    if observed is None:
+        return now.get("disk") is None
+    return observed.undetermined and breached_available(prior)
+
+
 def track(
     kind: str, measurement: Measurement, prior: Window | None, now: Reading, start: Reading
 ) -> Window:
@@ -352,7 +377,7 @@ def track(
         "active" if active else "pending",
         usage_bound(streak.min_usage if streak else None, measurement.usage, lower=True),
         usage_bound(streak.max_usage if streak else None, measurement.usage, lower=False),
-        measurement.details,
+        carried_details(measurement, prior, now),
     )
 
 
@@ -399,6 +424,8 @@ def advance(
         if observed is not None and observed.high:
             start = comparable.reading if kind in CPU_KINDS and comparable else now
             open_windows[subject] = track(kind, observed, prior, now, start)
+        elif prior is not None and kind == "disk" and holds_disk(prior, observed, now):
+            open_windows[subject] = prior
         elif prior is not None and prior.status == "active":
             keep, finish = follow_up(kind, prior, observed, current)
             if keep is not None:
@@ -412,6 +439,8 @@ def follow_up(
     kind: str, prior: Window, observed: Measurement | None, current: Snapshot
 ) -> tuple[Window | None, dict[str, object] | None]:
     now = current.reading
+    if observed is not None and observed.undetermined and breached_available(prior):
+        observed = None
     if observed is None:
         absence = process_absence(prior, current) if kind == "process_cpu" else None
         if absence:
@@ -427,9 +456,7 @@ def follow_up(
         at=now["at"],
         elapsed=now["elapsed"],
         awake=now["awake"],
-        details={**observed.details, "breach": prior.details["breach"]}
-        if "breach" in prior.details
-        else observed.details,
+        details=carried_details(observed, prior, now),
         recovering=True,
     )
     if prior.recovering:

@@ -429,11 +429,13 @@ def delivery_report(path: Path) -> dict[str, object]:
             recovering,
             memory_unavailable,
             severity,
+            critical_since,
         ) in connection.execute(
             """SELECT id, kind, json_extract(body, '$.details.pressure'),
                       json_extract(body, '$.recovering'),
                       json_type(body, '$.details.memory_processes_unavailable') = 'true',
-                      json_extract(body, '$.details.severity')
+                      json_extract(body, '$.details.severity'),
+                      json_extract(body, '$.details.critical_since')
                FROM windows
                WHERE status = 'active' ORDER BY started_elapsed, id"""
         ):
@@ -446,7 +448,7 @@ def delivery_report(path: Path) -> dict[str, object]:
             if memory_unavailable:
                 item["memory_processes_unavailable"] = True
             if kind == "disk":
-                item["severity"] = severity
+                item.update(severity=severity, critical_since=critical_since)
             active.append(item)
         resolved = [
             {"id": ident, "status": "resolved"}

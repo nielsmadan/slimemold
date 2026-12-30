@@ -225,6 +225,10 @@ def _disk(value: object) -> DiskPolicy:
             f"disk.window_seconds must be a positive whole number, at most {MAX_WINDOW_SECONDS}"
         )
     tiers = _tiers(value["build_tiers"]) if "build_tiers" in value else ()
+    if floor is not None and tiers and floor > tiers[0].stop_free_bytes:
+        raise ValueError(
+            "disk.free_floor_gib must be at or below stop_free_gib of the first build tier"
+        )
     return DiskPolicy(path, warning, floor, window, tiers)
 
 

@@ -869,7 +869,7 @@ monitor = "resource-keeper"
 [disk]
 path = "/"                   # any path on the volume; default "/"
 available_warning_gib = 100
-free_floor_gib = 15          # at or below available_warning_gib
+free_floor_gib = 15          # at or below available_warning_gib and the first stop_free_gib
 window_seconds = 300         # default 300, at most 86400
 
 [[disk.build_tiers]]         # one build at a time
@@ -885,7 +885,11 @@ start_available_gib = 200
 stop_available_gib = 160
 ```
 
-A value equal to its limit is healthy. Free space below `free_floor_gib` opens a critical `disk` finding on the first reading. Available space below `available_warning_gib` opens a warning after `window_seconds`. Two healthy readings in a row resolve either. While a limit is crossed, `severity` is `critical` or `warning` and `reason` is `free_floor` or `available_low`. `breach` keeps the last of these when the reading is healthy again or the finding has closed; `reason` of a closed finding says why it closed.
+A value equal to its limit is healthy. Free space below `free_floor_gib` opens a critical `disk` finding on the first reading. Available space below `available_warning_gib` opens a warning after `window_seconds`. Two healthy readings in a row resolve either. When only the available figure is missing, free space alone decides whether a fall below the floor is over. An open finding survives failed readings or a missing available figure for up to 15 minutes, then closes as `unknown`.
+
+Each fall below the floor wakes the monitor, also when low available space keeps the same finding open in between, but critical disk space wakes it at most once an hour. If free space is still below the floor when that hour ends, the wake follows then.
+
+While a limit is crossed, `severity` is `critical` or `warning` and `reason` is `free_floor` or `available_low`. `breach` keeps the last of these when the reading is healthy again or the finding has closed; `reason` of a closed finding says why it closed.
 
 A failed probe adds `disk_unavailable` to `issues`; each of the two figures has two seconds to answer. An invalid `resources.toml` adds `disk_policy_unavailable` and skips the disk figures. The rest of the reading is still stored. An invalid `[disk]` table does not stop the monitor's wakes, and it hears of a gap that lasts.
 

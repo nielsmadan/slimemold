@@ -568,15 +568,33 @@ def test_disk_finding_resolves_after_two_healthy_readings(path: Path) -> None:
     assert closed["breach"] == {"severity": "critical", "reason": "free_floor"}
 
 
-def test_disk_finding_becomes_unknown_when_the_reading_fails(path: Path) -> None:
+def record_unknown(path: Path, seconds: int, free: int) -> None:
+    disk = DiskReading("/", 1_000, free, free, "statvfs", available_known=False)
+    assert record(path, replace(frame(seconds), disk=disk), {}, (), DISK_POLICY)
+
+
+def record_failed(path: Path, seconds: int) -> None:
+    sample = replace(frame(seconds), issues=("disk_unavailable",))
+    assert record(path, sample, {}, (), DISK_POLICY)
+
+
+def test_disk_finding_survives_a_failed_reading(path: Path) -> None:
     record_disk(path, (0, 9, 900))
-    assert record(path, replace(frame(60), issues=("disk_unavailable",)), {}, (), DISK_POLICY)
+    (before,) = rows(report(path), "findings")
+    record_failed(path, 60)
+    record_disk(path, (120, 9, 900))
+    (after,) = rows(report(path), "findings")
+    assert after["id"] == before["id"]
+
+
+def test_disk_finding_becomes_unknown_when_readings_keep_failing(path: Path) -> None:
+    record_disk(path, (0, 9, 900))
+    for seconds in range(60, 901, 60):
+        record_failed(path, seconds)
+    assert len(rows(report(path), "findings")) == 1
+    record_failed(path, 960)
     (closed,) = rows(report(path), "recent_findings")
-    assert (closed["kind"], closed["status"], closed["reason"]) == (
-        "disk",
-        "unknown",
-        "reading_unavailable",
-    )
+    assert (closed["status"], closed["reason"]) == ("unknown", "reading_unavailable")
 
 
 def test_stored_disk_data_keeps_the_shape_older_builds_load(path: Path) -> None:
@@ -617,9 +635,38 @@ def test_changed_disk_path_closes_the_old_finding(path: Path) -> None:
     assert (closed["path"], closed["status"]) == ("/", "unknown")
 
 
-def test_missing_available_figure_does_not_resolve_a_warning(path: Path) -> None:
+def test_missing_available_figure_keeps_the_pending_window(path: Path) -> None:
+    record_disk(path, (0, 50, 99))
+    record_unknown(path, 60, 50)
+    record_disk(path, (120, 50, 99))
+    (finding,) = rows(report(path), "findings")
+    assert (finding["reason"], finding["duration_seconds"]) == ("available_low", 120)
+
+
+def test_missing_available_figure_closes_a_warning_only_after_the_hold(path: Path) -> None:
     record_disk(path, (0, 50, 99), (60, 50, 99), (120, 50, 99))
-    unknown = DiskReading("/", 1_000, 50, 50, "statvfs", available_known=False)
-    assert record(path, replace(frame(180), disk=unknown), {}, (), DISK_POLICY)
+    for seconds in range(180, 1021, 60):
+        record_unknown(path, seconds, 50)
+    assert len(rows(report(path), "findings")) == 1
+    record_unknown(path, 1080, 50)
     (closed,) = rows(report(path), "recent_findings")
     assert (closed["status"], closed["reason"]) == ("unknown", "reading_unavailable")
+
+
+def test_free_floor_recovery_needs_no_available_figure(path: Path) -> None:
+    record_disk(path, (0, 9, 900))
+    record_unknown(path, 60, 50)
+    (finding,) = rows(report(path), "findings")
+    assert finding["recovering"] is True
+    record_unknown(path, 120, 50)
+    (closed,) = rows(report(path), "recent_findings")
+    assert (closed["status"], closed["reason"]) == ("resolved", "healthy_readings")
+
+
+def test_each_fall_below_the_floor_is_dated(path: Path) -> None:
+    dates = []
+    for seconds, free in ((0, 9), (60, 9), (120, 50), (180, 9)):
+        record_disk(path, (seconds, free, 99))
+        (finding,) = rows(resource_history.delivery_report(path), "findings")
+        dates.append(finding["critical_since"] - AT)
+    assert dates == [0, 0, 0, 180]

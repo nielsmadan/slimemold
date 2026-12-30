@@ -18,7 +18,7 @@ monitor = "observer"
 [disk]
 path = "/example"
 available_warning_gib = 100
-free_floor_gib = 10.5
+free_floor_gib = 9.5
 window_seconds = 120
 [[disk.build_tiers]]
 start_free_gib = 20
@@ -60,7 +60,7 @@ def disk(free: int, available: int) -> DiskReading:
 
 def test_full_configuration(tmp_path: Path) -> None:
     assert resource_policy.load(written(tmp_path, FULL)) == ResourceConfig(
-        "observer", DiskPolicy("/example", 100 * GIB, 21 * GIB // 2, 120, TIERS)
+        "observer", DiskPolicy("/example", 100 * GIB, 19 * GIB // 2, 120, TIERS)
     )
 
 
@@ -98,6 +98,11 @@ def test_missing_configuration(tmp_path: Path) -> None:
         ),
         pytest.param("path = 3", "absolute path", id="path-number"),
         pytest.param(r'path = "/a\u0000b"', "absolute path", id="path-with-nul"),
+        pytest.param(
+            f"free_floor_gib = 1.5\nbuild_tiers = [{TIER}]",
+            "first build tier",
+            id="floor-above-stop",
+        ),
         pytest.param("window_seconds = 0", "window_seconds must be", id="zero-window"),
         pytest.param("window_seconds = 86401", "window_seconds must be", id="long-window"),
         pytest.param("window_seconds = true", "window_seconds must be", id="boolean-window"),
@@ -181,6 +186,7 @@ def test_capacity_is_unknown_without_tiers() -> None:
             id="start-equals-stop",
         ),
         pytest.param(f"build_tiers = [{TIER}, {TIER}]", id="equal-tiers"),
+        pytest.param(f"free_floor_gib = 1\nbuild_tiers = [{TIER}]", id="floor-equals-stop"),
     ],
 )
 def test_equal_limits_are_valid(tmp_path: Path, settings: str) -> None:
