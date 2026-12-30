@@ -293,6 +293,34 @@ def test_concurrent_first_creation_preserves_new_file_and_appends_missing(
     }
 
 
+def test_concurrent_chmod_is_preserved_on_retry(tmp_path: Path) -> None:
+    codex_home = tmp_path / "codex"
+    codex_home.mkdir()
+    root = tmp_path / "repos"
+    clone = _make_clone(root, "alpha")
+    config_path = codex_home / CONFIG_NAME
+    config_path.write_text('model = "example"\n', encoding="utf-8")
+    config_path.chmod(0o640)
+
+    calls = 0
+
+    def tighten_mode() -> None:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            config_path.chmod(0o600)
+
+    ensure_codex_trusted_clone_roots(codex_home, (root,), _before_publish=tighten_mode)
+
+    assert calls == 2
+    assert stat.S_IMODE(config_path.stat().st_mode) == 0o600
+    parsed = tomllib.loads(config_path.read_text(encoding="utf-8"))
+    assert parsed == {
+        "model": "example",
+        "projects": {str(clone): {"trust_level": "trusted"}},
+    }
+
+
 def test_persistent_concurrent_mutation_fails_closed_without_clobbering(tmp_path: Path) -> None:
     codex_home = tmp_path / "codex"
     codex_home.mkdir()

@@ -123,7 +123,7 @@ def _publish_config(
                 return False
         else:
             current = _read_raw_with_stat(path)
-            if current is None or current[2] != snapshot.identity or current[0] != snapshot.raw:
+            if current != (snapshot.raw, snapshot.mode, snapshot.identity):
                 return False
             os.replace(temp, path)
         directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
@@ -148,7 +148,8 @@ def ensure_codex_trusted_clone_roots(
     if not clone_paths:
         return
     config_path = codex_home / CONFIG_NAME
-    if all(path in _read_config(config_path).projects for path in clone_paths):
+    existing = _read_config(config_path).projects
+    if all(path in existing for path in clone_paths):
         return
     lock_path = codex_home / LOCK_NAME
     try:
