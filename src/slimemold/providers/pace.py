@@ -40,7 +40,9 @@ class Standing:
     full_until: int | None
     pinned_until: int | None
     window: str | None = None
+    surplus: bool = False
     complete: bool = field(default=True, compare=False, repr=False)
+    current: bool = field(default=True, compare=False, repr=False)
     tomorrow_room: object = field(default=_UNSET, compare=False, repr=False)
 
 
@@ -55,6 +57,7 @@ PUBLIC_FIELDS = (
     "full_until",
     "pinned_until",
     "window",
+    "surplus",
 )
 
 
@@ -86,6 +89,7 @@ class WindowStanding:
     start: int | None = None
     tomorrow_room: float | None = None
     assumed: bool = False
+    current: bool = False
 
 
 @dataclass(frozen=True)
@@ -108,6 +112,7 @@ class Pin:
 class State:
     entries: dict[str, Entry]
     pins: dict[str, Pin]
+    surplus: frozenset[str] = frozenset()
 
 
 def timestamp(value: object) -> int:
@@ -381,6 +386,7 @@ def window_standing(
         full,
         start=start,
         tomorrow_room=tomorrow,
+        current=True,
     )
 
 
@@ -397,6 +403,7 @@ def single_standing(name: str, one: WindowStanding) -> Standing:
         None,
         one.window if one.fetched_at is not None else None,
         complete=one.known,
+        current=one.current,
         tomorrow_room=one.tomorrow_room,
     )
 
@@ -505,6 +512,7 @@ def combine_standings(
         None,
         chosen.window,
         complete=True,
+        current=weekly.current and monthly.current,
         tomorrow_room=tomorrow,
     )
 
@@ -537,6 +545,7 @@ def standing(name: str, entry: Entry, settings: Settings, now: float) -> Standin
                 None,
                 None,
                 complete=False,
+                current=False,
                 tomorrow_room=None,
             )
         return single_standing(name, monthly)
@@ -677,6 +686,12 @@ def decode_pin(data: dict[str, Any]) -> Pin:
     return pin
 
 
+def decode_surplus(value: object) -> frozenset[str]:
+    if not isinstance(value, list) or not all(isinstance(name, str) for name in value):
+        raise ValueError("invalid pace surplus")
+    return frozenset(value)
+
+
 def load(directory: Path) -> State:
     raw = read_file(directory / NAME, LIMIT, private=True)
     if raw is None:
@@ -685,30 +700,61 @@ def load(directory: Path) -> State:
         doc = json.loads(raw)
         if type(doc["version"]) is not int or doc["version"] != 1:
             raise ValueError
+        raw_surplus = doc.get("surplus")
+        surplus = decode_surplus(raw_surplus) if raw_surplus is not None else frozenset()
         return State(
             {name: decode_entry(row) for name, row in doc["entries"].items()},
             {name: decode_pin(row) for name, row in doc["pins"].items()},
+            surplus,
         )
     except (ValueError, TypeError, RecursionError, KeyError, AttributeError, OverflowError) as exc:
         raise ValueError("unreadable pace state") from exc
 
 
 def save(directory: Path, state: State) -> None:
-    payload = {
+    payload: dict[str, Any] = {
         "version": 1,
         "entries": {name: encode_entry(entry) for name, entry in state.entries.items()},
         "pins": {name: asdict(pin) for name, pin in state.pins.items()},
     }
+    if state.surplus:
+        payload["surplus"] = sorted(state.surplus)
     replace_file(directory / NAME, json.dumps(payload) + "\n")
+
+
+def has_surplus(
+    current: Standing,
+    sub: Subscription,
+    *,
+    was_surplus: bool,
+) -> bool:
+    if (
+        sub.surplus is None
+        or current.level != "ok"
+        or not current.known
+        or not current.complete
+        or not current.current
+        or current.room is None
+        or current.full_until is not None
+    ):
+        return False
+    if current.room >= sub.surplus:
+        return True
+    end = sub.surplus if sub.surplus_end is None else sub.surplus_end
+    return was_surplus and current.room >= end
 
 
 def standings_for(state: State, settings: Settings, now: float) -> dict[str, Standing]:
     found = {}
     for name, sub in settings.subscriptions.items():
-        current = standing(name, entry_for(state, name, sub) or Entry(source(sub)), settings, now)
+        entry = entry_for(state, name, sub)
+        current = standing(name, entry or Entry(source(sub)), settings, now)
         pin = state.pins.get(name)
         if pin is not None and now < pin.until:
             current = replace(current, level=pin.level, pinned_until=pin.until)
+        was_surplus = entry is not None and name in state.surplus
+        if has_surplus(current, sub, was_surplus=was_surplus):
+            current = replace(current, surplus=True)
         found[name] = current
     return found
 
@@ -750,12 +796,19 @@ def refresh(
             before = State({}, {})
         rows = results(settings, env)
         now = clock()
+        prior_surplus = frozenset(
+            name
+            for name, sub in settings.subscriptions.items()
+            if name in before.surplus and entry_for(before, name, sub) is not None
+        )
         entries = {
             name: update(name, entry_for(before, name, sub), figure(rows, sub, now), settings, now)
             for name, sub in settings.subscriptions.items()
         }
         pins = {name: pin for name, pin in before.pins.items() if now < pin.until}
-        save(directory, State(entries, pins))
+        current = standings_for(State(entries, pins, prior_surplus), settings, now)
+        surplus = frozenset(name for name, item in current.items() if item.surplus)
+        save(directory, State(entries, pins, surplus))
 
 
 def set_pin(directory: Path, name: str, pin: Pin | None) -> None:

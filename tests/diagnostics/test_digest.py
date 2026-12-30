@@ -876,3 +876,66 @@ def test_a_waiting_list_without_bots_gets_no_bot_line() -> None:
     assert lines[0] == "Waiting for you:"
     assert all(line.startswith("- ") for line in lines[1:])
     assert len(lines) == 3
+
+
+def test_surplus_part_stays_within_budget_alongside_all_other_sections() -> None:
+    done = done_part([f"Done {n} " + "d" * 300 for n in range(40)])
+    surplus = tuple(f"P-{n} Surplus task {n} " + "s" * 100 for n in range(1, 20))
+    queues = {
+        f"o/project-{n:02}": reviewed_merges.Repository(
+            "Pat",
+            "2027-01-01T00:00:00Z",
+            tuple(reviewed_merges.Item(n * 100 + i, "2027-01-01", False) for i in range(1, 15)),
+        )
+        for n in range(6)
+    }
+    sources = Sources(
+        {f"agent-{n:02}": "## Next\n" + "w" * 400 for n in range(10)},
+        {
+            f"o/repo-{n:02}": Entry(
+                int(NOW.timestamp()),
+                tuple(Leftover("o/repo", m, "major", True) for m in range(1, 10)),
+            )
+            for n in range(6)
+        },
+        maintainer_label="Pat",
+        merges=queues,
+        tasks=TaskBoard(done, tuple(f"{n}. " + "o" * 300 for n in range(40)), surplus=surplus),
+    )
+    pending = draft(SETTINGS, Progress(None, {}), sources, NOW).pending
+    assert pending is not None
+    assert len(pending.text) < 3500
+    sections = pending.text.split("\n\n")
+    surplus_section = [
+        sec for sec in sections if sec.startswith("Tasks started because of a surplus:")
+    ]
+    assert len(surplus_section) == 1
+    lines = surplus_section[0].splitlines()
+    assert lines[1].startswith("- P-1 Surplus task 1")
+    assert lines[-1].startswith("and ") and lines[-1].endswith(" more")
+
+
+def test_load_settings_accepts_optional_surplus_command(tmp_path: Path) -> None:
+    path = tmp_path / "digest.toml"
+    path.write_text(
+        'room = "digest"\nat = "08:00"\n\n[tasks]\n'
+        'finished_command = ["cmd", "done"]\n'
+        'plan_command = ["cmd", "plan"]\n'
+        'surplus_command = ["cmd", "surplus"]\n'
+        'owner_field = "assignee"\n'
+        'order_field = "rank"\n'
+    )
+    loaded = load_settings(path, tmp_path)
+    assert loaded is not None and loaded.tasks == TaskSettings(
+        ("cmd", "done"), ("cmd", "plan"), "assignee", "rank", ("cmd", "surplus")
+    )
+    path.write_text(
+        'room = "digest"\nat = "08:00"\n\n[tasks]\n'
+        'finished_command = ["cmd", "done"]\n'
+        'plan_command = ["cmd", "plan"]\n'
+        "surplus_command = []\n"
+        'owner_field = "assignee"\n'
+        'order_field = "rank"\n'
+    )
+    with pytest.raises(ValueError, match="surplus_command"):
+        load_settings(path, tmp_path)

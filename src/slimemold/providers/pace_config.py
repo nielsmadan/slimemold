@@ -29,6 +29,8 @@ class Subscription:
     short: str | None = None
     short_limit: float = 90
     monthly: str | None = None
+    surplus: float | None = None
+    surplus_end: float | None = None
 
 
 @dataclass(frozen=True)
@@ -55,7 +57,18 @@ def subscription(name: str, data: object) -> Subscription:
         not valid_provider(name)
         or not isinstance(data, dict)
         or data.keys()
-        - {"provider", "account", "weekly", "monthly", "slow", "stop", "short", "short_limit"}
+        - {
+            "provider",
+            "account",
+            "weekly",
+            "monthly",
+            "slow",
+            "stop",
+            "short",
+            "short_limit",
+            "surplus",
+            "surplus_end",
+        }
     ):
         raise ValueError("invalid subscription settings")
     weekly = required_string(data, "weekly") if "weekly" in data else None
@@ -67,6 +80,16 @@ def subscription(name: str, data: object) -> Subscription:
     limit = number(data, "short_limit", 90)
     if stop > slow:
         raise ValueError(f"{name}: stop must be at or below slow")
+    if "surplus_end" in data and "surplus" not in data:
+        raise ValueError(f"{name}: surplus_end requires surplus")
+    surplus = number(data, "surplus", 0) if "surplus" in data else None
+    surplus_end = (
+        number(data, "surplus_end", surplus)
+        if surplus is not None and "surplus_end" in data
+        else surplus
+    )
+    if surplus is not None and surplus_end is not None and surplus_end > surplus:
+        raise ValueError(f"{name}: surplus_end must be at or below surplus")
     keys = [key for key in (weekly, monthly, short) if key is not None]
     if any(
         left == right and not left.endswith("*")
@@ -85,6 +108,8 @@ def subscription(name: str, data: object) -> Subscription:
         short,
         limit,
         monthly,
+        surplus,
+        surplus_end,
     )
 
 

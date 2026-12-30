@@ -23,6 +23,7 @@ NEXT = 400
 SHORTEST_NEXT = 95
 MORE = 50
 DONE_ROOM = 700
+SURPLUS_ROOM = 300
 OPEN_ROOM = 1000
 NEXT_ROOM = 1200
 SCALES = (1.0, 0.8, 0.6, 0.45, 0.3)
@@ -51,8 +52,8 @@ HEADING = re.compile(r" {0,3}(#{1,2}) +(.*?)\s*$")
 FENCE = re.compile(r" {0,3}(`{3,}|~{3,})(.*)$")
 STALE_UNREAD = "Pull requests open without progress could not be read."
 TASKS_EXPECTED = (
-    "expected a table with only finished_command and plan_command as lists of text, "
-    "and owner_field and order_field as text"
+    "expected a table with finished_command and plan_command (and optional surplus_command) "
+    "as lists of text, and owner_field and order_field as text"
 )
 STALLED_UNREAD = "Stalled tasks could not be read."
 
@@ -63,19 +64,24 @@ class TaskSettings:
     plan: tuple[str, ...]
     owner: str
     order: str
+    surplus: tuple[str, ...] | None = None
 
 
 def task_settings(data: object) -> TaskSettings:
-    keys = {"finished_command", "plan_command", "owner_field", "order_field"}
+    required = {"finished_command", "plan_command", "owner_field", "order_field"}
+    allowed = required | {"surplus_command"}
     table = data if isinstance(data, dict) else {}
-    if table.keys() != keys:
-        extra, missing = sorted(table.keys() - keys), sorted(keys - table.keys())
+    extra, missing = sorted(table.keys() - allowed), sorted(required - table.keys())
+    if extra or missing:
         raise ValueError(f"{TASKS_EXPECTED}; unexpected {extra}, missing {missing}")
     return TaskSettings(
         task_list.argv(table["finished_command"], TASKS_EXPECTED),
         task_list.argv(table["plan_command"], TASKS_EXPECTED),
         required_string(table, "owner_field"),
         required_string(table, "order_field"),
+        task_list.argv(table["surplus_command"], TASKS_EXPECTED)
+        if "surplus_command" in table
+        else None,
     )
 
 
@@ -94,6 +100,7 @@ class TaskBoard:
     finished: Sequence[str]
     open: Sequence[str] | None
     batch: str | None = None
+    surplus: Sequence[str] = ()
 
 
 @dataclass(frozen=True)
@@ -401,6 +408,17 @@ def done_part(titles: Sequence[str], room: int = DONE_ROOM) -> list[str]:
     )[0]
 
 
+def surplus_part(titles: Sequence[str], room: int = SURPLUS_ROOM) -> list[str]:
+    if not titles:
+        return []
+    return part(
+        "Tasks started because of a surplus:",
+        [f"- {cut(name, LINE)}" for name in titles],
+        room,
+        "and {count} more",
+    )[0]
+
+
 def plan_part(items: Sequence[str], room: int = OPEN_ROOM) -> list[str]:
     if not items:
         return ["Nothing is open in the plan."]
@@ -613,10 +631,13 @@ def fitted_messages(
 
         standing = progress_part(sources, now, scale)
         given = STALE_ROOM // 2 if standing else 0
-        room = share(OPEN_ROOM - (200 if merges else 0) - given)
+        surplus_given = SURPLUS_ROOM // 2 if sources.tasks and sources.tasks.surplus else 0
+        room = share(OPEN_ROOM - (200 if merges else 0) - given - surplus_given)
         board: list[list[str]] = []
         if tasks := sources.tasks:
             board.append(list(tasks.finished))
+            if tasks.surplus:
+                board.append(surplus_part(tasks.surplus, share(SURPLUS_ROOM)))
             if tasks.open is not None:
                 board.append(plan_part(tasks.open, room))
         following = next_part(
@@ -625,6 +646,7 @@ def fitted_messages(
                 NEXT_ROOM
                 - (250 if merges else 0)
                 - given
+                - surplus_given
                 - (RECOVERY_ROOM if sources.recovery_notices else 0)
             ),
         )
