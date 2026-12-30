@@ -1149,6 +1149,8 @@ def _poll_trigger_items(
     now_int: int,
     timeout_seconds: float,
 ) -> tuple[list[dict[str, object]] | None, list[dict[str, object]]]:
+    if trigger.command is None:
+        raise ValueError("command trigger requires command")
     try:
         items = ctx.trigger_runner(trigger.command, env=ctx.env, timeout_seconds=timeout_seconds)
     except triggers.TriggerTimeoutError as exc:
@@ -1158,6 +1160,51 @@ def _poll_trigger_items(
     except triggers.TriggerError as exc:
         return None, [_record_trigger_error(ctx, job.name, str(exc), now_int)]
     return items, []
+
+
+def _advance_after_job_trigger(  # noqa: PLR0913, PLR0917
+    ctx: _TickContext,
+    job: JobDefinition,
+    trigger: TriggerConfig,
+    now: float,
+    pause_reason: str | None,
+    snapshot: store.ProcSnapshot | None,
+) -> list[dict[str, object]]:
+    upstream_job = trigger.after_job
+    if upstream_job is None:
+        raise ValueError("after_job trigger requires after_job")
+    now_int = int(now)
+    with store.job_transaction(ctx.base_dir, initialize=True) as db:
+        if (
+            store.active_run(db, job.name, include_result_text=False) is not None
+            or _ctx_prior_block(db, ctx, job.name, snapshot=snapshot) is not None
+        ):
+            return []
+        store.save_trigger_state(db, TriggerState(job.name, now_int, None, None))
+        store.clear_error_alerts(db, "trigger", job.name)
+        unread = store.settled_runs_for_downstream(
+            db, upstream_job=upstream_job, downstream_job=job.name
+        )
+    if not unread:
+        return []
+    ready_count = len(unread) >= trigger.min_items
+    ready_wait = (
+        trigger.max_wait_minutes is not None
+        and now_int - unread[0].ended_at >= trigger.max_wait_minutes * 60
+    )
+    if not (ready_count or ready_wait):
+        return []
+    selected = unread[: trigger.max_items] if trigger.max_items is not None else unread
+    new_items: list[dict[str, object]] = [
+        {
+            "id": run.run_id,
+            "item": run.item_key,
+            "project": run.project,
+            "result": run.result_path,
+        }
+        for run in selected
+    ]
+    return _start_or_defer_trigger_run(ctx, job, new_items, now, pause_reason)
 
 
 def _trigger_precheck(
@@ -1240,6 +1287,8 @@ def _advance_trigger(  # noqa: PLR0913, PLR0911
         }
         _emit_sink(ctx.sink, event, recorded=False)
         return [event]
+    if trigger.after_job is not None:
+        return _advance_after_job_trigger(ctx, job, trigger, now, pause_reason, snapshot)
     items, err_events = _poll_trigger_items(ctx, job, trigger, now_int, timeout_seconds)
     if items is None:
         return err_events

@@ -222,6 +222,15 @@ class JobRun:
 
 
 @dataclass(frozen=True)
+class SettledUpstreamRun:
+    run_id: str
+    item_key: str
+    project: str | None
+    result_path: str | None
+    ended_at: int
+
+
+@dataclass(frozen=True)
 class CreatedAttempt:
     run_id: str
     receipt: str
@@ -1250,6 +1259,39 @@ def handed_over_items(db: sqlite3.Connection, job: str, item_ids: Collection[str
         ).fetchall()
         found.update(str(row[0]) for row in rows)
     return found
+
+
+def settled_runs_for_downstream(
+    db: sqlite3.Connection,
+    *,
+    upstream_job: str,
+    downstream_job: str,
+) -> list[SettledUpstreamRun]:
+    if not table_exists(db, "job_trigger_items") or not table_exists(db, "job_runs"):
+        return []
+    rows = db.execute(
+        "SELECT DISTINCT r.run_id, r.item_key, r.project, r.result_path, r.ended_at "
+        "FROM job_trigger_items u "
+        "JOIN job_runs r ON r.run_id = u.handed_over_run_id AND r.job = u.job "
+        "WHERE u.job = ? "
+        "AND r.ended_at IS NOT NULL "
+        "AND r.state IN ('succeeded', 'failed', 'forced') "
+        "AND NOT EXISTS ("
+        "SELECT 1 FROM job_trigger_items d WHERE d.job = ? AND d.item_id = r.run_id"
+        ") "
+        "ORDER BY r.ended_at ASC, r.run_id ASC",
+        (upstream_job, downstream_job),
+    ).fetchall()
+    return [
+        SettledUpstreamRun(
+            run_id=str(row[0]),
+            item_key=str(row[1]) if isinstance(row[1], str) else "",
+            project=str(row[2]) if isinstance(row[2], str) else None,
+            result_path=str(row[3]) if isinstance(row[3], str) else None,
+            ended_at=_require_int(row[4], "ended_at"),
+        )
+        for row in rows
+    ]
 
 
 def record_trigger_item_failures(  # noqa: PLR0913

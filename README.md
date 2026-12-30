@@ -2307,9 +2307,13 @@ every = 5
 | `priority` | no | `"normal"` (default) or `"high"` (dispatches through `slow` / `stop` pacing holds) |
 | `limit` | yes | Positive integer time limit in minutes (`>= 1`) from startup readiness |
 | `cron` | one of `cron` or `[trigger]` | Five-field local-time cron schedule |
-| `[trigger].command` | with `[trigger]` | Non-empty argv list executed directly without a shell |
+| `[trigger].command` | one of `command` or `after_job` | Non-empty argv list executed directly without a shell |
+| `[trigger].after_job` | one of `command` or `after_job` | Lowercase name of another valid job whose settled runs feed this job (cannot reference itself; cannot be combined with `at_once`) |
 | `[trigger].every` | with `[trigger]` | Positive integer polling interval in minutes (`>= 1`) |
-| `[trigger].at_once` | no | Positive integer: each new item gets a run of its own, at most this many runs of the job at the same time; without it, one run at a time receives all new items. Cannot be combined with `cron` |
+| `[trigger].at_once` | no | Positive integer (`command` triggers only): each new item gets a run of its own, at most this many runs of the job at the same time; without it, one run at a time receives all new items. Cannot be combined with `cron` or `after_job` |
+| `[trigger].min_items` | no | Positive integer (`after_job` triggers only, default `1`): wait until at least this many unread settled upstream runs exist before starting a batch |
+| `[trigger].max_wait_minutes` | no | Positive integer (`after_job` triggers only): start a smaller non-empty batch once the oldest unread settled upstream run is at least this many minutes old |
+| `[trigger].max_items` | no | Positive integer (`after_job` triggers only, `>= min_items`): cap each batch to at most this many oldest settled upstream runs |
 
 ### Running, triggers, and results
 
@@ -2331,6 +2335,23 @@ at_once = 4
 ```
 
 Items may carry an optional `"project"`, a lowercase project name that overrides the job's `project` for that run alone, so the run's sandboxed checkout is cloned from `[spore_sandbox.repositories.<that project>]` and the project's dispatch rules apply. An item whose `"project"` is not a valid name is rejected once with a `slimemold-job-item-<job>-<digest>` alert and a `job-item-error` history event, is recorded in `job_trigger_items` as given up, and stops no other item; an item naming a project with no configured repository fails through the run's normal start failure (one run alert) instead. While a run is active for an item — including after a watcher crash or a clock restart — that item is not offered to another run; items beyond `at_once` stay new and start as runs end. Each run keeps its own time limit, warning, forced end, second try, checkout cleanup, and alert, all per item: the two-failure give-up and hand-over on a filed result count per item by itself. When fewer than `at_once` runs are active, the trigger command is asked again even though runs of the job are active; when all slots are taken it is not asked, and its `last_checked_at` stays unchanged so it runs as soon as a slot frees. A pacing hold on the level starts nothing and loses nothing: no item is handed over, and the next poll repeats them. By hand, `slimemold job run <name>` on such a job polls the trigger itself, starts a run for the next new item, and reports `skipped` with `no new trigger items` (exit `2`) when there is none; with all `at_once` slots busy it refuses with the busy message instead.
+
+**Downstream batching (`after_job`).** A trigger job can consume settled runs of another job directly from `dispatch.sqlite3` instead of running a trigger command:
+
+```toml
+level = "mid"
+project = "widgets"
+limit = 30
+
+[trigger]
+after_job = "worker-queue"
+every = 5
+min_items = 4
+max_wait_minutes = 60
+max_items = 8
+```
+
+On `[trigger].every`, the clock reads `job_trigger_items` joined with `job_runs` for `after_job` without spawning a trigger command. The upstream job must define `[trigger]`; upstream runs without trigger items (such as manual `job run` invocations) are not passed on. Every ended upstream run (`ended_at IS NOT NULL`) in state `succeeded`, `failed`, or `forced` whose items were settled in `job_trigger_items` — both runs that filed a result and runs that exhausted their retries without one — is eligible once (`skipped` and `missed` runs are ignored, and runs already handed over to the downstream job are excluded), ordered oldest first by `(ended_at, run_id)`. A downstream batch starts once at least one unread run exists and either `len(unread) >= min_items` (default `1`) or `max_wait_minutes` has elapsed since the oldest unread run's `ended_at`; with `min_items > 1` and no `max_wait_minutes`, a smaller remainder waits indefinitely. On first start, `after_job` sees the upstream job's entire un-handed-over history, so setting `max_items` is advisable; when `max_items` is set, at most `max_items` oldest runs are included in one batch and the rest wait for later ticks. Each entry in the downstream run's input file has the shape `{"id": "<upstream_run_id>", "item": "<item_key>", "project": "<project_or_null>", "result": "<result_path_or_null>"}` (`item` is `""` for an upstream run that shared several items). Downstream hand-over and the two-failure give-up rule work identically to command triggers, keyed by the upstream `run_id`.
 
 **Result and auto-close.** A job worker writes its output to a regular UTF-8 file (non-empty, up to 512 KiB, not a symlink) and runs:
 
@@ -2374,6 +2395,7 @@ Rolling back is only safe once no run of the job is active, and what happens bef
 
 - **A build from before jobs** ignores `jobs/` and every `job_*` table, as the list above describes. The file opens; nothing starts; nothing is counted.
 - **A build that knows jobs but not `at_once`** rejects an `at_once` job definition as invalid, so its clock starts no new run for the job. The watchers of the still-active item runs do start (watchers are matched by run, not by definition) but cannot load the definition: they fail their runs with `job definition unavailable` — one failure against each item, and the same fate on the next run gives the item up for good. If you also put the old definition (without `at_once`) back in place, that build understands the job again but not the items: it starts whatever the trigger offers as one shared run in the job's default project, ignoring the items' projects.
+- **A build that knows jobs but not `after_job`** rejects an `after_job` job definition as invalid, so its clock starts no new run for that job. `after_job` adds no SQLite tables or columns, so `dispatch.sqlite3` remains unchanged and fully readable by older builds. Draining any active downstream run and removing the `after_job` definition while on an older build keeps the store clean until rolling forward again.
 
 So drain the job first, in this order: make the trigger offer nothing more (have it print `[]`), wait until `slimemold job show <name>` lists no active run, then change the version and **take the job's definition away** until you are back on the newer build. A build that knows jobs but not `at_once` picks the job's latest result without looking whose item it was, so a job of the same name there, with `at_once` taken out, would hand one project's item result to a run in the default project; whoever needs a job without `at_once` on the older build gives it a new name. With the definition away, the drained file is safe for both kinds of older build: the file opens, nothing starts, and nothing is counted (the additive columns, the redefined active index, and the widened alert kinds are all older-build compatible, whose own `CREATE ... IF NOT EXISTS` statements no-op); a build from before jobs needs no such care because it never reads the job at all. Rolling forward again migrates the file in place, and putting the definition back resumes normally.
 

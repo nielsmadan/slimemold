@@ -24,15 +24,21 @@ DST_MARGIN_MINUTES = 180
 VALIDATION_EPOCH_MINUTE = int(datetime(2024, 1, 1, tzinfo=UTC).timestamp() // 60)
 ALLOWED_KEYS = frozenset({"level", "project", "priority", "limit", "cron", "trigger"})
 REQUIRED_KEYS = frozenset({"level", "project", "limit"})
-TRIGGER_KEYS = frozenset({"command", "every", "at_once"})
-REQUIRED_TRIGGER_KEYS = frozenset({"command", "every"})
+TRIGGER_KEYS = frozenset(
+    {"command", "every", "at_once", "after_job", "min_items", "max_wait_minutes", "max_items"}
+)
+AFTER_JOB_ONLY_TRIGGER_KEYS = frozenset({"min_items", "max_wait_minutes", "max_items"})
 
 
 @dataclass(frozen=True)
 class TriggerConfig:
-    command: tuple[str, ...]
+    command: tuple[str, ...] | None
     every_minutes: int
     at_once: int | None = None
+    after_job: str | None = None
+    min_items: int = 1
+    max_wait_minutes: int | None = None
+    max_items: int | None = None
 
 
 @dataclass(frozen=True)
@@ -182,14 +188,9 @@ def _positive_int(data: Mapping[str, object], key: str) -> int:
     return value
 
 
-def _parse_trigger(raw: object) -> TriggerConfig:
-    raw_table = raw if isinstance(raw, dict) else None
-    if raw_table is None:
-        raise ValueError("trigger: expected a table with command and every")
-    if unknown := raw_table.keys() - TRIGGER_KEYS:
-        raise ValueError(f"trigger: unknown keys: {', '.join(sorted(unknown))}")
-    if missing := REQUIRED_TRIGGER_KEYS - raw_table.keys():
-        raise ValueError(f"trigger: missing keys: {', '.join(sorted(missing))}")
+def _parse_command_trigger(raw_table: Mapping[str, object], every: int) -> TriggerConfig:
+    if forbidden := raw_table.keys() & AFTER_JOB_ONLY_TRIGGER_KEYS:
+        raise ValueError(f"trigger: {', '.join(sorted(forbidden))} cannot be used with command")
     command = raw_table["command"]
     if (
         not isinstance(command, list)
@@ -198,11 +199,56 @@ def _parse_trigger(raw: object) -> TriggerConfig:
         or not command[0].strip()
     ):
         raise ValueError("trigger.command: expected a non-empty list of strings")
-    every = _positive_int(raw_table, "every")
-    at_once: int | None = None
-    if "at_once" in raw_table:
-        at_once = _positive_int(raw_table, "at_once")
+    at_once = _positive_int(raw_table, "at_once") if "at_once" in raw_table else None
     return TriggerConfig(tuple(command), every, at_once)
+
+
+def _parse_after_job_trigger(raw_table: Mapping[str, object], every: int) -> TriggerConfig:
+    if "at_once" in raw_table:
+        raise ValueError("trigger.at_once cannot be combined with after_job")
+    raw_after_job = raw_table["after_job"]
+    if not isinstance(raw_after_job, str) or not raw_after_job.strip():
+        raise ValueError("trigger.after_job: expected a lowercase fleet job name")
+    try:
+        after_job = validate_job_name(raw_after_job)
+    except ValueError as exc:
+        raise ValueError(f"trigger.after_job: {exc}") from exc
+    min_items = _positive_int(raw_table, "min_items") if "min_items" in raw_table else 1
+    max_wait_minutes = (
+        _positive_int(raw_table, "max_wait_minutes") if "max_wait_minutes" in raw_table else None
+    )
+    max_items = _positive_int(raw_table, "max_items") if "max_items" in raw_table else None
+    if max_items is not None and min_items > max_items:
+        raise ValueError("trigger.min_items must not exceed trigger.max_items")
+    return TriggerConfig(
+        None,
+        every,
+        None,
+        after_job=after_job,
+        min_items=min_items,
+        max_wait_minutes=max_wait_minutes,
+        max_items=max_items,
+    )
+
+
+def _parse_trigger(raw: object) -> TriggerConfig:
+    raw_table = raw if isinstance(raw, dict) else None
+    if raw_table is None:
+        raise ValueError("trigger: expected a table with every and either command or after_job")
+    if unknown := raw_table.keys() - TRIGGER_KEYS:
+        raise ValueError(f"trigger: unknown keys: {', '.join(sorted(unknown))}")
+    if "every" not in raw_table:
+        raise ValueError("trigger: missing keys: every")
+    every = _positive_int(raw_table, "every")
+    has_command = "command" in raw_table
+    has_after_job = "after_job" in raw_table
+    if has_command and has_after_job:
+        raise ValueError("trigger: command and after_job cannot both be set")
+    if has_command:
+        return _parse_command_trigger(raw_table, every)
+    if has_after_job:
+        return _parse_after_job_trigger(raw_table, every)
+    raise ValueError("trigger: expected either command or after_job")
 
 
 def _parse_priority(data: Mapping[str, object]) -> Literal["normal", "high"]:
@@ -298,6 +344,29 @@ def _load_known_agents(
         return JobError("jobs", root, f"cannot check permanent agent names: {exc}")
 
 
+def _validate_after_job_refs(
+    jobs_dir: Path,
+    jobs: dict[str, JobDefinition],
+    errored_jobs: Collection[str],
+    errors: list[JobError],
+) -> None:
+    rejected: list[tuple[str, str]] = []
+    for name, job in jobs.items():
+        if job.trigger is None or job.trigger.after_job is None:
+            continue
+        target = job.trigger.after_job
+        if target == name:
+            rejected.append((name, f"trigger.after_job cannot reference itself ({name!r})"))
+        elif target in jobs:
+            if jobs[target].trigger is None:
+                rejected.append((name, f"trigger.after_job target {target!r} has no [trigger]"))
+        elif target not in errored_jobs:
+            rejected.append((name, f"trigger.after_job references unknown job {target!r}"))
+    for name, reason in rejected:
+        jobs.pop(name, None)
+        errors.append(JobError(name, jobs_dir / name / "job.toml", reason))
+
+
 def load_jobs(root: Path, *, agent_names: Collection[str] | None = None) -> LoadedJobs:
     jobs_dir = root / JOBS_DIR
     if not jobs_dir.exists(follow_symlinks=False):
@@ -339,4 +408,5 @@ def load_jobs(root: Path, *, agent_names: Collection[str] | None = None) -> Load
         else:
             jobs[loaded.name] = loaded
 
+    _validate_after_job_refs(jobs_dir, jobs, {err.name for err in errors}, errors)
     return LoadedJobs(present=True, jobs=jobs, errors=tuple(errors))

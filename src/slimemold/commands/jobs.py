@@ -296,7 +296,7 @@ def _run_resume(args: argparse.Namespace, paths: _JobPaths) -> int:
 
 
 def _run_new_at_once(args: argparse.Namespace, paths: _JobPaths, job: JobDefinition) -> int:
-    if job.trigger is None or job.trigger.at_once is None:
+    if job.trigger is None or job.trigger.at_once is None or job.trigger.command is None:
         raise ValueError("at_once run requires a trigger job configured with at_once")
     try:
         polled = triggers.run_trigger(job.trigger.command, env=paths.env)
@@ -588,11 +588,19 @@ def _trigger_dict(job: JobDefinition) -> dict[str, object] | None:
     if job.trigger is None:
         return None
     trigger: dict[str, object] = {
-        "command": list(job.trigger.command),
         "every_minutes": job.trigger.every_minutes,
     }
+    if job.trigger.command is not None:
+        trigger["command"] = list(job.trigger.command)
     if job.trigger.at_once is not None:
         trigger["at_once"] = job.trigger.at_once
+    if job.trigger.after_job is not None:
+        trigger["after_job"] = job.trigger.after_job
+        trigger["min_items"] = job.trigger.min_items
+        if job.trigger.max_wait_minutes is not None:
+            trigger["max_wait_minutes"] = job.trigger.max_wait_minutes
+        if job.trigger.max_items is not None:
+            trigger["max_items"] = job.trigger.max_items
     return trigger
 
 
