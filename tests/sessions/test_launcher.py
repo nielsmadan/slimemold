@@ -288,6 +288,7 @@ def test_untrusted_or_held_policy_reply(
         ("pi", ("--session-id", SESSION, MESSAGE)),
         ("codex", ("app-server", "--listen", "unix:///runtime/codex-tester-2f7ca337.sock")),
         ("codex", ("--remote", "unix:///runtime/codex-tester-2f7ca337.sock", MESSAGE)),
+        ("opencode", ("--", MESSAGE)),
     ],
 )
 def test_held_launch_does_not_read_an_existing_prompt(
@@ -909,3 +910,141 @@ def test_a_codex_fork_does_not_follow_a_symlink_notice(tmp_path: Path, check: ob
 
     with pytest.raises(OSError):
         launcher.prepare_launch("codex", codex_fork_args(target, tmp_path / "work"), home=tmp_path)
+
+
+def test_opencode_plan_without_cwd_and_with_variant(tmp_path: Path, check: object) -> None:
+    prompt = prompt_file(tmp_path)
+    plan = launcher.prepare_launch(
+        "opencode",
+        ("openrouter/anthropic/model", "high", str(prompt), "--", MESSAGE),
+        home=tmp_path,
+    )
+    assert plan.role == "opencode"
+    assert plan.argv == ("opencode", "--standalone", "--prompt", MESSAGE)
+    assert plan.prompt_file == prompt
+    assert plan.native_session_id is None
+    assert plan.dispatch_handle is None
+    assert dict(plan.identity_env) == {
+        "OPENCODE_CONFIG_CONTENT": json.dumps(
+            {"model": "openrouter/anthropic/model#high", "instructions": [str(prompt)]}
+        ),
+        "OPENCODE_DISABLE_CLAUDE_CODE": "1",
+        "OPENCODE_DISABLE_EXTERNAL_SKILLS": "1",
+        "OPENCODE_DISABLE_AUTOUPDATE": "1",
+    }
+    with pytest.raises(TypeError):
+        cast(dict[str, str], plan.identity_env)["OPENCODE_DISABLE_AUTOUPDATE"] = "0"
+
+
+def test_opencode_plan_with_cwd_and_effort_none(tmp_path: Path, check: object) -> None:
+    prompt = prompt_file(tmp_path)
+    cwd = tmp_path / "work dir"
+    plan = launcher.prepare_launch(
+        "opencode",
+        (
+            "provider/model",
+            "none",
+            str(prompt),
+            "--cwd",
+            str(cwd),
+            "--",
+            "-starts-with-dash\nline2",
+        ),
+        home=tmp_path,
+    )
+    assert plan.role == "opencode"
+    assert plan.argv == (
+        "opencode",
+        "--standalone",
+        "--prompt",
+        "-starts-with-dash\nline2",
+        str(cwd),
+    )
+    assert json.loads(plan.identity_env["OPENCODE_CONFIG_CONTENT"]) == {
+        "model": "provider/model",
+        "instructions": [str(prompt)],
+    }
+
+
+@pytest.mark.parametrize(
+    "model",
+    [
+        "model-without-provider",
+        "/model",
+        "provider/",
+        "provider/my model",
+        "provider/model\t1",
+        "provider/model#high",
+        "provider/model\x00",
+        "-provider/model",
+        " ",
+    ],
+)
+def test_opencode_rejects_invalid_model(tmp_path: Path, check: object, model: str) -> None:
+    prompt = prompt_file(tmp_path)
+    with pytest.raises(ValueError, match=r"invalid model or effort|provider/model"):
+        launcher.prepare_launch(
+            "opencode", (model, "high", str(prompt), "--", MESSAGE), home=tmp_path
+        )
+
+
+@pytest.mark.parametrize(
+    "effort",
+    [" ", "high extra", "high\t1", "high#variant", "high\x00", "-high", "high\n"],
+)
+def test_opencode_rejects_invalid_effort(tmp_path: Path, check: object, effort: str) -> None:
+    prompt = prompt_file(tmp_path)
+    with pytest.raises(ValueError, match=r"invalid model or effort|invalid effort"):
+        launcher.prepare_launch(
+            "opencode", ("provider/model", effort, str(prompt), "--", MESSAGE), home=tmp_path
+        )
+
+
+@pytest.mark.parametrize(
+    "tail",
+    [
+        (),
+        (MESSAGE,),
+        ("--",),
+        ("--", MESSAGE, "extra"),
+        ("--unknown", "/fixture", "--", MESSAGE),
+        ("--cwd", "relative/dir", "--", MESSAGE),
+        ("--cwd", "/fixture/../escape", "--", MESSAGE),
+        ("--cwd", "/fixture/bad\ndir", "--", MESSAGE),
+        ("--cwd", "/fixture/bad\x00dir", "--", MESSAGE),
+        ("--", ""),
+        ("--", "   \n\t "),
+        ("--", "hello\x00world"),
+    ],
+)
+def test_opencode_rejects_invalid_tail_and_cwd_and_message(
+    tmp_path: Path, check: object, tail: tuple[str, ...]
+) -> None:
+    prompt = prompt_file(tmp_path)
+    with pytest.raises(ValueError):
+        launcher.prepare_launch(
+            "opencode", ("provider/model", "high", str(prompt), *tail), home=tmp_path
+        )
+
+
+def test_opencode_rejects_bad_tail_before_opening_prompt(tmp_path: Path, check: object) -> None:
+    missing = tmp_path / "missing.md"
+    with pytest.raises(ValueError, match="expected optional --cwd DIR and -- MESSAGE"):
+        launcher.prepare_launch(
+            "opencode", ("provider/model", "high", str(missing), MESSAGE), home=tmp_path
+        )
+
+
+def test_opencode_rejects_symlink_and_invalid_utf8_prompt(tmp_path: Path, check: object) -> None:
+    link = tmp_path / "link.md"
+    link.symlink_to(prompt_file(tmp_path))
+    with pytest.raises(OSError):
+        launcher.prepare_launch(
+            "opencode", ("provider/model", "high", str(link), "--", MESSAGE), home=tmp_path
+        )
+    bad = tmp_path / "bad.md"
+    bad.write_bytes(b"\xff")
+    with pytest.raises(ValueError, match="expected a UTF-8 prompt file"):
+        launcher.prepare_launch(
+            "opencode", ("provider/model", "high", str(bad), "--", MESSAGE), home=tmp_path
+        )

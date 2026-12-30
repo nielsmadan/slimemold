@@ -231,7 +231,7 @@ Custom wrappers that know a Codex server is a permanent launch also supply `SLIM
 
 ## The launcher
 
-One launcher starts a permanent agent or a dispatched worker on Claude Code, Codex, Pi or Antigravity. It asks the [clock policy](#service-pause) whether a start is allowed, has your secrets injected, builds the environment from named variables only, and executes the harness with its adapter. You supply one TOML file and, per harness, a wrapper that only passes on its arguments.
+One launcher starts a permanent agent or a dispatched worker on Claude Code, Codex, Pi, Antigravity or OpenCode. It asks the [clock policy](#service-pause) whether a start is allowed, has your secrets injected, builds the environment from named variables only, and executes the harness with its adapter. You supply one TOML file and, per harness, a wrapper that only passes on its arguments.
 
 **Before the first start** you need two things. Install Slime Mold as a regular package in an environment of its own; an editable install, such as `uv sync` makes in a checkout, does not start anything. And have the administrator create the root-owned `/etc/slimemold/clock.toml` that [service ticks](#scheduler) use too, because the launcher asks it whether the clock is paused. This line is enough; its directory must exist, be owned by root and not be writable by others:
 
@@ -256,7 +256,7 @@ launcher_file = "/opt/example/launcher.toml"
 
 A build from before this key refuses the whole sync config with it, and with a [`[fork]` table](#attaching-to-a-copy-of-an-agent). So add either after deploying a build that knows it, and take both out before a rollback.
 
-**The wrappers** are the `fleet-claude`, `fleet-codex`, `fleet-pi` and `fleet-antigravity` programs in the sync config's `wrapper_dir`. Each passes on the arguments it gets:
+**The wrappers** are the `fleet-claude`, `fleet-codex`, `fleet-pi`, `fleet-antigravity` and `fleet-opencode` programs in the sync config's `wrapper_dir`. Each passes on the arguments it gets:
 
 ```sh
 #!/bin/sh

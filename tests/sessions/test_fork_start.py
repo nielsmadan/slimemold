@@ -531,6 +531,7 @@ def test_the_pane_gets_the_named_variables_of_the_tmux_server_only(forks: Forks)
         "CLAUDE_CONFIG_DIR": str(forks.claude_home),
         "CODEX_HOME": str(home / "homes/codex"),
         "PI_CODING_AGENT_DIR": str(home / "homes/pi/agent"),
+        "OPENCODE_CONFIG_DIR": str(home / "homes/opencode"),
         **SECRETS,
     }
 
@@ -1275,6 +1276,7 @@ def test_a_pi_pane_gets_the_named_variables_and_no_fleet_identity(forks: Forks) 
         "CLAUDE_CONFIG_DIR": str(forks.claude_home),
         "CODEX_HOME": str(home / "homes/codex"),
         "PI_CODING_AGENT_DIR": str(forks.pi_home),
+        "OPENCODE_CONFIG_DIR": str(home / "homes/opencode"),
         "FIXTURE_GIT_TOKEN": SECRETS["FIXTURE_GIT_TOKEN"],
     }
 
@@ -1673,6 +1675,7 @@ def test_a_codex_pane_gets_the_named_variables_and_no_fleet_identity(forks: Fork
         "CLAUDE_CONFIG_DIR": str(forks.claude_home),
         "CODEX_HOME": str(forks.codex_home),
         "PI_CODING_AGENT_DIR": str(forks.pi_home),
+        "OPENCODE_CONFIG_DIR": str(home / "homes/opencode"),
         "FIXTURE_GIT_TOKEN": SECRETS["FIXTURE_GIT_TOKEN"],
     }
 

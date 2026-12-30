@@ -88,11 +88,11 @@ class Installation:
         self.current.symlink_to(self.runtime)
         self.bins = self.home / "bin"
         self.bins.mkdir()
-        for name in ("claude", "codex", "pi", "agy", "callboard"):
+        for name in ("claude", "codex", "pi", "agy", "callboard", "opencode"):
             self.program(name, RECORD)
         self.injector = self.program("inject", INJECTOR)
         self.hls = self.program("hooklinesinker", "")
-        for name in ("claude", "codex", "pi/agent", "antigravity"):
+        for name in ("claude", "codex", "pi/agent", "antigravity", "opencode"):
             (self.home / "homes" / name).mkdir(parents=True)
         self.store = self.file("store.enc", "")
         self.other_store = self.file("other.enc", "")
@@ -185,6 +185,11 @@ startup_hook = {json.dumps(self.hook)}
 AGENT_HARNESS = "antigravity"
 [antigravity.required_settings]
 sandbox = true
+[opencode]
+home = "~/homes/opencode"
+required_secrets = ["FIXTURE_GIT_TOKEN"]
+[opencode.env]
+OPENCODE_DB = "~/homes/opencode/opencode.db"
 """
 
     @property
@@ -206,8 +211,9 @@ sandbox = true
             "codex-ui": ("--remote", self.socket, MESSAGE),
             "pi": ("--session-id", SESSION, MESSAGE),
             "antigravity": ("--", MESSAGE),
+            "opencode": ("--", MESSAGE),
         }
-        model = "provider/model" if launch == "pi" else "model"
+        model = "provider/model" if launch in {"pi", "opencode"} else "model"
         role = str(self.role) if launch == "antigravity" else prompt
         return (launch.partition("-")[0], model, "high", role, *tails[launch])
 

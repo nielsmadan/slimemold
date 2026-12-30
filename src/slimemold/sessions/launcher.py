@@ -16,7 +16,7 @@ from slimemold.runtime.launch_records import AGENT, LAUNCH
 from slimemold.runtime.layout import valid_name
 from slimemold.runtime.self_exit import SIDE_SESSION
 
-Role = Literal["claude", "codex", "codex-server", "codex-ui", "pi"]
+Role = Literal["claude", "codex", "codex-server", "codex-ui", "pi", "opencode"]
 Hold = Literal["paused", "unavailable"]
 _CHECK_SECONDS = 15
 _CHECK_EXITS: dict[int, Literal["allowed", "paused", "unavailable"]] = {
@@ -694,10 +694,68 @@ def _pane_plan(
     return None
 
 
+def _opencode_plan(
+    model: str,
+    effort: str,
+    prompt: Path,
+    tail: tuple[str, ...],
+    runtime_dir: Path | None,
+) -> LaunchPlan:
+    provider, sep, model_id = model.partition("/")
+    if (
+        not sep
+        or not provider
+        or not model_id
+        or "#" in model
+        or "\0" in model
+        or any(char.isspace() for char in model)
+    ):
+        raise ValueError("expected a provider/model for OpenCode")
+    if "#" in effort or "\0" in effort or any(char.isspace() for char in effort):
+        raise ValueError("invalid effort for OpenCode")
+    match tail:
+        case ("--", message):
+            cwd: str | None = None
+        case ("--cwd", cwd, "--", message):
+            cwd_path = Path(cwd)
+            if (
+                not cwd
+                or "\0" in cwd
+                or not cwd.isprintable()
+                or not cwd_path.is_absolute()
+                or ".." in cwd_path.parts
+            ):
+                raise ValueError("expected an absolute working directory without traversal")
+        case _:
+            raise ValueError("expected optional --cwd DIR and -- MESSAGE for OpenCode")
+    if not message.strip() or "\0" in message:
+        raise ValueError("expected a non-empty message without NUL bytes for OpenCode")
+    _read_prompt(prompt, None)
+    model_spec = model if effort == "none" else f"{model}#{effort}"
+    argv = (
+        "opencode",
+        "--standalone",
+        "--prompt",
+        message,
+        *((cwd,) if cwd is not None else ()),
+    )
+    identity = MappingProxyType(
+        {
+            "OPENCODE_CONFIG_CONTENT": json.dumps(
+                {"model": model_spec, "instructions": [str(prompt)]}
+            ),
+            "OPENCODE_DISABLE_CLAUDE_CODE": "1",
+            "OPENCODE_DISABLE_EXTERNAL_SKILLS": "1",
+            "OPENCODE_DISABLE_AUTOUPDATE": "1",
+        }
+    )
+    return LaunchPlan("opencode", argv, identity, prompt, None, None, runtime_dir)
+
+
 def plan_launch(
     python: Path, harness: str, args: Sequence[str], *, runtime_dir: Path | None = None
 ) -> LaunchPlan:
-    if harness not in ("claude", "codex", "pi"):
+    if harness not in ("claude", "codex", "pi", "opencode"):
         raise ValueError("unknown harness")
     if runtime_dir is not None:
         if not runtime_dir.is_absolute():
@@ -712,6 +770,8 @@ def plan_launch(
             raise ValueError("expected MODEL EFFORT PROMPT_FILE and the Bellhop arguments")
     _require_model_and_effort(model, effort)
     prompt = _prompt_path(prompt_arg)
+    if harness == "opencode":
+        return _opencode_plan(model, effort, prompt, tuple(tail), runtime_dir)
     match harness:
         case "claude":
             invocation = _claude(model, effort, prompt, tuple(tail))

@@ -36,6 +36,7 @@ def inject(root: Path, encoded_plan: str) -> None:
         "CLAUDE_CONFIG_DIR": str(root / "homes/claude"),
         "CODEX_HOME": str(root / "homes/codex"),
         "PI_CODING_AGENT_DIR": str(root / "homes/pi/agent"),
+        "OPENCODE_CONFIG_DIR": str(root / "homes/opencode"),
         "GIT_CONFIG_GLOBAL": str(root / "gitconfig"),
         **plan["identity"],
     }

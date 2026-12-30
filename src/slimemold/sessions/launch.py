@@ -52,8 +52,8 @@ from slimemold.spores import spore_sandbox
 from slimemold.spores.attempt_origin import unique_fields
 
 USAGE = (
-    "usage: python -I -m slimemold.launch [--config FILE] {claude,codex,pi,antigravity} "
-    "MODEL EFFORT PROMPT_FILE [harness arguments]"
+    "usage: python -I -m slimemold.launch [--config FILE] "
+    "{claude,codex,pi,antigravity,opencode} MODEL EFFORT PROMPT_FILE [harness arguments]"
 )
 CONFIG = DEFAULT_CONFIG
 HOLD_LOG = "slimemold/launch-holds.log"
@@ -68,6 +68,7 @@ PROGRAMS = {
     "pi": ("pi",),
     # Only the Callboard startup hook gives an Antigravity worker its role.
     "antigravity": ("agy", "callboard"),
+    "opencode": ("opencode",),
 }
 SPORE_HANDLE = "SLIMEMOLD_SPORE_HANDLE"
 SPORE_SESSION = "SLIMEMOLD_SPORE_SESSION"
