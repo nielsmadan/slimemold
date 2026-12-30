@@ -701,7 +701,9 @@ def test_the_record_of_passes_changes_no_other_reason_to_keep_a_checkout(
     f = confined.fleet
     request = Request("widgets", "record-of-passes", "lead", "normal", "fixture")
     attempt = begin_attempt(f.state, record_request(f.state, request)).id
-    worker = spore_sandbox.prepare(f.state, f.path / "launcher.toml", request, attempt, f.env)
+    worker = spore_sandbox.prepare(
+        f.state, f.path / "launcher.toml", request, attempt, f.env, harness="pi"
+    )
     assert worker is not None
     checkout = worker.checkout.path
     work(checkout)
