@@ -55,7 +55,7 @@ EXAMPLE_REQUIRE_SECRETS = "1"
 #
 # [spore_sandbox.profiles]
 # {workdir} is required. {session_dir} is optional and limits a Claude Code or Pi worker to its own
-# per-checkout session directory (refused for Codex and Antigravity). Install a Slime Mold build
+# per-checkout session directory (refused for Codex, Antigravity and OpenCode). Install a Slime Mold build
 # that supports {session_dir} before adding it here, and remove it here before rolling back.
 # For sandboxed Claude Code with read-only settings, passing CLAUDE_CODE_SANDBOXED=1 (undocumented
 # by Anthropic) in the sandbox command avoids the fresh-clone folder trust prompt.
@@ -107,3 +107,11 @@ enableTerminalSandbox = false
 [antigravity.env]
 AGENT_HARNESS = "antigravity"
 EXAMPLE_KEY_FILE = "~/.config/example/key"
+
+# OpenCode runs with OPENCODE_CONFIG_DIR set from home and launcher-generated OPENCODE_CONFIG_CONTENT.
+[opencode]
+home = "~/example/homes/opencode"
+required_secrets = ["EXAMPLE_GIT_TOKEN"]
+
+[opencode.env]
+OPENCODE_DB = "~/example/homes/opencode/opencode.db"

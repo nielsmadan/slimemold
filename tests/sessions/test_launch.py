@@ -31,7 +31,7 @@ from slimemold.spores.attempt_origin import OriginStart
 from slimemold.spores.origin_observer import OriginObserver, OriginProgram
 
 ROOT = Path(__file__).resolve().parents[2]
-LAUNCHES = ("claude", "codex-server", "codex-ui", "pi", "antigravity")
+LAUNCHES = ("claude", "codex-server", "codex-ui", "pi", "antigravity", "opencode")
 
 
 @pytest.fixture(scope="module")
@@ -58,6 +58,7 @@ def shared_env(site: Installation) -> dict[str, str]:
         "CLAUDE_CONFIG_DIR": str(site.home / "homes/claude"),
         "CODEX_HOME": str(site.home / "homes/codex"),
         "PI_CODING_AGENT_DIR": str(site.home / "homes/pi/agent"),
+        "OPENCODE_CONFIG_DIR": str(site.home / "homes/opencode"),
         "FIXTURE_STORE": str(site.store),
         "FIXTURE_FIXED": "every harness",
         "FIXTURE_GITCONFIG": str(site.home / "gitconfig"),
@@ -154,6 +155,53 @@ def test_pi_loads_the_packaged_adapter_and_its_own_fixed_variables(site: Install
         "FIXTURE_FIXED": "pi only",
         "SLIMEMOLD_LAUNCH_AGENT": "tester",
     }
+
+
+def test_opencode_gets_its_command_isolation_env_and_db(site: Installation) -> None:
+    result = site.launch("opencode")
+    assert result.argv[-5:] == [
+        str(site.home / "bin/opencode"),
+        "--standalone",
+        "--auto",
+        "--prompt",
+        MESSAGE,
+    ]
+    assert result.env == {
+        **shared_env(site),
+        **secrets("FIXTURE_GIT_TOKEN"),
+        "OPENCODE_DB": str(site.home / "homes/opencode/opencode.db"),
+        "OPENCODE_CONFIG_CONTENT": json.dumps(
+            {"model": "provider/model#high", "instructions": [str(site.prompt)]}
+        ),
+        "OPENCODE_DISABLE_CLAUDE_CODE": "1",
+        "OPENCODE_DISABLE_EXTERNAL_SKILLS": "1",
+        "OPENCODE_DISABLE_AUTOUPDATE": "1",
+    }
+
+    work = site.home / "work"
+    done = site.run(
+        "opencode", "provider/model", "none", str(site.prompt), "--cwd", str(work), "--", MESSAGE
+    )
+    assert done.returncode == 0, done.stderr
+    with_cwd = Result(**json.loads(done.stdout))
+    assert with_cwd.argv[-6:] == [
+        str(site.home / "bin/opencode"),
+        "--standalone",
+        "--auto",
+        "--prompt",
+        MESSAGE,
+        str(work),
+    ]
+    assert json.loads(with_cwd.env["OPENCODE_CONFIG_CONTENT"]) == {
+        "model": "provider/model",
+        "instructions": [str(site.prompt)],
+    }
+
+
+def test_opencode_identity_env_overrides_harness_env(site: Installation) -> None:
+    site.write(site.toml() + 'OPENCODE_DISABLE_AUTOUPDATE = "0"\n')
+    result = site.launch("opencode")
+    assert result.env["OPENCODE_DISABLE_AUTOUPDATE"] == "1"
 
 
 def test_antigravity_runs_in_its_own_home_with_the_pinned_hook_interpreter(
@@ -765,7 +813,7 @@ def test_the_example_file_is_valid(tmp_path: Path) -> None:
     text = (ROOT / "docs/launcher.example.toml").read_text()
     example.write_text(text)
     file = read_launcher_file(example, tmp_path)
-    assert file.harnesses.keys() == {"claude", "codex", "pi", "antigravity"}
+    assert file.harnesses.keys() == {"claude", "codex", "pi", "antigravity", "opencode"}
 
     uncommented = "\n".join(
         line[2:]
@@ -806,6 +854,16 @@ HOME = {"claude": {"home": "/fixture"}}
         ({"pass": ["SSH_AUTH_SOCK"]}, "SSH_AUTH_SOCK is not configurable"),
         ({"env": {"SLIMEMOLD_LAUNCH_ID": "x"}}, "not configurable"),
         ({"env": {"PATH": "/fixture"}}, "PATH is not configurable"),
+        ({"env": {"OPENCODE_CONFIG_CONTENT": "{}"}}, "OPENCODE_CONFIG_CONTENT is not configurable"),
+        (
+            {"opencode": {"home": "/f", "env": {"OPENCODE_CONFIG_CONTENT": "{}"}}},
+            "OPENCODE_CONFIG_CONTENT is not configurable",
+        ),
+        (
+            {"opencode": {"home": "/f", "env": {"OPENCODE_CONFIG_DIR": "/other"}}},
+            "OPENCODE_CONFIG_DIR is not configurable",
+        ),
+        ({"pass": ["OPENCODE_CONFIG_CONTENT"]}, "OPENCODE_CONFIG_CONTENT is not configurable"),
         ({"env": {"NUMBER": 1}}, "env.NUMBER: expected a string"),
         ({"claude": {"home": "/f", "required_secrets": ["LC_KEY"]}}, "always passes"),
         ({"pass": "NAME"}, "pass: expected a list"),
@@ -873,6 +931,23 @@ HOME = {"claude": {"home": "/fixture"}}
 def test_a_wrong_entry_is_named(data: dict[str, object], message: str) -> None:
     with pytest.raises(ValueError, match=re.escape(message)):
         parse_launcher_file({**HOME, **data}, Path("/account"), "digest")
+
+
+def test_opencode_env_allows_and_expands_opencode_db() -> None:
+    parsed = parse_launcher_file(
+        {
+            "opencode": {
+                "home": "~/homes/opencode",
+                "env": {"OPENCODE_DB": "~/homes/opencode/opencode.db"},
+            }
+        },
+        Path("/account"),
+        "digest",
+    )
+    assert parsed.harnesses["opencode"].home == Path("/account/homes/opencode")
+    assert parsed.harnesses["opencode"].env == {
+        "OPENCODE_DB": "/account/homes/opencode/opencode.db"
+    }
 
 
 def test_sandbox_placeholders_accept_session_dir_and_non_placeholder_braces() -> None:

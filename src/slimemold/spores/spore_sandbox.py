@@ -43,6 +43,7 @@ CLAUDE_MAX_PROJECT_NAME = 200
 SESSION_DIR_REFUSALS = {
     "codex": "Codex stores sessions by date rather than per checkout",
     "antigravity": "Antigravity stores sessions by conversation ID rather than per checkout",
+    "opencode": "OpenCode stores sessions in one database rather than per checkout",
 }
 
 

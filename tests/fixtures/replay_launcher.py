@@ -79,6 +79,7 @@ expected_inputs = json.loads((root / 'expected-inputs').read_text())
 assert os.environ['CLAUDE_CONFIG_DIR'] == str(root / 'homes/claude')
 assert os.environ['CODEX_HOME'] == str(root / 'homes/codex')
 assert os.environ['PI_CODING_AGENT_DIR'] == str(root / 'homes/pi/agent')
+assert os.environ['OPENCODE_CONFIG_DIR'] == str(root / 'homes/opencode')
 assert os.environ['GIT_CONFIG_GLOBAL'] == str(root / 'gitconfig')
 ui = name == 'codex' and '--remote' in args
 for key in ('FIXTURE_PROVIDER_TOKEN', 'FIXTURE_GIT_TOKEN'):
@@ -105,6 +106,16 @@ elif name == 'pi':
         assert os.environ['AC_PI_SPORE_SESSION'] == UUID.lower()
     else:
         assert 'AC_PI_SPORE_HANDLE' not in os.environ and 'AC_PI_SPORE_SESSION' not in os.environ
+elif name == 'opencode':
+    assert os.environ['OPENCODE_DISABLE_CLAUDE_CODE'] == '1'
+    assert os.environ['OPENCODE_DISABLE_EXTERNAL_SKILLS'] == '1'
+    assert os.environ['OPENCODE_DISABLE_AUTOUPDATE'] == '1'
+    assert json.loads(os.environ['OPENCODE_CONFIG_CONTENT']) == {
+        'model': expected_inputs['model_spec'],
+        'instructions': [expected_inputs['prompt']],
+    }
+    cwd = expected_inputs['cwd']
+    expected = ['--standalone', '--auto', '--prompt', MESSAGE, *([cwd] if cwd is not None else [])]
 else:
     uri = expected_inputs['uri']
     assert Path(uri.removeprefix('unix://')).parent.resolve() == root / 'runtime'
@@ -148,6 +159,7 @@ def setup(root: Path, archive: Path) -> None:
         "homes/claude",
         "homes/codex",
         "homes/pi/agent",
+        "homes/opencode",
         "spores/attempt",
     ):
         (root / directory).mkdir(parents=True, exist_ok=True)
@@ -181,7 +193,7 @@ def setup(root: Path, archive: Path) -> None:
         python.rename(python.with_name("fixture-python"))
         executable(python, PYTHON_SHIM, POLICY=POLICY, WRAPPER=str(WRAPPER))
     (root / "current").symlink_to(root / "v1")
-    for name in ("claude", "codex", "pi"):
+    for name in ("claude", "codex", "pi", "opencode"):
         executable(
             root / "bin" / name,
             FAKE_HARNESS,
@@ -192,9 +204,17 @@ def setup(root: Path, archive: Path) -> None:
         )
 
 
-def expect_inputs(root: Path, harness: str, prompt: Path, tail: list[str]) -> None:
+def expect_inputs(
+    root: Path, harness: str, prompt: Path, tail: list[str], *, effort: str = "high"
+) -> None:
     uri = (tail[1] if tail[0] == "--remote" else tail[-1]) if harness == "codex" else None
     dispatch = harness == "codex" and prompt.stem == HANDLE
+    cwd = tail[1] if harness == "opencode" and len(tail) >= 2 and tail[0] == "--cwd" else None
+    model_spec = (
+        ("test/test-model" if effort == "none" else f"test/test-model#{effort}")
+        if harness == "opencode"
+        else None
+    )
     (root / "expected-inputs").write_text(
         json.dumps(
             {
@@ -202,26 +222,30 @@ def expect_inputs(root: Path, harness: str, prompt: Path, tail: list[str]) -> No
                 "uri": uri,
                 "agent": HANDLE if dispatch else None,
                 "launch_id": CODEX_TOKEN if dispatch else None,
+                "cwd": cwd,
+                "model_spec": model_spec,
             }
         )
     )
 
 
-def launch(
+def launch(  # noqa: PLR0913
     root: Path,
     invocation: tuple[str, Path, list[str]],
     decision: str,
     code: int,
     events: list[str],
+    *,
+    effort: str = "high",
 ) -> bytes:
     harness, prompt, tail = invocation
     (root / "policy").write_text(decision)
     (root / "events").write_text("")
-    expect_inputs(root, harness, prompt, tail)
+    expect_inputs(root, harness, prompt, tail, effort=effort)
     python = (root / "current").resolve(strict=True) / "bin/python"
-    model = "test/test-model" if harness == "pi" else "test-model"
+    model = "test/test-model" if harness in {"pi", "opencode"} else "test-model"
     result = subprocess.run(
-        [str(python), "-I", str(WRAPPER), str(root), harness, model, "high", str(prompt), *tail],
+        [str(python), "-I", str(WRAPPER), str(root), harness, model, effort, str(prompt), *tail],
         cwd=root,
         env={
             "HOME": str(root / "home"),
@@ -233,7 +257,7 @@ def launch(
         },
         capture_output=True,
         check=False,
-        timeout=12,
+        timeout=20,
     )
     actual = (root / "events").read_text().splitlines()
     if result.returncode != code or actual != events:
@@ -251,6 +275,7 @@ def replay(root: Path, temp_alias: Path) -> None:
     dispatch = root / "spores/attempt" / f"{HANDLE}.md"
     claude = ["--session-id", UUID, "--mcp-config", str(root / "relay file.json"), "--", MESSAGE]
     pi = ["--session-id", UUID, MESSAGE]
+    opencode = ["--", MESSAGE]
     socket = f"unix://{root}/runtime/codex-{HANDLE}-{CODEX_TOKEN}.sock"
     server = ["app-server", "--listen", socket]
     ui = ["--remote", socket, MESSAGE]
@@ -260,6 +285,7 @@ def replay(root: Path, temp_alias: Path) -> None:
         ("pi", dispatch, pi, "pi", [], "pi"),
         ("codex", dispatch, server, "codex-server", ["host:v1:slimemold.codex_host"], "codex"),
         ("codex", dispatch, ui, "codex-ui", ["host:v1:slimemold.codex_host"], "codex-ui"),
+        ("opencode", standing, opencode, "opencode", [], "opencode"),
     ):
         invocation = (harness, prompt, tail)
         launch(root, invocation, "paused", 75, ["check:v1"])
@@ -271,6 +297,14 @@ def replay(root: Path, temp_alias: Path) -> None:
             23,
             ["check:v1", f"inject:{role}", *host, f"harness:{native}"],
         )
+    launch(
+        root,
+        ("opencode", dispatch, ["--cwd", str(root / "home"), "--", MESSAGE]),
+        "allowed",
+        23,
+        ["check:v1", "inject:opencode", "harness:opencode"],
+        effort="none",
+    )
     without_identity = ["--remote", f"unix://{root}/runtime/untracked.sock", MESSAGE]
     launch(
         root,

@@ -915,6 +915,7 @@ print(json.dumps({{"own": own.read_text(), "argv": sys.argv[1:]}}))
     [
         ("codex-server", "Codex stores sessions by date"),
         ("antigravity", "Antigravity stores sessions by conversation ID"),
+        ("opencode", "OpenCode stores sessions in one database rather than per checkout"),
     ],
 )
 def test_session_dir_placeholder_refuses_unsupported_harnesses(

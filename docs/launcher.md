@@ -39,6 +39,26 @@ A standing agent on Claude or Pi starts with `--name AGENT`, so its session show
 in the terminal and in session lists. A dispatched worker starts without a name, and so does
 Codex, whose command line takes none.
 
+- **OpenCode** starts in standalone mode and takes these arguments in this order:
+
+  ```text
+  opencode MODEL EFFORT PROMPT_FILE [--cwd DIR] -- MESSAGE
+  ```
+
+  `MODEL` is a `provider/model` string (printable, non-empty halves, no whitespace, `#`, NUL, or
+  leading `-`). `EFFORT` is a printable non-empty token without whitespace, `#`, NUL, or leading
+  `-`; `none` selects `MODEL` verbatim and any other value selects `MODEL#EFFORT`. `PROMPT_FILE`
+  must be an absolute path to an existing regular UTF-8 file (`O_NOFOLLOW`), optional `--cwd DIR`
+  must be an absolute path without `..` traversal, and `MESSAGE` must be non-empty without NUL
+  bytes. The launcher executes `opencode --standalone --auto --prompt MESSAGE [DIR]` and sets
+  `OPENCODE_CONFIG_DIR` from `[opencode].home` alongside `OPENCODE_CONFIG_CONTENT`
+  (`{"model": ..., "instructions": [PROMPT_FILE]}`), `OPENCODE_DISABLE_CLAUDE_CODE=1`,
+  `OPENCODE_DISABLE_EXTERNAL_SKILLS=1`, and `OPENCODE_DISABLE_AUTOUPDATE=1` in the child
+  environment (overriding `[opencode.env]`). `OPENCODE_CONFIG_CONTENT` and `OPENCODE_CONFIG_DIR`
+  are reserved and cannot be set in the launcher file; installations can set `OPENCODE_DB` under
+  `[opencode.env]` to isolate the session database from personal configuration while keeping `HOME`
+  and `XDG_*` intact.
+
 The stages pass the arguments on unread, and `plan_launch` in `sessions/launcher.py` alone turns them into
 a command, an identity and join hints. Besides the form that Bellhop uses, which starts a new
 session, there are three forms for a [forked session](../README.md#fork-a-session) and three matching
@@ -151,7 +171,8 @@ shortens longer project directory names with a hash. Slime Mold creates that dir
 mode `0700` before starting the sandbox (accepting an existing directory owned by the same user)
 and refuses a path containing a symlink anywhere in it, another owner, or an existing
 non-directory. `{session_dir}` is refused for harnesses that have no per-checkout session
-directory — Codex stores sessions by date and Antigravity stores them by conversation ID — and
+directory — Codex stores sessions by date, Antigravity stores them by conversation ID, and OpenCode
+stores them in one database — and
 never falls back to the parent sessions directory. Unknown placeholders of the form `{word}` in a
 sandbox command are refused when reading `launcher.toml`. Without `{session_dir}`, Slime Mold
 leaves the command and session folders untouched.
@@ -213,7 +234,7 @@ environment. Use a regular installed package, with each runtime version in its o
 The core refuses a non-isolated interpreter or a package outside the resolved runtime.
 
 Call `slimemold.launcher.prepare_launch(harness, args, *, home, runtime_dir=None)` once per wrapper
-invocation, including once for each Codex leg. Pass `claude`, `codex` or `pi`, the untouched
+invocation, including once for each Codex leg. Pass `claude`, `codex`, `pi` or `opencode`, the untouched
 argument list, and the absolute account home, not a harness config home. Capture the configured
 Bellhop runtime directory before injecting anything. Pass it as an absolute `Path`, or pass
 `None` if it is not configured. Without it, the core still checks the Unix URI syntax but cannot
@@ -232,9 +253,9 @@ The API returns a `LaunchPlan` with these fields:
 
 | Field | What the wrapper uses it for |
 | --- | --- |
-| `role` | Select the child environment: `claude`, `codex`, `codex-server`, `codex-ui`, or `pi`. |
-| `argv` | Execute this exact command. It selects the checked runtime's Python host or installed Pi extension. |
-| `identity_env` | Add only this launch's `SLIMEMOLD_LAUNCH_AGENT` and `SLIMEMOLD_LAUNCH_ID`, if present, by copying the read-only mapping into the child environment. An empty mapping means the core could not derive an identity; the invocation can still be valid. Omit inherited launch identity in either case. The two Codex legs share the ID from their socket name. The record writer expects Bellhop's eight-hex-digit token; other token lengths accepted by legacy wrappers do not produce launch records. |
+| `role` | Select the child environment: `claude`, `codex`, `codex-server`, `codex-ui`, `pi`, or `opencode`. |
+| `argv` | Execute this exact command. It selects the checked runtime's Python host, installed Pi extension, or OpenCode CLI. |
+| `identity_env` | Add this launch's identity or isolation environment (`SLIMEMOLD_LAUNCH_AGENT` and `SLIMEMOLD_LAUNCH_ID` for Claude, Codex and Pi; `OPENCODE_CONFIG_CONTENT` and the `OPENCODE_DISABLE_*` flags for OpenCode), if present, by copying the read-only mapping into the child environment. An empty mapping means the core could not derive an identity; the invocation can still be valid. Omit inherited launch identity in either case. The two Codex legs share the ID from their socket name. The record writer expects Bellhop's eight-hex-digit token; other token lengths accepted by legacy wrappers do not produce launch records. |
 | `prompt_file` | The validated prompt path, retained for the wrapper's private handoff. |
 | `native_session_id` | The parsed Claude or Pi UUID, or `None`. The original UUID argument stays unchanged in `argv`. |
 | `dispatch_handle` | For Pi or Codex server, the `spore-<32 lowercase hex digits>` prompt stem when its grandparent directory is named `spores`; otherwise `None`. Reserve that naming/layout combination for dispatch role files. This is a startup hint, not proof of dispatch ownership. Wrappers with a custom role layout need their own trusted dispatch context. |

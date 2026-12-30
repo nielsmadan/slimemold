@@ -21,6 +21,7 @@ HOME_VARIABLES = {
     "codex": "CODEX_HOME",
     "pi": "PI_CODING_AGENT_DIR",
     "antigravity": "ANTIGRAVITY_HOME",
+    "opencode": "OPENCODE_CONFIG_DIR",
 }
 TERMINAL_VARIABLES = ("TMUX", "TMUX_PANE")
 CALLER_VARIABLES = (
@@ -41,6 +42,7 @@ RESERVED = {
     "HOME",
     "PATH",
     "SSH_AUTH_SOCK",
+    "OPENCODE_CONFIG_CONTENT",
     *HOME_VARIABLES.values(),
     *TERMINAL_VARIABLES,
     *CALLER_VARIABLES,
