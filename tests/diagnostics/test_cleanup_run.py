@@ -245,7 +245,7 @@ def test_build_output_does_not_hold_a_worktree(place: Site) -> None:
     cargo(path / "crate/target")
     (path / "pkg/__pycache__").mkdir(parents=True)
     (path / "pkg/__pycache__/a.cpython-313.pyc").write_text("x")
-    (path / ".coverage.host.1").write_text("x")
+    (path / ".coverage.host.1").write_bytes(b"SQLite format 3\0data")
     place.settle(path)
 
     assert names(place.run()) == ["task"]
@@ -462,19 +462,122 @@ def test_failed_removal_is_reported_and_keeps_the_registration(
     record = place.run()
 
     assert reasons(record) == {"task": "removal_failed"}
-    assert HOLDING in record["errors"][0]
+    assert record["errors"] == [f"{path}: removal could not begin: PermissionError"]
+    assert (os.listdir(path.parent), path.joinpath("file.txt").exists()) == (["task"], True)
     assert admin.is_dir()
+
+
+def test_failure_after_deleting_began_is_left_to_the_next_run(
+    place: Site, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = place.worktree()
+    admin = place.admin(path)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(shutil, "rmtree", stopping(path.parent, PermissionError))
+        record = place.run()
+
+    assert reasons(record) == {"task": "removal_failed"}
+    assert "removal stopped under" in record["errors"][0]
+    assert (path.exists(), admin.is_dir()) == (False, True)
+    assert [row["reason"] for row in place.run()["deleted"]] == ["interrupted_removal"]
+
+
+def stopping(parent: Path, error: type[BaseException]) -> Any:
+    real = shutil.rmtree
+
+    def stop(*args: Any, dir_fd: int | None = None, **more: Any) -> None:
+        if dir_fd is None:
+            real(*args, **more)
+            return
+        file = next(at for at in parent.glob(f"{HOLDING}*/*/*") if at.is_file())
+        file.unlink()
+        raise error
+
+    stop.avoids_symlink_attacks = True  # type: ignore[attr-defined]
+    return stop
+
+
+def lock_registration(admin: Path) -> None:
+    (admin / "index.lock").touch()
+
+
+def test_registration_locked_after_the_removal_is_kept(
+    place: Site, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = place.worktree()
+    admin = place.admin(path)
+    real = cleanup_run.deregister
+
+    def late(*args: Any) -> None:
+        lock_registration(admin)
+        real(*args)
+
+    monkeypatch.setattr(cleanup_run, "deregister", late)
+    record = place.run()
+
+    assert names(record) == ["task"]
+    assert record["errors"] == [f"{path}: removed, but still registered: the registration changed"]
+    assert (admin / "index.lock").exists()
+    assert os.listdir(admin.parent) == [admin.name]
+
+
+@pytest.mark.parametrize("change", ["lock", "reader"])
+def test_registration_that_changes_while_it_is_held_is_put_back(place: Site, change: str) -> None:
+    path = place.worktree()
+    admin = place.admin(path)
+
+    def open_names() -> dict[str, str]:
+        held = next(admin.parent.glob(f"{HOLDING}*/{admin.name}"), None)
+        if held is None:
+            return {}
+        if change == "reader":
+            return {str(held / "logs/HEAD"): "tail"}
+        lock_registration(held)
+        return {}
+
+    record = place.run(open_names=open_names)
+
+    assert names(record) == ["task"]
+    assert "removed, but still registered: the registration" in record["errors"][0]
+    assert os.listdir(admin.parent) == [admin.name]
+
+
+@pytest.mark.parametrize("when", ["look", "open_names"])
+def test_reader_of_the_registration_keeps_the_worktree(place: Site, when: str) -> None:
+    path = place.worktree()
+    found = {str(place.admin(path) / "logs/HEAD"): "tail"}
+    if when == "look":
+        place.use = replace(NOTHING, open_paths=found)
+        record = place.run()
+    else:
+        record = place.run(open_names=lambda: found)
+
+    assert reasons(record) == {"task": "open_files"}
+    assert os.listdir(path.parent) == ["task"]
+    assert place.admin(path).is_dir()
+
+
+def test_dry_run_sees_a_reader_of_the_registration(place: Site) -> None:
+    path = place.worktree()
+    place.use = replace(NOTHING, open_paths={str(place.admin(path) / "logs/HEAD"): "tail"})
+
+    assert reasons(place.run("dry_run")) == {"task": "open_files"}
+
+
+def test_reader_that_comes_after_the_first_look_keeps_the_worktree(place: Site) -> None:
+    path = place.worktree()
+    found = {str(place.admin(path) / "logs/HEAD"): "tail"}
+    looks = iter([NOTHING, replace(NOTHING, open_paths=found)])
+
+    assert reasons(place.run(look=lambda: next(looks))) == {"task": "open_files"}
 
 
 def cut_off(place: Site, monkeypatch: pytest.MonkeyPatch) -> Path:
     path = place.worktree()
 
-    def die(*_: object, **__: object) -> None:
-        os.unlink(next(path.parent.glob(f"{HOLDING}*/task/file.txt")))
-        raise SystemExit
-
     with monkeypatch.context() as patch:
-        patch.setattr(cleanup_tree, "_open_up", die)
+        patch.setattr(shutil, "rmtree", stopping(path.parent, SystemExit))
         with pytest.raises(SystemExit):
             place.run()
     [holding] = path.parent.glob(f"{HOLDING}*")
@@ -543,7 +646,7 @@ def test_pinned_removal_cut_off_after_the_last_file_is_finished(
 
 
 def test_empty_holding_folder_is_removed(place: Site) -> None:
-    (place.work / f"{HOLDING}1").mkdir()
+    (place.work / f"{HOLDING}{'0' * 32}").mkdir()
 
     assert [row["reason"] for row in place.run()["deleted"]] == ["interrupted_removal"]
     assert list(place.work.iterdir()) == []
@@ -558,11 +661,8 @@ def test_only_the_pinned_target_is_finished_outside_the_roots(
     path = cargo(place.root / "other/pinned")
     settings = exact(place, path, "cargo_target")
 
-    def die(*_: object, **__: object) -> None:
-        raise SystemExit
-
     with monkeypatch.context() as patch:
-        patch.setattr(cleanup_tree, "_open_up", die)
+        patch.setattr(shutil, "rmtree", stopping(path.parent, SystemExit))
         with pytest.raises(SystemExit):
             place.run(settings=settings)
     if not ours:
@@ -572,6 +672,108 @@ def test_only_the_pinned_target_is_finished_outside_the_roots(
 
     assert [row["reason"] for row in found] == ["interrupted_removal"] * expected
     assert len(list(path.parent.glob(f"{HOLDING}*"))) == 1 - expected
+
+
+def marker_folder(holding: Path) -> None:
+    (holding / REMOVING).mkdir()
+    (holding / REMOVING / "notes.md").write_text("mine")
+
+
+def marker_link(holding: Path) -> None:
+    (holding.parent / "elsewhere").write_text('["pinned", 1, 1]')
+    os.utime(holding.parent / "elsewhere", (NOW, NOW))
+    (holding / REMOVING).symlink_to("../elsewhere")
+
+
+def marker_text(holding: Path) -> None:
+    (holding / REMOVING).write_text("mine")
+
+
+def marker_of_another(holding: Path) -> None:
+    (holding / REMOVING).write_text('["pinned", 1, 1]')
+
+
+def nothing_inside(_: Path) -> None:
+    pass
+
+
+@pytest.mark.parametrize(
+    "fill", [marker_folder, marker_link, marker_text, marker_of_another, nothing_inside]
+)
+def test_unproven_holding_folder_beside_a_pinned_target_is_kept(
+    place: Site, fill: Callable[[Path], None]
+) -> None:
+    path = cargo(place.root / "other/pinned")
+    holding = path.with_name(f"{HOLDING}{'0' * 32}")
+    holding.mkdir()
+    fill(holding)
+    before = sorted(holding.rglob("*"))
+
+    record = place.run(settings=exact(place, path, "cargo_target"))
+
+    assert names(record) == ["pinned"]
+    assert reasons(record) == {holding.name: "interrupted_cleanup"}
+    assert (holding.is_dir(), sorted(holding.rglob("*"))) == (True, before)
+
+
+@pytest.mark.parametrize("fill", [marker_folder, marker_link, marker_text])
+def test_holding_folder_without_a_valid_marker_is_kept_under_a_root(
+    place: Site, fill: Callable[[Path], None]
+) -> None:
+    holding = place.work / f"{HOLDING}{'0' * 32}"
+    holding.mkdir()
+    fill(holding)
+
+    record = place.run()
+
+    assert record["deleted"] == []
+    assert reasons(record)[holding.name] == "interrupted_cleanup"
+
+
+@pytest.mark.parametrize("name", ["archive", "other", "0" * 31, "0" * 33])
+def test_folder_with_a_similar_name_is_not_a_holding_folder(place: Site, name: str) -> None:
+    path = cargo(place.root / "other/pinned")
+    folder = path.with_name(f"{HOLDING}{name}")
+    folder.mkdir()
+    marker_of_another(folder)
+
+    record = place.run(settings=exact(place, path, "cargo_target"))
+
+    assert (names(record), record["kept"]) == (["pinned"], [])
+    assert (folder / REMOVING).is_file()
+
+
+def ignored_env(place: Site, path: Path) -> None:
+    ignore(place, ".next/")
+    (path / ".next").mkdir()
+    (path / ".next/.env").write_text("mine")
+
+
+def ignored_note(place: Site, path: Path) -> None:
+    ignore(place, ".tox/*.md")
+    (path / ".tox").mkdir()
+    (path / ".tox/notes.md").write_text("mine")
+
+
+def ignore(place: Site, pattern: str) -> None:
+    (place.clone / ".git/info/exclude").write_text(f"{pattern}\n")
+
+
+@pytest.mark.parametrize(
+    ("add", "detail"),
+    [(ignored_env, ".next/"), (ignored_note, ".tox/notes.md")],
+    ids=[".next", ".tox"],
+)
+def test_file_under_a_build_folder_name_keeps_the_worktree(
+    place: Site, add: Callable[[Site, Path], None], detail: str
+) -> None:
+    path = place.worktree()
+    add(place, path)
+    place.settle(path)
+
+    [row] = place.run()["kept"]
+
+    assert (row["reason"], row["detail"]) == ("unrecognized_ignored_files", detail)
 
 
 def swapped(holding: Path) -> None:

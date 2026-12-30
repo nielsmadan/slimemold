@@ -37,6 +37,11 @@ SWIFT_DIRECTORIES = (
     "*-apple-macosx*",
     "*-unknown-linux-*",
 )
+ENVIRONMENT_FILES = ("pyvenv.cfg", CACHE_TAG, ".gitignore", ".lock")
+ENVIRONMENT_DIRECTORIES = ("bin", "etc", "include", "lib", "lib64", "share")
+CACHE_FILES = (CACHE_TAG, ".gitignore", "README.md", "missing_stubs")
+CACHE_DIRECTORIES = ("v", "[0-9]*.[0-9]*")
+SQLITE = b"SQLite format 3\0"
 COMPILED_PYTHON = re.compile(r".+\.pyc(?:\.[0-9]+)?")
 NODE_MARKERS = (
     ".package-lock.json",
@@ -45,6 +50,7 @@ NODE_MARKERS = (
     ".yarn-state.yml",
     ".bun",
 )
+NODE_FILES = (*NODE_MARKERS, ".pnpm-workspace-state*.json")
 NODE = "node_modules"
 SWIFT_STATE = "workspace-state.json"
 PYTEST_ROOT = "pytest-of-*"
@@ -83,8 +89,14 @@ def swift_build(path: Path) -> bool:
     return _only(path, SWIFT_FILES, SWIFT_DIRECTORIES, links=("debug", "release"))
 
 
+def tool_cache(path: Path) -> bool:
+    return cache_tagged(path) and _only(path, CACHE_FILES, CACHE_DIRECTORIES)
+
+
 def virtual_environment(path: Path) -> bool:
-    return read_file(path / "pyvenv.cfg", MAX_TAG) is not None
+    if read_file(path / "pyvenv.cfg", MAX_TAG) is None:
+        return False
+    return _only(path, ENVIRONMENT_FILES, ENVIRONMENT_DIRECTORIES, links=("lib64",))
 
 
 def compiled_python(path: Path) -> bool:
@@ -99,11 +111,9 @@ def node_modules(path: Path, root: Path) -> bool:
     # A workspace's packages have folders of their own; only the topmost one carries the marker.
     parents = [parent for parent in path.parents if parent.is_relative_to(root)]
     folders = [parent / path.name for parent in parents]
-    return any(os.path.lexists(folder / marker) for folder in folders for marker in NODE_MARKERS)
-
-
-def named_only(_: Path) -> bool:
-    return True
+    if not any(os.path.lexists(folder / marker) for folder in folders for marker in NODE_MARKERS):
+        return False
+    return _only(path, NODE_FILES, ("*",), links=("*",))
 
 
 DISPOSABLE: dict[str, Callable[[Path], bool]] = {
@@ -111,14 +121,9 @@ DISPOSABLE: dict[str, Callable[[Path], bool]] = {
     ".build": swift_build,
     ".venv": virtual_environment,
     "__pycache__": compiled_python,
-    ".pytest_cache": cache_tagged,
-    ".mypy_cache": cache_tagged,
-    ".ruff_cache": cache_tagged,
-    ".tox": named_only,
-    ".nox": named_only,
-    ".next": named_only,
-    ".turbo": named_only,
-    ".gradle": named_only,
+    ".pytest_cache": tool_cache,
+    ".mypy_cache": tool_cache,
+    ".ruff_cache": tool_cache,
 }
 
 
@@ -135,7 +140,9 @@ def coverage_data(path: Path) -> bool:
     if path.name != ".coverage" and not path.name.startswith(".coverage."):
         return False
     try:
-        return stat.S_ISREG(path.lstat().st_mode)
+        flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
+        with open(os.open(path, flags), "rb") as file:
+            return file.read(len(SQLITE)) == SQLITE
     except OSError:
         return False
 

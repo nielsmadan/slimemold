@@ -83,8 +83,12 @@ def tree(root: Path) -> None:
     (root / "src/__pycache__/notes.txt").write_text("mine")
     (root / "bare/.venv").mkdir(parents=True)
     (root / "bare/node_modules").mkdir()
-    (root / ".tox").symlink_to(root / "bare")
-    (root / ".coverage").write_text("x")
+    (root / "link").mkdir()
+    (root / "link/.venv").symlink_to(root / ".venv")
+    (root / ".coverage").write_bytes(b"SQLite format 3\0data")
+    (root / ".coverage.notes").write_text("mine")
+    for name in (".tox", ".nox", ".next", ".turbo", ".gradle"):
+        (root / name).mkdir()
     (root / ".env").write_text("x")
     (root / ".coveragerc").write_text("x")
 
@@ -114,8 +118,16 @@ def test_build_output_is_recognized(tmp_path: Path, name: str) -> None:
         "src/__pycache__/",
         "bare/.venv/",
         "bare/node_modules/",
-        ".tox",
+        "link/.venv",
+        ".tox/",
+        ".nox/",
+        ".next/",
+        ".turbo/",
+        ".gradle/",
+        ".next/.env",
+        ".tox/notes.md",
         ".coverage.d/",
+        ".coverage.notes",
         ".coveragerc",
         "absent/target/",
     ],
@@ -124,6 +136,26 @@ def test_other_ignored_files_are_named(tmp_path: Path, name: str) -> None:
     tree(tmp_path)
 
     assert unrecognized(tmp_path, [".coverage", name]) == name
+
+
+@pytest.mark.parametrize(
+    ("folder", "own", "name"),
+    [
+        pytest.param(".venv", "lib", ".env", id="environment"),
+        pytest.param(".mypy_cache", "3.13", "notes.md", id="cache"),
+        pytest.param("web/node_modules", "react", ".env", id="node-modules"),
+    ],
+)
+def test_file_of_somebody_among_build_output_keeps_the_folder(
+    tmp_path: Path, folder: str, own: str, name: str
+) -> None:
+    tree(tmp_path)
+    (tmp_path / folder / own).mkdir()
+    assert unrecognized(tmp_path, [f"{folder}/"]) is None
+
+    (tmp_path / folder / name).write_text("mine")
+
+    assert unrecognized(tmp_path, [f"{folder}/"]) == f"{folder}/"
 
 
 def test_pytest_folders_are_recognized_by_both_names(tmp_path: Path) -> None:

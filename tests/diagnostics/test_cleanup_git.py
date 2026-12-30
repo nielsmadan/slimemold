@@ -208,6 +208,16 @@ def test_branch_that_was_edited_during_a_rebase_and_squashed_is_saved(place: Sit
     check_saved(read_link(path, (place.root / "clones",)), ENV)
 
 
+def test_unreadable_folder_in_the_records_is_refused(place: Site) -> None:
+    admin = place.admin(place.worktree())
+    (admin / "logs").chmod(0)
+    try:
+        with pytest.raises(Keep, match=r"^git_unreadable$"):
+            cleanup_git.records(admin)
+    finally:
+        (admin / "logs").chmod(0o700)
+
+
 def test_solved_conflict_of_an_aborted_rebase_is_unsaved(place: Site) -> None:
     path = place.worktree()
     git(path, "checkout", "-q", "-b", "other", "HEAD~1")

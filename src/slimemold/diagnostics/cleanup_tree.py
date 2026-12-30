@@ -1,5 +1,6 @@
 import json
 import os
+import re
 import shutil
 import stat
 import time
@@ -14,6 +15,7 @@ from slimemold.spores.spore_checkout import identity, opened_directory
 
 HOLDING = ".slimemold-cleanup-"
 REMOVING = f"{HOLDING}removing"
+HOLDING_NAME = re.compile(rf"{re.escape(HOLDING)}[0-9a-f]{{32}}")
 MARKER_BYTES = 1024
 BLOCK_BYTES = 512
 OWNER_ACCESS = 0o700
@@ -117,6 +119,9 @@ def _open_up(parent: int, name: str, device: int) -> None:
             _open_up(fd, child, device)
 
 
+FAILURES = (OSError, Unsafe, RecursionError, NotImplementedError)
+
+
 @dataclass
 class Held:
     parent: int
@@ -135,19 +140,20 @@ class Held:
 
     def remove(self) -> None:
         try:
+            _open_up(self.folder, self.name, self.expected[0])
             self._mark()
-        except OSError as exc:
-            # A full disk is a likely reason, and nothing is missing from the tree yet.
+        except BaseException as exc:
             with suppress(OSError):
                 os.unlink(REMOVING, dir_fd=self.folder)
             self.put_back()
-            raise Unsafe(f"removal could not begin: {type(exc).__name__}") from None
+            if isinstance(exc, FAILURES):
+                raise Unsafe(f"removal could not begin: {type(exc).__name__}") from None
+            raise
         # From here on the tree may be incomplete, and a later run may finish the job.
         try:
-            _open_up(self.folder, self.name, self.expected[0])
             shutil.rmtree(self.name, dir_fd=self.folder)
             os.unlink(REMOVING, dir_fd=self.folder)
-        except (OSError, Unsafe, RecursionError, NotImplementedError) as exc:
+        except FAILURES as exc:
             raise Unsafe(f"removal stopped under {self.holding}: {type(exc).__name__}") from None
 
     def put_back(self) -> None:
@@ -164,22 +170,44 @@ class Leftover:
     began: float | None
 
 
+def is_holding(name: str) -> bool:
+    return HOLDING_NAME.fullmatch(name) is not None
+
+
+def _marker(folder: int) -> Leftover:
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK
+    fd = os.open(REMOVING, flags, dir_fd=folder)
+    try:
+        info = os.fstat(fd)
+        raw = os.read(fd, MARKER_BYTES) if stat.S_ISREG(info.st_mode) else b""
+    finally:
+        os.close(fd)
+    if info.st_uid == os.getuid():
+        with suppress(ValueError):
+            match json.loads(raw):
+                case [str(name), int(device), int(inode)]:
+                    return Leftover(name, (device, inode), info.st_mtime)
+    return Leftover(None, None, None)
+
+
 def leftover(holding: Path) -> Leftover:
     with opened_directory(holding) as folder:
-        names = set(os.listdir(folder)) - {REMOVING}
+        names = set(os.listdir(folder))
         if not names:
             return Leftover(None, None, time.time())
+        marker = Leftover(None, None, None)
+        if REMOVING in names:
+            names.remove(REMOVING)
+            with suppress(OSError):
+                marker = _marker(folder)
+        if not names:
+            return marker
         if len(names) > 1:
             return Leftover(None, None, None)
         [name] = names
         found = identity(os.stat(name, dir_fd=folder, follow_symlinks=False))
-        began = None
-        with suppress(FileNotFoundError, ValueError):
-            flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK
-            with open(os.open(REMOVING, flags, dir_fd=folder), "rb") as marker:
-                if json.loads(marker.read(MARKER_BYTES)) == [name, *found]:
-                    began = os.fstat(marker.fileno()).st_mtime
-    if name.startswith(HOLDING):
+        began = marker.began if (marker.name, marker.identity) == (name, found) else None
+    if is_holding(name):
         # A later run had taken this one up and was cut off as well.
         inner = leftover(holding / name)
         return inner if began is None else Leftover(inner.name, inner.identity, began)

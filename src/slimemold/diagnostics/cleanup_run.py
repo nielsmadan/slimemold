@@ -28,6 +28,7 @@ from slimemold.diagnostics.cleanup_tree import (
     Measured,
     Unsafe,
     held,
+    is_holding,
     leftover,
     measure,
     real_directory,
@@ -128,7 +129,7 @@ def _scan(
     root: Path, leaf: Callable[[Path], str | None], depth: int, reasons: Mapping[str, str]
 ) -> list[Candidate]:
     def judge_leaf(path: Path) -> str | None:
-        return INTERRUPTED if path.name.startswith(HOLDING) else leaf(path)
+        return INTERRUPTED if is_holding(path.name) else leaf(path)
 
     return [
         Candidate(path, kind, root, reasons.get(kind))
@@ -159,16 +160,24 @@ def _dated(candidate: Candidate) -> Candidate:
 
 
 def _leftovers(targets: Sequence[ExactTarget]) -> list[Candidate]:
+    parents = sorted({target.path.parent for target in targets})
+    return [
+        Candidate(path, INTERRUPTED)
+        for parent in parents
+        for path in sorted(parent.glob(f"{HOLDING}*"))
+        if is_holding(path.name)
+    ]
+
+
+def _check_leftover(candidate: Candidate, size: Measured, targets: Sequence[ExactTarget]) -> None:
+    left = leftover(candidate.path)
+    if left.began is None:
+        raise Keep("interrupted_cleanup", "nothing shows that the last check had passed")
     pinned = {(target.path.name, (target.dev, target.ino)) for target in targets}
-    found: list[Candidate] = []
-    for parent in sorted({target.path.parent for target in targets}):
-        for path in sorted(parent.glob(f"{HOLDING}*")):
-            with suppress(OSError):
-                left = leftover(path)
-                empty = left.name is None and left.began is not None
-                if empty or (left.name, left.identity) in pinned:
-                    found.append(Candidate(path, INTERRUPTED))
-    return found
+    if candidate.root is None and (left.name, left.identity) not in pinned:
+        raise Keep("interrupted_cleanup", "nothing shows that it held an exact target")
+    if size.newest_file > left.began:
+        raise Keep("interrupted_cleanup", "something was added after the removal began")
 
 
 def discover(settings: Settings) -> list[Candidate]:
@@ -241,6 +250,14 @@ def _check_use(use: cleanup_use.InUse, candidate: Candidate, home: Path) -> None
         raise Keep(*used)
 
 
+def _check_registration(use: cleanup_use.InUse, tree: Worktree | None, home: Path) -> None:
+    if tree is None:
+        return
+    place = cleanup_use.Place(tree.link.admin, home)
+    if (used := cleanup_use.reason(use, place)) is not None:
+        raise Keep(*used)
+
+
 def _check_age(newest: float, hours: int, tools: Tools) -> None:
     if tools.clock().timestamp() - newest < hours * HOUR:
         raise Keep("too_recent")
@@ -277,14 +294,12 @@ def judge(
     _check_tree(candidate, size)
     _check_use(use, candidate, tools.home)
     if candidate.kind == INTERRUPTED:
-        began = leftover(candidate.path).began
-        if began is None:
-            raise Keep("interrupted_cleanup", "cut off before the last check; nothing is missing")
-        if size.newest_file > began:
-            raise Keep("interrupted_cleanup", "something was added after the removal began")
+        _check_leftover(candidate, size, settings.exact_targets)
         return Verdict(found, "interrupted_removal")
     if candidate.kind == WORKTREE:
-        return _judge_worktree(candidate, size, settings, tools, found)
+        verdict = _judge_worktree(candidate, size, settings, tools, found)
+        _check_registration(use, verdict.tree, tools.home)
+        return verdict
     if candidate.target is not None:
         cargo = candidate.target.kind == CARGO_TARGET
         check = cleanup_artifacts.cargo_target if cargo else cleanup_artifacts.quarantine
@@ -325,31 +340,47 @@ def deleted_row(candidate: Candidate, size: int, verdict: Verdict) -> dict[str, 
     return {**row(candidate, size, verdict.reason), **facts}
 
 
-def deregister(link: Link, worktree: Path) -> None:
+def _holder(tools: Tools, *places: Path) -> str | None:
+    names = tools.open_names()
+    found = (cleanup_use.holder(names, str(place)) for place in places)
+    return next((command for command in found if command is not None), None)
+
+
+def deregister(link: Link, worktree: Path, before: Records, tools: Tools) -> None:
     if os.path.lexists(worktree):
         raise Unsafe("a new entry took the place of the removed worktree")
-    if os.path.normpath(link.admin / cleanup_git.link_line(link.admin / "gitdir")) != str(
-        worktree / ".git"
-    ) or os.path.lexists(link.admin / "locked"):
+    if (
+        os.path.normpath(link.admin / cleanup_git.link_line(link.admin / "gitdir"))
+        != str(worktree / ".git")
+        or cleanup_git.records(link.admin) != before
+    ):
         raise Unsafe("the registration changed")
     with held(link.admin, link.admin_identity) as item:
+        moved = link.admin.parent / item.holding / item.name
+        try:
+            if (command := _holder(tools, moved, link.admin)) is not None:
+                raise Unsafe(f"the registration is in use by {command}")
+            if cleanup_git.records(moved) != before:
+                raise Unsafe("the registration changed")
+        except BaseException:
+            item.put_back()
+            raise
         item.remove()
 
 
 def _check_held(item: Held, path: Path, size: Measured, verdict: Verdict, tools: Tools) -> None:
     moved = path.parent / item.holding / item.name
+    tree = verdict.tree
+    places = (moved, path) if tree is None else (moved, path, tree.link.admin)
     try:
-        names = tools.open_names()
-        for place in (str(moved), str(path)):
-            if (command := cleanup_use.holder(names, place)) is not None:
-                raise Keep("open_files", command)
+        if (command := _holder(tools, *places)) is not None:
+            raise Keep("open_files", command)
         # Nothing reaches the tree by its old name any more, so this comparison is final.
         if measure(moved, deadline=tools.deadline) != size:
             raise Keep("changed_during_run")
         if (halt := tools.halted()) is not None:
             raise Keep(halt)
         # Git keeps a lock, a commit or a new branch outside the tree.
-        tree = verdict.tree
         if tree is not None and cleanup_git.records(tree.link.admin) != verdict.records:
             raise Keep("changed_during_run", "Git's records of the worktree")
     except BaseException:
@@ -424,7 +455,9 @@ class Run:
             if judge(candidate, again, self.settings, self.tools, use) != verdict:
                 raise Keep("changed_during_run")
             # What is in use is looked at last, because only that can change without a trace.
-            _check_use(self.tools.look(), candidate, self.tools.home)
+            now = self.tools.look()
+            _check_use(now, candidate, self.tools.home)
+            _check_registration(now, verdict.tree, self.tools.home)
             remove(candidate, again, verdict, self.tools)
         except Keep as keep:
             self.keep(candidate, size, keep)
@@ -444,7 +477,7 @@ class Run:
         self.outcome.deleted.append(deleted_row(candidate, again.allocated_bytes, verdict))
         if verdict.tree is not None:
             try:
-                deregister(verdict.tree.link, candidate.path)
+                deregister(verdict.tree.link, candidate.path, verdict.records, self.tools)
             except (Keep, OSError, ValueError) as exc:
                 self.error(f"{candidate.path}: removed, but still registered: {exc}")
         self.save(self.outcome)

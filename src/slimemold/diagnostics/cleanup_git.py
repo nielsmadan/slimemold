@@ -1,7 +1,7 @@
 import os
 import re
 import tempfile
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from itertools import batched, takewhile
 from pathlib import Path
@@ -197,7 +197,7 @@ def check_operations(admin: Path) -> None:
     if os.path.lexists(admin / "modules"):
         raise Keep("submodules")
     refs = admin / "refs"
-    if os.path.lexists(refs) and any(names for _, _, names in os.walk(refs)):
+    if os.path.lexists(refs) and any(_files(refs)):
         raise Keep("worktree_refs")
 
 
@@ -362,6 +362,16 @@ def _replaced(steps: Sequence[tuple[bytes | None, bytes]]) -> bool:
     return end == b"finish" or (bool(after) and after[0][0] not in UNRELATED)
 
 
+def _files(root: Path) -> Iterator[Path]:
+    # os.walk passes over a folder it cannot read unless it is told not to.
+    def refuse(exc: OSError) -> None:
+        raise Keep("git_unreadable", type(exc).__name__)
+
+    for folder, _, names in os.walk(root, onerror=refuse):
+        for name in names:
+            yield Path(folder, name)
+
+
 def _log(path: Path) -> bytes | None:
     try:
         return read_file(path, MAX_REFLOG)
@@ -386,10 +396,10 @@ def check_saved(link: Link, env: Mapping[str, str], deadline: Deadline | None = 
 
 def _branch_history(clone: Path) -> set[str]:
     found: set[str] = set()
-    for folder, _, names in os.walk(clone / ".git/logs" / BRANCH.rstrip("/")):
-        for name in names:
-            for line in (_log(Path(folder) / name) or b"").split(b"\n"):
-                found |= {field.decode("ascii", "replace") for field in line.split(b" ", 2)[:2]}
+    logs = clone / ".git/logs" / BRANCH.rstrip("/")
+    for path in _files(logs) if os.path.lexists(logs) else ():
+        for line in (_log(path) or b"").split(b"\n"):
+            found |= {field.decode("ascii", "replace") for field in line.split(b" ", 2)[:2]}
     return {oid for oid in found if OID.fullmatch(oid) and oid.strip("0")}
 
 
@@ -440,11 +450,9 @@ type Records = dict[str, tuple[int, int, int]]
 
 def records(admin: Path) -> Records:
     found: Records = {}
-    for folder, _, names in os.walk(admin):
-        for name in names:
-            path = os.path.join(folder, name)
-            info = os.lstat(path)
-            found[os.path.relpath(path, admin)] = (info.st_ino, info.st_size, info.st_mtime_ns)
+    for path in _files(admin):
+        info = path.lstat()
+        found[str(path.relative_to(admin))] = (info.st_ino, info.st_size, info.st_mtime_ns)
     if not found:
         raise Keep("registration_mismatch")
     return found
