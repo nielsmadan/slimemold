@@ -37,6 +37,7 @@ from slimemold.reviews import (
     waiting,
     work,
 )
+from slimemold.sessions import attached_idle
 from slimemold.spores import accept_merges
 
 COPIES = alert_copies.CONFIG
@@ -575,6 +576,7 @@ READY = b'list_command = ["/opt/example/list-ready"]\nowner_field = "who"\nabsen
 SET = {
     COPIES: b'agents = ["example"]\n',
     ALERT: FIRST,
+    attached_idle.CONFIG: b"idle_hours = 24\n",
     "digest.toml": DIGEST,
     leftover_alerts.CONFIG: b"enabled = true\n",
     leftover_coverage.CONFIG: b"enabled = false\n",
@@ -598,6 +600,9 @@ SET = {
 NEXT = {
     COPIES: b"agents = []\n",
     ALERT: SECOND,
+    attached_idle.CONFIG: (
+        b'idle_hours = 48\nexclusion_command = ["/opt/example/check-excluded", "{session}"]\n'
+    ),
     "digest.toml": DIGEST.replace(b'"08:00"', b'"09:00"'),
     leftover_alerts.CONFIG: b"enabled = false\n",
     leftover_coverage.CONFIG: b"enabled = true\n",
@@ -621,6 +626,10 @@ NEXT = {
 INVALID = {
     COPIES: (b'agents = "example"\n', "expected only agents, a list of different agent names"),
     ALERT: (b"wrong = true\n", "expected only room, the name of the room alerts go to"),
+    attached_idle.CONFIG: (
+        b"idle_hours = 0\n",
+        "expected idle_hours, a whole number of at least 1",
+    ),
     "digest.toml": (
         DIGEST.replace(b'order_field = "rank"\n', b""),
         f"tasks: {digest.TASKS_EXPECTED}; unexpected [], missing ['order_field']",
@@ -683,6 +692,7 @@ INVALID = {
 READERS = {
     COPIES: alert_copies.load_agents,
     ALERT: alerts.load_room,
+    attached_idle.CONFIG: attached_idle.load_settings,
     "digest.toml": lambda path: digest.load_settings(path, path.parent),
     leftover_alerts.CONFIG: leftover_alerts.enabled,
     leftover_coverage.CONFIG: leftover_alerts.enabled,
@@ -1007,6 +1017,7 @@ def test_a_kept_file_is_checked_against_the_recipient_lists_again(
         {
             COPIES: "unchanged",
             ALERT: "unchanged",
+            attached_idle.CONFIG: "unchanged",
             "digest.toml": "unchanged",
             leftover_alerts.CONFIG: "unchanged",
             leftover_coverage.CONFIG: "unchanged",
@@ -1418,6 +1429,31 @@ def test_pinned_sync_installs_and_validates_standards_config(
     installed = checkout.config.with_name("standards.toml")
     assert installed.is_symlink()
     assert installed.read_bytes() == STANDARDS
+
+
+def test_pinned_sync_validates_attached_idle_exclusion_command(
+    checkout: Checkout, capsys: pytest.CaptureFixture[str]
+) -> None:
+    for bad in (
+        b'idle_hours = 24\nexclusion_command = ["relative/check", "{session}"]\n',
+        b'idle_hours = 24\nexclusion_command = ["/opt/example/check"]\n',
+        b'idle_hours = 24\nexclusion_command = ["/opt/example/check", "{session}", "{session}"]\n',
+        b'idle_hours = 24\nexclusion_command = "/opt/example/check {session}"\n',
+    ):
+        checkout.source(attached_idle.CONFIG, bad)
+        assert checkout.pin(checkout.commit()) == 1
+        assert attached_idle.CONFIG in capsys.readouterr().err
+        assert not checkout.config.with_name(attached_idle.CONFIG).exists()
+
+    valid = b'idle_hours = 24\nexclusion_command = ["/opt/example/check-excluded", "--check", "{session}", "--json"]\n'
+    checkout.source(attached_idle.CONFIG, valid)
+    assert checkout.pin(checkout.commit()) == 0
+    assert "attached-idle.toml: installed, new" in capsys.readouterr().out
+    installed = checkout.config.with_name(attached_idle.CONFIG)
+    assert installed.is_symlink()
+    assert attached_idle.load_settings(installed) == attached_idle.Settings(
+        24, ("/opt/example/check-excluded", "--check", "{session}", "--json")
+    )
 
 
 FIVE_NEW_NAMES = (

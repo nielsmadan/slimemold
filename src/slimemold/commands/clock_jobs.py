@@ -34,6 +34,7 @@ from slimemold.diagnostics.alerts import (
     DamagedPosition,
     Retained,
     alerts,
+    attached_idle_alerts,
     forced_alerts,
     load_position,
     load_room,
@@ -75,7 +76,7 @@ from slimemold.reviews import (
 )
 from slimemold.runtime import child_runs
 from slimemold.runtime.bindings import binding_store
-from slimemold.runtime.events import CYCLE_FORCED, Sink, render, stamp
+from slimemold.runtime.events import ATTACHED_IDLE, CYCLE_FORCED, Sink, render, stamp
 from slimemold.runtime.files import replace_file
 from slimemold.runtime.leftover_sessions import Generation
 from slimemold.runtime.store import (
@@ -96,6 +97,7 @@ from slimemold.scheduler.clock_io import (
 )
 from slimemold.scheduler.journal import Journal
 from slimemold.sessions import (
+    attached_idle,
     attached_records,
     launch_retention,
     recorded_sessions,
@@ -263,6 +265,22 @@ def send_digest_part(paths: _common.ClockPaths, room: str, key: str, text: str) 
     return True
 
 
+def _digest_history_notices(
+    paths: _common.ClockPaths, progress: Progress | None, now: datetime
+) -> tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...], tuple[str, ...]]:
+    now_seconds = int(now.timestamp())
+    since = now_seconds - _common.RETENTION
+    seen = progress.seen.get(dm_recovery.DIGEST_SEEN, ()) if progress else ()
+    recovery_notices, recovery_seen = dm_recovery.digest_notices(
+        paths.state_dir / NAME, since, now_seconds, seen
+    )
+    att_seen = progress.seen.get(attached_idle.DIGEST_SEEN, ()) if progress else ()
+    attached_notices, attached_seen = attached_idle.digest_notices(
+        paths.state_dir / NAME, since, now_seconds, att_seen
+    )
+    return recovery_notices, recovery_seen, attached_notices, attached_seen
+
+
 def deliver_digest(paths: _common.ClockPaths, now: datetime) -> None:
     state = paths.state_dir / "digest.json"
     config_path = paths.config_home / "slimemold/digest.toml"
@@ -297,14 +315,9 @@ def deliver_digest(paths: _common.ClockPaths, now: datetime) -> None:
             initialized=reserved is not None,
         )
         label, merges = listed_merges(paths) if building else (None, {})
-        recovery_notices: tuple[str, ...] = ()
-        recovery_seen: tuple[str, ...] = ()
-        if building:
-            now_seconds = int(now.timestamp())
-            seen = progress.seen.get(dm_recovery.DIGEST_SEEN, ()) if progress else ()
-            recovery_notices, recovery_seen = dm_recovery.digest_notices(
-                paths.state_dir / NAME, now_seconds - _common.RETENTION, now_seconds, seen
-            )
+        recovery_notices, recovery_seen, attached_notices, attached_seen = (
+            _digest_history_notices(paths, progress, now) if building else ((), (), (), ())
+        )
         drafted = draft(
             settings,
             progress,
@@ -324,6 +337,8 @@ def deliver_digest(paths: _common.ClockPaths, now: datetime) -> None:
                 outage=outage_line(paths, now) if building else None,
                 recovery_notices=recovery_notices,
                 recovery_seen=recovery_seen,
+                attached_notices=attached_notices,
+                attached_seen=attached_seen,
                 stalled=(
                     digest_stalled.listed(
                         paths.config_home / "slimemold",
@@ -420,6 +435,16 @@ def deliver_one_alert(
         _common.to_stderr(render(kept, time.time()))
 
 
+def _unique_alerts(items: Sequence[Alert], top: int, skip: set[str] | None = None) -> list[Alert]:
+    seen = set() if skip is None else set(skip)
+    kept: list[Alert] = []
+    for alert in items:
+        if alert.through <= top and alert.key not in seen:
+            seen.add(alert.key)
+            kept.append(alert)
+    return kept
+
+
 def deliver_alerts(paths: _common.ClockPaths, store: Path, faults: list[Alert]) -> None:
     deadline = time.monotonic() + BATCH * (SEND_TIMEOUT + CLEANUP_TIMEOUT)
     position = paths.state_dir / "alerts.json"
@@ -444,11 +469,15 @@ def deliver_alerts(paths: _common.ClockPaths, store: Path, faults: list[Alert]) 
     top = latest_seq(store)
     page = finished_after(store, after)
     forced = forced_alerts(events_after(store, after, CYCLE_FORCED))
+    attached = attached_idle_alerts(events_after(store, after, ATTACHED_IDLE))
+    run_alerts = alerts(page, after)
     due = sorted(
-        (alert for alert in [*alerts(page, after), *forced] if alert.through <= top),
+        _unique_alerts([*run_alerts, *forced, *attached], top),
         key=lambda alert: alert.through,
     )
-    faults.extend(due)
+    faults.extend(
+        _unique_alerts([*run_alerts, *forced, *attached], top, skip={item.key for item in faults})
+    )
     for alert in due[:BATCH]:
         timeout = alert_time_left(deadline)
         if timeout <= 0:

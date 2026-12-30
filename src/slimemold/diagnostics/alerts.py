@@ -18,6 +18,7 @@ from slimemold.runtime.events import printable
 from slimemold.runtime.files import acquire_lock
 from slimemold.runtime.layout import valid_name
 from slimemold.runtime.store import Page
+from slimemold.sessions import attached_idle
 
 SENDER = "stagedoor"
 LABEL = "slimemold"
@@ -232,6 +233,45 @@ def forced_alerts(page: Page) -> list[Alert]:
     ]
     found = [alert for alert in read.values() if alert is not None]
     return sorted([*found, *lost], key=lambda alert: alert.through)
+
+
+def attached_idle_alerts(page: Page) -> list[Alert]:
+    found: list[Alert] = []
+    for record in page.records:
+        body = record.entry.body
+        status = body.get("status")
+        if status == "ledger-unreadable":
+            line = attached_idle.format_event_line(body)
+            if line is not None:
+                found.append(
+                    Alert(f"slimemold-attached-idle-ledger-{record.seq}", line, record.seq)
+                )
+                continue
+        if status not in ("stuck", "ledger-unreadable"):
+            continue
+        rid = body.get("record_id")
+        line = attached_idle.format_event_line(body)
+        if not isinstance(rid, str) or not re.fullmatch(r"[0-9a-f]{32}", rid) or line is None:
+            found.append(
+                Alert(
+                    row_key(record.seq),
+                    f"clock history row {record.seq} records an idle side-session event and cannot be read",
+                    record.seq,
+                )
+            )
+            continue
+        found.append(
+            Alert(f"slimemold-attached-idle-{status}-{rid}-{record.seq}", line, record.seq)
+        )
+    for problem in page.problems:
+        found.append(
+            Alert(
+                row_key(problem.seq),
+                f"clock history row {problem.seq} records an idle side-session event and cannot be read",
+                problem.seq,
+            )
+        )
+    return sorted(found, key=lambda alert: alert.through)
 
 
 RETAINED = {"send_failed": "undeliverable", "send_uncertain": "uncertain"}

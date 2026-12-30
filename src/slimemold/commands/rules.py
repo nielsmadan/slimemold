@@ -38,6 +38,7 @@ from slimemold.reviews import (
     waiting,
     work,
 )
+from slimemold.sessions import attached_idle
 
 MANIFEST = "manifest.json"
 OBJECT_ID = r"(?:[a-f0-9]{40}|[a-f0-9]{64})"
@@ -75,6 +76,7 @@ def monitor_agents(monitor: str | None) -> frozenset[str]:
 KINDS = {
     alert_copies.CONFIG: route_reader(alert_copies.load_agents, frozenset),
     "alerts.toml": route_reader(load_room),
+    attached_idle.CONFIG: route_reader(attached_idle.load_settings),
     "digest.toml": route_reader(lambda path: digest.load_settings(path, path.parent)),
     leftover_alerts.CONFIG: route_reader(leftover_alerts.enabled),
     leftover_coverage.CONFIG: route_reader(leftover_alerts.enabled),
