@@ -13,6 +13,9 @@ from slimemold.runtime.layout import valid_name
 
 CONFIG = ".config/slimemold/launcher.toml"
 WORKDIR = "{workdir}"
+SESSION_DIR = "{session_dir}"
+SANDBOX_PLACEHOLDERS = frozenset({WORKDIR, SESSION_DIR})
+_PLACEHOLDER = re.compile(r"\{[A-Za-z_][A-Za-z0-9_-]*\}")
 HOME_VARIABLES = {
     "claude": "CLAUDE_CONFIG_DIR",
     "codex": "CODEX_HOME",
@@ -242,6 +245,14 @@ def _spore_sandbox(table: Table, home: Path) -> SporeSandbox:
             raise ValueError(
                 f"spore_sandbox.profiles.{name}: expected an absolute program and a {WORKDIR} word"
             )
+        unknown = [
+            word
+            for word in command[1:]
+            if _PLACEHOLDER.fullmatch(word) and word not in SANDBOX_PLACEHOLDERS
+        ]
+        if unknown:
+            names = ", ".join(dict.fromkeys(unknown))
+            raise ValueError(f"spore_sandbox.profiles.{name}: unknown placeholder: {names}")
     sources = {}
     for project, value in repositories.items():
         source = _text(value, f"spore_sandbox.repositories.{project}")

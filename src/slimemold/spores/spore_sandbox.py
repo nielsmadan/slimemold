@@ -1,5 +1,6 @@
 import os
 import sqlite3
+import stat
 import tempfile
 from collections.abc import Mapping, Sequence
 from contextlib import suppress
@@ -9,6 +10,7 @@ from typing import Never
 
 from slimemold.config.launcher_file import (
     CONFIG,
+    SESSION_DIR,
     WORKDIR,
     LauncherFile,
     SporeSandbox,
@@ -18,6 +20,7 @@ from slimemold.config.service_policy import account_home
 from slimemold.runtime.launch_records import clock_directory
 from slimemold.runtime.leftover_sessions import Generation
 from slimemold.runtime.self_exit import processes
+from slimemold.runtime.session_dirs import claude_project_folder, pi_project_folder
 from slimemold.spores import attempt_origin, spore_checkout, spore_diagnostics
 from slimemold.spores.attempt_readiness import saved_exchange
 from slimemold.spores.dispatch import NAME, Request, checked_id, table_exists, transaction
@@ -35,6 +38,12 @@ REFUSAL = (
     "sandboxed launch exited or could not be verified before the harness started. "
     "Check the sandbox command and its policy. The command must exec the harness in place"
 )
+SESSION_DIR_MODE = 0o700
+CLAUDE_MAX_PROJECT_NAME = 200
+SESSION_DIR_REFUSALS = {
+    "codex": "Codex stores sessions by date rather than per checkout",
+    "antigravity": "Antigravity stores sessions by conversation ID rather than per checkout",
+}
 
 
 @dataclass(frozen=True)
@@ -63,6 +72,58 @@ def executable(command: tuple[str, ...]) -> None:
         raise ValueError(f"sandbox program is missing or not executable: {program}")
 
 
+def session_dir_parts(harness: str, checkout: Path) -> tuple[str, str]:
+    if harness == "claude":
+        encoded = claude_project_folder(checkout)
+        if len(encoded) > CLAUDE_MAX_PROJECT_NAME:
+            raise ValueError(
+                f"spore_sandbox.root produces a Claude Code session directory name longer than "
+                f"{CLAUDE_MAX_PROJECT_NAME} characters ({len(encoded)}); shorten spore_sandbox.root"
+            )
+        return "projects", encoded
+    if harness == "pi":
+        return "sessions", pi_project_folder(checkout)
+    reason = SESSION_DIR_REFUSALS.get(harness, f"{harness} has no per-checkout session directory")
+    raise ValueError(f"{SESSION_DIR} is not supported for {harness} ({reason})")
+
+
+def require_session_dir_config(
+    profile: str, command: Sequence[str], harness: str, root: Path
+) -> None:
+    if SESSION_DIR not in command:
+        return
+    try:
+        resolved = root.resolve()
+    except OSError:
+        resolved = root
+    try:
+        session_dir_parts(harness, resolved / f"spore-{'0' * 32}")
+    except ValueError as error:
+        raise ValueError(f"spore_sandbox.profiles.{profile}: {error}") from None
+
+
+def prepare_session_dir(home: Path, harness: str, checkout: Path, *, create: bool = True) -> Path:
+    parent_name, leaf_name = session_dir_parts(harness, checkout)
+    parent, session = home / parent_name, home / parent_name / leaf_name
+    if not home.is_absolute() or home.is_symlink() or not home.is_dir() or home.resolve() != home:
+        raise ValueError(f"session directory home must be a direct existing directory: {home}")
+    if home.lstat().st_uid != os.getuid():
+        raise ValueError(f"session directory is not owned by the current user: {home}")
+    for folder in (parent, session):
+        if not os.path.lexists(folder):
+            if not create:
+                return session
+            folder.mkdir(mode=SESSION_DIR_MODE, exist_ok=True)
+        info = folder.lstat()
+        if stat.S_ISLNK(info.st_mode) or folder.resolve() != folder:
+            raise ValueError(f"session directory path must not contain a symlink: {folder}")
+        if not stat.S_ISDIR(info.st_mode):
+            raise ValueError(f"session directory path exists and is not a directory: {folder}")
+        if info.st_uid != os.getuid():
+            raise ValueError(f"session directory is not owned by the current user: {folder}")
+    return session
+
+
 def config_file(config: Path | None, account: Path) -> tuple[Path, LauncherFile | None]:
     path = config or account / CONFIG
     try:
@@ -83,15 +144,17 @@ def repository_for(sandbox: SporeSandbox | None, project: str, profile: str) -> 
     return repository
 
 
-def prepare(
+def prepare(  # noqa: PLR0913
     directory: Path,
     config: Path | None,
     request: Request,
     attempt: str,
     env: Mapping[str, str],
+    *,
+    harness: str,
 ) -> Worker | None:
     path, file = config_file(config, account_home(env))
-    return prepare_worker(directory, path, file, request, attempt, env, None)
+    return prepare_worker(directory, path, file, request, attempt, env, None, harness=harness)
 
 
 def prepare_worker(  # noqa: PLR0913, PLR0917
@@ -102,6 +165,8 @@ def prepare_worker(  # noqa: PLR0913, PLR0917
     attempt: str,
     env: Mapping[str, str],
     checked_origin: str | None,
+    *,
+    harness: str,
 ) -> Worker | None:
     sandbox = file.spore_sandbox if file is not None else None
     repository = repository_for(sandbox, request.project, request.profile)
@@ -111,7 +176,9 @@ def prepare_worker(  # noqa: PLR0913, PLR0917
                 if spore_checkout.recorded(db, attempt) is not None:
                     raise ValueError("the launcher file no longer selects this worker's sandbox")
         return None
-    executable(sandbox.profiles[request.profile])
+    command = sandbox.profiles[request.profile]
+    executable(command)
+    require_session_dir_config(request.profile, command, harness, sandbox.root)
     checkout = spore_checkout.prepare(
         directory,
         attempt,
@@ -124,8 +191,14 @@ def prepare_worker(  # noqa: PLR0913, PLR0917
     return Worker(path, attempt, checkout)
 
 
-def prefix(
-    file: LauncherFile, state: Path, args: Sequence[str], attempt: str | None
+def prefix(  # noqa: PLR0913
+    file: LauncherFile,
+    state: Path,
+    args: Sequence[str],
+    attempt: str | None,
+    *,
+    harness: str,
+    create: bool = True,
 ) -> tuple[str, ...]:
     if attempt is None:
         return ()
@@ -152,12 +225,26 @@ def prefix(
         or checkout.launcher_digest != file.digest
     ):
         raise ValueError("the sandbox launch no longer matches the recorded checkout")
-    command = sandbox.profiles.get(row[0])
+    profile_name = row[0]
+    command = sandbox.profiles.get(profile_name)
     if command is None or Path.cwd() != checkout.path:
         raise ValueError("the sandbox launch is outside its assigned checkout or profile")
     spore_checkout.verify(checkout)
     executable(command)
-    return tuple(str(checkout.path) if word == WORKDIR else word for word in command)
+    session: Path | None = None
+    if SESSION_DIR in command:
+        harness_profile = file.harnesses.get(harness)
+        if harness_profile is None:
+            raise ValueError(f"the launcher file has no [{harness}] table")
+        session = prepare_session_dir(harness_profile.home, harness, checkout.path, create=create)
+    return tuple(
+        str(checkout.path)
+        if word == WORKDIR
+        else str(session)
+        if word == SESSION_DIR and session is not None
+        else word
+        for word in command
+    )
 
 
 def wrapper_generations(db: sqlite3.Connection, attempt: str) -> tuple[Generation, ...]:

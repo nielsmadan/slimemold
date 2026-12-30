@@ -22,10 +22,36 @@ class Deferred(ValueError):
     pass
 
 
+def _validate_sandbox_profiles(
+    settings: Settings, account: Path, profiles: Mapping[str, object] | None
+) -> Mapping[str, object] | None:
+    _, launcher = spore_sandbox.config_file(settings.launcher_file, account)
+    sandbox = launcher.spore_sandbox if launcher is not None else None
+    if sandbox is None or not sandbox.profiles:
+        return profiles
+    path = settings.agents_dir / spore_start.PROFILES
+    if profiles is None:
+        if not path.exists(follow_symlinks=False):
+            return None
+        try:
+            profiles = spore_start.profile_entries(settings.agents_dir)
+        except ValueError as exc:
+            raise ValueError(f"{path}: {exc}") from exc
+    for name, command in sandbox.profiles.items():
+        if name not in profiles:
+            continue
+        try:
+            engine = spore_start.parse_profile(profiles, name).engine
+        except ValueError as exc:
+            raise ValueError(f"{path}: {exc}") from exc
+        spore_sandbox.require_session_dir_config(name, command, engine.harness, sandbox.root)
+    return profiles
+
+
 def validate(settings: Settings, account: Path) -> None:
     root = settings.agents_dir
     projects = spore_policy.load_projects(root)
-    profiles = None
+    profiles: Mapping[str, object] | None = None
     if projects is not None:
         spore_policy.validate_projects(settings, account, projects)
         path = root / spore_start.PROFILES
@@ -36,6 +62,7 @@ def validate(settings: Settings, account: Path) -> None:
                     spore_start.parse_profile(profiles, name)
             except ValueError as exc:
                 raise ValueError(f"{path}: {exc}") from exc
+    profiles = _validate_sandbox_profiles(settings, account, profiles)
     load_levels(root, profiles)
 
 

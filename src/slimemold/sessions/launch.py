@@ -196,7 +196,14 @@ def prepare(launch: Launch, args: Sequence[str], env: Mapping[str, str]) -> Neve
     if not all(path.is_absolute() for path in paths):
         raise ValueError("expected absolute XDG directories")
     sandbox_attempt = env.get(spore_sandbox.ATTEMPT)
-    spore_sandbox.prefix(launch.file, paths.state_home, args, sandbox_attempt)
+    spore_sandbox.prefix(
+        launch.file,
+        paths.state_home,
+        args,
+        sandbox_attempt,
+        harness=launch.harness,
+        create=False,
+    )
     if launch.harness == "antigravity":
         role, origin = "antigravity", antigravity_origin(launch, paths, args, env)
         # The harness runs with another HOME, which moves the XDG defaults.
@@ -234,7 +241,14 @@ def finish(harness: str, params: Sequence[str], env: Mapping[str, str]) -> Never
     state = Path(
         handoff.process.get("XDG_STATE_HOME") or launch.account / XDG_DEFAULTS["XDG_STATE_HOME"]
     )
-    sandbox = spore_sandbox.prefix(launch.file, state, args, handoff.sandbox_attempt)
+    sandbox = spore_sandbox.prefix(
+        launch.file,
+        state,
+        args,
+        handoff.sandbox_attempt,
+        harness=launch.harness,
+        create=True,
+    )
     names = (*launch.profile.required_secrets, *launch.profile.optional_secrets)
     if handoff.origin is not None:
         child = child_environment(launch, stage, handoff, env, "antigravity")

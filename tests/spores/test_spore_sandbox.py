@@ -1,8 +1,10 @@
 import json
 import os
 import pty
+import re
 import shlex
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -470,7 +472,9 @@ widgets = {json.dumps(confined.origin.as_uri())}
     site.role = site.file(f"state/slimemold/clock/spores/test/spore-{attempt}.md", "Fixture role")
     caller = site.caller()
     caller["PATH"] += os.pathsep + os.defpath
-    worker = spore_sandbox.prepare(clock, site.config, request, attempt, caller)
+    worker = spore_sandbox.prepare(
+        clock, site.config, request, attempt, caller, harness=role.partition("-")[0]
+    )
     assert worker is not None
     site.file("injected.json", json.dumps(site.injected))
     harness, *args = site.args(role, dispatched=True)
@@ -498,7 +502,9 @@ def test_cleanup_preserves_work_or_a_replaced_checkout(confined: Confined, chang
     f = confined.fleet
     request = Request("widgets", "preserve", "lead", "normal", "fixture")
     attempt = begin_attempt(f.state, record_request(f.state, request)).id
-    worker = spore_sandbox.prepare(f.state, f.path / "launcher.toml", request, attempt, f.env)
+    worker = spore_sandbox.prepare(
+        f.state, f.path / "launcher.toml", request, attempt, f.env, harness="pi"
+    )
     assert worker is not None
     path = worker.checkout.path
     if change == "replacement":
@@ -558,13 +564,13 @@ def test_checkout_preparation_recovers_after_interrupted_clone(
     with monkeypatch.context() as patch:
         patch.setattr(spore_checkout, "clone", interrupt)
         with pytest.raises(KeyboardInterrupt):
-            spore_sandbox.prepare(f.state, config, request, attempt, f.env)
+            spore_sandbox.prepare(f.state, config, request, attempt, f.env, harness="pi")
     assert (checkout / "interrupted-clone").is_file()
     with transaction(f.state, initialize=False, read_only=True) as db:
         recorded = spore_checkout.recorded(db, attempt)
         assert recorded is not None
         assert recorded.state == "preparing"
-    ready = spore_sandbox.prepare(f.state, config, request, attempt, f.env)
+    ready = spore_sandbox.prepare(f.state, config, request, attempt, f.env, harness="pi")
     assert ready is not None
     assert ready.checkout.path == checkout
     assert git(checkout, "rev-parse", "HEAD") == git(confined.origin, "rev-parse", "HEAD")
@@ -575,7 +581,9 @@ def test_accepted_cleanup_preserves_an_older_saved_stash(confined: Confined) -> 
     f = confined.fleet
     request = Request("widgets", "preserve-stash", "lead", "normal", "fixture")
     attempt = begin_attempt(f.state, record_request(f.state, request)).id
-    worker = spore_sandbox.prepare(f.state, f.path / "launcher.toml", request, attempt, f.env)
+    worker = spore_sandbox.prepare(
+        f.state, f.path / "launcher.toml", request, attempt, f.env, harness="pi"
+    )
     assert worker is not None
     checkout = worker.checkout.path
     for data in ("first", "second"):
@@ -596,7 +604,9 @@ def test_retirement_cleanup_preserves_an_unpushed_custom_ref(confined: Confined)
     f = confined.fleet
     request = Request("widgets", "preserve-custom-ref", "lead", "normal", "fixture")
     attempt = begin_attempt(f.state, record_request(f.state, request)).id
-    worker = spore_sandbox.prepare(f.state, f.path / "launcher.toml", request, attempt, f.env)
+    worker = spore_sandbox.prepare(
+        f.state, f.path / "launcher.toml", request, attempt, f.env, harness="pi"
+    )
     assert worker is not None
     checkout = worker.checkout.path
     ref = "refs/saved/fixture"
@@ -674,3 +684,389 @@ def test_diagnostics_relay_forwards_line_to_open_terminal(tmp_path: Path) -> Non
         relay.terminate()
         relay.wait(timeout=5)
         os.close(master)
+
+
+def _expected_session_dir(site: Installation, harness: str, checkout: Path) -> Path:
+    if harness == "claude":
+        return site.home / "homes/claude/projects" / re.sub(r"[^a-zA-Z0-9]", "-", str(checkout))
+    encoded = re.sub(r"[/\\:]", "-", str(checkout).removeprefix("/"))
+    return site.home / "homes/pi/agent/sessions" / f"--{encoded}--"
+
+
+def _setup_session_dir_site(
+    tmp_path: Path,
+    confined: Confined,
+    harness: str,
+    profile_args: list[str],
+    sandbox_body: str = "import sys; sys.exit(0)\n",
+) -> tuple[Installation, spore_sandbox.Worker, dict[str, str]]:
+    runtime = Path(confined.fleet.python).parents[1]
+    site = Installation(tmp_path.resolve(), runtime)
+    sandbox = site.program("sandbox", sandbox_body)
+    command = [str(sandbox), *profile_args]
+    site.write(
+        site.toml(
+            top=(
+                "[spore_sandbox]\n"
+                f"root = {json.dumps(str(confined.root))}\n"
+                "[spore_sandbox.profiles]\n"
+                f"selected = {json.dumps(command)}\n"
+                "[spore_sandbox.repositories]\n"
+                f"widgets = {json.dumps(confined.origin.as_uri())}\n"
+            )
+        )
+    )
+    request = Request("widgets", "session-dir", "lead", "selected", "fixture")
+    clock = site.home / "state/slimemold/clock"
+    attempt = begin_attempt(clock, record_request(clock, request)).id
+    site.role = site.file(f"state/slimemold/clock/spores/test/spore-{attempt}.md", "Fixture role")
+    caller = site.caller()
+    caller["PATH"] += os.pathsep + os.defpath
+    worker = spore_sandbox.prepare(clock, site.config, request, attempt, caller, harness=harness)
+    assert worker is not None
+    site.file("injected.json", json.dumps(site.injected))
+    return site, worker, caller
+
+
+def _run_worker_launch(
+    site: Installation,
+    sandbox_runtime: Path,
+    worker: spore_sandbox.Worker,
+    caller: dict[str, str],
+    role: str,
+) -> subprocess.CompletedProcess[str]:
+    harness, *args = site.args(role, dispatched=True)
+    launch = worker.launcher(str(sandbox_runtime / "bin/python"), harness)
+    return subprocess.run(
+        (*launch, *args),
+        env=caller,
+        cwd=worker.checkout.path,
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=False,
+    )
+
+
+@pytest.mark.parametrize(
+    ("harness", "preexisting"),
+    [("claude", False), ("pi", False), ("claude", True)],
+    ids=["claude-new", "pi-new", "claude-existing"],
+)
+def test_session_dir_placeholder_creates_private_dir_and_accepts_existing(
+    tmp_path: Path, sandbox_runtime: Path, confined: Confined, harness: str, preexisting: bool
+) -> None:
+    body = """
+import json, os, sys
+from pathlib import Path
+
+workdir, session_dir, *command = sys.argv[1:]
+Path("recorded.json").write_text(json.dumps({"workdir": workdir, "session_dir": session_dir}))
+os.execvpe(command[0], command, os.environ)
+"""
+    site, worker, caller = _setup_session_dir_site(
+        tmp_path, confined, harness, ["{workdir}", "{session_dir}"], body
+    )
+    expected = _expected_session_dir(site, harness, worker.checkout.path)
+    marker = expected / "existing.jsonl"
+    if preexisting:
+        expected.mkdir(parents=True)
+        expected.chmod(0o755)
+        marker.write_text("kept\n")
+    else:
+        assert not expected.parent.exists()
+
+    result = _run_worker_launch(site, sandbox_runtime, worker, caller, harness)
+    assert result.returncode == 0, result.stderr
+    assert json.loads((worker.checkout.path / "recorded.json").read_text()) == {
+        "workdir": str(worker.checkout.path),
+        "session_dir": str(expected),
+    }
+    assert expected.is_dir() and not expected.is_symlink()
+    if preexisting:
+        assert stat.S_IMODE(expected.lstat().st_mode) == 0o755
+        assert marker.read_text() == "kept\n"
+    else:
+        assert stat.S_IMODE(expected.lstat().st_mode) == 0o700
+        assert stat.S_IMODE(expected.parent.lstat().st_mode) == 0o700
+
+
+@pytest.mark.parametrize("harness", ["claude", "pi"])
+def test_without_session_dir_placeholder_session_folders_stay_untouched(
+    tmp_path: Path, sandbox_runtime: Path, confined: Confined, harness: str
+) -> None:
+    body = """
+import json, os, sys
+from pathlib import Path
+
+workdir, *command = sys.argv[1:]
+Path("recorded.json").write_text(json.dumps({"workdir": workdir}))
+os.execvpe(command[0], command, os.environ)
+"""
+    site, worker, caller = _setup_session_dir_site(tmp_path, confined, harness, ["{workdir}"], body)
+    expected = _expected_session_dir(site, harness, worker.checkout.path)
+
+    result = _run_worker_launch(site, sandbox_runtime, worker, caller, harness)
+    assert result.returncode == 0, result.stderr
+    assert json.loads((worker.checkout.path / "recorded.json").read_text()) == {
+        "workdir": str(worker.checkout.path)
+    }
+    assert not expected.parent.exists()
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="requires macOS sandbox-exec")
+@pytest.mark.parametrize("harness", ["claude", "pi"])
+def test_sandbox_exec_allows_own_session_dir_and_denies_neighbor(
+    confined: Confined, harness: str
+) -> None:
+    with tempfile.TemporaryDirectory(prefix="spore-session-box-", dir="/var/tmp") as storage:
+        base = Path(storage).resolve()
+        runtime = build_runtime(base / "installed")
+        site = Installation(base, runtime)
+        checkouts = base / "checkouts"
+        checkouts.mkdir(mode=0o700)
+        rule = (
+            "(version 1) (allow default) (deny file-write*) "
+            '(allow file-write* (subpath (param "CHECKOUT")) (subpath (param "SESSION_DIR")) '
+            '(subpath (param "TMUXDIR")) (literal "/dev/null"))'
+        )
+        sandbox = site.program(
+            "sandbox",
+            f"""
+import os, sys
+workdir, session_dir, *command = sys.argv[1:]
+os.execv(
+    "/usr/bin/sandbox-exec",
+    [
+        "/usr/bin/sandbox-exec",
+        "-D", f"CHECKOUT={{workdir}}",
+        "-D", f"SESSION_DIR={{session_dir}}",
+        "-D", f"TMUXDIR={{os.environ['TMUX_TMPDIR']}}",
+        "-p", {rule!r},
+        *command,
+    ],
+)
+""",
+        )
+        site.write(
+            site.toml(
+                top=(
+                    "[spore_sandbox]\n"
+                    f"root = {json.dumps(str(checkouts))}\n"
+                    "[spore_sandbox.profiles]\n"
+                    f'selected = [{json.dumps(str(sandbox))}, "{{workdir}}", "{{session_dir}}"]\n'
+                    "[spore_sandbox.repositories]\n"
+                    f"widgets = {json.dumps(confined.origin.as_uri())}\n"
+                )
+            )
+        )
+        request = Request("widgets", "confine-session", "lead", "selected", "fixture")
+        clock = site.home / "state/slimemold/clock"
+        attempt = begin_attempt(clock, record_request(clock, request)).id
+        site.role = site.file(f"state/slimemold/clock/spores/test/spore-{attempt}.md", "Role")
+        caller = site.caller()
+        caller["PATH"] += os.pathsep + os.defpath
+        worker = spore_sandbox.prepare(
+            clock, site.config, request, attempt, caller, harness=harness
+        )
+        assert worker is not None
+
+        expected = _expected_session_dir(site, harness, worker.checkout.path)
+        neighbor = expected.parent / (
+            "-neighbor-checkout" if harness == "claude" else "--neighbor--"
+        )
+        neighbor.mkdir(parents=True)
+        neighbor_file = neighbor / "other.jsonl"
+        neighbor_file.write_text("do-not-touch\n")
+
+        probe = f"""
+import errno, json, sys
+from pathlib import Path
+
+own = Path({str(expected)!r}) / "worker.jsonl"
+own.write_text("written-by-worker\\n")
+other_dir = Path({str(neighbor)!r})
+for target in (other_dir / "intrusion.jsonl", other_dir / "other.jsonl"):
+    try:
+        target.write_text("pwned\\n")
+    except PermissionError as exc:
+        assert exc.errno == errno.EPERM
+    else:
+        raise AssertionError(f"sandbox allowed writing {{target}}")
+print(json.dumps({{"own": own.read_text(), "argv": sys.argv[1:]}}))
+"""
+        if harness == "claude":
+            host = next(runtime.glob("lib/python3.*/site-packages/slimemold/claude_host.py"))
+            host.write_text(probe)
+        else:
+            site.program("pi", probe)
+        site.file("injected.json", json.dumps(site.injected))
+        result = _run_worker_launch(site, runtime, worker, caller, harness)
+
+        assert result.returncode == 0, result.stderr
+        assert (expected / "worker.jsonl").read_text() == "written-by-worker\n"
+        assert neighbor_file.read_text() == "do-not-touch\n"
+        assert not (neighbor / "intrusion.jsonl").exists()
+
+
+@pytest.mark.parametrize(
+    ("role", "reason"),
+    [
+        ("codex-server", "Codex stores sessions by date"),
+        ("antigravity", "Antigravity stores sessions by conversation ID"),
+    ],
+)
+def test_session_dir_placeholder_refuses_unsupported_harnesses(
+    tmp_path: Path, sandbox_runtime: Path, confined: Confined, role: str, reason: str
+) -> None:
+    site, worker, caller = _setup_session_dir_site(
+        tmp_path, confined, "claude", ["{workdir}", "{session_dir}"]
+    )
+    result = _run_worker_launch(site, sandbox_runtime, worker, caller, role)
+    assert result.returncode != 0
+    assert reason in result.stderr
+    assert not site.was_injected
+
+
+@pytest.mark.parametrize(
+    ("case", "message"),
+    [
+        ("symlink", "must not contain a symlink"),
+        ("non-directory", "exists and is not a directory"),
+    ],
+)
+def test_session_dir_refuses_symlink_and_non_directory(
+    tmp_path: Path, sandbox_runtime: Path, confined: Confined, case: str, message: str
+) -> None:
+    site, worker, caller = _setup_session_dir_site(
+        tmp_path, confined, "claude", ["{workdir}", "{session_dir}"]
+    )
+    expected = _expected_session_dir(site, "claude", worker.checkout.path)
+    expected.parent.mkdir()
+    if case == "symlink":
+        decoy = tmp_path.resolve() / "decoy"
+        decoy.mkdir()
+        expected.symlink_to(decoy)
+    else:
+        expected.write_text("not a dir\n")
+
+    result = _run_worker_launch(site, sandbox_runtime, worker, caller, "claude")
+    assert result.returncode != 0
+    assert message in result.stderr
+    assert not site.was_injected
+
+
+def test_session_dir_refuses_non_direct_home_and_foreign_owner(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    base = tmp_path.resolve()
+    home = base / "claude"
+    home.mkdir()
+    checkout = base / f"spore-{'b' * 32}"
+    linked_home = base / "linked-claude"
+    linked_home.symlink_to(home)
+    with pytest.raises(ValueError, match="must be a direct existing directory"):
+        spore_sandbox.prepare_session_dir(linked_home, "claude", checkout, create=False)
+
+    leaf = spore_sandbox.prepare_session_dir(home, "claude", checkout, create=True)
+    target_id = spore_checkout.identity(leaf.lstat())
+    real_lstat = Path.lstat
+
+    def fake_lstat(path: Path) -> os.stat_result:
+        info = real_lstat(path)
+        if spore_checkout.identity(info) == target_id:
+            return os.stat_result((*info[:4], os.getuid() + 1000, *info[5:10]))
+        return info
+
+    monkeypatch.setattr(Path, "lstat", fake_lstat)
+    with pytest.raises(ValueError, match="not owned by the current user"):
+        spore_sandbox.prepare_session_dir(home, "claude", checkout, create=True)
+
+
+def test_claude_session_dir_refuses_names_over_200_chars_and_pi_allows_them(
+    tmp_path: Path,
+) -> None:
+    base = tmp_path.resolve()
+    attempt = "a" * 32
+    exact_root = Path("/" + "x" * (199 - len(f"/spore-{attempt}")))
+    exact_checkout = exact_root / f"spore-{attempt}"
+    assert len(str(exact_checkout)) == 200
+    assert spore_sandbox.session_dir_parts("claude", exact_checkout)[0] == "projects"
+
+    too_long_checkout = Path("/" + "x" * (200 - len(f"/spore-{attempt}"))) / f"spore-{attempt}"
+    assert len(str(too_long_checkout)) == 201
+    with pytest.raises(ValueError, match=r"spore_sandbox\.root"):
+        spore_sandbox.session_dir_parts("claude", too_long_checkout)
+
+    emoji_200_utf16 = (
+        Path("/" + "x" * (197 - len(f"/spore-{attempt}")) + "\U0001f415") / f"spore-{attempt}"
+    )
+    assert len(str(emoji_200_utf16)) == 199
+    assert spore_sandbox.session_dir_parts("claude", emoji_200_utf16)[0] == "projects"
+
+    emoji_201_utf16 = (
+        Path("/" + "x" * (198 - len(f"/spore-{attempt}")) + "\U0001f415") / f"spore-{attempt}"
+    )
+    assert len(str(emoji_201_utf16)) == 200
+    with pytest.raises(ValueError, match=r"spore_sandbox\.root"):
+        spore_sandbox.session_dir_parts("claude", emoji_201_utf16)
+
+    pi_parent, pi_leaf = spore_sandbox.session_dir_parts("pi", too_long_checkout)
+    assert pi_parent == "sessions" and pi_leaf.startswith("--") and pi_leaf.endswith("--")
+
+    long_target = base / ("a" * 165)
+    long_target.mkdir()
+    short_link = base / "s"
+    short_link.symlink_to(long_target)
+    with pytest.raises(ValueError, match=r"spore_sandbox\.root"):
+        spore_sandbox.require_session_dir_config(
+            "claude-prof", ("/bin/box", "{workdir}", "{session_dir}"), "claude", short_link / "root"
+        )
+
+
+def test_prepare_session_dir_creates_fixed_non_ascii_claude_folders(tmp_path: Path) -> None:
+    home = tmp_path.resolve() / "claude"
+    home.mkdir()
+    decomposed = spore_sandbox.prepare_session_dir(
+        home, "claude", Path("/work/cafe\u0301/run"), create=True
+    )
+    composed = spore_sandbox.prepare_session_dir(
+        home, "claude", Path("/work/caf\u00e9/run"), create=True
+    )
+    emoji = spore_sandbox.prepare_session_dir(
+        home, "claude", Path("/work/dog\U0001f415/run"), create=True
+    )
+    assert decomposed == home / "projects/-work-caf--run"
+    assert composed == home / "projects/-work-caf--run"
+    assert emoji == home / "projects/-work-dog---run"
+    assert decomposed.is_dir() and emoji.is_dir()
+
+
+def test_spore_start_refuses_session_dir_on_codex_before_cloning(confined: Confined) -> None:
+    f = confined.fleet
+    (f.path / "agents/spores/profiles.toml").write_text(
+        '[normal]\nharness="codex"\nmodel="model"\neffort="high"\n'
+    )
+    (f.path / "codex").mkdir(exist_ok=True)
+    config = f.config / "slimemold/config.toml"
+    config.write_text(config.read_text() + f'codex = "{f.path / "codex"}"\n')
+    request = record_request(f.state, Request("widgets", "codex-start", "lead", "normal", "brief"))
+    (f.path / "launcher.toml").write_text(
+        f"""
+[injector]
+command = ["/bin/sh", {json.dumps(str(f.path / "inject"))}]
+[codex]
+home = {json.dumps(str(f.path / "codex"))}
+required_secrets = ["FIXTURE_STAGE"]
+[spore_sandbox]
+root = {json.dumps(str(confined.root))}
+[spore_sandbox.profiles]
+normal = [{json.dumps(str(confined.sandbox))}, "{{workdir}}", "{{session_dir}}"]
+[spore_sandbox.repositories]
+widgets = {json.dumps(str(confined.seed))}
+"""
+    )
+    result = f.controller("spore", "start", request, "--wait", ok=False)["error"]
+    assert "Codex stores sessions by date" in result
+    assert not list(confined.root.iterdir())

@@ -556,3 +556,55 @@ def test_selector_account_home_previous_excluded_and_check_profile(
     )
     with pytest.raises(ValueError, match="missing repository"):
         failing_select("google")
+
+
+@pytest.mark.parametrize(
+    ("profile", "reason"),
+    [
+        ("oak", "Codex stores sessions by date"),
+        ("maple", "Antigravity stores sessions by conversation ID"),
+    ],
+)
+def test_sync_refuses_session_dir_for_unsupported_harnesses(
+    fleet: Path,
+    capsys: pytest.CaptureFixture[str],
+    profile: str,
+    reason: str,
+) -> None:
+    config = fleet / "config/slimemold/config.toml"
+    config.write_text('launcher_file = "launcher.toml"\n' + config.read_text())
+    config.with_name("launcher.toml").write_text(
+        "[spore_sandbox]\n"
+        'root = "/checkouts"\n'
+        "[spore_sandbox.profiles]\n"
+        f'{profile} = ["/bin/example", "--workdir", "{{workdir}}", "--allow", "{{session_dir}}"]\n'
+    )
+    assert cli.main(["sync", "--config", str(config)]) == 1
+    assert reason in capsys.readouterr().err
+
+
+def test_sync_accepts_session_dir_for_claude_and_pi_and_refuses_long_claude_root(
+    fleet: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    config = fleet / "config/slimemold/config.toml"
+    config.write_text('launcher_file = "launcher.toml"\n' + config.read_text())
+    launcher = config.with_name("launcher.toml")
+    launcher.write_text(
+        "[spore_sandbox]\n"
+        'root = "/checkouts"\n'
+        "[spore_sandbox.profiles]\n"
+        'spruce = ["/bin/example", "--workdir", "{workdir}", "--allow", "{session_dir}"]\n'
+        'cedar = ["/bin/example", "--workdir", "{workdir}", "--allow", "{session_dir}"]\n'
+    )
+    assert cli.main(["sync", "--config", str(config)]) == 0
+    capsys.readouterr()
+
+    long_root = "/" + "/".join(["segment"] * 22)
+    launcher.write_text(
+        "[spore_sandbox]\n"
+        f'root = "{long_root}"\n'
+        "[spore_sandbox.profiles]\n"
+        'spruce = ["/bin/example", "--workdir", "{workdir}", "--allow", "{session_dir}"]\n'
+    )
+    assert cli.main(["sync", "--config", str(config)]) == 1
+    assert "spore_sandbox.root" in capsys.readouterr().err

@@ -2222,3 +2222,44 @@ def test_fork_long_agents_sharing_prefix_share_counter_alternately_and_concurren
         f2 = pool.submit(fork_start.reserve_fork_name, forks.records, forks.socket, agent_b, env)
         concurrent_names = sorted(f.result() for f in (f1, f2))
     assert concurrent_names == [f"{prefix}-fork-4", f"{prefix}-fork-5"]
+
+
+def test_claude_fork_transcript_check_matches_nfc_and_utf16_folder_names(
+    tmp_path: Path, receipt: Document
+) -> None:
+    home = Path("/claude-home")
+    assert fork_start._claude_native_matches(
+        home, Path("/work/cafe\u0301/run"), FORK, home / f"projects/-work-caf--run/{FORK}.jsonl"
+    )
+    assert fork_start._claude_native_matches(
+        home, Path("/work/caf\u00e9/run"), FORK, home / f"projects/-work-caf--run/{FORK}.jsonl"
+    )
+    assert fork_start._claude_native_matches(
+        home, Path("/work/dog\U0001f415/run"), FORK, home / f"projects/-work-dog---run/{FORK}.jsonl"
+    )
+    assert not fork_start._claude_native_matches(
+        home, Path("/work/dog\U0001f415/run"), FORK, home / f"projects/-work-dog--run/{FORK}.jsonl"
+    )
+
+    root = tmp_path.resolve()
+    cwd = root / "dog\U0001f415"
+    cwd.mkdir()
+    base_prefix = re.sub(r"[^a-zA-Z0-9]", "-", str(root))
+    correct_dir = root / "home/projects" / f"{base_prefix}-dog--"
+    correct_dir.mkdir(parents=True)
+    correct_native = correct_dir / f"{FORK}.jsonl"
+    correct_native.write_text(MARKER)
+    parsed = read_receipt(
+        io.BytesIO(
+            json.dumps({**receipt, "cwd": str(cwd), "native_path": str(correct_native)}).encode()
+        )
+    )
+    assert parsed.native_path == correct_native
+
+    single_dash_dir = root / "home/projects" / f"{base_prefix}-dog-"
+    single_dash_dir.mkdir(parents=True)
+    wrong_native = single_dash_dir / f"{FORK}.jsonl"
+    wrong_native.write_text(MARKER)
+    receipt_refusal(
+        json.dumps({**receipt, "cwd": str(cwd), "native_path": str(wrong_native)}).encode()
+    )
