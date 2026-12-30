@@ -25,13 +25,24 @@ pytestmark = pytest.mark.skipif(
 )
 
 NATIVE_STUB = """
-import sys, time
+import select, sys, time
 from pathlib import Path
 rule = '─' * 40
 print(rule, '>' + sys.argv[1], rule, 'AG | example-model medium | 3%', sep='\\n')
 sys.stdout.write('\\x1b[2;3H')
 sys.stdout.flush()
 Path('ready').touch()
+hidden = False
+dialog = False
+while not select.select([sys.stdin], [], [], 0.01)[0]:
+    if not hidden and Path('hide-cursor').is_file():
+        sys.stdout.write('\\x1b[?25l')
+        sys.stdout.flush()
+        hidden = True
+    if not dialog and Path('open-dialog').is_file():
+        sys.stdout.write('\\x1b[1;1H──── Select an option ' + '─' * 18 + '\\x1b[2;3H')
+        sys.stdout.flush()
+        dialog = True
 Path('received').write_text(sys.stdin.readline())
 while not Path('exit-stub').is_file():
     time.sleep(0.01)
@@ -255,7 +266,13 @@ def test_replaced_target_gets_no_input(part: str) -> None:
 
 @pytest.mark.parametrize(
     ("change", "reason"),
-    [("mode", "copy mode"), ("cursor", "input line changed"), ("client", "client is attached")],
+    [
+        ("mode", "copy mode"),
+        ("cursor", "holds a draft"),
+        ("cursor_hidden", "holds a draft"),
+        ("dialog", "dialog is open"),
+        ("client", "client is attached"),
+    ],
 )
 def test_owned_control_connection_rechecks_pane_at_action(change: str, reason: str) -> None:
     with private_terminal() as terminal, ExitStack() as cleanup:
@@ -267,8 +284,27 @@ def test_owned_control_connection_rechecks_pane_at_action(change: str, reason: s
             elif change == "cursor":
                 terminal.command("send-keys", "-t", pane, "-l", " ")
                 wait_for(lambda: terminal.fmt("#{cursor_x}") == b"3")
+            elif change == "cursor_hidden":
+                (terminal.home / "hide-cursor").touch()
+                wait_for(lambda: terminal.fmt("#{cursor_flag}") == b"0")
+            elif change == "dialog":
+                (terminal.home / "open-dialog").touch()
+                wait_for(
+                    lambda: (
+                        b"Select an option" in terminal.command("capture-pane", "-p", "-t", pane)
+                        and terminal.fmt("#{cursor_x}|#{cursor_y}|#{cursor_flag}") == b"2|1|1"
+                    )
+                )
             else:
                 cleanup.enter_context(terminal.attached(b"2"))
 
         assert reason in (terminal.quit(None, change_target) or "")
+        terminal.assert_no_quit()
+
+
+def test_hidden_cursor_is_refused() -> None:
+    with private_terminal("\x1b[?25l") as terminal:
+        wait_for(lambda: terminal.fmt("#{cursor_flag}") == b"0")
+        reason = terminal.quit(None, unexpected_claim)
+        assert reason is not None and "/quit" in reason
         terminal.assert_no_quit()

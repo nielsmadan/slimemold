@@ -558,11 +558,14 @@ def test_send_whose_result_cannot_be_saved_stays_uncertain(
         monkeypatch.setattr(close, "request_quit", send)
         monkeypatch.setattr(close, "RELEASE_SECONDS", 0)
         monkeypatch.setattr(close, "EXIT_SECONDS", 0)
-        first = worker.end()
+        with pytest.raises(close.PostSendError) as exc_info:
+            worker.end()
         other.rollback()
+    first = exc_info.value.result
     assert (first.submission, first.exited) == ("submitting", False)
     assert "may already have been sent" in first.detail
-    assert worker.end() == first
+    retry = worker.end()
+    assert (retry.submission, retry.exited) == ("submitting", False)
     assert sent == ["quit"]
 
 
@@ -611,3 +614,70 @@ def test_unidentified_conversation_waits_for_a_typed_quit(worker: Worker) -> Non
     assert "never identified" in result.detail and "typing /quit" in result.detail
     assert worker.reads == []
     worker.terminal.assert_no_quit()
+
+
+def test_dialog_opening_during_claim_releases_claim_and_sends_nothing(
+    worker: Worker, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    advance = close.Request.advance
+    terminal = worker.terminal
+
+    def open_dialog_after_claim(
+        request: close.Request, before: close.Submission, after: close.Submission, timeout: float
+    ) -> bool:
+        done = advance(request, before, after, timeout)
+        if after == "submitting":
+            (terminal.home / "open-dialog").touch()
+            wait_for(
+                lambda: (
+                    b"Select an option"
+                    in terminal.command("capture-pane", "-p", "-t", terminal.pane)
+                    and terminal.fmt("#{cursor_x}|#{cursor_y}|#{cursor_flag}") == b"2|1|1"
+                )
+            )
+        return done
+
+    monkeypatch.setattr(close.Request, "advance", open_dialog_after_claim)
+    refused = worker.end()
+    assert "dialog is open" in refused.detail and refused.submission == "pending"
+    terminal.assert_no_quit()
+
+
+def test_post_claim_prompt_query_timeout_releases_claim_and_sends_nothing(
+    worker: Worker, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    query = origin_control.Control.query
+    captures = 0
+
+    def fail_second_capture(
+        self: origin_control.Control,
+        sock: Path,
+        command: tuple[str, ...],
+        deadline: float,
+    ) -> object:
+        nonlocal captures
+        if command[0] == "capture-pane":
+            captures += 1
+            if captures == 2:
+                raise TimeoutError("capture timed out")
+        return query(self, sock, command, deadline)
+
+    monkeypatch.setattr(origin_control.Control, "query", fail_second_capture)
+    refused = worker.end()
+    assert "could not be verified" in refused.detail and refused.submission == "pending"
+    worker.terminal.assert_no_quit()
+
+
+@pytest.mark.parametrize(
+    "obstacle",
+    [unreadable_report, other_protocol, shared_directory, draft],
+)
+def test_persistent_refusals_tell_caller_to_type_quit(
+    worker: Worker, obstacle: Callable[[Worker], AbstractContextManager[None]]
+) -> None:
+    with obstacle(worker):
+        refused = worker.end()
+        assert "/quit" in refused.detail
+        if obstacle is other_protocol:
+            assert "ten minutes" not in refused.detail
+        worker.terminal.assert_no_quit()

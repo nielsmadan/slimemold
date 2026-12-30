@@ -517,7 +517,15 @@ def run_managed_shutdown(
     native = attempt_origin_shutdown.Input(
         env, partial(attempt_origin_idle.busy_reason, app_home=home, call=call)
     )
-    report = attempt_origin_shutdown.shutdown(directory, action, managed_lead(directory), native)
+    status = 0
+    try:
+        report = attempt_origin_shutdown.shutdown(
+            directory, action, managed_lead(directory), native
+        )
+    except attempt_origin_shutdown.PostSendError as exc:
+        report = exc.result
+        print(f"slimemold spore {action.kind}: {exc.problem}", file=sys.stderr)
+        status = 1
     print(
         json.dumps(
             {
@@ -536,7 +544,7 @@ def run_managed_shutdown(
             }
         )
     )
-    return 0
+    return status
 
 
 def run_spore_retire(args: argparse.Namespace) -> int:
