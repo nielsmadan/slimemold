@@ -1,4 +1,6 @@
+import os
 import sqlite3
+import tomllib
 from collections.abc import Iterator, Mapping
 from contextlib import closing, contextmanager
 from pathlib import Path
@@ -11,6 +13,19 @@ BINDING_SCHEMAS = ("3", "4")
 def binding_store(env: Mapping[str, str]) -> Path:
     home = Path(env["HOME"]) if env.get("HOME") else Path.home()
     return Path(env.get("XDG_STATE_HOME") or home / ".local/state") / BINDINGS_FILE
+
+
+def configured_runtime_path(config: Path, env: Mapping[str, str]) -> Path:
+    value = env.get("BELLHOP_RUNTIME_DIR")
+    if not value:
+        try:
+            configured = tomllib.loads(config.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            configured = {}
+        value = configured.get("runtime_dir", f"/tmp/bellhop-{os.getuid()}")  # noqa: S108
+    if not isinstance(value, str) or not Path(value).is_absolute():
+        raise ValueError("expected an absolute Bellhop runtime directory")
+    return Path(value)
 
 
 def require_binding_schema(db: sqlite3.Connection) -> None:

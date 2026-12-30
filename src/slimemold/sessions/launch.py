@@ -53,6 +53,7 @@ from slimemold.sessions.launcher import (
 )
 from slimemold.spores import spore_sandbox
 from slimemold.spores.attempt_origin import unique_fields
+from slimemold.spores.nono_sandbox import Caller
 
 OPERANDS = (
     "[--config FILE] {claude,codex,pi,antigravity,opencode} "
@@ -201,13 +202,13 @@ def prepare(launch: Launch, args: Sequence[str], env: Mapping[str, str]) -> Neve
     if not all(path.is_absolute() for path in paths):
         raise ValueError("expected absolute XDG directories")
     sandbox_attempt = env.get(spore_sandbox.ATTEMPT)
-    spore_sandbox.prefix(
+    spore_sandbox.check_launch(
         launch.file,
         paths.state_home,
         args,
         sandbox_attempt,
         harness=launch.harness,
-        create=False,
+        caller=sandbox_caller(launch, process, env),
     )
     if launch.harness == "antigravity":
         role, origin = "antigravity", antigravity_origin(launch, paths, args, env)
@@ -246,15 +247,15 @@ def finish(harness: str, params: Sequence[str], env: Mapping[str, str]) -> Never
     state = Path(
         handoff.process.get("XDG_STATE_HOME") or launch.account / XDG_DEFAULTS["XDG_STATE_HOME"]
     )
-    sandbox = spore_sandbox.prefix(
+    confined = spore_sandbox.prefix(
         launch.file,
         state,
         args,
         handoff.sandbox_attempt,
         harness=launch.harness,
-        create=True,
+        caller=sandbox_caller(launch, handoff.process, env),
     )
-    names = (*launch.profile.required_secrets, *launch.profile.optional_secrets)
+    names = launch.profile.secrets
     if handoff.origin is not None:
         child = child_environment(launch, stage, handoff, env, "antigravity")
         sandbox_exec = (
@@ -272,18 +273,20 @@ def finish(harness: str, params: Sequence[str], env: Mapping[str, str]) -> Never
             handoff.origin,
             args,
             env={**child, HOOK_PYTHON: str(launch.python)},
-            sandbox=sandbox,
+            sandbox=confined.prefix,
             sandbox_exec=sandbox_exec,
         )
     plan = harness_plan(launch, args, handoff.process)
     if plan.role in ("codex", "codex-server", "codex-ui") and launch.profile.trusted_clone_roots:
         ensure_codex_trusted_clone_roots(launch.profile.home, launch.profile.trusted_clone_roots)
-    child = {
-        **child_environment(launch, stage, handoff, env, plan.role),
-        **plan.identity_env,
-        **join_hints(plan),
-        **run_log(plan, clock_directory(state)),
-    }
+    child = confined.visible(
+        {
+            **child_environment(launch, stage, handoff, env, plan.role),
+            **plan.identity_env,
+            **join_hints(plan),
+            **run_log(plan, clock_directory(state)),
+        }
+    )
     child.pop(CODEX_PERMANENT, None)
     if (
         plan.role == "codex-server"
@@ -294,7 +297,7 @@ def finish(harness: str, params: Sequence[str], env: Mapping[str, str]) -> Never
         and not plan.prompt_file.stem.startswith("spore-")
     ):
         child[CODEX_PERMANENT] = "1"
-    command = (*sandbox, *plan.argv)
+    command = (*confined.prefix, *plan.argv)
     if handoff.sandbox_attempt is not None:
         spore_sandbox.exec_program(
             clock_directory(state),
@@ -305,6 +308,14 @@ def finish(harness: str, params: Sequence[str], env: Mapping[str, str]) -> Never
             secret_names=names,
         )
     os.execvpe(command[0], command, child)  # noqa: S606
+
+
+def sandbox_caller(launch: Launch, process: Mapping[str, str], env: Mapping[str, str]) -> Caller:
+    return Caller(
+        launcher_file=launch.config,
+        account=launch.account,
+        env={**process, **passed(launch, env)},
+    )
 
 
 def child_environment(

@@ -7,7 +7,7 @@ from functools import cache
 from pathlib import Path
 
 from slimemold.config import service_policy
-from slimemold.config.launcher_file import SporeSandbox
+from slimemold.config.launcher_file import NonoWorker, SporeSandbox
 from slimemold.config.sync import Settings, load_settings
 from slimemold.providers import pace, pace_config, provider_record
 from slimemold.providers.pace import Standing
@@ -26,25 +26,29 @@ def _validate_sandbox_profiles(
     settings: Settings, account: Path, profiles: Mapping[str, object] | None
 ) -> Mapping[str, object] | None:
     _, launcher = spore_sandbox.config_file(settings.launcher_file, account)
-    sandbox = launcher.spore_sandbox if launcher is not None else None
-    if sandbox is None or not sandbox.profiles:
+    if launcher is None or (sandbox := launcher.spore_sandbox) is None or not sandbox.profiles:
         return profiles
     path = settings.agents_dir / spore_start.PROFILES
     if profiles is None:
         if not path.exists(follow_symlinks=False):
+            if any(isinstance(worker, NonoWorker) for worker in sandbox.profiles.values()):
+                raise ValueError(f"spore_sandbox.profiles: nono needs the profiles in {path}")
             return None
         try:
             profiles = spore_start.profile_entries(settings.agents_dir)
         except ValueError as exc:
             raise ValueError(f"{path}: {exc}") from exc
-    for name, command in sandbox.profiles.items():
+    for name, worker in sandbox.profiles.items():
         if name not in profiles:
+            if isinstance(worker, NonoWorker):
+                raise ValueError(f"spore_sandbox.profiles.{name}: {path} has no such profile")
             continue
         try:
             engine = spore_start.parse_profile(profiles, name).engine
         except ValueError as exc:
             raise ValueError(f"{path}: {exc}") from exc
-        spore_sandbox.require_session_dir_config(name, command, engine.harness, sandbox.root)
+        spore_sandbox.require_supported_worker(name, worker, engine.harness, sandbox.root)
+        spore_sandbox.withheld_secrets(launcher, name, worker, engine.harness)
     return profiles
 
 

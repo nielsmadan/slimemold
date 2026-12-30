@@ -1136,7 +1136,7 @@ def test_claude_session_dir_refuses_names_over_200_chars_and_pi_allows_them(
     short_link = base / "s"
     short_link.symlink_to(long_target)
     with pytest.raises(ValueError, match=r"spore_sandbox\.root"):
-        spore_sandbox.require_session_dir_config(
+        spore_sandbox.require_supported_worker(
             "claude-prof", ("/bin/box", "{workdir}", "{session_dir}"), "claude", short_link / "root"
         )
 

@@ -22,7 +22,13 @@ from fixtures.launch_fixture import (
     build_runtime,
 )
 from slimemold.config import launcher_file
-from slimemold.config.launcher_file import CALLER_VARIABLES, parse_launcher_file, read_launcher_file
+from slimemold.config.launcher_file import (
+    CALLER_VARIABLES,
+    NonoSandbox,
+    NonoWorker,
+    parse_launcher_file,
+    read_launcher_file,
+)
 from slimemold.runtime.leftover_sessions import Generation
 from slimemold.sessions import launch as launcher
 from slimemold.sessions.launcher import fork_arguments
@@ -882,17 +888,22 @@ def test_the_example_file_is_valid(tmp_path: Path) -> None:
     assert file.harnesses.keys() == {"claude", "codex", "pi", "antigravity", "opencode"}
     assert file.harnesses["codex"].trusted_clone_roots == (tmp_path / "example/repos",)
 
-    uncommented = "\n".join(
-        line[2:]
-        if line.startswith("# ")
-        and any(token in line for token in ("[spore_sandbox", "root =", "pi-small =", "widgets ="))
-        else line
-        for line in text.splitlines()
-    )
+    uncommented = re.sub(r"^# (?=\[|[a-zA-Z_-]+ = )", "", text, flags=re.MULTILINE)
     example.write_text(uncommented)
     with_sandbox = read_launcher_file(example, tmp_path)
     assert with_sandbox.spore_sandbox is not None
-    assert "{session_dir}" in with_sandbox.spore_sandbox.profiles["pi-small"]
+    assert with_sandbox.spore_sandbox.profiles == {
+        "claude-small": NonoWorker(),
+        "pi-small": NonoWorker(save_login=True, secrets=("EXAMPLE_GIT_TOKEN",)),
+        "pi-other": (
+            "/opt/example/bin/confine",
+            "--workdir",
+            "{workdir}",
+            "--allow",
+            "{session_dir}",
+            "--",
+        ),
+    }
 
 
 @pytest.mark.parametrize("damage", ["link", "hard link", "directory"])
@@ -1027,11 +1038,174 @@ HOME = {"claude": {"home": "/fixture"}}
             },
             "spore_sandbox.profiles.p: unknown placeholder: {other}",
         ),
+        (
+            {"spore_sandbox": {"root": "/checkouts", "profiles": {"p": "nono"}}},
+            "spore_sandbox.profiles.p: nono needs a [spore_sandbox.nono] table",
+        ),
+        (
+            {"spore_sandbox": {"root": "/checkouts", "profiles": {"p": {"sandbox": "other"}}}},
+            "spore_sandbox.profiles.p: expected the sandbox",
+        ),
+        (
+            {"spore_sandbox": {"root": "/checkouts", "profiles": {"p": {"save_login": True}}}},
+            "spore_sandbox.profiles.p: expected the sandbox",
+        ),
+        (
+            {
+                "spore_sandbox": {
+                    "root": "/checkouts",
+                    "profiles": {"p": {"sandbox": "nono", "keys": []}},
+                }
+            },
+            "unknown keys in spore_sandbox.profiles.p: 'keys'",
+        ),
+        (
+            {
+                "spore_sandbox": {
+                    "root": "/checkouts",
+                    "profiles": {"p": {"sandbox": "nono", "save_login": 1}},
+                }
+            },
+            "spore_sandbox.profiles.p.save_login: expected true or false",
+        ),
+        (
+            {
+                "spore_sandbox": {
+                    "root": "/checkouts",
+                    "nono": {"program": "/n"},
+                    "profiles": {"p": {"sandbox": "nono", "secrets": "KEY"}},
+                }
+            },
+            "spore_sandbox.profiles.p.secrets: expected a list of strings",
+        ),
+        (
+            {
+                "spore_sandbox": {
+                    "root": "/checkouts",
+                    "nono": {"program": "/n"},
+                    "profiles": {"p": {"sandbox": "nono", "secrets": ["KEY", "KYE"]}},
+                },
+                "pi": {"home": "~/pi", "optional_secrets": ["KEY"]},
+            },
+            "spore_sandbox.profiles.p.secrets: no harness lists these secrets: KYE",
+        ),
+        (
+            {"spore_sandbox": {"root": "/checkouts", "nono": {}}},
+            "spore_sandbox.nono.program: expected a non-empty",
+        ),
+        (
+            {"spore_sandbox": {"root": "/checkouts", "nono": {"program": "nono"}}},
+            "spore_sandbox.nono.program: expected an absolute path",
+        ),
+        (
+            {
+                "spore_sandbox": {
+                    "root": "/checkouts",
+                    "nono": {"program": "/n", "write": ["cache"]},
+                }
+            },
+            "spore_sandbox.nono.write: expected an absolute path",
+        ),
+        (
+            {
+                "spore_sandbox": {
+                    "root": "/checkouts",
+                    "nono": {"program": "/n", "env": {"PATH": "/x"}},
+                }
+            },
+            "spore_sandbox.nono.env: PATH is not configurable",
+        ),
+        (
+            {"spore_sandbox": {"root": "/checkouts", "profiles": {"p": True}}},
+            "spore_sandbox.profiles.p: expected the sandbox",
+        ),
+        (
+            {
+                "spore_sandbox": {
+                    "root": "/checkouts",
+                    "nono": {"program": "/n", "write": "~/cache"},
+                }
+            },
+            "spore_sandbox.nono.write: expected a list of strings",
+        ),
+        (
+            {
+                "spore_sandbox": {
+                    "root": "/checkouts",
+                    "nono": {"program": "/n", "tools": ["cargo", "cargoo"]},
+                }
+            },
+            "spore_sandbox.nono.tools: unknown: cargoo. Known: cargo, npm, pnpm, swift, mise, gh",
+        ),
+        (
+            {
+                "spore_sandbox": {
+                    "root": "/checkouts",
+                    "nono": {"program": "/n", "env": {"TMUX_TMPDIR": "/x"}},
+                }
+            },
+            "spore_sandbox.nono.env: set by Slime Mold: TMUX_TMPDIR",
+        ),
+        (
+            {
+                "spore_sandbox": {
+                    "root": "/checkouts",
+                    "nono": {"program": "/n", "env": {"A": "x"}},
+                },
+                "pass": ["A"],
+            },
+            "more than one source: A",
+        ),
     ],
 )
 def test_a_wrong_entry_is_named(data: dict[str, object], message: str) -> None:
     with pytest.raises(ValueError, match=re.escape(message)):
         parse_launcher_file({**HOME, **data}, Path("/account"), "digest")
+
+
+def test_nono_worker_profiles_parse_with_their_shared_settings() -> None:
+    parsed = parse_launcher_file(
+        {
+            **HOME,
+            "pi": {"home": "~/pi", "optional_secrets": ["ONE", "TWO"]},
+            "spore_sandbox": {
+                "root": "/checkouts",
+                "nono": {
+                    "program": "/opt/example/bin/nono",
+                    "tools": ["cargo", "browser", "cargo"],
+                    "write": ["~/notes"],
+                    "read_protected": ["~/.npmrc"],
+                    "deny_read": ["~/keys"],
+                    "env": {"EXAMPLE": "~/one"},
+                },
+                "profiles": {
+                    "short": "nono",
+                    "saves": {"sandbox": "nono", "save_login": True},
+                    "some": {"sandbox": "nono", "secrets": ["ONE"]},
+                    "none": {"sandbox": "nono", "secrets": []},
+                    "other": ["/bin/box", "{workdir}"],
+                },
+            },
+        },
+        Path("/account"),
+        "digest",
+    ).spore_sandbox
+    assert parsed is not None
+    assert parsed.nono == NonoSandbox(
+        program=Path("/opt/example/bin/nono"),
+        tools=("cargo", "browser"),
+        write=(Path("/account/notes"),),
+        read_protected=(Path("/account/.npmrc"),),
+        deny_read=(Path("/account/keys"),),
+        env={"EXAMPLE": "/account/one"},
+    )
+    assert parsed.profiles == {
+        "short": NonoWorker(),
+        "saves": NonoWorker(save_login=True),
+        "some": NonoWorker(secrets=("ONE",)),
+        "none": NonoWorker(secrets=()),
+        "other": ("/bin/box", "{workdir}"),
+    }
 
 
 def test_codex_trusted_clone_roots_parses_and_expands_home() -> None:
@@ -1161,7 +1335,9 @@ def test_sandbox_placeholders_accept_session_dir_and_non_placeholder_braces() ->
         "digest",
     )
     assert parsed.spore_sandbox is not None
-    assert parsed.spore_sandbox.profiles["p"][4] == "{session_dir}"
+    command = parsed.spore_sandbox.profiles["p"]
+    assert isinstance(command, tuple)
+    assert command[4] == "{session_dir}"
 
 
 @pytest.mark.parametrize("role", LAUNCHES)
