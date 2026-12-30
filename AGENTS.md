@@ -153,7 +153,8 @@ installed wheel build. `scripts/migrate_layout.py` converts open branches using
   room's sender; `alert_copies.py` remembers fault alert copies (`alert-copies.json`, sent via
   `copy_faults` in `commands/clock_jobs.py`); `leftover_alerts.py` and `leftover_coverage.py`
   report leftover-session alerts; `digest*.py` build the daily digest; `resource_*.py` implement
-  machine resource monitoring (`commands/resource_cli.py` is its CLI); `usage_config.py`,
+  machine resource monitoring (`commands/resource_cli.py` is its CLI; `resource_policy.py` is the
+  only reader of `resources.toml` and judges disk space); `usage_config.py`,
   `usage_runner.py`, `usage_attribution.py`, `usage_aggregate.py` and `commands/usage_cli.py`
   implement `slimemold usage refresh` and `slimemold usage report` (a timed daily rule `usage.toml`
   spawns a detached bounded `rl usage daily` refresh for one closed day, joins

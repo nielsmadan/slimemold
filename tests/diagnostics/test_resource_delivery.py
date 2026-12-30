@@ -16,7 +16,13 @@ from slimemold.diagnostics import (
     resource_history,
 )
 from slimemold.diagnostics.alerts import lock
-from slimemold.runtime.resource_sample import MemoryProcessReading, ProcessReading, Sample
+from slimemold.diagnostics.resource_policy import DiskPolicy
+from slimemold.runtime.resource_sample import (
+    DiskReading,
+    MemoryProcessReading,
+    ProcessReading,
+    Sample,
+)
 from slimemold.scheduler.clock_io import CLOCK, JSON, ServiceError, Services
 
 CPU = "resource-" + "1" * 32
@@ -172,6 +178,19 @@ def test_monitor_configuration_has_one_agent_name(scenario: Scenario) -> None:
     path.write_text(f'monitor = "{MONITOR}"\nextra = true\n')
     with pytest.raises(ValueError, match="must contain only monitor"):
         scenario.step()
+
+
+def test_monitor_name_accepts_a_disk_table(tmp_path: Path) -> None:
+    path = tmp_path / "resources.toml"
+    path.write_text(f'monitor = "{MONITOR}"\n[disk]\nfree_floor_gib = 5\n')
+    assert resource_delivery.monitor_name(path) == MONITOR
+
+
+def test_monitor_name_refuses_an_invalid_disk_table(tmp_path: Path) -> None:
+    path = tmp_path / "resources.toml"
+    path.write_text(f'monitor = "{MONITOR}"\n[disk]\nfree_floor_gib = "5"\n')
+    with pytest.raises(ValueError, match=r"disk\.free_floor_gib"):
+        resource_delivery.monitor_name(path)
 
 
 def test_delivery_rechecks_pause_and_recipient_authority(scenario: Scenario) -> None:
@@ -669,3 +688,126 @@ def test_memory_pressure_alert_notes_unavailable_top_processes(configured: Scena
     alert_text = launches(configured)[0][1]
     assert "Review critical memory pressure resource-" in alert_text
     assert "Machine-wide top memory processes were unavailable." in alert_text
+
+
+def disk(severity: str, *, since: int = START, episode: str = MEMORY) -> JSON:
+    return {
+        "id": episode,
+        "kind": "disk",
+        "severity": severity,
+        "critical_since": since,
+        "recovering": False,
+    }
+
+
+@pytest.mark.parametrize(
+    ("severity", "text"),
+    [
+        pytest.param("critical", f"Review critical disk space {MEMORY}.", id="critical"),
+        pytest.param("warning", f"Review sustained disk space finding {MEMORY}.", id="warning"),
+    ],
+)
+def test_disk_finding_wakes_the_monitor(scenario: Scenario, severity: str, text: str) -> None:
+    scenario.findings = [disk(severity)]
+    scenario.step()
+    ((_, prompt),) = launches(scenario)
+    assert text in prompt
+
+
+@pytest.mark.parametrize("issue", ["disk_unavailable", "disk_policy_unavailable"])
+def test_lasting_disk_gap_wakes_the_monitor(scenario: Scenario, issue: str) -> None:
+    scenario.issues = [issue]
+    for offset in range(0, resource_delivery.OUTAGE_WAIT + 1, NUDGE):
+        scenario.step(offset)
+    ((_, prompt),) = launches(scenario)
+    assert resource_delivery.COVERAGE["disk"] in prompt
+
+
+def test_invalid_disk_table_keeps_the_monitor_reachable(scenario: Scenario) -> None:
+    config = scenario.config / "slimemold/resources.toml"
+    config.write_text(f'monitor = "{MONITOR}"\n[disk]\nextra = 1\n')
+    scenario.findings = [cpu()]
+    scenario.step()
+    ((_, prompt),) = launches(scenario)
+    assert CPU in prompt
+
+
+@pytest.mark.parametrize(
+    ("limits", "missing"),
+    [
+        pytest.param({"available_warning_bytes": 5, "build_tiers": None}, True, id="warning"),
+        pytest.param({"available_warning_bytes": None, "build_tiers": [{}]}, True, id="tiers"),
+        pytest.param({"available_warning_bytes": None, "build_tiers": None}, False, id="floor"),
+    ],
+)
+def test_unknown_available_space_is_a_gap_only_where_a_limit_needs_it(
+    limits: JSON, missing: bool
+) -> None:
+    disk = {"available_known": False, "thresholds": limits}
+    assert resource_delivery.available_missing(disk) is missing
+
+
+HOUR = resource_delivery.CRITICAL_DISK_COOLDOWN
+
+
+def test_repeated_fall_below_the_floor_wakes_again_in_the_same_finding(scenario: Scenario) -> None:
+    scenario.tracked = frozenset({MEMORY})
+    scenario.findings = [disk("critical")]
+    scenario.step()
+    scenario.findings = [disk("warning")]
+    scenario.step(HOUR)
+    assert len(launches(scenario)) == 1
+    scenario.findings = [disk("critical", since=START + 2 * HOUR)]
+    scenario.step(2 * HOUR)
+    scenario.step(2 * HOUR + NUDGE)
+    assert len(launches(scenario)) == 2
+    assert f"Review critical disk space {MEMORY}." in launches(scenario)[1][1]
+
+
+def test_new_critical_disk_finding_waits_for_the_cooldown(scenario: Scenario) -> None:
+    scenario.findings = [disk("critical")]
+    scenario.step()
+    scenario.findings = [disk("critical", since=START + NUDGE, episode=CPU)]
+    scenario.step(HOUR - 1)
+    assert len(launches(scenario)) == 1
+    scenario.step(HOUR)
+    assert len(launches(scenario)) == 2
+
+
+def test_disk_cooldown_leaves_critical_memory_alone(scenario: Scenario) -> None:
+    scenario.findings = [disk("critical", episode=CPU)]
+    scenario.step()
+    scenario.findings = [memory("critical")]
+    scenario.step(NUDGE)
+    assert "Review critical memory pressure" in launches(scenario)[1][1]
+
+
+def simulate(scenario: Scenario, minutes: int, reading: Callable[[int], DiskReading]) -> str:
+    policy = DiskPolicy(available_warning_bytes=100, free_floor_bytes=15)
+    for minute in range(minutes):
+        elapsed = 60 * minute
+        disk = reading(minute)
+        sample = Sample("boot", START + elapsed, float(elapsed), "normal", (), {}, (), disk=disk)
+        assert resource_history.record(scenario.readings, sample, {}, (), policy)
+        if elapsed % NUDGE == 0:
+            scenario.step(elapsed)
+    return "\n".join(prompt for _, prompt in launches(scenario))
+
+
+def test_swinging_around_the_floor_wakes_once_an_hour(configured: Scenario) -> None:
+    def reading(minute: int) -> DiskReading:
+        return DiskReading("/", 1_000, (14, 16, 16)[minute % 3], 900, "macos_important")
+
+    assert simulate(configured, 120, reading).count("Review critical disk space") == 2
+
+
+@pytest.mark.parametrize("missing", [5, 10])
+def test_steady_shortage_with_missing_figures_wakes_once(
+    configured: Scenario, missing: int
+) -> None:
+    def reading(minute: int) -> DiskReading:
+        if minute % missing == missing - 1:
+            return DiskReading("/", 1_000, 50, 50, "statvfs", available_known=False)
+        return DiskReading("/", 1_000, 50, 90, "macos_important")
+
+    assert simulate(configured, 240, reading).count("Review sustained disk space") == 1

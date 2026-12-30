@@ -71,8 +71,9 @@ def build_parser() -> argparse.ArgumentParser:
     _spores.add_dispatch(commands)
     _jobs.add_jobs(commands)
     _watches.add_watches(commands)
-    for module in (resource_cli, usage_cli, terminal, cycle, restart, fork_start):
+    for module in (usage_cli, terminal, cycle, restart, fork_start):
         module.add_parsers(commands)
+    resource_cli.add_parsers(commands, config_home)
     pace_cli.add_parsers(commands, config_home)
     standards_cli.add_parsers(commands, config_home)
     provider_plan.add_parsers(commands, config_home)

@@ -649,7 +649,7 @@ INVALID = {
     ),
     "resources.toml": (
         b"monitor = 3\n",
-        "resources.toml must contain only monitor, a configured agent name",
+        ("must contain only monitor, a configured agent name, and an optional disk table"),
     ),
     reviewed_merges.CONFIG: (
         b'maintainer_label = " Pat "\n',

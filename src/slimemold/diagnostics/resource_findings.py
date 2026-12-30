@@ -3,16 +3,25 @@ from dataclasses import dataclass, replace
 from typing import Literal, NotRequired, TypedDict, cast
 from uuid import uuid4
 
+from slimemold.diagnostics.resource_policy import DiskRow, warning_unknown
+
 CPU_LINE = 0.8
 CPU_SECONDS = 600
 PRESSURE_SECONDS = 300
 COUNTER_SECONDS = 300
 COUNTER_LINE = 0.8
 GAP_SECONDS = 150
+DISK_HOLD_SECONDS = 15 * 60
 SLEEP_SECONDS = 1
 TOP_PROCESSES = 8
 INCOMPLETE_INVENTORY = {"process_inventory_partial", "process_inventory_unavailable"}
 CPU_KINDS = {"process_cpu", "session_cpu"}
+SUSTAIN_SECONDS = {
+    "process_cpu": CPU_SECONDS,
+    "session_cpu": CPU_SECONDS,
+    "memory_pressure": PRESSURE_SECONDS,
+    "counter": COUNTER_SECONDS,
+}
 
 type Owner = tuple[str, str, str]
 type Subject = tuple[str, ...]
@@ -68,6 +77,7 @@ class Reading(TypedDict):
     continuity: Continuity
     processes: list[ProcessRow]
     memory_processes: NotRequired[list[MemoryProcessRow]]
+    disk: NotRequired[DiskRow]
 
 
 class ProcessFinding(TypedDict):
@@ -100,7 +110,9 @@ class Measurement:
     high: bool
     details: dict[str, object]
     usage: float | None = None
-    critical_pair: bool = False
+    immediate: bool = False
+    sustain_seconds: int | None = None
+    undetermined: bool = False
 
 
 @dataclass(frozen=True)
@@ -272,9 +284,21 @@ def machine_measurements(previous: Reading | None, current: Reading) -> dict[Sub
         result[("memory_pressure",)] = Measurement(
             pressure != "normal",
             details,
-            critical_pair=pressure == "critical"
+            immediate=pressure == "critical"
             and previous is not None
             and previous["pressure"] == "critical",
+        )
+    disk = current.get("disk")
+    if disk is not None and (thresholds := disk.get("thresholds")) is not None:
+        severity = disk["severity"]
+        result[("disk", disk["path"])] = Measurement(
+            severity is not None,
+            {**disk, "breach": {"severity": severity, "reason": disk["reason"]}}
+            if severity is not None
+            else dict(disk),
+            immediate=severity == "critical",
+            sustain_seconds=thresholds["window_seconds"],
+            undetermined=warning_unknown(disk),
         )
     return result
 
@@ -302,6 +326,32 @@ def usage_bound(prior: float | None, now: float | None, *, lower: bool) -> float
     return min(prior, now) if lower else max(prior, now)
 
 
+def carried_details(
+    measurement: Measurement, prior: Window | None, now: Reading
+) -> dict[str, object]:
+    before = prior.details if prior is not None else {}
+    details: dict[str, object] = {
+        **{key: before[key] for key in ("breach", "critical_since") if key in before},
+        **measurement.details,
+    }
+    if details.get("severity") == "critical" and before.get("severity") != "critical":
+        details["critical_since"] = now["at"]
+    return details
+
+
+def breached_available(prior: Window) -> bool:
+    breach = cast(dict[str, object], prior.details["breach"])
+    return breach["reason"] == "available_low"
+
+
+def holds_disk(prior: Window, observed: Measurement | None, now: Reading) -> bool:
+    if now["elapsed"] - prior.elapsed > DISK_HOLD_SECONDS:
+        return False
+    if observed is None:
+        return now.get("disk") is None
+    return observed.undetermined and breached_available(prior)
+
+
 def track(
     kind: str, measurement: Measurement, prior: Window | None, now: Reading, start: Reading
 ) -> Window:
@@ -309,15 +359,10 @@ def track(
     started_at = streak.started_at if streak else start["at"]
     started_elapsed = streak.started_elapsed if streak else start["elapsed"]
     duration = now["elapsed"] - started_elapsed
-    line = {
-        "process_cpu": CPU_SECONDS,
-        "session_cpu": CPU_SECONDS,
-        "memory_pressure": PRESSURE_SECONDS,
-        "counter": COUNTER_SECONDS,
-    }[kind]
+    line = measurement.sustain_seconds or SUSTAIN_SECONDS[kind]
     active = (
         duration >= line
-        or measurement.critical_pair
+        or measurement.immediate
         or (prior is not None and prior.status == "active")
     )
     return Window(
@@ -332,7 +377,7 @@ def track(
         "active" if active else "pending",
         usage_bound(streak.min_usage if streak else None, measurement.usage, lower=True),
         usage_bound(streak.max_usage if streak else None, measurement.usage, lower=False),
-        measurement.details,
+        carried_details(measurement, prior, now),
     )
 
 
@@ -379,6 +424,8 @@ def advance(
         if observed is not None and observed.high:
             start = comparable.reading if kind in CPU_KINDS and comparable else now
             open_windows[subject] = track(kind, observed, prior, now, start)
+        elif prior is not None and kind == "disk" and holds_disk(prior, observed, now):
+            open_windows[subject] = prior
         elif prior is not None and prior.status == "active":
             keep, finish = follow_up(kind, prior, observed, current)
             if keep is not None:
@@ -392,6 +439,8 @@ def follow_up(
     kind: str, prior: Window, observed: Measurement | None, current: Snapshot
 ) -> tuple[Window | None, dict[str, object] | None]:
     now = current.reading
+    if observed is not None and observed.undetermined and breached_available(prior):
+        observed = None
     if observed is None:
         absence = process_absence(prior, current) if kind == "process_cpu" else None
         if absence:
@@ -407,7 +456,7 @@ def follow_up(
         at=now["at"],
         elapsed=now["elapsed"],
         awake=now["awake"],
-        details=observed.details,
+        details=carried_details(observed, prior, now),
         recovering=True,
     )
     if prior.recovering:

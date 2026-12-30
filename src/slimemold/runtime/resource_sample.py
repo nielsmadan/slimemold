@@ -1,16 +1,18 @@
 import ctypes
 import errno
 import os
+import queue
 import re
 import resource
 import struct
 import sys
+import threading
 import time
 from collections.abc import Callable, Mapping
 from collections.abc import Set as AbstractSet
 from dataclasses import dataclass
 from functools import cache
-from typing import cast
+from typing import Literal, cast
 from uuid import UUID
 
 from slimemold.runtime.bounded_run import BoundedRunError, run_bounded
@@ -37,6 +39,11 @@ _PROCESS_BUDGET_SECONDS = 2
 _MICROSECONDS = 1_000_000
 _NANOSECONDS = 1_000_000_000
 _PRESSURE = {1: "normal", 2: "warning", 4: "critical"}
+_CORE_FOUNDATION = "/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation"
+_IMPORTANT_CAPACITY = "kCFURLVolumeAvailableCapacityForImportantUsageKey"
+_CF_NUMBER_SINT64 = 4
+_DISK_PROBE_SECONDS = 2.0
+DEFAULT_DISK_PATH = "/"
 _TOP_BINARY = "/usr/bin/top"
 _MEMORY_TOP_LIMIT = 10
 _MEMORY_TOP_TIMEOUT_SECONDS = 4.0
@@ -72,6 +79,19 @@ class MemoryProcessReading:
     compressed_bytes: int | None = None
 
 
+type AvailableSource = Literal["macos_important", "statvfs"]
+
+
+@dataclass(frozen=True, slots=True)
+class DiskReading:
+    path: str
+    total_bytes: int
+    free_bytes: int
+    available_bytes: int
+    available_source: AvailableSource
+    available_known: bool = True
+
+
 @dataclass(frozen=True, slots=True)
 class Sample:
     boot: str
@@ -86,6 +106,7 @@ class Sample:
     awake: float | None = None
     complete_uid: int | None = None
     memory_processes: tuple[MemoryProcessReading, ...] = ()
+    disk: DiskReading | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -220,6 +241,8 @@ class _PidList:
 
 type _CType = type[
     ctypes.c_int
+    | ctypes.c_long
+    | ctypes.c_ubyte
     | ctypes.c_uint32
     | ctypes.c_uint64
     | ctypes.c_void_p
@@ -586,6 +609,87 @@ def _darwin() -> _Darwin:
     return _Darwin(ctypes.CDLL("/usr/lib/libSystem.B.dylib", use_errno=True))
 
 
+def _important_capacity(path: str) -> int | None:
+    pointer = ctypes.c_void_p
+    library = ctypes.CDLL(_CORE_FOUNDATION)
+    create = _bind(
+        library,
+        "CFURLCreateFromFileSystemRepresentation",
+        (pointer, ctypes.c_char_p, ctypes.c_long, ctypes.c_ubyte),
+        pointer,
+    )
+    copy = _bind(
+        library,
+        "CFURLCopyResourcePropertyForKey",
+        (pointer, pointer, pointer, pointer),
+        ctypes.c_ubyte,
+    )
+    number = _bind(library, "CFNumberGetValue", (pointer, ctypes.c_long, pointer), ctypes.c_ubyte)
+    release = _bind(library, "CFRelease", (pointer,))
+    try:
+        key = pointer.in_dll(library, _IMPORTANT_CAPACITY)
+    except ValueError as exc:
+        raise OSError(errno.ENOTSUP, f"{_IMPORTANT_CAPACITY} unavailable") from exc
+    raw = os.fsencode(path)
+    url = create(None, raw, len(raw), int(os.path.isdir(path)))
+    if not url:
+        return None
+    try:
+        found = pointer()
+        if not copy(url, key, ctypes.byref(found), None) or not found.value:
+            return None
+        try:
+            value = ctypes.c_int64()
+            converted = number(found, _CF_NUMBER_SINT64, ctypes.byref(value))
+            return value.value if converted else None
+        finally:
+            release(found)
+    finally:
+        release(url)
+
+
+def _within[T](seconds: float, probe: Callable[[], T]) -> T:
+    # A signal handler cannot interrupt a blocked native call, so the caller stops waiting instead.
+    results: queue.SimpleQueue[T | OSError] = queue.SimpleQueue()
+
+    def work() -> None:
+        try:
+            results.put(probe())
+        except OSError as exc:
+            results.put(exc)
+
+    threading.Thread(target=work, daemon=True).start()
+    try:
+        result = results.get(timeout=seconds)
+    except queue.Empty as exc:
+        raise TimeoutError(errno.ETIMEDOUT, "disk probe exceeded its deadline") from exc
+    if isinstance(result, OSError):
+        raise result
+    return result
+
+
+def _volume(path: str) -> tuple[str, int, int]:
+    resolved = os.path.realpath(path)
+    usage = os.statvfs(resolved)
+    return resolved, usage.f_blocks * usage.f_frsize, usage.f_bavail * usage.f_frsize
+
+
+def read_disk(path: str = DEFAULT_DISK_PATH) -> DiskReading:
+    resolved, total, free = _within(_DISK_PROBE_SECONDS, lambda: _volume(path))
+    if total <= 0:
+        raise OSError(errno.EIO, "volume reports no capacity", path)
+    if sys.platform != "darwin":
+        return DiskReading(path, total, free, free, "statvfs")
+    important = _optional(
+        lambda: _within(_DISK_PROBE_SECONDS, lambda: _important_capacity(resolved))
+    )
+    if not important or important > total:
+        return DiskReading(path, total, free, free, "statvfs", available_known=False)
+    if important < free:
+        return DiskReading(path, total, free, free, "statvfs")
+    return DiskReading(path, total, free, important, "macos_important")
+
+
 def boot_identity() -> str:
     return _darwin().boot()
 
@@ -681,7 +785,14 @@ def _counter_pair(observed: int | None, ceiling: int | None) -> tuple[int, int] 
     return observed, ceiling
 
 
-def collect() -> Sample:
+def _disk_sample(path: str) -> tuple[DiskReading | None, tuple[str, ...]]:
+    disk = _optional(lambda: read_disk(path))
+    if disk is None:
+        return None, ("disk_unavailable",)
+    return disk, () if disk.available_known else ("disk_available_unknown",)
+
+
+def collect(disk_path: str | None = None) -> Sample:
     native = _darwin()
     at = int(time.time())
     elapsed, awake = native.clocks()
@@ -732,6 +843,8 @@ def collect() -> Sample:
             issues.append("memory_processes_unavailable")
         else:
             memory_processes = observed_memory
+    disk, disk_issues = _disk_sample(disk_path) if disk_path is not None else (None, ())
+    issues.extend(disk_issues)
     return Sample(
         boot,
         at,
@@ -745,4 +858,5 @@ def collect() -> Sample:
         awake=awake,
         complete_uid=complete_uid,
         memory_processes=memory_processes,
+        disk=disk,
     )

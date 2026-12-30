@@ -25,6 +25,7 @@ from slimemold.diagnostics import (
     leftover_alerts,
     leftover_coverage,
     resource_delivery,
+    resource_policy,
 )
 from slimemold.diagnostics.alerts import (
     BATCH,
@@ -163,7 +164,7 @@ def recover_direct_messages(
 
 def deliver_resource_findings(paths: _common.ClockPaths) -> None:
     try:
-        if not (paths.config_home / "slimemold/resources.toml").exists():
+        if not (paths.config_home / "slimemold" / resource_policy.CONFIG).exists():
             return
         recipients = partial(resource_cli.recipients, paths.config_home, paths.home)
         services = Services(paths.env, recipients(), paths.config_home / "slimemold")

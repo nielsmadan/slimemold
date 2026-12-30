@@ -840,7 +840,7 @@ To wake a resource monitor for findings, define its agent, put it on the service
 monitor = "resource-keeper"
 ```
 
-An applied service nudge checks for findings and missing readings. It verifies the recipient and pause policy before sending. Sample storage works independently of this configuration.
+An applied service nudge checks for findings and missing readings. It verifies the recipient and pause policy before sending. Samples are stored with or without this file.
 
 Inspect a suspect's descriptors and sockets with `slimemold resources inspect --boot UUID --pid PID --started-us MICROSECONDS --json`, using the identity from its reading. The report names any available per-process descriptor limit.
 
@@ -851,6 +851,68 @@ To authorize the monitor to stop eligible workloads, the administrator provision
 Only a verified exclusive workload of an ended fleet session is eligible for a stop. Its own CPU use must stay over the line for 20 continuous minutes, including ten minutes of verified absence. For each stop, the monitor classifies the exact workload and supplies `--disposition exclusive --evidence REF`. Use `run:<member nonce>` from the matched launch record or `dispatch:<attempt ID or receipt>` from its verified-ended dispatch. These identifiers use 32 lowercase hexadecimal digits. A Callboard message can document an exclusion or adoption. It rechecks adoption and exclusions before each action, including any escalation after the 30-second graceful exit period. A partial inventory, ambiguous ownership, missing lifetime identity or missing evidence leaves a case open for investigation.
 
 For a dispatched Codex job whose native session has yet to register, its supervisor can record an exclusive direct child before it detaches. Start `slimemold resources register-exclusive --boot BOOT --pid PID --started-us USEC --json` directly from that supervisor, using the observed child generation. Keep the returned run reference. Follow-up requires matching dispatch and launch records, confirmed exit of the supervisor and original launch, and the same CPU, ownership and exclusion checks.
+
+### Disk space
+
+Each reading records two figures for one volume, shown under `latest.disk` in `status` and in `history`:
+
+- `free_bytes`: space that can be written at once (`statvfs`).
+- `available_bytes`: free space plus what macOS says it can release for important use, such as local snapshots and caches. It includes `free_bytes`; never add the two. `available_source` is `macos_important`, or `statvfs` where both numbers are equal.
+
+macOS can refuse the second figure, for example inside a sandbox or on some external volumes. Then `available_known` is `false`, `available_bytes` repeats the free space, and `issues` lists `disk_available_unknown`. Free space is still judged; the available limits never report a shortage from such a reading, and a build capacity that depends on them is `null`.
+
+Both matter: a volume with plenty available can still run out of free space when something writes faster than macOS releases it. An optional `[disk]` table in `resources.toml` sets the limits. `monitor` stays required; every disk setting is optional:
+
+```toml
+monitor = "resource-keeper"
+
+[disk]
+path = "/"                   # any path on the volume; default "/"
+available_warning_gib = 100
+free_floor_gib = 15          # at or below available_warning_gib and the first stop_free_gib
+window_seconds = 300         # default 300, at most 86400
+
+[[disk.build_tiers]]         # one build at a time
+start_free_gib = 30
+stop_free_gib = 20
+start_available_gib = 120
+stop_available_gib = 100
+
+[[disk.build_tiers]]         # a second build beside it
+start_free_gib = 60
+stop_free_gib = 40
+start_available_gib = 200
+stop_available_gib = 160
+```
+
+A value equal to its limit is healthy. Free space below `free_floor_gib` opens a critical `disk` finding on the first reading. Available space below `available_warning_gib` opens a warning after `window_seconds`. Two healthy readings in a row resolve either. When only the available figure is missing, free space alone decides whether a fall below the floor is over. An open finding survives failed readings or a missing available figure for up to 15 minutes, then closes as `unknown`.
+
+Each fall below the floor wakes the monitor, also when low available space keeps the same finding open in between, but critical disk space wakes it at most once an hour. If free space is still below the floor when that hour ends, the wake follows then.
+
+While a limit is crossed, `severity` is `critical` or `warning` and `reason` is `free_floor` or `available_low`. `breach` keeps the last of these when the reading is healthy again or the finding has closed; `reason` of a closed finding says why it closed.
+
+A failed probe adds `disk_unavailable` to `issues`; each of the two figures has two seconds to answer. An invalid `resources.toml` adds `disk_policy_unavailable` and skips the disk figures. The rest of the reading is still stored. An invalid `[disk]` table does not stop the monitor's wakes, and it hears of a gap that lasts.
+
+`slimemold resources disk` reads the volume now, without the stored history, and applies the same table. It only reads and never frees space. `--config FILE` tries another file. `--json` prints one object with both figures, `severity`, `reason`, `thresholds`, `max_builds_to_start` and `max_builds_to_keep_running`. The last two are totals that include the builds already running. What is not configured is `null` (`history` leaves those fields out). `valid` is `false` when the reading or the configuration failed, and `reason` is then `disk_unavailable` or `disk_policy_unavailable`. `severity` describes this one reading, so a warning shows at once.
+
+Tier *k* holds the limits for *k* builds at the same time. Each start limit must be at least its stop limit, and no limit may decrease from one tier to the next. Both free and available space must reach a tier's limits. The number of tiers is also the most builds the gate ever allows. Build scripts ask for an answer through the exit code:
+
+```sh
+slimemold resources disk --check-start --running 1   # one build runs; may another start?
+slimemold resources disk --check-running --slot 2    # may the second build go on?
+```
+
+`--running` counts the builds already running (default 0). `--slot` is this build's priority (default 1); the highest slot yields first and slot 1 last, but slot 1 also stops below the first tier's stop limits. The command reserves nothing: let one build at a time check and start, and renumber the slots when a build ends.
+
+| Exit code | Meaning | A build waiting to start | A running build |
+|---|---|---|---|
+| 0 | enough space | starts | goes on |
+| 75 | not enough space, or more builds than tiers | waits | stops |
+| 1 or any other | no answer: the reading or configuration failed, macOS gave no available figure and it matters, or no `build_tiers` are set | waits | goes on |
+
+Never stop an active build because a reading failed.
+
+The disk fields are additive, so older Slime Mold versions still read the stored history. They refuse a `resources.toml` with a `[disk]` table: before going back to one, remove the table, also in the definitions repository if the file is installed from there.
 
 ## Project standards
 
