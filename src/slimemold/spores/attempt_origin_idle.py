@@ -9,7 +9,7 @@ from slimemold.spores.attempt_observed import Call, original_row, report_problem
 from slimemold.spores.attempt_origin import OriginStart
 
 CALL_SECONDS = 2.0
-ENDS_IT = "typing /quit in its terminal ends it"
+ENDS_IT = "press Ctrl-D twice in its terminal"
 
 
 def written_after_stop(path: Path, observed: object, now: float) -> str | None:
