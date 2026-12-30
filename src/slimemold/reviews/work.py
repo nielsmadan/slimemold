@@ -39,6 +39,7 @@ KEYS = frozenset(
         "detail_field",
         "answer_command",
         "answer_fallback",
+        "text_command",
         "stale_after_days",
         "extra_owners",
         "projects",
@@ -103,6 +104,7 @@ class Settings:
     detail_field: str | None = None
     answer_command: tuple[str, ...] | None = None
     answer_fallback: str | None = None
+    text_command: tuple[str, ...] | None = None
 
 
 def word_list(data: Mapping[str, object], key: str) -> list[str]:
@@ -187,6 +189,7 @@ def settings(path: Path) -> Settings | None:
         detail,
         task_list.argv(data["answer_command"]) if "answer_command" in data else None,
         fallback,
+        task_list.argv(data["text_command"]) if "text_command" in data else None,
     )
 
 

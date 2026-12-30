@@ -13,7 +13,7 @@ from uuid import uuid4
 
 from slimemold.diagnostics.alerts import counted
 from slimemold.diagnostics.health import INTERVAL
-from slimemold.reviews import github, poll, pull_list, waiting_answers, work
+from slimemold.reviews import github, poll, pull_list, waiting_answers, waiting_pushes, work
 from slimemold.reviews.poll import Settings, load_settings
 from slimemold.runtime.files import read_file, replace_file
 
@@ -92,6 +92,7 @@ class Stored:
     tasks_started_at: float | None = None
     bots: Mapping[str, str] = field(default_factory=dict)
     listed_read_at: Mapping[str, int] = field(default_factory=dict)
+    pushes: waiting_pushes.Records = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -183,17 +184,27 @@ class TaskRead:
     found: work.Tasks | None = None
     wanted: tuple[str, ...] | None = None
     failed: bool = False
+    text_command: tuple[str, ...] | None = None
+
+    def for_maintainer(self) -> dict[str, int | None]:
+        rows = self.found.identified.values() if self.found else ()
+        return {
+            row.safe_key: row.updated_us
+            for row in rows
+            if row.task.for_maintainer and row.safe_key is not None
+        }
 
 
 def read_tasks(config_dir: Path, env: Mapping[str, str], now: int) -> TaskRead:
-    found, _ = work.read_tasks(config_dir / work.CONFIG, env, now)
+    found, config = work.read_tasks(config_dir / work.CONFIG, env, now)
     if found.value is None:
         return TaskRead(now, failed=found.status != work.UNCONFIGURED)
     try:
         wanted: tuple[str, ...] | None = names(config_dir / CONFIG)
     except (OSError, ValueError, RecursionError):
         wanted = None
-    return TaskRead(now, found.value, wanted)
+    command = config.text_command if config else None
+    return TaskRead(now, found.value, wanted, text_command=command)
 
 
 def tasks_part(
@@ -722,6 +733,16 @@ def snoozed_entry(
     }
 
 
+def with_pushes(
+    rows: Sequence[Mapping[str, object]], records: waiting_pushes.Records
+) -> list[dict[str, object]]:
+    def pushes(row: Mapping[str, object]) -> list[dict[str, object]]:
+        record = records.get(str(row["key"])) if row["kind"] == TASK else None
+        return waiting_pushes.entries(record)
+
+    return [{**row, **({"pushes": found} if (found := pushes(row)) else {})} for row in rows]
+
+
 def listing(  # noqa: PLR0913
     complete: bool,
     problems: Sequence[str],
@@ -730,12 +751,13 @@ def listing(  # noqa: PLR0913
     task_needs: Mapping[str, str] = {},
     *,
     bots: Mapping[str, str] = {},
+    pushes: Mapping[str, waiting_pushes.Record] = {},
 ) -> dict[str, object]:
     return {
         "complete": complete,
         "problems": list(problems),
-        "items": [item_dict(item, task_needs, bots) for item in items],
-        "snoozed": [dict(entry) for entry in snoozed],
+        "items": with_pushes([item_dict(item, task_needs, bots) for item in items], pushes),
+        "snoozed": with_pushes(snoozed, pushes),
     }
 
 
@@ -758,7 +780,15 @@ def document(stored: Stored, now: int, snoozes: Sequence[Snooze] | None = ()) ->
     ]
     if snoozes is None:
         problems.append(SNOOZES_UNREAD)
-        return listing(False, problems, items, (), stored.tasks.needs, bots=stored.bots)
+        return listing(
+            False,
+            problems,
+            items,
+            (),
+            stored.tasks.needs,
+            bots=stored.bots,
+            pushes=stored.pushes,
+        )
     by_key = {canonical_key(item.kind, item.key): item for item in items}
     active = {
         canonical_key(s.kind, s.key): s
@@ -779,7 +809,13 @@ def document(stored: Stored, now: int, snoozes: Sequence[Snooze] | None = ()) ->
         for snooze, item in snoozed_pairs
     ]
     return listing(
-        not problems, problems, shown, snoozed_rows, stored.tasks.needs, bots=stored.bots
+        not problems,
+        problems,
+        shown,
+        snoozed_rows,
+        stored.tasks.needs,
+        bots=stored.bots,
+        pushes=stored.pushes,
     )
 
 
@@ -873,6 +909,7 @@ def load(path: Path) -> Stored | None:
             tasks_started_at,
             bots,
             listed_read_at,
+            waiting_pushes.decode(data.get("pushes")),
         )
     except (ValueError, KeyError, TypeError, RecursionError):
         raise ValueError(f"{path}: unreadable list of what waits") from None
@@ -911,6 +948,9 @@ def save(path: Path, stored: Stored) -> None:
             else {}
         ),
     }
+    room = LIMIT - len(json.dumps(data) + "\n" + ', "pushes": ')
+    if pushes := waiting_pushes.encode(stored.pushes, room):
+        data["pushes"] = pushes
     replace_file(path, json.dumps(data) + "\n", durable=True)
 
 

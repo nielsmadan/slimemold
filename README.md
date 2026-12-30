@@ -2562,6 +2562,7 @@ asked_by_field = "requester"
 detail_field = "instructions"
 answer_command = ["/usr/local/bin/team-answer"]
 answer_fallback = "lead-a"
+text_command = ["/usr/local/bin/team-show"]
 stale_after_days = 5
 extra_owners = ["liaison"]
 
@@ -2569,7 +2570,7 @@ extra_owners = ["liaison"]
 widgets = "lead-a"
 ```
 
-Only `list_command` is required. `owner_field`, `hold_field`, `link_field` and `step_field` name members of a task's `fields`. Without one, every task is unowned, has no hold reason, has no link or has no step. `decision_tag`, `parked_tag` and `confirm_tag` name optional tags in a task's `tags` that classify what a waiting task needs from the maintainer (`needs` in [`waiting_for_maintainer`](#what-waits-for-the-maintainer)). `asked_by_field` and `detail_field` name fields for [trial answers](#answering-a-trial). `answer_command` and `answer_fallback` configure how to record them. `extra_owners` lists names, in the form of agent names, that own tasks or have a session without being agents of the sync config. `[projects]` maps task project names (non-empty, single-spaced, printable text of at most 140 characters) to their owner (in the form of an agent name), in the order they appear in `work --json`'s top-level `projects` list. A key this list does not name, or a word in both state lists, makes the file unreadable. Builds before `link_field`, `step_field`, `[projects]`, `decision_tag` or `parked_tag` therefore cannot read a file that has them: add a key after deploying a build that knows it, and remove it before rolling back.
+Only `list_command` is required. `owner_field`, `hold_field`, `link_field` and `step_field` name members of a task's `fields`. Without one, every task is unowned, has no hold reason, has no link or has no step. `decision_tag`, `parked_tag` and `confirm_tag` name optional tags in a task's `tags` that classify what a waiting task needs from the maintainer (`needs` in [`waiting_for_maintainer`](#what-waits-for-the-maintainer)). `asked_by_field` and `detail_field` name fields for [trial answers](#answering-a-trial). `answer_command` and `answer_fallback` configure how to record them. `text_command` prints one task's text, for the [pushes](#pushes) it names. `extra_owners` lists names, in the form of agent names, that own tasks or have a session without being agents of the sync config. `[projects]` maps task project names (non-empty, single-spaced, printable text of at most 140 characters) to their owner (in the form of an agent name), in the order they appear in `work --json`'s top-level `projects` list. A key this list does not name, or a word in both state lists, makes the file unreadable. Builds before `link_field`, `step_field`, `[projects]`, `decision_tag`, `parked_tag` or `text_command` therefore cannot read a file that has them: add a key after deploying a build that knows it, and remove it before rolling back.
 
 The command runs directly with closed stdin, only `PATH`, `HOME` and `LANG`, five seconds, at most 1 MiB of output and 5,000 rows. It prints one JSON object whose `schema_version` is the integer 1:
 
@@ -2618,6 +2619,8 @@ Items are ordered oldest first, and one without a time comes last. `key` is uniq
 Every item of kind `task`, in `items` and in `snoozed`, also has `pull_state`: the state in the [pull request list](#pull-request-list) of the pull request its `url` names, or `null` when it has no url or the list holds no row for it, as for a task's `link` under [owners](#owners).
 
 Every pull request item, in `items` and in `snoozed`, that a bot opened also has `bot` with the bot's login, for example `"bot": "dependabot"`; the field is left out when a person opened the pull request or GitHub names no author (a deleted account). A bot is what GitHub calls one: the author's GraphQL type is `Bot`, whatever its name. A bot's pull request that somebody else pushed to is still the bot's. The poll learns the login from the search for review requests and keeps it in `waiting.json`, under a top-level `bots` key an older build reads and ignores, from round to round — also while only the pull request list holds the item — so the field does not appear and disappear. A round that may not have read the whole list leaves what it learned, and the entry leaves with the item.
+
+An item of kind `task`, in `items` and in `snoozed`, whose text holds a push command for the maintainer also has [`pushes`](#pushes).
 
 The names are optional. Put them in `waiting.toml` beside `poll.toml` (write it by hand or [install it from the definitions repository](#installing-clock-rules)). Without it there are no `wait` items. A name matches as a whole word, in any case:
 
@@ -2689,6 +2692,41 @@ slimemold waiting unsnooze owner/project#12
 Both commands accept `--as-clock`, `--config` and `--state-dir`, share `waiting.lock` with the poll (with a bounded wait), and print one JSON object on stdout with `event` (`waiting-snooze` or `waiting-unsnooze`), `status`, `key` (as the list spells it; pull request keys match without regard to case), and for a snooze `until` and `snoozed_at` in UTC ending in `Z`. `snooze` exits `0` with `status: "snoozed"` (also when replacing an earlier time), `1` with `status: "refused"` and `reason` (`unknown-key`, `until-past`, `until-too-far`, `list-unavailable`), `1` with `status: "error"` and `error` when the snooze file cannot be read or written, and `2` on wrong arguments (including a time without an offset). `unsnooze` exits `0` with `status: "unsnoozed"` or `"not-snoozed"`, `1` on `error`, and `2` on wrong arguments.
 
 Snoozes are stored in `waiting-snoozes.json` in the clock state directory, apart from `waiting.json`. Active snoozes move from `items` into `snoozed` (each entry carrying the item's fields plus `until` and `snoozed_at`), after tasks linked to a listed pull request have already been hidden. A snooze ends by itself when `until` has passed, when the item's `since` or `reason` has changed, or when the item has left the list; changes and departures are judged only on parts that were read in full, so a failed or cut read never ends a snooze. `slimemold poll --apply` clears ended snoozes from `waiting-snoozes.json`, while `work` and the digest only judge and never write. Each snooze, undo and automatic end (`expired`, `changed`, `left`) is recorded in run history. If `waiting-snoozes.json` cannot be read, `work --json` keeps all items in `items`, leaves `snoozed` empty, adds a problem and sets `complete` to `false`. Damaged JSON is treated as empty by `snooze`, `unsnooze` and the poll and replaced on the next write; a newer version or an unopenable file is left untouched and returns `error`.
+
+### Pushes
+
+Some branches only the maintainer can push, for example one that changes workflow files when the agents' token may not. Write the command into the text of a task with `maintainer_tag`, alone on its line:
+
+```text
+git -C ~/clones/project push git@github.com:owner/project.git 0123456789abcdef0123456789abcdef01234567:refs/heads/fix/ci
+```
+
+With `text_command` in the [task source](#task-source), the task's item then carries it as data. Without that key, or when the text names no push, the item has no `pushes`.
+
+```json
+"pushes": [
+  {"repository": "owner/project", "branch": "fix/ci",
+   "commit": "0123456789abcdef0123456789abcdef01234567",
+   "command": "git -C ~/clones/project push git@github.com:owner/project.git 0123456789abcdef0123456789abcdef01234567:refs/heads/fix/ci",
+   "subjects": ["chore: test on two systems"],
+   "files": [{"path": ".github/workflows/ci.yml", "added": 12, "removed": 3}]}]
+```
+
+`text_command` runs with the task's key as its last argument, closed stdin, only `PATH`, `HOME` and `LANG`, two seconds and at most 1 MiB of output, which is the task's text in UTF-8. It runs only for tasks with `maintainer_tag` and a key such as `P-12`, and again for the same task only when its `updated` has changed; a task without `updated` is read every round. A text that cannot be read gives no `pushes`, is tried again the next round and does not make the list incomplete.
+
+A task text is not trusted. Only a line that is exactly this command counts, and `command` is built again from its parts:
+
+- The clone is an absolute path or starts with `~/`. Paths, names and branches consist of letters, digits, `.`, `_`, `-` and `/`; a clone path may also have `+`. `..` is refused, and so is a part that could be read as an option.
+- The commit is written in full, and the target is a branch under `refs/heads/`. A forced push, any other option, and the all-zero commit, which would delete the branch, are refused.
+- The branch is not the repository's default branch. The poll knows it for the repositories in `poll.toml`. While it is unknown, as for any other repository, the push is left out.
+
+The same command twice in a task is one entry, and a task has at most 20.
+
+`subjects`, newest first, and `files` compare the commit with the merge base of `origin`'s default branch in the clone, as last fetched there. Git runs there without network, tokens, hooks or any program the clone's configuration names. `added` and `removed` are `null` for a binary file. At most 20 subjects and 100 files are listed; `"cut": true` on the entry says that there are more. Both lists are `null` when the clone or the commit is missing, the clone's `origin` is another repository or the time ran out. Every round checks this again.
+
+An entry leaves the list once the [pull request list](#pull-request-list) has a pull request of that repository with that commit as its head, and it does not come back. The step takes at most about five seconds of a round. What does not fit follows in the next one. `waiting.json` keeps the pushes under a top-level `pushes` key, which an older build ignores. Pushes that would make the file too large to read are left out.
+
+The maintainer's shell runs `command` with the hooks and configuration of the clone it names, so check that path before running it.
 
 ### Answering a trial
 

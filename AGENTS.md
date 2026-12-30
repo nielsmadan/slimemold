@@ -140,6 +140,9 @@ installed wheel build. `scripts/migrate_layout.py` converts open branches using
   `poll_updates.py`, `poll_workflows.py`, `stalled_probe.py`, `reviewed_merges.py`, `task_list.py` and `updates.py`
   handle the remaining poll rounds. `work.py` builds read-only `slimemold work`; `waiting.py` holds
   what waits for the maintainer (`waiting.json`), read by both `work` and the digest.
+  `waiting_pushes.py` finds the pushes a waiting task's text asks the maintainer for. That text is
+  untrusted: a command is always rebuilt from parsed parts, and Git runs in the named clone only
+  through `spore_checkout.git`.
 - `diagnostics/`: `health.py` and `selfcheck.py` produce the contract documents; `queries.py`,
   `trace_links.py` and `triggers.py` query run history; `alerts.py` words alerts and runs the
   room's sender; `alert_copies.py` remembers fault alert copies (`alert-copies.json`, sent via
