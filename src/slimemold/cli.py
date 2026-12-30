@@ -14,7 +14,7 @@ from slimemold.commands import common as _common
 from slimemold.commands import cycle as _cycle
 from slimemold.commands import diagnostics as _diagnostics
 from slimemold.commands import jobs as _jobs
-from slimemold.commands import pace_cli, resource_cli, standards_cli, usage_cli
+from slimemold.commands import models_cli, pace_cli, resource_cli, standards_cli, usage_cli
 from slimemold.commands import poll as _poll
 from slimemold.commands import providers as _providers
 from slimemold.commands import restart as _restart
@@ -74,6 +74,7 @@ def build_parser() -> argparse.ArgumentParser:
     for module in (usage_cli, terminal, cycle, restart, fork_start):
         module.add_parsers(commands)
     resource_cli.add_parsers(commands, config_home)
+    models_cli.add_parsers(commands, config_home)
     pace_cli.add_parsers(commands, config_home)
     standards_cli.add_parsers(commands, config_home)
     provider_plan.add_parsers(commands, config_home)
@@ -126,6 +127,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             parser.error("--as-clock uses installed policy and fixed config/state locations")
         if args.waiting_command in ("snooze", "unsnooze", "answer") and not args.key.strip():
             parser.error("key must not be empty")
+    models_cli.validate_args(parser, args)
     if args.command == "exit":
         try:
             print(request_exit(os.environ))
@@ -147,6 +149,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         "pulls": lambda: _poll.run_pulls(args),
         "waiting": lambda: _work.run_waiting(args),
         "work": lambda: _work.run_work(args),
+        "models": lambda: models_cli.run(
+            args, _common.clock_state_dir(args.state_dir), os.environ, time.time
+        ),
         "pace": lambda: pace_cli.run(args, _common.clock_state_dir(args.state_dir), time.time()),
         "standards": lambda: standards_cli.run(
             args, _common.clock_state_dir(args.state_dir), time.time

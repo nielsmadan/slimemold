@@ -1203,6 +1203,26 @@ rolling back. An older build ignores `pace-move.json` and uses the same `provide
 outages. A build that knows `pace.toml` but predates `[move]` refuses the table. Without a sync the
 last Bellhop entries stand until the next render.
 
+## Model benchmarks
+
+`slimemold models` shows the intelligence index score and benchmark cost per task for every worker profile in `spores/profiles.toml`, joined with its assignments in `spores/levels.toml`:
+
+```sh
+slimemold models           # aligned table
+slimemold models --json    # schema_version 1 JSON for readers
+slimemold models refresh   # fetch updated values from Artificial Analysis
+```
+
+`slimemold models` accepts `--config FILE` (default: `$XDG_CONFIG_HOME/slimemold/config.toml`) and `--state-dir DIR` (default: `$XDG_STATE_HOME/slimemold/clock`); `slimemold models refresh` accepts `--state-dir DIR`. `slimemold models` reads only the local config and `<state-dir>/models.json`; it never opens the network or reads an API key.
+
+`slimemold models refresh` reads `ARTIFICIAL_ANALYSIS_KEY` from the environment and pulls all pages from `https://artificialanalysis.ai/api/v2/language/models/free` with the key in the `x-api-key` header (one pull per run, no retry loop; HTTP 429 stops immediately). Without `ARTIFICIAL_ANALYSIS_KEY`, `models refresh` exits `0` without writing anything; before any `<state-dir>/models.json` exists, `slimemold models` reports status `"off"` (if a key was used earlier and later removed, `slimemold models` continues to report `"ok"` or `"unread"` from the stored file). Once a fetch with a key is tried, status is `"unread"` until a complete pull succeeds, then `"ok"`. Only a complete pull replaces stored values; if a later fetch breaks off, status stays `"ok"` with the previous snapshot and `problem` holds one sentence.
+
+Profiles are listed in `profiles.toml` order, with one row per level assignment (or one row with `level` and `provider` set to `null` when unassigned). Model names are stripped of their subscription prefix and matched exactly after spelling normalization; ambiguous or unmatched models report `null` (`no value` in text output). `beaten_by` names the highest-scoring model by the same creator in the source data (not the subscription name, since a subscription can serve models from several makers) that scores strictly higher at a strictly lower benchmark cost per task, or `null` when the profile is on no level, no such model exists, or a value to compare is missing.
+
+Attribution: benchmark data comes from [Artificial Analysis](https://artificialanalysis.ai) (internal use only with attribution). Costs are API prices of a benchmark task, not subscription costs.
+
+Schedule `slimemold models refresh` once a day with a `[[timed_jobs]]` entry and `optional_secrets = ["ARTIFICIAL_ANALYSIS_KEY"]` in `clock-service.toml`; see [docs/clock-service.example.toml](docs/clock-service.example.toml).
+
 ## Daily digest
 
 The clock can send one summary a day. It is off until `digest.toml` exists beside the sync config, written by hand or [installed from the definitions repository](#installing-clock-rules):

@@ -109,3 +109,12 @@ optional_secrets = ["GH_TOKEN_EXAMPLE"]
 # [timed_jobs.env]
 # PATH = "/opt/example/bin:/usr/bin:/bin"
 # SSH_CONNECTION = "127.0.0.1 1 127.0.0.1 22"
+#
+# # Daily model benchmark refresh (no-op exit 0 when ARTIFICIAL_ANALYSIS_KEY is unset).
+# [[timed_jobs]]
+# name = "models-refresh"
+# argv = ["/opt/example/bin/slimemold", "models", "refresh"]
+# interval_secs = 86400
+# timeout_secs = 120
+# required_secrets = []
+# optional_secrets = ["ARTIFICIAL_ANALYSIS_KEY"]
