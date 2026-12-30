@@ -53,7 +53,7 @@ installed wheel build. `scripts/migrate_layout.py` converts open branches using
   `spores.py`, `jobs.py`, `poll.py`, `poll_rounds.py`, `work.py`, `diagnostics.py`, `pace_cli.py`,
   `resource_cli.py`, `rules.py`, `self_install.py`, `usage_cli.py`, `standards_cli.py`, `watches.py`).
 - `runtime/`: zero-dependency runtime, storage and process primitives (`_build.py`, `bindings.py`,
-  `bounded_run.py`, `callboard_routes.py`, `events.py`, `files.py`, `launch_records.py`,
+  `bounded_run.py`, `callboard_routes.py`, `child_runs.py`, `events.py`, `files.py`, `launch_records.py`,
   `launch_stages.py`, `layout.py`, `leftover_sessions.py`, `log_rotate.py`, `process_group.py`,
   `resource_sample.py`, `self_exit.py`, `session_dirs.py`, `store.py`).
   `store.py` is the append-only run history (`history.sqlite3`). `launch_stages.py` owns the
@@ -121,7 +121,7 @@ installed wheel build. `scripts/migrate_layout.py` converts open branches using
   the launcher's `--side` forms, with records and read-only discovery in `side_records.py`).
   `launch.py` is the one
   route that starts a harness ([docs](docs/launcher.md)), `launcher.py` holds the start check and
-  the arguments of Claude, Codex and Pi, `launch_retention.py` prunes launch records,
+  the arguments of Claude, Codex and Pi, `launch_retention.py` prunes launch records and child run logs,
   `leftover_inventory.py` inspects leftover sessions, and `private_terminal.py` manages private
   tmux terminals. `tests/fixtures/launch_fixture.py` runs the launcher end to end in a disposable
   runtime with recorders in place of the harnesses.
@@ -149,7 +149,7 @@ installed wheel build. `scripts/migrate_layout.py` converts open branches using
   `usage_runner.py`, `usage_attribution.py`, `usage_aggregate.py` and `commands/usage_cli.py`
   implement `slimemold usage refresh` and `slimemold usage report` (a timed daily rule `usage.toml`
   spawns a detached bounded `rl usage daily` refresh for one closed day, joins
-  `(harness, native session ID)` against `launches/` and `dispatch.sqlite3`, and atomically
+  `(harness, native session ID)` against `launches/`, `child-runs/` and `dispatch.sqlite3`, and atomically
   replaces `usage-report.json` with at most 30 closed days; `docs/usage-report-schema.md` pins the
   JSON contract); `standards_config.py`, `standards_runner.py`, `standards_store.py` and
   `commands/standards_cli.py` implement `slimemold standards` (`standards.toml` rule, bounded check

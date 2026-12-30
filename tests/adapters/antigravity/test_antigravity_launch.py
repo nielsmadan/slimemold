@@ -85,6 +85,11 @@ def test_prepare_and_exec_isolate_original_inputs(
             "XDG_STATE_HOME": str(site.state),
             "XDG_CONFIG_HOME": "/private/config",
             "AC_ANTIGRAVITY_HOOK_PYTHON": str(site.python),
+            "PRATFALL_RUN_LOG": str(
+                site.state
+                / "slimemold/clock/child-runs"
+                / f"{site.role.stem}.{site.role.stem.removeprefix('spore-')}.jsonl"
+            ),
             startup.STARTUP_FILE: env[startup.STARTUP_FILE],
         }
         assert args[:-1] == ("agy", "--model", MODEL, "--effort", EFFORT, "--prompt-interactive")

@@ -242,6 +242,39 @@ def test_refresh_report_and_zero_leakage(
         assert secret not in combined
 
 
+def test_refresh_attributes_a_logged_child_run_to_its_launch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    now = datetime(2026, 3, 30, 7, 0, tzinfo=BERLIN)
+    body = f"import json\nprint(json.dumps({_sample_daily_export('2026-03-29')!r}))\n"
+    config = _write_config(
+        tmp_path / "cfg/usage.toml", rl_path=_write_fake_rl(tmp_path / "fake-rl", body)
+    )
+    state = tmp_path / "state"
+    logs = state / "child-runs"
+    logs.mkdir(mode=0o700, parents=True)
+    line = {
+        "schema_version": 1,
+        "agent": "claude",
+        "native_session_id": "CANARY_SESSION_ID_CLAUDE",
+        "status": "success",
+    }
+    log = logs / f"alpha-lead.{'1' * 32}.jsonl"
+    log.touch(mode=0o600)
+    log.write_text(json.dumps(line) + "\n", encoding="utf-8")
+    monkeypatch.setattr(usage_cli, "run", lambda args: usage_cli._run_refresh(args, lambda: now))
+
+    assert main(["usage", "refresh", "--config", str(config), "--state-dir", str(state)]) == 0
+    capsys.readouterr()
+    saved = (state / REPORT_NAME).read_text(encoding="utf-8")
+    report = json.loads(saved)
+    assert [(row["agent"], row["project"], row["input"]) for row in report["rows"]] == [
+        ("alpha-lead", None, 250)
+    ]
+    assert "attribution_incomplete" not in report["warnings"]
+    assert "CANARY_SESSION_ID_CLAUDE" not in saved
+
+
 def test_missing_ringleader_says_so_and_changes_nothing(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:

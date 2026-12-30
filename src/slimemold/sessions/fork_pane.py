@@ -6,12 +6,13 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Never
 
+from slimemold.runtime.child_runs import RUN_LOG
 from slimemold.runtime.files import read_file
 from slimemold.spores.attempt_origin import unique_fields
 
 RECORD_BYTES = 64 * 1024
 LOCALE = "LC_"
-FOREIGN = ("SLIMEMOLD_", "BELLHOP_", "CALLBOARD_")
+FOREIGN = ("SLIMEMOLD_", "BELLHOP_", "CALLBOARD_", RUN_LOG)
 HOME_VARIABLES = frozenset({"CLAUDE_CONFIG_DIR", "CODEX_HOME", "PI_CODING_AGENT_DIR"})
 
 

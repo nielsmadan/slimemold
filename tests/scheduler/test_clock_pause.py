@@ -446,6 +446,31 @@ def test_a_service_nudge_prunes_runs_older_than_the_retention(
     assert launch_prunes == [clock_home / "launches"]
 
 
+def test_a_service_nudge_prunes_old_child_run_logs_and_reports_a_failure(
+    clock_home: Path,
+    policy: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    without_nudges(clock_home)
+    table = {os.getpid(): Process(1, datetime.fromtimestamp(1, UTC), "fixture")}
+    monkeypatch.setattr("slimemold.sessions.launch_retention.processes", lambda: table)
+    logs = clock_home / "child-runs"
+    logs.mkdir(mode=0o700, parents=True)
+    old, recent = (logs / f"alder.{digit * 32}.jsonl" for digit in "12")
+    for path in (old, recent):
+        path.write_text("{}\n")
+    os.utime(old, (1, 1))
+    assert main(["nudge", "--as-clock", "--apply"]) == 0
+    assert list(logs.iterdir()) == [recent]
+    capsys.readouterr()
+
+    logs.chmod(0o755)
+    assert main(["nudge", "--as-clock", "--apply"]) == 0
+    error = json.loads(capsys.readouterr().err)
+    assert (error["event"], error["status"]) == ("prune-child-runs", "error")
+
+
 def test_a_service_nudge_delivers_close_nudges(
     clock_home: Path,
     policy: Path,

@@ -10,6 +10,7 @@ from dataclasses import asdict, dataclass, fields
 from functools import partial
 from pathlib import Path
 from typing import Never
+from uuid import uuid4
 
 from slimemold.adapters.antigravity.antigravity_launch import (
     args_digest,
@@ -32,7 +33,8 @@ from slimemold.config.launcher_file import (
     store_environment as _store_environment,
 )
 from slimemold.config.service_policy import service_home
-from slimemold.runtime.launch_records import CODEX_PERMANENT, clock_directory
+from slimemold.runtime.child_runs import RUN_LOG, log_key, log_path
+from slimemold.runtime.launch_records import AGENT, CODEX_PERMANENT, LAUNCH, clock_directory
 from slimemold.runtime.launch_stages import (
     INJECTED_MARKER,
     PREPARE_MARKER,
@@ -276,6 +278,7 @@ def finish(harness: str, params: Sequence[str], env: Mapping[str, str]) -> Never
         **child_environment(launch, stage, handoff, env, plan.role),
         **plan.identity_env,
         **join_hints(plan),
+        **run_log(plan, clock_directory(state)),
     }
     child.pop(CODEX_PERMANENT, None)
     if (
@@ -430,6 +433,15 @@ def join_hints(plan: LaunchPlan) -> dict[str, str]:
     if plan.role == "codex-server":
         return {CODEX_SPORE_STARTUP: "1"}
     return {SPORE_HANDLE: plan.dispatch_handle, SPORE_SESSION: str(plan.native_session_id)}
+
+
+def run_log(plan: LaunchPlan, clock: Path) -> dict[str, str]:
+    if plan.role == "opencode":
+        agent, launch_id = plan.prompt_file.stem, uuid4().hex
+    else:
+        agent, launch_id = (plan.identity_env.get(name, "") for name in (AGENT, LAUNCH))
+    path = log_path(clock, agent, launch_id)
+    return {RUN_LOG: str(path)} if log_key(path.name) is not None else {}
 
 
 def default_hold_log(env: Mapping[str, str], account: Path) -> Path:

@@ -267,6 +267,12 @@ For a Codex server known to be a permanent launch, a custom wrapper also sets
 marker from the caller or set it for a worker or an ambiguous origin. The host strips it before
 starting the native child.
 
+`slimemold.launch` also sets `PRATFALL_RUN_LOG` to
+`<clock state>/child-runs/<agent>.<launch ID>.jsonl`, separately from `identity_env`. A custom
+wrapper that wants one-shot Pratfall runs counted for their session sets the same path from
+`SLIMEMOLD_LAUNCH_AGENT` and `SLIMEMOLD_LAUNCH_ID` in `identity_env`; for OpenCode, which has
+neither, it uses the prompt file's stem and a fresh ID of 32 lowercase hex digits. Never pass on the caller's value: the file name decides the owner.
+
 The wrapper owns harness homes, the executable search path, caller terminal metadata, Git identity,
 credential selection and injection, and any hold log. Build an explicit environment for the child.
 Preserve the account `HOME` and configured `XDG_STATE_HOME` used by the same Bellhop and clock
