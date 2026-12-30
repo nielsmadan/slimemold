@@ -47,10 +47,23 @@ from slimemold.scheduler.nudge import (
     trigger_id,
 )
 from slimemold.scheduler.tick import Dispatch, tick
-from slimemold.sessions import terminal
+from slimemold.sessions import attached_idle, terminal
 from slimemold.spores import attempt_checkout_cleanup
 from slimemold.watches import scheduler as watches_scheduler
 from slimemold.watches import store as watches_store
+
+
+def _run_attached_idle(config: Path, paths: _common.ClockPaths, *, apply: bool, sink: Sink) -> None:
+    try:
+        attached_idle.tick_attached_idle(
+            config.parent,
+            paths.state_dir,
+            paths.env,
+            apply=apply,
+            sink=sink,
+        )
+    except Exception as exc:  # noqa: BLE001
+        _common.to_stderr(json.dumps(_common.error_event("attached-idle", exc)))
 
 
 def run_tick(
@@ -155,6 +168,8 @@ def run_tick(
             )
         except Exception as exc:  # noqa: BLE001
             _common.to_stderr(json.dumps(_common.error_event(attempt_checkout_cleanup.EVENT, exc)))
+    if settings is not None:
+        _run_attached_idle(config, paths, apply=args.apply, sink=sink)
     return code
 
 

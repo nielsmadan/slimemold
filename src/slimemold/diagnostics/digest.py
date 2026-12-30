@@ -13,11 +13,13 @@ from slimemold.reviews import reviewed_merges, stale_pulls, task_list
 from slimemold.reviews.updates import Entry, Leftover
 from slimemold.runtime.layout import required_string, valid_name
 from slimemold.scheduler.dm_recovery import DIGEST_SEEN
+from slimemold.sessions.attached_idle import DIGEST_SEEN as ATTACHED_SEEN
 
 RATE_LIMIT_SESSIONS = 50
 RATE_LIMIT_ROOM = 250
 MESSAGE_LIMIT = 3500
 RECOVERY_ROOM = 250
+ATTACHED_ROOM = 700
 LINE = 200
 NEXT = 400
 SHORTEST_NEXT = 95
@@ -115,6 +117,8 @@ class Sources:
     stalled: Sequence[Overdue] | None = ()
     recovery_notices: tuple[str, ...] = ()
     recovery_seen: tuple[str, ...] = ()
+    attached_notices: tuple[str, ...] = ()
+    attached_seen: tuple[str, ...] = ()
     waiting: Mapping[str, Any] | None = None
     outage: str | None = None
 
@@ -605,6 +609,21 @@ def recovery_part(notices: Sequence[str], room: int) -> str:
     return ""
 
 
+def attached_part(notices: Sequence[str], room: int) -> str:
+    if not notices or room <= 0:
+        return ""
+    for count in range(min(3, len(notices)), -1, -1):
+        more = len(notices) - count
+        noun = "notice" if more == 1 else "notices"
+        lines = [
+            *notices[:count],
+            *([f"{more} more idle side-session {noun} (see clock log)."] if more else []),
+        ]
+        if lines and len(section := "\n".join(lines)) <= room:
+            return "\n\n" + section
+    return ""
+
+
 def rate_limit_part(rate_limited: Sequence[str], room: int) -> str:
     notices = [f"{name}: Last Claude turn was rate-limited" for name in rate_limited]
     for count in range(len(notices), 0, -1):
@@ -640,14 +659,23 @@ def fitted_messages(
                 board.append(surplus_part(tasks.surplus, share(SURPLUS_ROOM)))
             if tasks.open is not None:
                 board.append(plan_part(tasks.open, room))
+        attached_reserve = (
+            min(ATTACHED_ROOM, len("\n".join(sources.attached_notices[:2])) + 2)
+            if sources.attached_notices
+            else 0
+        )
         following = next_part(
             sources.notes,
             share(
-                NEXT_ROOM
-                - (250 if merges else 0)
-                - given
-                - surplus_given
-                - (RECOVERY_ROOM if sources.recovery_notices else 0)
+                max(
+                    0,
+                    NEXT_ROOM
+                    - (250 if merges else 0)
+                    - given
+                    - surplus_given
+                    - (RECOVERY_ROOM if sources.recovery_notices else 0)
+                    - attached_reserve,
+                )
             ),
         )
         return [
@@ -699,6 +727,8 @@ def draft(
         based[reviewed_merges.SEEN] = previous_refs
     if DIGEST_SEEN in seen:
         based[DIGEST_SEEN] = seen[DIGEST_SEEN]
+    if ATTACHED_SEEN in seen:
+        based[ATTACHED_SEEN] = seen[ATTACHED_SEEN]
     current = Progress(None if progress is None else progress.sent, based)
     if not due(settings, current, now):
         return current
@@ -708,6 +738,10 @@ def draft(
         based[reviewed_merges.SEEN] = acknowledged
     prefix_messages, report_parts, recovery = fitted_messages(sources, merges, now)
     report = compose(report_parts, now) + recovery
+    attached = attached_part(
+        sources.attached_notices, min(ATTACHED_ROOM, MESSAGE_LIMIT - 1 - len(report) - 2)
+    )
+    report = report + attached
     rate_limit = rate_limit_part(
         sources.rate_limited, min(RATE_LIMIT_ROOM, MESSAGE_LIMIT - 1 - len(report) - 2)
     )
@@ -716,13 +750,15 @@ def draft(
         expanded_room = len("\n".join(merges)) + free
         if expanded_room > MERGES_ROOM:
             merges, acknowledged, shown, _ = merges_part(sources, previous_refs, expanded_room)
-            report = compose([*report_parts[:-1], merges], now) + recovery
+            report = compose([*report_parts[:-1], merges], now) + recovery + attached
     messages = [*prefix_messages, report + rate_limit]
     reported: dict[str, Sequence[str]] = dict(based)
     if shown:
         reported[reviewed_merges.SEEN] = [*acknowledged, *shown]
     if sources.recovery_seen:
         reported[DIGEST_SEEN] = sources.recovery_seen
+    if sources.attached_seen and (not sources.attached_notices or bool(attached)):
+        reported[ATTACHED_SEEN] = sources.attached_seen
     batch = sources.tasks.batch if sources.tasks else None
     follow_up = messages[1] if len(messages) > 1 else None
     return Progress(

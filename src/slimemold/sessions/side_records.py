@@ -491,6 +491,7 @@ def legacy_sides(  # noqa: PLR0913
     *,
     complete: bool = True,
     files: Sequence[Path] | None = None,
+    pane_lookup: Callable[[ForkRecord, Mapping[str, str]], ForkPane | None] | None = None,
 ) -> tuple[list[AttachedRecord], list[str]]:
     if files is None:
         listed, errors = list_side_files(clock)
@@ -513,7 +514,11 @@ def legacy_sides(  # noqa: PLR0913
                 continue
             if record.mark in covered_marks:
                 continue
-            pane = fork_start.pane_of(record, env, release=False)
+            pane = (
+                pane_lookup(record, env)
+                if pane_lookup is not None
+                else fork_start.pane_of(record, env, release=False)
+            )
             if pane is None or pane.dead:
                 problems.append(
                     f"side session {printable(meta.name)}: ended without a recorded session ID"
@@ -631,7 +636,9 @@ def _is_still_running(rec: AttachedRecord, pane: ForkPane | None, ctx: _Reconcil
     return rec.harness == "codex" and bool(ctx.strays)
 
 
-def _prune_ended_side_files(clock: Path, rec: AttachedRecord) -> None:
+def prune_ended_side_files(
+    clock: Path, rec: AttachedRecord, *, lock_wait: float = fork_start.LOCK_SECONDS
+) -> None:
     if rec.kind != "side" or rec.pane is None:
         return
     directory = clock / SIDE_DIRECTORY
@@ -639,7 +646,7 @@ def _prune_ended_side_files(clock: Path, rec: AttachedRecord) -> None:
         return
     with suppress(*READ_ERRORS):
         check_directory(directory)
-        with fork_start.start_lock(directory):
+        with fork_start.file_lock(directory / "lock", lock_wait):
             current = read_record(directory / f"{rec.name}.json")
             if current is not None and current.mark == rec.pane.mark:
                 remove_side_files(directory, rec.name)
@@ -687,7 +694,7 @@ def _reconcile_one(item: LoadedRecord, ctx: _ReconcileContext, errors: list[str]
             expected_version=expected_ver,
         )
         if marked is not None and marked.ended_at is not None and pane is None:
-            _prune_ended_side_files(ctx.clock, marked)
+            prune_ended_side_files(ctx.clock, marked)
     except READ_ERRORS as exc:
         errors.append(f"attached session {printable(current.name)}: {printable(exc)}")
 
