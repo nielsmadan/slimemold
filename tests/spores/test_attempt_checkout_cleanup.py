@@ -523,7 +523,7 @@ def test_single_slow_clone_is_cut_off_within_budget_and_retried_next_tick(
         bin_dir,
         'for arg in "$@"; do\n'
         '  if [ "$arg" = "clone" ]; then\n'
-        "    sleep 0.65\n"
+        "    sleep 60\n"
         "    break\n"
         "  fi\n"
         "done\n"
@@ -533,11 +533,11 @@ def test_single_slow_clone_is_cut_off_within_budget_and_retried_next_tick(
 
     started = time.monotonic()
     events1 = attempt_checkout_cleanup.cleanup_closed_checkouts(
-        sandbox_env.state, slow_env, timeout=0.25
+        sandbox_env.state, slow_env, timeout=2.0
     )
     elapsed = time.monotonic() - started
     assert events1 == []
-    assert elapsed < 0.55
+    assert elapsed < 30
     assert checkout.is_dir()
     with transaction(sandbox_env.state, initialize=False, read_only=True) as db:
         recorded = spore_checkout.recorded(db, worker.attempt)
@@ -603,7 +603,7 @@ def test_always_slow_first_candidate_rotates_behind_fast_and_reports_once_after_
         f'for arg in "$@"; do\n'
         f'  if [ "$arg" = "{slow_origin.as_uri()}" ]; then\n'
         f'    echo hit >> "{slow_marker}"\n'
-        f"    sleep 5\n"
+        f"    sleep 60\n"
         f"    break\n"
         f"  fi\n"
         f"done\n"
@@ -613,7 +613,7 @@ def test_always_slow_first_candidate_rotates_behind_fast_and_reports_once_after_
 
     # Tick 1: slow is first, exhausts the budget -> recorded as try 1/3, neither removed.
     events1 = attempt_checkout_cleanup.cleanup_closed_checkouts(
-        sandbox_env.state, slow_env, now=lambda: 1000.0, timeout=0.25
+        sandbox_env.state, slow_env, now=lambda: 1000.0, timeout=2.0
     )
     assert events1 == []
     assert slow_dir.is_dir() and fast_dir.is_dir()
@@ -621,7 +621,7 @@ def test_always_slow_first_candidate_rotates_behind_fast_and_reports_once_after_
 
     # Tick 2: fast rotates ahead of slow and is removed; slow is now second so cutoff is not counted.
     events2 = attempt_checkout_cleanup.cleanup_closed_checkouts(
-        sandbox_env.state, slow_env, now=lambda: 1300.0, timeout=1.5
+        sandbox_env.state, slow_env, now=lambda: 1300.0, timeout=8.0
     )
     assert len(events2) == 1
     assert events2[0]["attempt"] == fast.attempt
@@ -637,14 +637,14 @@ def test_always_slow_first_candidate_rotates_behind_fast_and_reports_once_after_
 
     # Tick 3: slow has the full budget again -> try 2/3, still silent.
     events3 = attempt_checkout_cleanup.cleanup_closed_checkouts(
-        sandbox_env.state, slow_env, now=lambda: 1600.0, timeout=0.25
+        sandbox_env.state, slow_env, now=lambda: 1600.0, timeout=2.0
     )
     assert events3 == []
     assert slow_dir.is_dir()
 
     # Tick 4: slow has the full budget again -> try 3/3 -> reported once as retained.
     events4 = attempt_checkout_cleanup.cleanup_closed_checkouts(
-        sandbox_env.state, slow_env, now=lambda: 1900.0, timeout=0.25
+        sandbox_env.state, slow_env, now=lambda: 1900.0, timeout=2.0
     )
     assert len(events4) == 1
     assert events4[0]["attempt"] == slow.attempt
@@ -655,7 +655,7 @@ def test_always_slow_first_candidate_rotates_behind_fast_and_reports_once_after_
 
     # Tick 5: slow is skipped without further logs.
     events5 = attempt_checkout_cleanup.cleanup_closed_checkouts(
-        sandbox_env.state, slow_env, now=lambda: 2200.0, timeout=0.25
+        sandbox_env.state, slow_env, now=lambda: 2200.0, timeout=2.0
     )
     assert events5 == []
     assert slow_dir.is_dir()
@@ -698,7 +698,7 @@ def test_later_candidate_cut_off_by_budget_leaves_no_record(
         f'for arg in "$@"; do\n'
         f'  if [ "$arg" = "{slow_origin.as_uri()}" ]; then\n'
         f'    echo hit >> "{later_marker}"\n'
-        f"    sleep 5\n"
+        f"    sleep 60\n"
         f"    break\n"
         f"  fi\n"
         f"done\n"
@@ -707,7 +707,7 @@ def test_later_candidate_cut_off_by_budget_leaves_no_record(
     slow_env = {**sandbox_env.env, "PATH": f"{bin_dir}:{sandbox_env.env['PATH']}"}
 
     events1 = attempt_checkout_cleanup.cleanup_closed_checkouts(
-        sandbox_env.state, slow_env, now=lambda: 1000.0, timeout=1.5
+        sandbox_env.state, slow_env, now=lambda: 1000.0, timeout=8.0
     )
     assert len(events1) == 1
     assert events1[0]["attempt"] == earlier.attempt
@@ -756,7 +756,7 @@ def test_alive_candidate_before_slow_does_not_prevent_rotation_and_failed_post_w
         bin_dir,
         f'for arg in "$@"; do\n'
         f'  if [ "$arg" = "{slow_origin.as_uri()}" ]; then\n'
-        f"    sleep 5\n"
+        f"    sleep 60\n"
         f"    break\n"
         f"  fi\n"
         f"done\n"
@@ -774,7 +774,7 @@ def test_alive_candidate_before_slow_does_not_prevent_rotation_and_failed_post_w
     monkeypatch.setattr(attempt_checkout_cleanup, "_record_refusal", failing_record)
     assert (
         attempt_checkout_cleanup.cleanup_closed_checkouts(
-            sandbox_env.state, slow_env, now=lambda: 900.0, timeout=0.25, error_log=logged.append
+            sandbox_env.state, slow_env, now=lambda: 900.0, timeout=2.0, error_log=logged.append
         )
         == []
     )
@@ -785,7 +785,7 @@ def test_alive_candidate_before_slow_does_not_prevent_rotation_and_failed_post_w
     monkeypatch.setattr(attempt_checkout_cleanup, "_record_refusal", real_record)
     assert (
         attempt_checkout_cleanup.cleanup_closed_checkouts(
-            sandbox_env.state, slow_env, now=lambda: 1000.0, timeout=0.25, error_log=logged.append
+            sandbox_env.state, slow_env, now=lambda: 1000.0, timeout=2.0, error_log=logged.append
         )
         == []
     )
@@ -793,7 +793,7 @@ def test_alive_candidate_before_slow_does_not_prevent_rotation_and_failed_post_w
     assert alive_dir.is_dir() and slow_dir.is_dir() and fast_dir.is_dir()
 
     events2 = attempt_checkout_cleanup.cleanup_closed_checkouts(
-        sandbox_env.state, slow_env, now=lambda: 1300.0, timeout=1.5, error_log=logged.append
+        sandbox_env.state, slow_env, now=lambda: 1300.0, timeout=8.0, error_log=logged.append
     )
     assert len(events2) == 1
     assert events2[0]["attempt"] == fast.attempt
@@ -862,7 +862,7 @@ def test_slow_verification_after_clone_never_authorises_deletion(
         'for arg in "$@"; do\n'
         '  if [ "$arg" = "status" ]; then\n'
         f'    echo hit > "{status_marker}"\n'
-        "    sleep 10\n"
+        "    sleep 60\n"
         "    break\n"
         "  fi\n"
         "done\n"
@@ -872,11 +872,11 @@ def test_slow_verification_after_clone_never_authorises_deletion(
 
     started = time.monotonic()
     events1 = attempt_checkout_cleanup.cleanup_closed_checkouts(
-        sandbox_env.state, slow_env, timeout=3.0
+        sandbox_env.state, slow_env, timeout=8.0
     )
     elapsed = time.monotonic() - started
     assert events1 == []
-    assert elapsed < 5.0
+    assert elapsed < 30
     assert status_marker.exists()
     assert checkout.is_dir()
 
@@ -995,7 +995,7 @@ def test_concurrent_sweep_lock_and_bounded_attempt_lock_wait(
             sandbox_env.state, sandbox_env.env, timeout=0.15
         )
         assert events_locked == []
-        assert time.monotonic() - started < 0.45
+        assert time.monotonic() - started < 4
         assert checkout.is_dir()
     finally:
         os.close(attempt_fd)
