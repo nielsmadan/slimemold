@@ -9,6 +9,9 @@ definitions into bellhop launch entries, the scheduler clock, nudge, health and 
 Rust deploy watchdog with a kill switch in `watchdog/`. `README.md` is the user-facing contract;
 the [documentation map](docs/overview.md) links the rest.
 
+A feature is done when a new installation can use it with working defaults and its own choices.
+If users would have to copy files from another installation, ship what they need with Slime Mold.
+
 ## Commands
 
 ```sh
