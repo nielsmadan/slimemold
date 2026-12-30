@@ -1127,6 +1127,51 @@ def updated_gone(
     return gone
 
 
+def resolve_listed(
+    before: waiting.Stored,
+    settings: PollSettings,
+    state: Path,
+    now: int,
+    fresh: FreshReads | None,
+) -> tuple[
+    waiting.Part,
+    Mapping[str, pull_list.Entry],
+    Mapping[str, pull_list.Entry],
+    set[str],
+    set[str],
+    dict[str, Snapshot],
+    dict[str, int],
+]:
+    if fresh is None:
+        listed, pulls = waiting.read_listed(settings, state / pull_list.NAME, now)
+        disk_pulls: Mapping[str, pull_list.Entry] = pulls
+        before_listed, usable, lag_snaps = set[str](), set[str](), dict[str, Snapshot]()
+        usable_at: dict[str, int] = {}
+    else:
+        listed, pulls, disk_pulls, before_listed, usable, lag_snaps = overlaid_pulls(
+            settings, state, now, fresh
+        )
+        usable_at = {slug.lower(): int(fresh[1][slug]) for slug in usable}
+    listed_read_at = waiting.prune_listed_read_at(before.listed_read_at, settings, disk_pulls)
+    keep_listed = {
+        slug_low
+        for slug_low, at in listed_read_at.items()
+        if (fresh_at := usable_at.get(slug_low)) is None or fresh_at < at
+    }
+    for slug_low, snap_at in usable_at.items():
+        if snap_at >= listed_read_at.get(slug_low, -1):
+            listed_read_at[slug_low] = snap_at
+    return (
+        waiting.keep_newer_listed(listed, before.listed, keep_listed),
+        pulls,
+        disk_pulls,
+        before_listed,
+        usable,
+        lag_snaps,
+        listed_read_at,
+    )
+
+
 def collect_waiting(
     config: Path,
     delivery: _common.PollDelivery,
@@ -1162,14 +1207,9 @@ def collect_waiting(
         saved_at = time.time()
         now = int(saved_at)
         snapshots, read_at, _, _ = fresh or ({}, {}, frozenset(), {})
-        if fresh is None:
-            listed, pulls = waiting.read_listed(settings, paths.state_dir / pull_list.NAME, now)
-            disk_pulls: Mapping[str, pull_list.Entry] = pulls
-            before_listed, usable, lag_snaps = set[str](), set[str](), dict[str, Snapshot]()
-        else:
-            listed, pulls, disk_pulls, before_listed, usable, lag_snaps = overlaid_pulls(
-                settings, paths.state_dir, now, fresh
-            )
+        listed, pulls, disk_pulls, before_listed, usable, lag_snaps, listed_read_at = (
+            resolve_listed(before, settings, paths.state_dir, now, fresh)
+        )
         newer_search = started_between(search_started_at, before.search_started_at, saved_at)
         keep_search, search_failed = newer_search is not None, unanswered and not answers
         if newer_search is not None:
@@ -1221,6 +1261,7 @@ def collect_waiting(
                 (*search.items, *listed.items),
                 whole=not keep_search and not search.problems and not listed.problems,
             ),
+            listed_read_at,
         )
         waiting.save(path, stored)
         if not keep_tasks and not task_read.failed:

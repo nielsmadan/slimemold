@@ -91,6 +91,7 @@ class Stored:
     search_started_at: float | None = None
     tasks_started_at: float | None = None
     bots: Mapping[str, str] = field(default_factory=dict)
+    listed_read_at: Mapping[str, int] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -461,6 +462,31 @@ def prune_gone(
     }
 
 
+def prune_listed_read_at(
+    listed_read_at: Mapping[str, int], settings: Settings, pulls: Mapping[str, pull_list.Entry]
+) -> dict[str, int]:
+    repos = {repo.slug.lower(): repo.slug for repo in settings.repos}
+    return {
+        k.lower(): at
+        for k, at in listed_read_at.items()
+        if (slug := repos.get(k.lower())) is not None
+        and ((e := pulls.get(slug)) is None or e.read_at is None or e.read_at <= at)
+    }
+
+
+def keep_newer_listed(listed: Part, before: Part, newer_repos: Iterable[str]) -> Part:
+    keep = {slug.lower() for slug in newer_repos}
+    if not keep:
+        return listed
+    return replace(
+        listed,
+        items=(
+            *(i for i in listed.items if i.key.partition("#")[0].lower() not in keep),
+            *(i for i in before.items if i.key.partition("#")[0].lower() in keep),
+        ),
+    )
+
+
 def without_gone(part: Part, gone: Mapping[str, int], *, check_since: bool = False) -> Part:
     if not gone:
         return part
@@ -818,6 +844,13 @@ def load(path: Path) -> Stored | None:
         ):
             raise ValueError
         bots = {k.lower(): v for k, v in (raw_bots or {}).items()}
+        raw_listed_read_at = data.get("listed_read_at")
+        if raw_listed_read_at is not None and (
+            not isinstance(raw_listed_read_at, dict)
+            or not all(isinstance(k, str) and type(v) is int for k, v in raw_listed_read_at.items())
+        ):
+            raise ValueError
+        listed_read_at = {k.lower(): v for k, v in (raw_listed_read_at or {}).items()}
         raw_needs = data.get("task_needs")
         if raw_needs is not None and (
             not isinstance(raw_needs, dict)
@@ -839,6 +872,7 @@ def load(path: Path) -> Stored | None:
             search_started_at,
             tasks_started_at,
             bots,
+            listed_read_at,
         )
     except (ValueError, KeyError, TypeError, RecursionError):
         raise ValueError(f"{path}: unreadable list of what waits") from None
@@ -871,6 +905,11 @@ def save(path: Path, stored: Stored) -> None:
             {} if stored.tasks_started_at is None else {"tasks_started_at": stored.tasks_started_at}
         ),
         **({"bots": dict(sorted(stored.bots.items()))} if stored.bots else {}),
+        **(
+            {"listed_read_at": dict(sorted(stored.listed_read_at.items()))}
+            if stored.listed_read_at
+            else {}
+        ),
     }
     replace_file(path, json.dumps(data) + "\n", durable=True)
 

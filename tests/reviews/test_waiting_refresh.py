@@ -1519,3 +1519,201 @@ def test_a_failed_read_does_not_block_a_good_one_that_started_before_it(
     shown = waits.shown(capsys, at=NOW + 22)
     assert keys(shown) == ["other/unwatched#41", "P-2"]
     assert shown["complete"] is True
+
+
+def test_older_poll_reading_does_not_drop_pr_found_by_direct_collect(
+    waits: Waits, capsys: pytest.CaptureFixture[str]
+) -> None:
+    for_keeper = pull_list.Waiting("maintainer", "keeper")
+    waits.fleet.pulls(pull(10, "Existing PR", waiting_for=for_keeper))
+    waits.poll(at=NOW)
+    assert keys(waits.shown(capsys)) == ["o/project#10"]
+
+    # Direct collect at NOW + 15 reads o/project and finds #20 (only in the repo listing,
+    # not in the review-request search) alongside #10.
+    bind_direct(
+        waits,
+        {
+            "o/project": listed_snap(
+                open_pull(10, title="Existing PR", requested_users=("keeper",)),
+                open_pull(20, title="New PR", requested_users=("keeper",)),
+            )
+        },
+    )
+    assert collect_cmd(waits, capsys, at=NOW + 15)[0] == 0
+    assert keys(waits.shown(capsys, at=NOW + 15)) == ["o/project#10", "o/project#20"]
+
+    # An overlapping poll read o/project earlier at NOW + 10 (before #20 began waiting) and
+    # saves pulls.json + runs waiting_round AFTER collect. #20 must stay in the waiting list.
+    pull_list.save(
+        waits.fleet.state / pull_list.NAME,
+        {
+            "o/project": pull_list.Entry(
+                NOW + 10, True, (pull(10, "Existing PR", waiting_for=for_keeper),)
+            ),
+            "o/other": pull_list.Entry(NOW + 10, True, ()),
+        },
+        "dev",
+        None,
+    )
+    waits.answer = Requests(())
+    poll_cfg = waits.fleet.root / "poll.toml"
+    settings = poll.load_settings(poll_cfg)
+    assert settings is not None
+    paths = _cmd_common.ClockPaths(
+        waits.fleet.root, waits.fleet.root, waits.fleet.state, {"PATH": os.defpath}, None
+    )
+    delivery = _cmd_common.PollDelivery(
+        settings, Services(paths.env), (), paths, as_clock=False, faults=[]
+    )
+    waits.clock = NOW + 20
+    waits.patch.setattr(time, "time", lambda: float(NOW + 20))
+    _cmd_poll.waiting_round(poll_cfg, delivery, STDOUT, time.monotonic() + 60)
+    assert keys(waits.shown(capsys, at=NOW + 20)) == ["o/project#10", "o/project#20"]
+
+    # Same-second poll read_at == listed_read_at also keeps #20, and a repo only the poll read
+    # (o/other#30) is included alongside o/project's direct-read items.
+    pull_list.save(
+        waits.fleet.state / pull_list.NAME,
+        {
+            "o/project": pull_list.Entry(
+                NOW + 15, True, (pull(10, "Existing PR", waiting_for=for_keeper),)
+            ),
+            "o/other": pull_list.Entry(
+                NOW + 15,
+                True,
+                (
+                    replace(
+                        pull(30, "Other repo PR", waiting_for=for_keeper),
+                        url="https://github.com/o/other/pull/30",
+                    ),
+                ),
+            ),
+        },
+        "dev",
+        None,
+    )
+    _cmd_poll.waiting_round(poll_cfg, delivery, STDOUT, time.monotonic() + 60)
+    assert keys(waits.shown(capsys, at=NOW + 20)) == [
+        "o/other#30",
+        "o/project#10",
+        "o/project#20",
+    ]
+
+    # A newer poll (NOW + 300 > NOW + 15) where #20 is finished supersedes the direct read
+    # and drops listed_read_at for o/project.
+    pull_list.save(
+        waits.fleet.state / pull_list.NAME,
+        {
+            "o/project": pull_list.Entry(
+                NOW + 300, True, (pull(10, "Existing PR", waiting_for=for_keeper),)
+            ),
+            "o/other": pull_list.Entry(
+                NOW + 300,
+                True,
+                (
+                    replace(
+                        pull(30, "Other repo PR", waiting_for=for_keeper),
+                        url="https://github.com/o/other/pull/30",
+                    ),
+                ),
+            ),
+        },
+        "dev",
+        None,
+    )
+    waits.clock = NOW + 300
+    waits.patch.setattr(time, "time", lambda: float(NOW + 300))
+    _cmd_poll.waiting_round(poll_cfg, delivery, STDOUT, time.monotonic() + 60)
+    assert keys(waits.shown(capsys, at=NOW + 300)) == ["o/other#30", "o/project#10"]
+    stored = waiting.load(waits.fleet.state / waiting.NAME)
+    assert stored is not None
+    assert stored.listed_read_at == {}
+
+
+def test_direct_collect_saving_last_keeps_new_pr_and_handles_missing_repo_in_pulls(
+    waits: Waits, capsys: pytest.CaptureFixture[str]
+) -> None:
+    for_keeper = pull_list.Waiting("maintainer", "keeper")
+    waits.fleet.pulls(pull(10, "Existing PR", waiting_for=for_keeper))
+    waits.poll(at=NOW)
+
+    # Poll saves older pulls.json (NOW + 10) first, without #20.
+    pull_list.save(
+        waits.fleet.state / pull_list.NAME,
+        {
+            "o/project": pull_list.Entry(
+                NOW + 10, True, (pull(10, "Existing PR", waiting_for=for_keeper),)
+            ),
+            "o/other": pull_list.Entry(
+                NOW + 10,
+                True,
+                (
+                    replace(
+                        pull(30, "Other repo PR", waiting_for=for_keeper),
+                        url="https://github.com/o/other/pull/30",
+                    ),
+                ),
+            ),
+        },
+        "dev",
+        None,
+    )
+    # Direct collect at NOW + 15 saves last, reading only o/project (finding #20);
+    # o/other is not read directly (transient failure) so it keeps the poll's #30.
+    bind_direct(
+        waits,
+        {
+            "o/project": listed_snap(
+                open_pull(10, title="Existing PR", requested_users=("keeper",)),
+                open_pull(20, title="New PR", requested_users=("keeper",)),
+            ),
+            "o/other": Unreachable("not read"),
+        },
+    )
+    assert collect_cmd(waits, capsys, at=NOW + 15)[0] == 0
+    assert keys(waits.shown(capsys, at=NOW + 15)) == [
+        "o/other#30",
+        "o/project#10",
+        "o/project#20",
+    ]
+    stored = waiting.load(waits.fleet.state / waiting.NAME)
+    assert stored is not None
+    assert stored.listed_read_at == {"o/project": NOW + 15}
+
+    # If a later poll saves pulls.json without o/project (repo only read by collect),
+    # o/project's direct-read items still stay.
+    pull_list.save(
+        waits.fleet.state / pull_list.NAME,
+        {
+            "o/other": pull_list.Entry(
+                NOW + 20,
+                True,
+                (
+                    replace(
+                        pull(30, "Other repo PR", waiting_for=for_keeper),
+                        url="https://github.com/o/other/pull/30",
+                    ),
+                ),
+            ),
+        },
+        "dev",
+        None,
+    )
+    poll_cfg = waits.fleet.root / "poll.toml"
+    settings = poll.load_settings(poll_cfg)
+    assert settings is not None
+    paths = _cmd_common.ClockPaths(
+        waits.fleet.root, waits.fleet.root, waits.fleet.state, {"PATH": os.defpath}, None
+    )
+    delivery = _cmd_common.PollDelivery(
+        settings, Services(paths.env), (), paths, as_clock=False, faults=[]
+    )
+    waits.clock = NOW + 20
+    waits.patch.setattr(time, "time", lambda: float(NOW + 20))
+    _cmd_poll.waiting_round(poll_cfg, delivery, STDOUT, time.monotonic() + 60)
+    assert keys(waits.shown(capsys, at=NOW + 20)) == [
+        "o/other#30",
+        "o/project#10",
+        "o/project#20",
+    ]
