@@ -1084,11 +1084,11 @@ def _wake_due(
     found: tuple[int, int],
     queue: IdleQueue[poll_silent.Ledger],
     posting: Posting,
-    state: tuple[Sequence[tuple[poll_silent.Worker, int]], set[str]],
+    state: tuple[Sequence[tuple[poll_silent.Worker, int]], set[str], dict[str, poll_silent.Sample]],
 ) -> bool:
     delivery, paths = posting.delivery, posting.delivery.paths
     switch = config.with_name(poll_idle.CONFIG)
-    due, woken_subs = state
+    due, woken_subs, samples = state
     for w, _ in due:
         if posting.out_of_time():
             return True
@@ -1100,6 +1100,8 @@ def _wake_due(
         _, fresh_w, fresh_sample, allowed = checked
         if fresh_w is None or fresh_sample is None:
             continue
+        samples[w.attempt] = fresh_sample
+        queue.advance(poll_silent.with_prompts(queue.ledger, {w.attempt: fresh_sample}))
         hold = _common.held(delivery, fresh_w.lead if fresh_w.permanent else None)
         if hold == "paused":
             posting.note("paused", waiting=len(posting.pending))
@@ -1154,7 +1156,7 @@ def _post_silent_leads(
             samples.pop(key, None)
         else:
             samples[key] = fresh_sample
-        reconciled = poll_silent.reconcile(queue.ledger, samples)
+        reconciled = poll_silent.with_prompts(poll_silent.reconcile(queue.ledger, samples), samples)
         current, still_due = poll_silent.leads_due(reconciled, fresh_workers, samples, time.time())
         queue.advance(current)
         posting.pending = queue.ledger.pending
@@ -1199,14 +1201,14 @@ def send_silent(
     full = poll_silent.full_subscriptions(config.parent, paths.state_dir, now)
     woken_subs: set[str] = set()
     worker_due = poll_silent.wakes_due(queue.ledger, workers, samples, now - found[1] * 60, full)
-    if _wake_due(config, found, queue, posting, (worker_due, woken_subs)):
+    if _wake_due(config, found, queue, posting, (worker_due, woken_subs, samples)):
         return
     if _post_silent_leads(switch, found, queue, posting, (workers, samples)):
         return
     agent_due = poll_silent.wakes_due(
         queue.ledger, agents, samples, now - found[1] * 60, full | woken_subs
     )
-    _wake_due(config, found, queue, posting, (agent_due, woken_subs))
+    _wake_due(config, found, queue, posting, (agent_due, woken_subs, samples))
     if poll_idle.thresholds(switch) != found:
         return
     for w in poll_silent.no_effect_due(queue.ledger, agents, samples, time.time()):

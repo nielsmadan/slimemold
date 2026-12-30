@@ -44,6 +44,7 @@ WAKE_WAIT, WAKE_GRACE = 15 * 60, 120
 LEDGER_BYTES, PROBLEM_CHARS = 16 * 1024 * 1024, 120
 SILENT_PROBLEMS = frozenset({"rate_limit", "error"})
 ACTIVE_PHASES = frozenset({"idle", "compacting", "permission"})
+PROMPT_EVENTS = frozenset({"PermissionRequest", "child:PermissionRequest"})
 ERRORS = (OSError, ValueError, TypeError, KeyError, OverflowError, subprocess.SubprocessError)
 
 
@@ -66,6 +67,7 @@ class Sample:
     status: str
     last_activity: float | None = None
     problem: str | None = None
+    asked: bool = False
 
 
 @dataclass(frozen=True)
@@ -346,7 +348,7 @@ def sample(worker: Worker, report: JSON, table: Mapping[int, Process], now: floa
     ):
         return Sample("unknown")
     if phase == "permission":
-        return Sample("prompt", stamp.timestamp())
+        return Sample("prompt", stamp.timestamp(), asked=native.get("event") in PROMPT_EVENTS)
     if agents > 0 or not (phase == "working" or (phase == "idle" and problem in SILENT_PROBLEMS)):
         return Sample("active")
     raw_path = session.get("transcriptPath")
@@ -419,7 +421,7 @@ def continues(entry: Entry, seen: Sample) -> bool:
     if seen.last_activity is None:
         return True
     if entry.prompt:
-        return int(seen.last_activity) <= entry.silent_since
+        return not (seen.asked and int(seen.last_activity) > entry.silent_since)
     return seen.last_activity <= entry.woke_at + WAKE_GRACE
 
 
@@ -540,24 +542,30 @@ def load(path: Path) -> tuple[Ledger, str | None]:
             or data["version"] != 1
             or not isinstance(data.get("entries"), dict)
             or not isinstance(data.get("pending"), list)
+            or not isinstance(data.get("prompts", {}), dict)
         ):
             raise ValueError("unexpected format")
         entries: dict[str, Entry] = {}
         for k, v in data["entries"].items():
             checked_id(k, "attempt")
             since, woke, told = v["silent_since"], v["woke_at"], v["told"]
-            prompt = v.get("prompt", False)
             if (
                 type(since) is not int
                 or type(woke) is not int
                 or type(told) is not bool
-                or type(prompt) is not bool
                 or min(since, woke) < 0
             ):
                 raise ValueError("invalid silent entry")
             datetime.fromtimestamp(since, UTC)
             datetime.fromtimestamp(woke, UTC)
-            entries[k] = Entry(since, woke, told, prompt)
+            entries[k] = Entry(since, woke, told)
+        for k, v in data.get("prompts", {}).items():
+            checked_id(k, "attempt")
+            since, told = v["silent_since"], v["told"]
+            if type(since) is not int or type(told) is not bool or since < 0:
+                raise ValueError("invalid prompt entry")
+            datetime.fromtimestamp(since, UTC)
+            entries[k] = Entry(since, since, told, prompt=True)
         pending = tuple(pending_notice(item) for item in data["pending"])
         for n in pending:
             key, _, stamp = n.mark.partition("-")
@@ -592,12 +600,20 @@ def save(path: Path, ledger: Ledger) -> None:
     if not ledger.entries and not ledger.pending:
         path.unlink(missing_ok=True)
         return
+    # Earlier builds read every row of "entries" as a wake that was sent.
+    prompts = {
+        k: {"silent_since": e.silent_since, "told": e.told}
+        for k, e in sorted(ledger.entries.items())
+        if e.prompt
+    }
     doc = {
         "version": 1,
         "entries": {
-            k: {name: v for name, v in asdict(e).items() if name != "prompt" or v}
+            k: {"silent_since": e.silent_since, "woke_at": e.woke_at, "told": e.told}
             for k, e in sorted(ledger.entries.items())
+            if not e.prompt
         },
         "pending": [asdict(n) for n in ledger.pending],
+        **({"prompts": prompts} if prompts else {}),
     }
     replace_file(path, json.dumps(doc, sort_keys=True) + "\n")
