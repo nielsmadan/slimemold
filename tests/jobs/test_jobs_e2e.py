@@ -34,7 +34,8 @@ from slimemold.jobs import runner as job_runner
 from slimemold.jobs import store as job_store
 from slimemold.runtime.bindings import binding_store
 from slimemold.runtime.leftover_sessions import Generation
-from slimemold.runtime.self_exit import Process, processes
+from slimemold.runtime.self_exit import Process
+from slimemold.runtime.self_exit import processes as read_processes
 from slimemold.spores import attempt_members, attempt_snapshot, dispatch
 
 pytestmark = pytest.mark.host_capability
@@ -350,6 +351,10 @@ def _pinned_live(state_dir: Path, attempt_id: str) -> bool:
         return False
     table = processes()
     return any(Generation(pin.pid, pin.started_at).live(table) for pin in launch.processes)
+
+
+def processes() -> dict[int, Process]:
+    return read_processes(timeout=10)
 
 
 def _safe_processes() -> dict[int, Process] | None:
