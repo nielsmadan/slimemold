@@ -17,11 +17,14 @@ from reviews.test_poll_send import World
 from slimemold import cli
 from slimemold.commands import common as _cmd_common
 from slimemold.config import service_policy
-from slimemold.providers import pace, pace_config
+from slimemold.fleet_cycle import restart_record
+from slimemold.providers import pace, pace_config, provider_started
 from slimemold.reviews import poll_idle, poll_silent
+from slimemold.runtime.bindings import BINDINGS_FILE
 from slimemold.runtime.launch_records import Kind
 from slimemold.runtime.self_exit import Process
 from slimemold.scheduler.clock_io import ServiceError, Services
+from slimemold.scheduler.journal import Intent, Journal
 from slimemold.scheduler.schedule import Cron, Job
 from slimemold.spores import (
     attempt_members,
@@ -186,6 +189,12 @@ class SilentClock(World):
         self.sync.write_text(SYNC)
         self.transcripts = path / "transcripts"
         self.transcripts.mkdir()
+        self.root = path
+        self.bellhop_cfg = path / "bellhop.toml"
+        self.configured_agents: list[str] = []
+        self.recipients: list[str] = ["lead"]
+        self.away: dict[str, dict[str, object]] = {}
+        self.who_error: Exception | None = None
         self.field = Field()
         self.field.native = []
         self.field.table = {}
@@ -199,6 +208,18 @@ class SilentClock(World):
         patch.setattr(Services, "call", staticmethod(self._call))
 
     def _call(self, *args: str, timeout: float = 12) -> dict[str, Any]:
+        if args[:1] == ("callboard",) and args[-1:] == ("who",):
+            if self.who_error is not None:
+                raise self.who_error
+            return {
+                "schema_version": 1,
+                "status": "ok",
+                "warnings": [],
+                "participants": [
+                    {"handle": h, "kind": "agent", "route": h, "away": self.away.get(h)}
+                    for h in self.recipients
+                ],
+            }
         assert args[:2] == ("bellhop", "send")
         self.bellhop_sends.append(args)
         if callable(self.bellhop_send_fn):
@@ -262,6 +283,99 @@ class SilentClock(World):
             }
         )
         return sid, tpath
+
+    def add_agent(  # noqa: PLR0913
+        self,
+        name: str,
+        *,
+        harness: str = "antigravity",
+        pid: int = 300,
+        phase: str = "working",
+        obs_ago: int = 3600,
+        mtime_ago: int | None = 3600,
+        problem: str | None = None,
+        configured: bool = True,
+        recipient: bool = True,
+        pi_provider: str | None = None,
+        away: bool = False,
+        away_ends_at: str | None = None,
+        started: datetime = START,
+    ) -> tuple[str, Path | None]:
+        sid = str(UUID(poll_silent.agent_key(name)))
+        if configured and name not in self.configured_agents:
+            self.configured_agents.append(name)
+        if recipient and name not in self.recipients:
+            self.recipients.append(name)
+        self.bellhop_cfg.write_text(
+            "".join(f"[agents.{a}]\n" for a in self.configured_agents), encoding="utf-8"
+        )
+        self.sync.write_text(
+            SYNC.replace('bellhop_config = "."', f'bellhop_config = "{self.bellhop_cfg}"').replace(
+                'clock_recipients = ["lead"]',
+                f"clock_recipients = {json.dumps(self.recipients)}",
+            ),
+            encoding="utf-8",
+        )
+        bpath = self.root / "xdg-state" / BINDINGS_FILE
+        bpath.parent.mkdir(parents=True, exist_ok=True)
+        with closing(sqlite3.connect(bpath)) as db, db:
+            db.execute("CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT)")
+            db.execute("INSERT OR REPLACE INTO meta VALUES ('schema_version', '3')")
+            db.execute(
+                "CREATE TABLE IF NOT EXISTS bindings ("
+                "agent TEXT PRIMARY KEY, harness TEXT, session_id TEXT, state TEXT, "
+                "tmux_target TEXT, pid INTEGER, app_server_pid INTEGER, process_started_at TEXT)"
+            )
+            db.execute(
+                "INSERT OR REPLACE INTO bindings VALUES (?,?,?,'live',NULL,?,?,?)",
+                (
+                    name,
+                    harness,
+                    sid,
+                    None if harness == "codex" else pid,
+                    pid if harness == "codex" else None,
+                    started.isoformat(),
+                ),
+            )
+        bpath.chmod(0o600)
+        if pi_provider is not None:
+            hist = dict(provider_started.load(self.sync.parent))
+            hist[name] = [(int(started.timestamp()) - 100, pi_provider)]
+            provider_started.save(self.sync.parent, hist)
+        if away:
+            self.set_away(name, ends_at=away_ends_at)
+        self.field.table[pid] = Process(1, started, harness)
+        tpath: Path | None = None
+        if mtime_ago is not None:
+            tpath = self.transcripts / f"{sid}.jsonl"
+            tpath.write_text("")
+            os.utime(tpath, (self.now - mtime_ago, self.now - mtime_ago))
+        act: dict[str, object] = {"subagents": 0, **({"problem": problem} if problem else {})}
+        self.field.native.append(
+            {
+                "agent": harness,
+                "running": True,
+                "remoteHost": None,
+                "protocol": 1,
+                "phase": phase,
+                "observedAt": datetime.fromtimestamp(self.now - obs_ago, UTC).isoformat(),
+                "activity": act,
+                "process": {"pid": pid, "startedAt": started.isoformat()},
+                "session": {"id": sid, "transcriptPath": str(tpath) if tpath else None},
+            }
+        )
+        return sid, tpath
+
+    def set_away(self, handle: str, *, ends_at: str | None = None) -> None:
+        self.away[handle] = {
+            "handle": handle,
+            "note": "away",
+            "ends_at": ends_at,
+            "started_at": START.isoformat(),
+        }
+
+    def clear_away(self, handle: str) -> None:
+        self.away.pop(handle, None)
 
     def update(self, sid: str, *, phase: str | None = None, at: float | None = None) -> None:
         row = next(r for r in self.field.native if r["session"]["id"] == sid)
@@ -792,3 +906,263 @@ def test_change_during_last_probe_before_lead_dm_sends_nothing(
     assert sclock.run() == 0
     assert fired
     assert sclock.dms == []
+
+
+def test_permanent_agent_woken_once_for_limit_and_error_with_no_lead_dm(
+    sclock: SilentClock, capsys: pytest.CaptureFixture[str]
+) -> None:
+    sid1, _ = sclock.add_agent(
+        "agent-a", harness="antigravity", pid=301, phase="working", obs_ago=3900, mtime_ago=3900
+    )
+    sid2, _ = sclock.add_agent(
+        "agent-b",
+        harness="claude",
+        pid=302,
+        phase="idle",
+        obs_ago=3600,
+        mtime_ago=3600,
+        problem="error",
+    )
+    capsys.readouterr()
+    sclock.preview()
+    shown = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    assert {e.get("agent") for e in shown} == {"agent-a", "agent-b"}
+
+    assert [sclock.run(), sclock.run()] == [0, 0]
+    assert len(sclock.bellhop_sends) == 2
+    by_sid = {
+        a[a.index("--urgency") + 2]: a[a.index("--urgency") + 3] for a in sclock.bellhop_sends
+    }
+    assert by_sid[sid1] == (
+        "The clock has seen no activity from you for 65 minutes. "
+        "If you stopped at a limit or an error, carry on with what you had in hand. "
+        "If a command of yours is still running, keep waiting for it. "
+        "If nothing is in hand, end your turn."
+    )
+    assert by_sid[sid2] == (
+        "The clock has seen no activity from you for 60 minutes. "
+        "If you stopped at a limit or an error, carry on with what you had in hand. "
+        "If a command of yours is still running, keep waiting for it. "
+        "If nothing is in hand, end your turn."
+    )
+    # Ledger stays compatible with c340df1f's strict 32-hex attempt-key loader.
+    raw = json.loads((sclock.state / poll_silent.NAME).read_text(encoding="utf-8"))
+    assert raw["version"] == 1 and raw["pending"] == []
+    assert set(raw["entries"]) == {
+        poll_silent.agent_key("agent-a"),
+        poll_silent.agent_key("agent-b"),
+    }
+    assert all(set(v) == {"silent_since", "woke_at", "told"} for v in raw["entries"].values())
+
+    # 15m later: no lead DM, logged once as worker-wake-no-effect.
+    sclock.now += 15 * 60
+    capsys.readouterr()
+    assert [sclock.run(), sclock.run()] == [0, 0]
+    events = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    no_eff = [e for e in events if e.get("status") == "worker-wake-no-effect"]
+    assert {e["agent"] for e in no_eff} == {"agent-a", "agent-b"}
+    assert len(no_eff) == 2 and sclock.dms == []
+
+
+@pytest.mark.parametrize("harness", ["claude", "codex", "pi", "antigravity"])
+def test_permanent_agent_plain_idle_never_woken_on_any_harness(
+    sclock: SilentClock, harness: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    sclock.add_agent(
+        f"agent-{harness}",
+        harness=harness,
+        pid=310,
+        phase="idle",
+        obs_ago=7200,
+        mtime_ago=7200,
+        problem=None,
+    )
+    sclock.add_agent(
+        f"stop-{harness}",
+        harness=harness,
+        pid=311,
+        phase="idle",
+        obs_ago=7200,
+        mtime_ago=7200,
+        problem="interrupted",
+    )
+    capsys.readouterr()
+    sclock.preview()
+    assert capsys.readouterr().out == ""
+    assert sclock.run() == 0
+    assert sclock.bellhop_sends == [] and sclock.dms == []
+    assert not (sclock.state / poll_silent.NAME).exists()
+
+
+def test_permanent_agent_process_mismatch_and_unconfigured_ignored(sclock: SilentClock) -> None:
+    sclock.add_agent("agent-a", harness="antigravity", pid=320, obs_ago=3600, mtime_ago=3600)
+    sclock.add_agent(
+        "side-like", harness="pi", pid=321, obs_ago=3600, mtime_ago=3600, configured=False
+    )
+    later = datetime.fromtimestamp(START.timestamp() + 100, UTC)
+    sclock.field.table[320] = Process(1, later, "antigravity")
+    sclock.field.native[0]["process"] = {"pid": 320, "startedAt": later.isoformat()}
+    assert sclock.run() == 0 and sclock.bellhop_sends == []
+
+
+def test_permanent_agent_away_skipped_until_back(sclock: SilentClock) -> None:
+    sclock.add_agent(
+        "agent-away",
+        harness="antigravity",
+        pid=330,
+        obs_ago=4200,
+        mtime_ago=4200,
+        away=True,
+    )
+    sid_other, _ = sclock.add_agent(
+        "agent-free", harness="antigravity", pid=331, obs_ago=3600, mtime_ago=3600
+    )
+    assert sclock.run() == 0
+    assert [a[a.index("--urgency") + 2] for a in sclock.bellhop_sends] == [sid_other]
+
+    # Unreadable Callboard who blocks permanent agents while dispatched workers still wake.
+    sclock.clear_away("agent-away")
+    sid_worker, _ = sclock.add_worker(
+        attempt_id=ATTEMPT, task="t1", pid=101, subscription="sub-a", obs_ago=3600, mtime_ago=3600
+    )
+    sclock.who_error = ServiceError("callboard down")
+    assert sclock.run() == 0
+    assert [a[a.index("--urgency") + 2] for a in sclock.bellhop_sends[1:]] == [sid_worker]
+
+    # Once Callboard responds and agent is back, it wakes.
+    sclock.who_error = None
+    assert sclock.run() == 0 and len(sclock.bellhop_sends) == 3
+
+
+def test_agent_store_fault_keeps_workers_running_and_preserves_agent_ledger(
+    sclock: SilentClock, capsys: pytest.CaptureFixture[str]
+) -> None:
+    sclock.add_agent("agent-a", harness="antigravity", pid=335, obs_ago=3600, mtime_ago=3600)
+    assert sclock.run() == 0 and len(sclock.bellhop_sends) == 1
+    agent_key = poll_silent.agent_key("agent-a")
+
+    # Corrupt Bellhop binding store: workers still preview and wake; agent entry stays intact.
+    bpath = sclock.root / "xdg-state" / BINDINGS_FILE
+    good_bytes = bpath.read_bytes()
+    bpath.write_text("corrupt", encoding="utf-8")
+    sid_worker, _ = sclock.add_worker(
+        attempt_id=ATTEMPT, task="t1", pid=101, subscription="sub-a", obs_ago=3600, mtime_ago=3600
+    )
+    capsys.readouterr()
+    sclock.preview()
+    shown = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    assert [e["attempt"] for e in shown] == [ATTEMPT]
+
+    assert sclock.run() == 0
+    assert [a[a.index("--urgency") + 2] for a in sclock.bellhop_sends[1:]] == [sid_worker]
+    assert agent_key in poll_silent.load(sclock.state / poll_silent.NAME)[0].entries
+
+    # After binding store recovers, agent-a is NOT woken a second time for the same silence.
+    bpath.write_bytes(good_bytes)
+    assert sclock.run() == 0 and len(sclock.bellhop_sends) == 2
+
+
+def test_permanent_agent_restart_slot_skipped(
+    sclock: SilentClock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sclock.add_agent("agent-r", harness="antigravity", pid=340, obs_ago=3600, mtime_ago=3600)
+    jobs = [Job("agent-r", "restart", Cron.parse("* * * * *"))]
+    monkeypatch.setattr(_cmd_common, "scheduled", lambda schedule: jobs)
+    assert sclock.run() == 0 and sclock.bellhop_sends == []
+
+    jobs.clear()
+    minute = int(sclock.now // 60)
+    Journal(sclock.state).save(
+        restart_record.slot_at("agent-r", minute), Intent("restart", "old", True, "cb_0123456789ab")
+    )
+    restart_record.save(
+        sclock.state, restart_record.Round("a" * 32, int(sclock.now), False, {"agent-r": (minute,)})
+    )
+    assert sclock.run() == 0 and sclock.bellhop_sends == []
+
+    (sclock.state / restart_record.NAME).unlink()
+    assert sclock.run() == 0 and len(sclock.bellhop_sends) == 1
+
+
+def test_permanent_agent_full_subscription_including_pi(sclock: SilentClock) -> None:
+    sclock.add_agent(
+        "agent-pi",
+        harness="pi",
+        pid=350,
+        phase="idle",
+        obs_ago=3600,
+        mtime_ago=3600,
+        problem="rate_limit",
+        pi_provider="openai",
+    )
+    pace_toml = PACE_TOML + (
+        '\n[subscriptions.openai]\nprovider = "openai"\naccount = "acct-o"\n'
+        'weekly = "week"\nshort = "short"\n'
+    )
+    (sclock.config.parent / pace_config.CONFIG).write_text(pace_toml, encoding="utf-8")
+    settings = pace_config.load_settings(sclock.config.parent / pace_config.CONFIG)
+    assert settings is not None
+    fig = pace.Figure(40.0, sclock.now + 86400, sclock.now - 60, full_until=sclock.now + 1800)
+    entry = pace.Entry(pace.source(settings.subscriptions["openai"]), (fig,), "ok")
+    pace.save(sclock.state, pace.State({"openai": entry}, {}))
+
+    assert sclock.run() == 0 and sclock.bellhop_sends == []
+    sclock.now += 1800
+    assert sclock.run() == 0 and len(sclock.bellhop_sends) == 1
+
+
+@pytest.mark.parametrize("change", ["binding", "rule-removed"])
+def test_permanent_agent_changed_during_last_probe_sends_nothing(
+    sclock: SilentClock, change: str
+) -> None:
+    sclock.add_agent("agent-c", harness="antigravity", pid=360, obs_ago=3600, mtime_ago=3600)
+    fired = False
+
+    def during_last_probe() -> None:
+        nonlocal fired
+        if len(sclock.field.probes) == 2 and not fired:
+            fired = True
+            if change == "binding":
+                bpath = sclock.root / "xdg-state" / BINDINGS_FILE
+                with closing(sqlite3.connect(bpath)) as db, db:
+                    db.execute("UPDATE bindings SET state='failed' WHERE agent='agent-c'")
+            else:
+                sclock.switch.unlink()
+
+    sclock.field.on_probe = during_last_probe
+    assert sclock.run() == 0
+    assert fired and sclock.bellhop_sends == []
+    assert (
+        poll_silent.agent_key("agent-c")
+        not in poll_silent.load(sclock.state / poll_silent.NAME)[0].entries
+    )
+
+
+def test_permanent_agent_probe_failure_does_not_block_worker_behind_it(sclock: SilentClock) -> None:
+    # Agent is older than worker, so wakes_due orders it first.
+    sclock.add_agent("agent-first", harness="antigravity", pid=370, obs_ago=4200, mtime_ago=4200)
+    sid_worker, _ = sclock.add_worker(
+        attempt_id=ATTEMPT,
+        task="t1",
+        pid=101,
+        subscription="sub-a",
+        pulls=(("o/r", 1),),
+        obs_ago=3600,
+        mtime_ago=3600,
+    )
+    fired = False
+
+    def break_binding_during_agent_probe() -> None:
+        nonlocal fired
+        if len(sclock.field.probes) == 2 and not fired:
+            fired = True
+            bpath = sclock.root / "xdg-state" / BINDINGS_FILE
+            with closing(sqlite3.connect(bpath)) as db, db:
+                db.execute("UPDATE bindings SET state='failed' WHERE agent='agent-first'")
+
+    sclock.field.on_probe = break_binding_during_agent_probe
+    assert sclock.run() == 0
+    assert fired
+    assert [a[a.index("--urgency") + 2] for a in sclock.bellhop_sends] == [sid_worker]
+    entries = poll_silent.load(sclock.state / poll_silent.NAME)[0].entries
+    assert ATTEMPT in entries and poll_silent.agent_key("agent-first") not in entries

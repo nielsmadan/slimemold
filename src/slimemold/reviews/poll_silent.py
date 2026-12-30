@@ -1,26 +1,32 @@
+import hashlib
 import json
 import sqlite3
 import stat
 import subprocess
 import time
+import tomllib
+from collections import Counter
 from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
 
-from slimemold.providers import pace, pace_config
+from slimemold.config.sync import load_settings
+from slimemold.providers import pace, pace_config, provider_plan, provider_started, provider_switch
 from slimemold.reviews import poll_worker
 from slimemold.reviews.poll_delivery import TRIES
 from slimemold.reviews.poll_memory import Notice, pending_notice
 from slimemold.reviews.poll_worker_live import Gone, running
 from slimemold.reviews.poll_worker_send import PROBE_SECONDS, probe
+from slimemold.runtime.bindings import binding_store
 from slimemold.runtime.events import printable
 from slimemold.runtime.files import read_file, replace_file
 from slimemold.runtime.layout import valid_name
-from slimemold.runtime.leftover_sessions import Generation
+from slimemold.runtime.leftover_sessions import Generation, StoreVersion
 from slimemold.runtime.self_exit import Process, processes
 from slimemold.scheduler.clock_io import JSON, rows
 from slimemold.scheduler.journal import message_id
+from slimemold.sessions import terminal
 from slimemold.spores import spore_list
 from slimemold.spores.attempt_readiness import (
     generation_row,
@@ -52,6 +58,7 @@ class Worker:
     has_pulls: bool
     row: JSON | None = None
     origin: Generation | None = None
+    permanent: bool = False
 
 
 @dataclass(frozen=True)
@@ -82,6 +89,10 @@ def iso_utc(epoch: int) -> str:
     return datetime.fromtimestamp(epoch, UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+def agent_key(name: str) -> str:
+    return hashlib.sha256(f"agent:{name}".encode()).hexdigest()[:32]
+
+
 def wake_key(attempt_id: str, silent_since: int) -> str:
     return f"slimemold-silent-{attempt_id}-{silent_since}"
 
@@ -91,6 +102,16 @@ def wake_body(silent_since: int) -> str:
         f"No activity has been observed from this session since {iso_utc(silent_since)}. "
         "If a limit or an error stopped your work, please continue with your task. "
         "If something of yours is still running, keep waiting and ignore this message."
+    )
+
+
+def agent_wake_body(silent_since: int, now: float) -> str:
+    minutes = max(1, int((now - silent_since) // 60))
+    return (
+        f"The clock has seen no activity from you for {minutes} minutes. "
+        "If you stopped at a limit or an error, carry on with what you had in hand. "
+        "If a command of yours is still running, keep waiting for it. "
+        "If nothing is in hand, end your turn."
     )
 
 
@@ -108,6 +129,77 @@ def clean_problem(raw: object) -> str | None:
     if not isinstance(raw, str):
         raise TypeError("invalid activity problem")
     return " ".join(printable(raw).split())[:PROBLEM_CHARS] or None
+
+
+def _configured_agents(sync: Path, home: Path) -> frozenset[str] | None:
+    try:
+        path = load_settings(sync, account_home=home).bellhop_config
+        if not path.is_file():
+            return frozenset()
+        raw = read_file(path, LEDGER_BYTES, follow=True)
+        if raw is None:
+            return frozenset()
+        agents = tomllib.loads(raw.decode("utf-8")).get("agents", {})
+        if not isinstance(agents, dict):
+            return None
+        return frozenset(k for k in agents if isinstance(k, str) and valid_name(k))
+    except (OSError, ValueError, TypeError, RecursionError):
+        return None
+
+
+def open_agents(
+    sync: Path, home: Path, env: Mapping[str, str]
+) -> tuple[Path | None, StoreVersion | None, dict[str, Worker]] | None:
+    configured = _configured_agents(sync, home)
+    if configured is None:
+        return None
+    if not configured:
+        return None, None, {}
+    store = binding_store(env)
+    if not store.exists():
+        return None, None, {}
+    try:
+        version, bindings = terminal.binding_snapshot(store)
+    except (OSError, sqlite3.Error, ValueError, TypeError):
+        return None
+    history = provider_started.load(sync.parent)
+    counts = Counter(b.session_id for b in bindings.values() if b.session_id)
+    found: dict[str, Worker] = {}
+    for name, b in bindings.items():
+        if name not in configured or not b.session_id or counts[b.session_id] != 1:
+            continue
+        started = provider_plan.started(b.started_at) if b.started_at else None
+        if (
+            b.owner is None
+            or b.owner <= 0
+            or started is None
+            or not started.is_integer()
+            or started <= 0
+        ):
+            continue
+        sub = provider_switch.runs_on(
+            provider_plan.Session(b.harness, True, started), history.get(name, ())
+        )
+        key = agent_key(name)
+        found[key] = Worker(
+            key,
+            name,
+            name,
+            b.harness,
+            b.session_id,
+            sub,
+            False,
+            None,
+            Generation(b.owner, int(started)),
+            True,
+        )
+    return store, version, found
+
+
+def agent_entries(directory: Path, ledger: Ledger) -> set[str]:
+    snap = read_snapshot(directory)
+    known = {r["attempt"] for r in snap["attempts"]} if snap is not None else set()
+    return {k for k in ledger.entries if k not in known}
 
 
 def open_workers(directory: Path) -> tuple[Version, dict[str, Worker]] | None:
@@ -367,13 +459,28 @@ def leads_due(
             if old is not None:
                 pending.append(old)
             continue
-        if entry.told or now < entry.woke_at + WAKE_WAIT:
+        if w.permanent or entry.told or now < entry.woke_at + WAKE_WAIT:
             continue
         fresh = Notice(w.lead, KIND, w.task, None, f"{k}-{entry.silent_since}")
         notice = old if old and (old.repo, old.to) == (fresh.repo, fresh.to) else fresh
         pending.append(notice)
         ready.append(notice)
     return Ledger(ledger.entries, tuple(pending)), tuple(ready)
+
+
+def no_effect_due(
+    ledger: Ledger, workers: Mapping[str, Worker], samples: Mapping[str, Sample], now: float
+) -> list[Worker]:
+    return [
+        w
+        for k, entry in ledger.entries.items()
+        if not entry.told
+        and now >= entry.woke_at + WAKE_WAIT
+        and (w := workers.get(k)) is not None
+        and w.permanent
+        and (seen := samples.get(k)) is not None
+        and seen.status == "silent"
+    ]
 
 
 def settled(ledger: Ledger, pending: tuple[Notice, ...], finished: Sequence[Notice]) -> Ledger:
