@@ -16,6 +16,8 @@ just setup            # uv sync --all-groups and lefthook install
 just check            # check-python (check-static + coverage) and check-watchdog
 just check-static     # ruff lint, ruff format check, strict mypy
 just test             # pytest -n 6 --dist loadgroup -q (SLIMEMOLD_TEST_WORKERS or just workers=N test)
+just test-sandbox     # parallel suite excluding host_capability tests (runs inside an outer OS sandbox)
+just test-host        # only host_capability tests (nested sandbox-exec and os.setpriority; run unsandboxed)
 just coverage         # parallel suite with combined branch coverage; fails under 80%
 just check-watchdog   # cargo fmt --check, clippy -D warnings, cargo test (in watchdog/)
 just format           # ruff format and cargo fmt (writes)
@@ -26,7 +28,10 @@ just release          # cut a release with curtains (--dry-run previews)
 
 The pre-push hook runs `just check-static` and `just coverage` through `curtains run`, so pushing
 needs `curtains` on `PATH` and lets `just release` skip checks the push already passed;
-`just check-watchdog` runs unwrapped after them. Direct `uv run --locked pytest tests/<file>.py -q`
+`just check-watchdog` runs unwrapped after them. Inside an outer OS sandbox where `host_capability`
+tests cannot run, verify with `just check-static`, `just test-sandbox`, and `just check-watchdog`,
+do not push, and hand over the branch and full commit SHA for an unsandboxed push after reviewing
+the full diff. Direct `uv run --locked pytest tests/<file>.py -q`
 runs stay sequential without xdist startup cost; `SLIMEMOLD_TEST_WORKERS=0` (or `just workers=0 test`
 / `just workers=0 coverage`) also disables parallelism. CI runs `check-python` on Ubuntu, the watchdog on
 macOS only when `watchdog/` or `ci.yml` changed, and `check-dist` on macOS for pushes to `main`,

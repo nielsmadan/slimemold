@@ -29,12 +29,15 @@ from fixtures.dispatch_cli_fixture import (
     wait_until,
 )
 from fixtures.launch_fixture import build_runtime
+from fixtures.non_temp import non_temp_dir
 from slimemold.jobs import runner as job_runner
 from slimemold.jobs import store as job_store
 from slimemold.runtime.bindings import binding_store
 from slimemold.runtime.leftover_sessions import Generation
 from slimemold.runtime.self_exit import Process, processes
 from slimemold.spores import attempt_members, attempt_snapshot, dispatch
+
+pytestmark = pytest.mark.host_capability
 
 EXPECTED_TABLES: dict[str, set[str]] = {
     "requests": {"project", "task", "lead", "profile", "brief", "receipt"},
@@ -564,7 +567,7 @@ def job_fleet(e2e_runtime: Path) -> Iterator[JobFleet]:
         pytest.skip("sandboxed Pi fixture requires Node 22.18 or newer")
     with (
         tempfile.TemporaryDirectory(prefix="jobs-e2e-", dir="/tmp") as work,
-        tempfile.TemporaryDirectory(prefix=".jobs-checkouts-", dir=Path.cwd()) as storage,
+        non_temp_dir("jobs-checkouts-") as storage,
     ):
         f = prepare_fleet(
             Path(work).resolve(),

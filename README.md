@@ -3268,7 +3268,7 @@ just check   # lint, format check, type check, parallel tests with coverage
 just release # cut a signed release tag with curtains; GitHub Actions publishes it
 ```
 
-`just test` and `just coverage` run the Python suite across 6 `pytest-xdist` workers by default (capped to keep load bounded on shared machines); set `SLIMEMOLD_TEST_WORKERS` or pass `just workers=N test` / `just workers=N coverage` to change the worker count (`0` runs sequentially, `auto` uses all CPUs). Running `uv run --locked pytest tests/<file>.py -q` directly stays sequential.
+`just test` and `just coverage` run the Python suite across 6 `pytest-xdist` workers by default (capped to keep load bounded on shared machines); set `SLIMEMOLD_TEST_WORKERS` or pass `just workers=N test` / `just workers=N coverage` to change the worker count (`0` runs sequentially, `auto` uses all CPUs). Running `uv run --locked pytest tests/<file>.py -q` directly stays sequential. Tests that require host kernel capabilities unavailable inside an outer OS sandbox (nested macOS `sandbox-exec` or `setpriority`) carry the `host_capability` marker; they still run by default in `just test`, `just coverage`, and the pre-push hook, while `just test-sandbox` runs the rest (`-m "not host_capability"`) and `just test-host` runs only the marked subset.
 
 `just release --dry-run` previews the version and changelog entry. The tag push runs `.github/workflows/release.yml`, which checks the tagged source and publishes the wheel, the sdist (with `uv.lock`) and `SHA256SUMS` as a GitHub release.
 

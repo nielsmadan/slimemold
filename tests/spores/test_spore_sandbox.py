@@ -18,6 +18,7 @@ import pytest
 from adapters.pi.test_pi_spore import EFFORT, MODEL, finish_pi
 from fixtures.dispatch_cli_fixture import Fleet, dispatch, prepare_fleet, shim, wait_until
 from fixtures.launch_fixture import Installation, build_runtime
+from fixtures.non_temp import non_temp_dir
 from slimemold.runtime.bindings import binding_store
 from slimemold.spores import spore_checkout, spore_diagnostics, spore_sandbox
 from slimemold.spores.dispatch import Request, begin_attempt, record_request, transaction
@@ -155,7 +156,7 @@ def confined(sandbox_runtime: Path) -> Iterator[Confined]:
         pytest.skip("sandboxed Pi fixture requires Node 22.18 or newer")
     with (
         tempfile.TemporaryDirectory(prefix="spore-box-", dir="/tmp") as work,
-        tempfile.TemporaryDirectory(prefix="spore-checkouts-", dir="/var/tmp") as storage,
+        non_temp_dir("spore-checkouts-") as storage,
     ):
         f = prepare_fleet(
             Path(work).resolve(),
@@ -345,6 +346,7 @@ def exit_pi(f: Fleet, checkout: Path, *command: str) -> dict[str, str]:
     return summary
 
 
+@pytest.mark.host_capability
 @pytest.mark.skipif(sys.platform != "darwin", reason="requires macOS sandbox-exec")
 @pytest.mark.parametrize(
     ("outcome", "injector"),
@@ -491,6 +493,7 @@ def test_missing_repository_refuses_the_profile_selected_by_level(confined: Conf
     assert f.controller(*args)["profile"] == "normal"
 
 
+@pytest.mark.host_capability
 @pytest.mark.skipif(sys.platform != "darwin", reason="requires macOS sandbox-exec")
 def test_sandbox_must_exec_the_harness_in_place(confined: Confined) -> None:
     f = confined.fleet
@@ -925,13 +928,13 @@ os.execvpe(command[0], command, os.environ)
     assert not expected.parent.exists()
 
 
+@pytest.mark.host_capability
 @pytest.mark.skipif(sys.platform != "darwin", reason="requires macOS sandbox-exec")
 @pytest.mark.parametrize("harness", ["claude", "pi"])
 def test_sandbox_exec_allows_own_session_dir_and_denies_neighbor(
     confined: Confined, harness: str
 ) -> None:
-    with tempfile.TemporaryDirectory(prefix="spore-session-box-", dir="/var/tmp") as storage:
-        base = Path(storage).resolve()
+    with non_temp_dir("spore-session-box-") as base:
         runtime = build_runtime(base / "installed")
         site = Installation(base, runtime)
         checkouts = base / "checkouts"

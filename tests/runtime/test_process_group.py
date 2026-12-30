@@ -261,6 +261,7 @@ def test_process_table_retries_and_returns_current_pid() -> None:
     assert real_table is not None and os.getpid() in real_table
 
 
+@pytest.mark.host_capability
 def test_apply_low_priority_in_child_and_error_handling(monkeypatch: pytest.MonkeyPatch) -> None:
     with pytest.raises(ValueError, match="nice"):
         process_group.apply_low_priority(nice=-1)
@@ -301,6 +302,7 @@ print(f"{nice},{iopol}")
             process_group.apply_low_priority(nice=0, low_priority_io=True)
 
 
+@pytest.mark.host_capability
 def test_apply_low_priority_does_not_raise_priority_when_already_nicer() -> None:
     child_code = """
 import os
