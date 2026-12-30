@@ -15,7 +15,7 @@ from slimemold.runtime.leftover_sessions import (
     native_session,
     retried,
 )
-from slimemold.sessions import recorded_sessions
+from slimemold.sessions import attached_records, recorded_sessions
 from slimemold.spores import attempt_members, attempt_origin
 from slimemold.spores.attempt_readiness import saved_exchange
 from slimemold.spores.attempt_snapshot import snapshot_query
@@ -173,6 +173,14 @@ def _apply_spore_member(
     return False
 
 
+def _owner(agent: str, by_attempt: Mapping[str, _DispatchRecord]) -> Attribution | None:
+    match = recorded_sessions.SPORE.fullmatch(agent)
+    if match is None:
+        return Attribution(agent, None) if valid_name(agent) else None
+    record = by_attempt.get(match[1])
+    return Attribution(record.lead, record.project) if record is not None else None
+
+
 def load_attribution(clock_dir: Path) -> AttributionTable:
     members, launch_problems = recorded_sessions.launched(clock_dir / "launches")
     dispatches, dispatch_incomplete = _load_dispatches(clock_dir)
@@ -201,13 +209,18 @@ def load_attribution(clock_dir: Path) -> AttributionTable:
 
     logs, logs_damaged = child_runs.read_logs(clock_dir)
     incomplete = incomplete or logs_damaged
-    for (agent, _), sessions in logs.items():
-        match = recorded_sessions.SPORE.fullmatch(agent)
-        if match is None:
-            owner = Attribution(agent, None)
-        elif (record := by_attempt.get(match[1])) is not None:
-            owner = Attribution(record.lead, record.project)
-        else:
+    attached, attached_problems = attached_records.list_records(
+        attached_records.attached_directory(clock_dir)
+    )
+    incomplete = incomplete or bool(attached_problems)
+    owned = [(agent, sessions) for (agent, _), sessions in logs.items()] + [
+        (record.agent, frozenset({(record.harness, record.session_id)}))
+        for record in attached
+        if record.session_id is not None
+    ]
+    for agent, sessions in owned:
+        owner = _owner(agent, by_attempt)
+        if owner is None:
             doubtful |= sessions
             incomplete = True
             continue

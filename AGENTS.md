@@ -158,7 +158,8 @@ installed wheel build. `scripts/migrate_layout.py` converts open branches using
   `usage_runner.py`, `usage_attribution.py`, `usage_aggregate.py` and `commands/usage_cli.py`
   implement `slimemold usage refresh` and `slimemold usage report` (a timed daily rule `usage.toml`
   spawns a detached bounded `rl usage daily` refresh for one closed day, joins
-  `(harness, native session ID)` against `launches/`, `child-runs/` and `dispatch.sqlite3`, and atomically
+  `(harness, native session ID)` against `launches/`, `attached-sessions/`, `child-runs/` and
+  `dispatch.sqlite3`, and atomically
   replaces `usage-report.json` with at most 30 closed days; `docs/usage-report-schema.md` pins the
   JSON contract); `standards_config.py`, `standards_runner.py`, `standards_store.py` and
   `commands/standards_cli.py` implement `slimemold standards` (`standards.toml` rule, bounded check

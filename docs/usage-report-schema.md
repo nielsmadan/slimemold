@@ -103,14 +103,15 @@ Ringleader counts and deduplicates incremental usage on the target closed calend
 
 ### Attribution rules
 
-Slime Mold looks up each row's native session ID, root session ID, and parent session ID in that order. Each lookup uses the row's harness and searches Slime Mold's launch, child run and dispatch records (`launches/`, `child-runs/` and `dispatch.sqlite3`). The first match determines attribution. Slime Mold never infers an agent or project from a working directory, repository path, or transcript folder.
+Slime Mold looks up each row's native session ID, root session ID, and parent session ID in that order. Each lookup uses the row's harness and searches Slime Mold's launch, attached session, child run and dispatch records (`launches/`, `attached-sessions/`, `child-runs/` and `dispatch.sqlite3`). The first match determines attribution. Slime Mold never infers an agent or project from a working directory, repository path, or transcript folder.
 
 - **Permanent agents** (recorded in `launches/`): attributed as `(agent = <agent name>, project = null)`. No project is inferred for a permanent agent. When printed, `group` is the `[agent_groups]` label configured for that exact agent name in `usage.toml`, which applies even when the agent has no subfolder, a duplicated name, a reserved or invalid folder name, or an unreadable definition; without a configured label it is the immediate parent folder name under the configured `agents_dir` containing `<agent name>/agent.toml`, and `null` in the cases above or when that configuration or folder cannot be read.
 - **Dispatched workers (spores)** (recorded in `dispatch.sqlite3`, joined with `launches/`): attributed as `(agent = <dispatching lead>, project = <request project>)`, with `group = "spore"`. A spore handle (`spore-<32hex>`) is never emitted as an `agent` value.
+- **Side sessions and forks** (recorded in `attached-sessions/`): attributed to the agent they were started from, or to the worker's lead and project. For `fork start` that is the name given with `--original`. A record without a native session ID is skipped.
 - **One-shot runs through Pratfall** (recorded in `child-runs/`): attributed to the agent, or to the worker's lead and project, whose launch the log file is named after. Nothing inside the file can name another owner. Runs without a native session ID, or on a harness that usage reports do not cover, are skipped.
 - **Sub-agents:** attributed to the first matching session, root session or parent session record, so they inherit the `agent`, `project` and `group` of the session that started them.
-- **Unknown or conflicting sessions:** rows with no matching record, a matching orphan spore launch, or conflicting claims at the first matching ID are attributed as `(agent = null, project = null)`.
-- If reading `launches/`, `child-runs/` or `dispatch.sqlite3` encounters a damaged record, a file that is not a private regular file or a size limit during refresh, the refresh still saves token totals and sets the `attribution_incomplete` warning.
+- **Unknown or conflicting sessions:** rows with no matching record, a matching record of a worker without a dispatch record, or conflicting claims at the first matching ID are attributed as `(agent = null, project = null)`.
+- If reading `launches/`, `attached-sessions/`, `child-runs/` or `dispatch.sqlite3` encounters a damaged record, a record that names no usable owner, a file that is not a private regular file or a size limit during refresh, the refresh still saves token totals and sets the `attribution_incomplete` warning.
 
 ## Coverage
 
@@ -159,7 +160,7 @@ For other reading gaps, the report uses Ringleader's reason when it is in this v
 ### Fixed `warnings` vocabulary
 
 - `coverage_partial`: at least one entry in `coverage` has `complete: false`.
-- `attribution_incomplete`: Slime Mold's launch records, child run logs or dispatch store had a read error during a refresh reflected in the retained report.
+- `attribution_incomplete`: Slime Mold's launch records, attached session records, child run logs or dispatch store had a read error during a refresh reflected in the retained report.
 - `prior_report_archived`: an unreadable or unrecognized prior `usage-report.json` (for example, unexpected file permissions or a file written by a newer schema version) was moved aside to `usage-report.unreadable.json` before writing the new report. Cleared on the next clean refresh.
 - `snapshot_stale`: yesterday in `zone` is not present in `days`.
 - `snapshot_missing`: configured and unpaused, with no saved days in the 30-day window.
