@@ -43,6 +43,7 @@ from slimemold.runtime.launch_stages import (
     injected_command,
     parse_injected,
 )
+from slimemold.sessions.codex_trust import ensure_codex_trusted_clone_roots
 from slimemold.sessions.launcher import (
     LaunchPlan,
     StartHeld,
@@ -274,6 +275,8 @@ def finish(harness: str, params: Sequence[str], env: Mapping[str, str]) -> Never
             sandbox_exec=sandbox_exec,
         )
     plan = harness_plan(launch, args, handoff.process)
+    if plan.role in ("codex", "codex-server", "codex-ui") and launch.profile.trusted_clone_roots:
+        ensure_codex_trusted_clone_roots(launch.profile.home, launch.profile.trusted_clone_roots)
     child = {
         **child_environment(launch, stage, handoff, env, plan.role),
         **plan.identity_env,

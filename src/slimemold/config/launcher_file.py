@@ -71,6 +71,7 @@ class HarnessProfile:
     required_secrets: tuple[str, ...]
     optional_secrets: tuple[str, ...]
     env: Mapping[str, str]
+    trusted_clone_roots: tuple[Path, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -377,6 +378,16 @@ def store_environment(
     return {injector.store_variable: str(store)}
 
 
+def _trusted_clone_roots(table: Table, home: Path) -> tuple[Path, ...]:
+    roots: list[Path] = []
+    for raw in _strings(table, "trusted_clone_roots"):
+        path = _path(raw, "codex.trusted_clone_roots", home)
+        if ".." in path.parts:
+            raise ValueError("codex.trusted_clone_roots: path must not contain '..'")
+        roots.append(path)
+    return tuple(dict.fromkeys(roots))
+
+
 def _harness(name: str, table: Table, home: Path) -> HarnessProfile:
     allowed = {"home", "required_secrets", "optional_secrets", "env"}
     if name == "antigravity":
@@ -387,6 +398,8 @@ def _harness(name: str, table: Table, home: Path) -> HarnessProfile:
             "required_settings",
             "permanent_settings",
         }
+    elif name == "codex":
+        allowed |= {"trusted_clone_roots"}
     _known(table, allowed, name)
     required, optional = parse_secret_names(table, name)
     return HarnessProfile(
@@ -394,6 +407,7 @@ def _harness(name: str, table: Table, home: Path) -> HarnessProfile:
         required,
         optional,
         _fixed(table, "env", home),
+        _trusted_clone_roots(table, home) if name == "codex" else (),
     )
 
 

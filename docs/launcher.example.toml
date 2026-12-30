@@ -76,6 +76,10 @@ optional_secrets = ["EXAMPLE_SEARCH_KEY"]
 home = "~/example/homes/codex"
 required_secrets = ["EXAMPLE_GIT_TOKEN"]
 optional_secrets = ["EXAMPLE_SEARCH_KEY"]
+# Optional directories whose direct Git clones get trust_level = "trusted" in CODEX_HOME/config.toml
+# before Codex starts. Existing [projects.*] entries are preserved. Remove before rolling back to an
+# older Slime Mold build.
+trusted_clone_roots = ["~/example/repos"]
 
 [pi]
 home = "~/example/homes/pi/agent"
