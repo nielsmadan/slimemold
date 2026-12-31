@@ -2264,3 +2264,78 @@ def test_time_rereads_to_json_guard_and_cleanup_reserve(tmp_path: Path) -> None:
     res_st = start_permanent(target, deps_st, wake_request=WakeRequest("demo", "wk_s", now3 + 30))
     assert res_st.outcome == "started" and res_st.attempt_id == "att-1"
     assert ("fail", "demo", "att-exp-ps", "not_ready_timeout") in bh_st.calls
+
+
+@pytest.mark.parametrize(
+    ("path", "bellhop_status", "view_kind"),
+    [
+        (path, bellhop_status, view_kind)
+        for path in ("settle_agent", "finish_attempt")
+        for bellhop_status in ("attempt_unknown", "failed")
+        for view_kind in ("live", "blocked", "unreachable")
+    ],
+)
+def test_twelve_view_guard_combinations_never_stop_before_checking_view(
+    tmp_path: Path, path: str, bellhop_status: str, view_kind: str
+) -> None:
+    target = _target(tmp_path)
+    clock = Clock()
+    now = int(clock.wall())
+    start_record.save(
+        target.state_dir,
+        StartRecord(
+            agent="demo",
+            attempt_id="att-vg",
+            state="opening",
+            source="wake",
+            harness="claude",
+            created_at=now - 200,
+            deadline=now - 10,
+            updated_at=now - 200,
+            session_id="old-sess",
+            socket=str(target.runtime_dir / "claude-demo-att-vg.tmux"),
+            tmux_server=Generation(200, now - 200),
+            starter=Generation(888, now - 200),
+        ),
+    )
+    status_reply = (
+        BellhopReply(False, {}, "attempt_unknown", "unknown")
+        if bellhop_status == "attempt_unknown"
+        else BellhopReply(
+            True, {"status": "ok", "attempt": {"attempt_id": "att-vg", "state": "failed"}}
+        )
+    )
+    view_res: Snapshot | str = (
+        Snapshot("bound-live", frozenset({"bound-live"}))
+        if view_kind == "live"
+        else Snapshot(None, frozenset(), blocked="unclear")
+        if view_kind == "blocked"
+        else "view unreachable"
+    )
+    bh = FakeBellhop(view_result=view_res, status_reply=status_reply)
+    stops: list[StartRecord] = []
+    deps = _deps(
+        bh,
+        clock,
+        table={1: _proc(1, now, parent=0), 100: _proc(100, now), 200: _proc(200, now - 200)},
+        stop_result="stopped",
+        stops=stops,
+    )
+    if path == "settle_agent":
+        outcome = settle_agent(target, deps)
+        assert outcome == ("settled" if view_kind == "live" else "active")
+    else:
+        reply = finish_attempt(target, "att-vg", 210, 200, deps)
+        if view_kind == "live":
+            assert reply.outcome == "already_running" and reply.session_id == "bound-live"
+        else:
+            expected_reason = "binding_unclear" if view_kind == "blocked" else "bellhop_unavailable"
+            assert reply.outcome == "deferred" and reply.reason == expected_reason
+    assert not stops
+    assert all(c[0] != "fail" for c in bh.calls)
+    stored = start_record.load(target.state_dir, "demo")
+    assert stored is not None
+    if view_kind == "live":
+        assert stored.state == "live" and stored.session_id == "bound-live"
+    else:
+        assert stored.state == "opening"
