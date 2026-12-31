@@ -103,7 +103,7 @@ if command == "data":
         ignore = plan.get("grandchild_ignore", [])
         ready_path = plan.get("grandchild_ready")
         done_path = plan.get("grandchild_done")
-        child_sleep = plan.get("grandchild_sleep", 30)
+        child_sleep = plan.get("grandchild_sleep", 60)
         startup_delay = plan.get("grandchild_startup_delay", 0)
         child_code = (
             "import signal, time; from pathlib import Path; "
@@ -165,7 +165,7 @@ if command == "doctor":
         signal.signal(signal.SIGINT, signal.SIG_IGN)
         signal.signal(signal.SIGTERM, signal.SIG_IGN)
     if plan.get("grandchild"):
-        child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+        child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
         (here / "pids").write_text(json.dumps([os.getpid(), child.pid]))
     if plan.get("signal"):
         os.kill(os.getppid(), plan["signal"])
@@ -848,17 +848,32 @@ def test_a_failed_check_stops_with_its_reason_and_repeat_command(
     assert orchard.starts == []
 
 
+def process_state(pid: int) -> str:
+    """The state `ps` shows for a process, or nothing once it has ended.
+
+    An orphan stays a zombie until launchd or init reaps it, which a busy machine can delay, so it
+    counts as ended. A zombie of this process does not: the code under test has to reap it.
+    """
+    shown = subprocess.run(
+        ["/bin/ps", "-o", "ppid=,stat=", "-p", str(pid)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert not shown.stderr, shown.stderr
+    if not shown.stdout.strip():
+        return ""
+    parent, state = shown.stdout.split()
+    return "" if state.startswith("Z") and int(parent) != os.getpid() else state
+
+
 def assert_gone(pids: list[int]) -> None:
-    deadline = time.monotonic() + 5.0
-    for pid in pids:
-        while time.monotonic() < deadline:
-            try:
-                os.kill(pid, 0)
-            except ProcessLookupError:
-                break
-            time.sleep(0.02)
-        with pytest.raises(ProcessLookupError):
-            os.kill(pid, 0)
+    deadline = time.monotonic() + 15.0
+    left = {pid: process_state(pid) for pid in pids}
+    while any(left.values()) and time.monotonic() < deadline:
+        time.sleep(0.05)
+        left = {pid: process_state(pid) for pid in pids}
+    assert not any(left.values()), left
 
 
 def test_a_check_that_times_out_is_ended_and_never_forks(
@@ -867,7 +882,7 @@ def test_a_check_that_times_out_is_ended_and_never_forks(
     monkeypatch.setattr(fork_attach, "VERIFY_SECONDS", 0.6)
     monkeypatch.setattr(fork_attach, "STOP_WAITS", ((signal.SIGINT, 0.05), (signal.SIGTERM, 0.05)))
     orchard.answers("unsupported_writer", "created")
-    orchard.verifies(sleep=20, grandchild=True, stubborn=True)
+    orchard.verifies(sleep=60, grandchild=True, stubborn=True)
 
     code, reason = orchard.refused()
 
@@ -918,7 +933,7 @@ def test_an_interrupted_check_ends_its_processes_and_leaves_no_copy(
 ) -> None:
     before = signal.getsignal(ending)
     orchard.answers("unsupported_writer", "created")
-    orchard.verifies(signal=ending.value, sleep=20, grandchild=True)
+    orchard.verifies(signal=ending.value, sleep=60, grandchild=True)
 
     code, _ = orchard.refused()
 
@@ -1277,7 +1292,7 @@ def test_a_pi_verification_timeout_names_pi_and_cleans_up(
     monkeypatch.setattr(fork_attach, "VERIFY_SECONDS", 0.6)
     monkeypatch.setattr(fork_attach, "STOP_WAITS", ((signal.SIGINT, 0.05), (signal.SIGTERM, 0.05)))
     pi_orchard.answers("unsupported_writer", "created")
-    pi_orchard.verifies(sleep=20, grandchild=True, stubborn=True)
+    pi_orchard.verifies(sleep=60, grandchild=True, stubborn=True)
 
     code, reason = pi_orchard.refused()
 
@@ -1597,7 +1612,7 @@ def test_exclusion_check_timeout_kills_process_group_and_refuses(
     monkeypatch.setattr(fork_attach, "EXCLUSIONS_SECONDS", 0.5)
     monkeypatch.setattr(fork_attach, "STOP_WAITS", ((signal.SIGINT, 0.05), (signal.SIGTERM, 0.05)))
     yard = _make_orchard(tmp_path, monkeypatch, harness)
-    yard.excludes(sleep=20, grandchild=True, stubborn=True)
+    yard.excludes(sleep=60, grandchild=True, stubborn=True)
 
     code, reason = yard.refused()
 
@@ -1616,7 +1631,7 @@ def test_exclusion_check_interrupted_kills_process_group_and_leaves_nothing(
 ) -> None:
     before = signal.getsignal(ending)
     yard = _make_orchard(tmp_path, monkeypatch, harness)
-    yard.excludes(signal=ending.value, sleep=20, grandchild=True)
+    yard.excludes(signal=ending.value, sleep=60, grandchild=True)
 
     code, _ = yard.refused()
 
@@ -1658,7 +1673,7 @@ def test_exclusion_check_interrupted_stops_grandchild_after_parent_exits(
     done = tmp_path / "grandchild.done"
     yard.excludes(
         signal=signal.SIGTERM.value,
-        sleep=20,
+        sleep=60,
         grandchild=True,
         grandchild_ignore=grandchild_ignore,
         grandchild_ready=str(ready),
@@ -1739,7 +1754,7 @@ def test_exclusion_check_timeout_stops_grandchild_after_parent_exits(
 
     monkeypatch.setattr(subprocess.Popen, "communicate", synced_communicate)
     yard.excludes(
-        sleep=20,
+        sleep=60,
         grandchild=True,
         grandchild_ignore=grandchild_ignore,
         grandchild_startup_delay=startup_delay,
@@ -2646,7 +2661,7 @@ def test_a_codex_verification_timeout_names_codex_and_cleans_up(
     monkeypatch.setattr(fork_attach, "VERIFY_SECONDS", 0.6)
     monkeypatch.setattr(fork_attach, "STOP_WAITS", ((signal.SIGINT, 0.05), (signal.SIGTERM, 0.05)))
     codex_orchard.answers("unsupported_writer", "created")
-    codex_orchard.verifies(sleep=20, grandchild=True, stubborn=True)
+    codex_orchard.verifies(sleep=60, grandchild=True, stubborn=True)
 
     code, reason = codex_orchard.refused()
 
