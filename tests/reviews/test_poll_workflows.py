@@ -1032,8 +1032,8 @@ def test_preview_reads_workflows_after_a_survey_that_used_up_its_time(
     clock = [time.monotonic()]
     survey = poll.survey
 
-    def slow_survey(*args: object) -> object:
-        found = survey(*args)  # type: ignore[arg-type]
+    def slow_survey(*args: object, **options: object) -> object:
+        found = survey(*args, **options)  # type: ignore[arg-type]
         clock[0] += _cmd_poll_rounds.POLL_SECONDS
         return found
 

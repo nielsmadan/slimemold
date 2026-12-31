@@ -252,15 +252,18 @@ def judging(
     return partial(read, **extra) if extra else read
 
 
-def read_updates(
+def read_updates(  # noqa: PLR0913
     repo: PollRepo,
     token: str,
     bots: updates.Settings,
     remembered: frozenset[str] = frozenset(),
     *,
     commits: bool = False,
+    send: github.Post | None = None,
 ) -> Snapshot:
     read = judging(repo, fetch_with_updates, commits=commits)
+    if send is not None and fetch_with_updates is github.fetch_with_updates:
+        read = partial(read, send=send)
     snapshot = read(repo.slug, token, notify=True) if bots.notify else read(repo.slug, token)
     return resolve_cancelled(snapshot, remembered)[0]
 
@@ -309,10 +312,12 @@ def run_poll(config: Path, paths: _common.ClockPaths, recipients: frozenset[str]
             if memory and repo.slug in memory.repos
             else frozenset()
         )
+        send, commits = send_in_time(deadline), bool(settings.commit_emails)
+        extra: dict[str, object] = {"send": send} if fetch is github.fetch else {}
         read[repo.slug] = (
-            read_updates(repo, token, bots, remembered, commits=bool(settings.commit_emails))
+            read_updates(repo, token, bots, remembered, commits=commits, send=send)
             if bots
-            else judging(repo, fetch, commits=bool(settings.commit_emails))(repo.slug, token)
+            else judging(repo, fetch, commits=commits)(repo.slug, token, **extra)
         )
         return read[repo.slug]
 
@@ -322,6 +327,7 @@ def run_poll(config: Path, paths: _common.ClockPaths, recipients: frozenset[str]
         Unreachable,
         lambda: time.monotonic() >= deadline,
         poll_memory.known(memory, claims, finding_targets=finding_targets),
+        workers=_poll_model.READ_WORKERS,
     )
     waiting = [
         updates.describe(item)
@@ -534,6 +540,23 @@ def bounded_send(deadline: float) -> Callable[[bytes, str], bytes]:
     return send
 
 
+def send_in_time(deadline: float) -> github.Post:
+    """Like `bounded_send`, but a query the deadline cut off says nothing about GitHub."""
+    bounded = bounded_send(deadline)
+
+    def send(body: bytes, token: str) -> bytes:
+        try:
+            return bounded(body, token)
+        except github.Answered:
+            raise
+        except Unreachable:
+            if time.monotonic() >= deadline:
+                raise ReadDeadline from None
+            raise
+
+    return send
+
+
 def bounded_get(deadline: float) -> github.GetRest:
     def get(url: str, token: str) -> bytes:
         remaining = deadline - time.monotonic()
@@ -577,7 +600,8 @@ def _read_workflows_together(
     """One finished read per repository; `None` where the time was up before it began."""
     limited: list[RateLimited] = []
 
-    def read(repo: PollRepo, branch: str) -> WorkflowRuns | None:
+    def read(wanted: tuple[PollRepo, str]) -> WorkflowRuns | None:
+        repo, branch = wanted
         if limited:
             raise limited[0]
         if time.monotonic() >= deadline:
@@ -588,13 +612,8 @@ def _read_workflows_together(
             limited.append(exc)
             raise
 
-    executor = concurrent.futures.ThreadPoolExecutor(max_workers=poll_workflows.PREVIEW_WORKERS)
-    try:
-        reads = {repo.slug: executor.submit(read, repo, branch) for repo, branch in due}
-        concurrent.futures.wait(reads.values())
-    finally:
-        executor.shutdown(wait=False, cancel_futures=True)
-    return reads
+    reads = _poll_model.read_together(due, read, poll_workflows.PREVIEW_WORKERS)
+    return {repo.slug: answer for (repo, _), answer in reads}
 
 
 def preview_workflows(  # noqa: PLR0913
@@ -1834,13 +1853,14 @@ def poll_once(
     def read(repo: PollRepo, since: str | None) -> Snapshot:
         token = token_for(repo.slug, os.environ)
         started = int(time.time())
+        extra: dict[str, object] = {"send": send_in_time(deadline)} if fetch is github.fetch else {}
         found = judging(repo, fetch, commits=bool(delivery.settings.commit_emails))(
-            repo.slug, token, since=since, expired=expired, label=label, listing=True
+            repo.slug, token, since=since, expired=expired, label=label, listing=True, **extra
         )
         read_at[repo.slug] = started
         return found
 
-    reader = Reader(read, Unreachable, expired)
+    reader = Reader(read, Unreachable, expired, workers=_poll_model.READ_WORKERS)
     found = advance(
         delivery.settings, known, claims, reader, int(now), finding_targets=finding_targets
     )

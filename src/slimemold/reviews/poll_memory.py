@@ -17,9 +17,9 @@ from slimemold.reviews.poll import (
     Snapshot,
     commits_cut_lines,
     forgotten,
-    in_turn,
     main_recipients,
     observe,
+    read_in_turn,
     resolve_cancelled,
     routed,
     stands,
@@ -111,6 +111,7 @@ class Reader:
     read: Callable[[Repo, str | None], Snapshot]
     unreachable: type[Exception]
     expired: Callable[[], bool]
+    workers: int = 1
 
 
 @dataclass(frozen=True)
@@ -286,14 +287,15 @@ def surveyed(
         known.turns,
         {slug: fault for slug, fault in known.faults.items() if slug in watched},
     )
-    for repo in in_turn(settings, known.resume):
-        if reader.expired():
-            done.resume = done.resume or repo.slug
-            done.line("skipped", repo)
-            continue
+
+    def read(repo: Repo) -> Snapshot:
+        remembered = known.repos.get(repo.slug)
+        return reader.read(repo, remembered.merged_at if remembered else None)
+
+    for repo, answer in read_in_turn(settings, known.resume, read, reader.expired, reader.workers):
         before = done.repos.get(repo.slug)
         try:
-            snapshot = reader.read(repo, before.merged_at if before else None)
+            snapshot = answer.result()
         except ReadDeadline:
             done.resume = done.resume or repo.slug
             done.line("skipped", repo)
