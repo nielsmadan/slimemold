@@ -739,6 +739,63 @@ def stop_process_group(process: subprocess.Popen[bytes]) -> None:
         _finish_stop_process_group(process, owned=owned, stopped=stopped)
 
 
+def _kill_and_wait(process: subprocess.Popen[bytes]) -> None:
+    if process.returncode is not None:
+        return
+    try:
+        os.killpg(process.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    except PermissionError:
+        process.kill()
+    process.wait()
+
+
+def _run_deferring_interrupts(
+    argv: tuple[str, ...],
+    *,
+    timeout: float,
+    env: Mapping[str, str],
+    stop: Callable[[subprocess.Popen[bytes]], None],
+) -> subprocess.CompletedProcess[bytes]:
+    def note(signum: int, frame: FrameType | None) -> None:
+        noted.append((signum, frame))
+
+    with _exclusive_reaping():
+        noted: list[tuple[int, FrameType | None]] = []
+        process: subprocess.Popen[bytes] | None = None
+        try:
+            deferred = [name for name in ENDINGS if signal.getsignal(name) is interrupt]
+            for name in deferred:
+                signal.signal(name, note)
+            try:
+                process = subprocess.Popen(
+                    argv,
+                    env=env,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    start_new_session=True,
+                )
+            finally:
+                for name in deferred:
+                    signal.signal(name, interrupt)
+                if noted:
+                    interrupt(*noted[0])
+            stdout, stderr = process.communicate(timeout=timeout)
+        except BaseException:
+            if process is not None:
+                stop(process)
+            raise
+        finally:
+            if process is not None:
+                for stream in (process.stdout, process.stderr, process.stdin):
+                    if stream is not None:
+                        with suppress(OSError):
+                            stream.close()
+        return subprocess.CompletedProcess(argv, process.returncode, stdout, stderr)
+
+
 @dataclass(frozen=True)
 class Ringleader:
     program: str
@@ -750,13 +807,11 @@ class Ringleader:
         self, action: str, operation: str, *args: str, timeout: float
     ) -> tuple[int, dict[str, object]]:
         named = ("--operations", str(self.operations), "--operation-id", operation)
-        done = subprocess.run(
+        done = _run_deferring_interrupts(
             (self.program, "session", action, *named, *args),
-            env=self.env,
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
             timeout=timeout,
-            check=False,
+            env=self.env,
+            stop=_kill_and_wait,
         )
         match json.loads(done.stdout, object_pairs_hook=unique_fields):
             case dict(answer):
@@ -780,42 +835,12 @@ class Ringleader:
         timeout: float,
         env: Mapping[str, str] | None = None,
     ) -> subprocess.CompletedProcess[bytes]:
-        def note(signum: int, frame: FrameType | None) -> None:
-            noted.append((signum, frame))
-
-        with _exclusive_reaping():
-            noted: list[tuple[int, FrameType | None]] = []
-            process: subprocess.Popen[bytes] | None = None
-            try:
-                deferred = [name for name in ENDINGS if signal.getsignal(name) is interrupt]
-                for name in deferred:
-                    signal.signal(name, note)
-                try:
-                    process = subprocess.Popen(
-                        argv,
-                        env=self.env if env is None else env,
-                        stdin=subprocess.DEVNULL,
-                        stdout=subprocess.PIPE,
-                        stderr=subprocess.PIPE,
-                        start_new_session=True,
-                    )
-                finally:
-                    for name in deferred:
-                        signal.signal(name, interrupt)
-                    if noted:
-                        interrupt(*noted[0])
-                stdout, stderr = process.communicate(timeout=timeout)
-            except BaseException:
-                if process is not None:
-                    stop_process_group(process)
-                raise
-            finally:
-                if process is not None:
-                    for stream in (process.stdout, process.stderr, process.stdin):
-                        if stream is not None:
-                            with suppress(OSError):
-                                stream.close()
-            return subprocess.CompletedProcess(argv, process.returncode, stdout, stderr)
+        return _run_deferring_interrupts(
+            argv,
+            timeout=timeout,
+            env=self.env if env is None else env,
+            stop=stop_process_group,
+        )
 
     def verify_args(self, agent: str) -> tuple[str, ...]:
         return ("doctor", "--verify-conversion", agent, "--verified", str(self.verified))
