@@ -7,6 +7,7 @@ import pytest
 
 from slimemold.config.launcher_file import parse_launcher_file
 from slimemold.config.sync import load_settings, render_agent
+from slimemold.reviews.poll import load_settings as load_poll
 from slimemold.runtime.layout import load_agents
 from slimemold.spores.spore_levels import load_levels
 
@@ -36,7 +37,14 @@ def test_slimemold_accepts_the_example(tmp_path: Path) -> None:
         tomllib.loads((EXAMPLE / "config/launcher.toml").read_text(encoding="utf-8")), home, ""
     )
     levels = load_levels(EXAMPLE / "definitions")
+    poll = load_poll(EXAMPLE / "config/poll.toml")
     entries = [render_agent(a, settings, a.own) for a in load_agents(EXAMPLE / "definitions")]
     assert len(entries) == 2
     assert set(levels) == {"low", "mid", "high"}
     assert launcher.harnesses["claude"].home == settings.homes["claude"]
+    assert poll is not None
+    assert {repo.slug: repo.lead for repo in poll.repos} == {
+        "owner/sprout": "sprout-lead",
+        "owner/compost": "compost-lead",
+    }
+    assert all(repo.review == "author" for repo in poll.repos)
