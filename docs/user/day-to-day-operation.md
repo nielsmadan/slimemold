@@ -351,7 +351,9 @@ it can start again later. To stop everything and keep it stopped, follow
 
 - [Pausing and stopping](pausing-and-stopping.md): stop all starts, end running sessions, and bring
   the fleet back.
-- [All guides](README.md): schedules, spores, alerts and the rest of the planned pages.
+- [Schedules and the clock](schedules-and-the-clock.md): `wake`, `restart`, the recipient list,
+  nudges, and running the clock as a service.
+- [All guides](README.md): spores, alerts and the rest of the planned pages.
 - [At the terminal](../reference.md#at-the-terminal): complete details for `sessions`,
   `sessions --recorded --json`, `attach`, `--fork`, `--side` and `attached-idle.toml`.
 - [Restarting an agent now](../reference.md#restarting-an-agent-now): full `restart` rules,

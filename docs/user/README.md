@@ -23,7 +23,7 @@ use it. Most of them are still **planned**. Until a page exists, the facts are i
 | give agents the keys and tokens they need, and only those | [Secrets](secrets.md) | ready |
 | start, watch, talk to, restart and stop an agent from the terminal, or talk to a copy while it works on | [Day-to-day operation](day-to-day-operation.md) | ready |
 | stop everything, keep it stopped, and start it again | [Pausing and stopping](pausing-and-stopping.md) | ready |
-| have agents start, restart and wake at fixed times, for unread messages or when a team goes quiet, with the clock as a service and its rules installed | Schedules and the clock | planned |
+| have agents start, restart and wake at fixed times, for unread messages or when a team goes quiet, with the clock as a service and its rules installed | [Schedules and the clock](schedules-and-the-clock.md) | ready |
 | hand out single tasks to short-lived workers, and choose and compare the models they run on | Spores and levels | planned |
 | limit what a spore can read and write, and which projects a model may see | Sandboxes and private projects | planned |
 | run the same work every week, when something new turns up, or once an event has happened | Jobs, triggers and watches | planned |
