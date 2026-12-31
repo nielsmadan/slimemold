@@ -2127,12 +2127,17 @@ def test_ringleader_ask_status_kills_child_on_timeout(
         _cleanup_spawned(spawned)
 
 
-def _grandchild_rl_script() -> str:
-    grandchild_code = "import os, sys; print(os.getpid(), flush=True); sys.stdin.read(1)"
+def _grandchild_rl_script(stop_fifo: Path) -> str:
+    grandchild_code = (
+        "import os; "
+        f"stopper = open({str(stop_fifo)!r}, 'rb'); "
+        "print(os.getpid(), flush=True); "
+        "stopper.read(1)"
+    )
     return (
         "import subprocess, sys\n"
         f"gc = subprocess.Popen([sys.executable, '-I', '-c', {grandchild_code!r}], "
-        "stdin=subprocess.PIPE, stdout=subprocess.PIPE)\n"
+        "stdin=subprocess.DEVNULL, stdout=subprocess.PIPE)\n"
         "assert gc.stdout is not None\n"
         "print(gc.stdout.readline().decode().strip(), flush=True)\n"
         "gc.wait()\n"
@@ -2151,7 +2156,10 @@ def test_ringleader_ask_status_kills_grandchild_group(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, send_signal: bool
 ) -> None:
     before = signal.getsignal(signal.SIGTERM)
-    program = _write_fake_rl(tmp_path, _grandchild_rl_script())
+    stop_fifo = tmp_path / "stop.fifo"
+    os.mkfifo(stop_fifo)
+    stop_fd = os.open(stop_fifo, os.O_RDWR)
+    program = _write_fake_rl(tmp_path, _grandchild_rl_script(stop_fifo))
     spawned: list[subprocess.Popen[bytes]] = []
     grandchild_pids: list[int] = []
     real_popen = subprocess.Popen
@@ -2189,10 +2197,10 @@ def test_ringleader_ask_status_kills_grandchild_group(
         assert_gone([spawned[0].pid, grandchild_pids[0]])
         assert signal.getsignal(signal.SIGTERM) == before
     finally:
-        _cleanup_spawned(spawned)
-        for pid in grandchild_pids:
-            with suppress(ProcessLookupError, PermissionError):
-                os.kill(pid, signal.SIGKILL)
+        try:
+            _cleanup_spawned(spawned)
+        finally:
+            os.close(stop_fd)
 
 
 def test_ringleader_ask_status_delivers_deferred_signal_when_child_exits_quickly(
