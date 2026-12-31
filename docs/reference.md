@@ -2755,6 +2755,7 @@ maintainer_tag = "for-maintainer"
 decision_tag = "needs-decision"
 parked_tag = "on-hold"
 confirm_tag = "try-it"
+push_tag = "only-push"
 asked_by_field = "requester"
 detail_field = "instructions"
 answer_command = ["/usr/local/bin/team-answer"]
@@ -2767,7 +2768,7 @@ extra_owners = ["liaison"]
 widgets = "lead-a"
 ```
 
-Only `list_command` is required. `owner_field`, `hold_field`, `link_field` and `step_field` name members of a task's `fields`. Without one, every task is unowned, has no hold reason, has no link or has no step. `decision_tag`, `parked_tag` and `confirm_tag` name optional tags in a task's `tags` that classify what a waiting task needs from the maintainer (`needs` in [`waiting_for_maintainer`](#what-waits-for-the-maintainer)). `asked_by_field` and `detail_field` name fields for [trial answers](#answering-a-trial). `answer_command` and `answer_fallback` configure how to record them. `text_command` prints one task's text, for the [pushes](#pushes) it names. `extra_owners` lists names, in the form of agent names, that own tasks or have a session without being agents of the sync config. `[projects]` maps task project names (non-empty, single-spaced, printable text of at most 140 characters) to their owner (in the form of an agent name), in the order they appear in `work --json`'s top-level `projects` list. A key this list does not name, or a word in both state lists, makes the file unreadable. Builds before `link_field`, `step_field`, `[projects]`, `decision_tag`, `parked_tag` or `text_command` therefore cannot read a file that has them: add a key after deploying a build that knows it, and remove it before rolling back.
+Only `list_command` is required. `owner_field`, `hold_field`, `link_field` and `step_field` name members of a task's `fields`. Without one, every task is unowned, has no hold reason, has no link or has no step. `decision_tag`, `parked_tag` and `confirm_tag` name optional tags in a task's `tags` that classify what a waiting task needs from the maintainer (`needs` in [`waiting_for_maintainer`](#what-waits-for-the-maintainer)). `asked_by_field` and `detail_field` name fields for [trial answers](#answering-a-trial). `answer_command` and `answer_fallback` configure how to record them. `text_command` prints one task's text, for the [pushes](#pushes) it names. `push_tag` names an optional tag for a task that asks the maintainer for nothing but those pushes: once all of them are done, its item leaves the waiting list too. `extra_owners` lists names, in the form of agent names, that own tasks or have a session without being agents of the sync config. `[projects]` maps task project names (non-empty, single-spaced, printable text of at most 140 characters) to their owner (in the form of an agent name), in the order they appear in `work --json`'s top-level `projects` list. A key this list does not name, or a word in both state lists, makes the file unreadable. Builds before `link_field`, `step_field`, `[projects]`, `decision_tag`, `parked_tag`, `text_command` or `push_tag` therefore cannot read a file that has them: add a key after deploying a build that knows it, and remove it before rolling back.
 
 The command runs directly with closed stdin, only `PATH`, `HOME` and `LANG`, five seconds, at most 1 MiB of output and 5,000 rows. It prints one JSON object whose `schema_version` is the integer 1:
 
@@ -2825,7 +2826,7 @@ The names are optional. Put them in `waiting.toml` beside `poll.toml` (write it 
 maintainer_names = ["Ada", "the maintainer"]
 ```
 
-`slimemold poll --apply` collects the list on every round, and `slimemold waiting collect` rebuilds it on demand; both need the poll's GitHub tokens. Each round sends one search per distinct token (one, unless repositories have tokens of their own), reads the task command of `work.toml` beside `poll.toml`, and stores the result as `waiting.json` in the clock state directory. `work` and the digest only read that file. A pull request leaves the list once the maintainer has reviewed it or it was closed, and a task once it is done or lost the tag. The first-seen time goes with the item.
+`slimemold poll --apply` collects the list on every round, and `slimemold waiting collect` rebuilds it on demand; both need the poll's GitHub tokens. Each round sends one search per distinct token (one, unless repositories have tokens of their own), reads the task command of `work.toml` beside `poll.toml`, and stores the result as `waiting.json` in the clock state directory. `work` and the digest only read that file. A pull request leaves the list once the maintainer has reviewed it or it was closed, and a task once it is done or lost the tag, or, with [`push_tag`](#pushes), once all its pushes are done. The first-seen time goes with the item.
 
 To rebuild the list at once instead of waiting for the next poll:
 
@@ -2921,7 +2922,16 @@ The same command twice in a task is one entry, and a task has at most 20.
 
 `subjects`, newest first, and `files` compare the commit with the merge base of `origin`'s default branch in the clone, as last fetched there. Git runs there without network, tokens, hooks or any program the clone's configuration names. `added` and `removed` are `null` for a binary file. At most 20 subjects and 100 files are listed; `"cut": true` on the entry says that there are more. Both lists are `null` when the clone or the commit is missing, the clone's `origin` is another repository or the time ran out. Every round checks this again.
 
-An entry leaves the list once the [pull request list](#pull-request-list) has a pull request of that repository with that commit as its head, and it does not come back. The step takes at most about five seconds of a round. What does not fit follows in the next one. `waiting.json` keeps the pushes under a top-level `pushes` key, which an older build ignores. Pushes that would make the file too large to read are left out.
+An entry leaves the list, and does not come back, as soon as one of these is seen:
+
+- The branch on GitHub is at exactly the commit of the entry. Every round of `poll --apply` and every `waiting refresh` or `waiting collect` asks for the branches that are still open, in one query per token for every 100 branches, and spends at most about four seconds on it. If the branch is missing or at another commit, or the answer cannot be read, the entry stays; neither makes the list incomplete. What happens to the branch afterwards does not matter.
+- The [pull request list](#pull-request-list) has a pull request of that repository with that commit as its head.
+
+When a pushed branch is seen before the pull request list has a pull request for it, the task's owner gets one Callboard message for that push: which branch of which repository is there, at which commit and for which task, and to open the pull request and then update the task. A task without an owner that is an agent name goes to `answer_fallback`; without that key the message waits until the task has such an owner. Until the first try the message follows the task: a new owner gets it, and it is dropped when the task no longer asks for that push. Only `poll --apply --as-clock` sends, to agents on the [recipient list](#the-recipient-list). A push that a refresh took off the list is announced by the next such round, unless its pull request is listed by then. A message that got no reply is looked up in the conversation before it is sent again.
+
+The item itself stays, because Slime Mold cannot tell whether the text asks for something else as well. Give a task that asks for nothing else the tag named by `push_tag`. Its item then leaves the list once every push is done. It stays while the text cannot be read, while a line looks like a push but is not exactly the command above, when the text names more than 20 pushes, and when the task also has `decision_tag` or `confirm_tag`. A push that is left out of `pushes`, because it targets the default branch or the default branch is unknown, still counts, so the item stays then too.
+
+Reading the texts and clones takes at most about five seconds of a round. What does not fit follows in the next one. `waiting.json` keeps the pushes under a top-level `pushes` key. `waiting-pushed.json` remembers which are done and who was told, for as long as the task asks the maintainer and at least 90 days. Older builds ignore that file, so going back and forward again sends no second message. Before going back, remove `push_tag` from `work.toml`: an older build refuses a key it does not know. Pushes that would make `waiting.json` too large to read are left out.
 
 The maintainer's shell runs `command` with the hooks and configuration of the clone it names, so check that path before running it.
 
