@@ -13,7 +13,15 @@ from uuid import uuid4
 
 from slimemold.diagnostics.alerts import counted
 from slimemold.diagnostics.health import INTERVAL
-from slimemold.reviews import github, poll, pull_list, waiting_answers, waiting_pushes, work
+from slimemold.reviews import (
+    github,
+    poll,
+    pull_list,
+    waiting_answers,
+    waiting_pushed,
+    waiting_pushes,
+    work,
+)
 from slimemold.reviews.poll import Settings, load_settings
 from slimemold.runtime.files import read_file, replace_file
 
@@ -185,6 +193,7 @@ class TaskRead:
     wanted: tuple[str, ...] | None = None
     failed: bool = False
     text_command: tuple[str, ...] | None = None
+    fallback: str | None = None
 
     def for_maintainer(self) -> dict[str, int | None]:
         rows = self.found.identified.values() if self.found else ()
@@ -193,6 +202,23 @@ class TaskRead:
             for row in rows
             if row.task.for_maintainer and row.safe_key is not None
         }
+
+
+def without_finished(part: Part, read: TaskRead, records: waiting_pushes.Records) -> Part:
+    rows = read.found.identified.values() if read.found else ()
+    left = {
+        row.safe_key
+        for row in rows
+        if row.only_pushes
+        and row.safe_key is not None
+        and waiting_pushed.finished(records.get(row.safe_key))
+    }
+    return Part(
+        tuple(item for item in part.items if item.kind != TASK or item.key not in left),
+        part.read_at,
+        part.problems,
+        {key: needs for key, needs in part.needs.items() if key not in left},
+    )
 
 
 def read_tasks(config_dir: Path, env: Mapping[str, str], now: int) -> TaskRead:
@@ -204,7 +230,8 @@ def read_tasks(config_dir: Path, env: Mapping[str, str], now: int) -> TaskRead:
     except (OSError, ValueError, RecursionError):
         wanted = None
     command = config.text_command if config else None
-    return TaskRead(now, found.value, wanted, text_command=command)
+    fallback = config.answer_fallback if config else None
+    return TaskRead(now, found.value, wanted, text_command=command, fallback=fallback)
 
 
 def tasks_part(

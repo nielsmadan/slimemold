@@ -35,6 +35,7 @@ KEYS = frozenset(
         "decision_tag",
         "parked_tag",
         "confirm_tag",
+        "push_tag",
         "asked_by_field",
         "detail_field",
         "answer_command",
@@ -105,6 +106,7 @@ class Settings:
     answer_command: tuple[str, ...] | None = None
     answer_fallback: str | None = None
     text_command: tuple[str, ...] | None = None
+    push_tag: str | None = None
 
 
 def word_list(data: Mapping[str, object], key: str) -> list[str]:
@@ -190,6 +192,7 @@ def settings(path: Path) -> Settings | None:
         task_list.argv(data["answer_command"]) if "answer_command" in data else None,
         fallback,
         task_list.argv(data["text_command"]) if "text_command" in data else None,
+        required_string(data, "push_tag") if "push_tag" in data else None,
     )
 
 
@@ -283,6 +286,7 @@ class Parsed:
     updated_us: int | None = field(compare=False)
     full_hold: str | None = field(compare=False)
     needs: str | None = None
+    only_pushes: bool = False
     asked_by: str | None = None
     detail: str | None = None
 
@@ -320,6 +324,15 @@ def task_needs(tags: Sequence[object], config: Settings) -> str | None:
     if config.confirm_tag is not None and config.confirm_tag in tags:
         return "confirm"
     return "action"
+
+
+def only_pushes(tags: Sequence[object], config: Settings) -> bool:
+    return (
+        config.push_tag is not None
+        and config.push_tag in tags
+        and config.decision_tag not in tags
+        and config.confirm_tag not in tags
+    )
 
 
 def parsed(row: object, config: Settings, now: int) -> tuple[str, Parsed]:
@@ -378,6 +391,7 @@ def parsed(row: object, config: Settings, now: int) -> tuple[str, Parsed]:
         None if date is None else (date - datetime(1970, 1, 1, tzinfo=UTC)) // datetime.resolution,
         held if isinstance(held, str) else None,
         needs,
+        only_pushes(tags, config),
         asker if isinstance(asker, str) and valid_name(asker) else None,
         text(detail, DETAIL),
     )

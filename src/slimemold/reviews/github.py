@@ -1021,6 +1021,42 @@ def review_requests(reviewer: str, token: str, send: Post = post) -> Requests:
         raise ValueError(f"unexpected answer from GitHub: {reason}") from None
 
 
+def branch_heads(
+    wanted: Sequence[tuple[str, str]], token: str, send: Post = post
+) -> dict[tuple[str, str], str]:
+    names = [(f"p{index}", *pair) for index, pair in enumerate(wanted)]
+    declared = ", ".join(f"${n}o: String!, ${n}n: String!, ${n}r: String!" for n, _, _ in names)
+    fields = " ".join(
+        f"{n}: repository(owner: ${n}o, name: ${n}n) "
+        f"{{ ref(qualifiedName: ${n}r) {{ target {{ oid }} }} }}"
+        for n, _, _ in names
+    )
+    variables = {
+        f"{n}{part}": value
+        for n, slug, branch in names
+        for part, value in zip("onr", (*slug.split("/", 1), f"refs/heads/{branch}"), strict=True)
+    }
+    body = json.dumps({"query": f"query({declared}) {{ {fields} }}", "variables": variables})
+    try:
+        reply = json.loads(send(body.encode(), token))
+    except json.JSONDecodeError:
+        raise Unreachable("GitHub's answer is not JSON") from None
+    try:
+        data = reply["data"]
+        refused = {error["path"][0] for error in reply.get("errors") or ()}
+        refs = {
+            (slug, branch): data[n]["ref"]
+            for n, slug, branch in names
+            if n not in refused and data[n] is not None
+        }
+        heads = {pair: ref["target"]["oid"] for pair, ref in refs.items() if ref}
+        if not all(map(commit_id, heads.values())):
+            raise Unexpected("a branch head is not a commit")
+        return heads
+    except (KeyError, TypeError, IndexError, ValueError, AttributeError) as exc:
+        raise ValueError(f"unexpected answer from GitHub: {type(exc).__name__}") from None
+
+
 REST_URL = "https://api.github.com"
 WORKFLOW_RUNS_PAGE = 100
 WORKFLOW_EVENTS = ("schedule", "workflow_dispatch", "dynamic")

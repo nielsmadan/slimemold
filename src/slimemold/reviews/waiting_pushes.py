@@ -3,7 +3,7 @@ import json
 import os
 import re
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 
@@ -31,6 +31,7 @@ COMMAND = re.compile(
     r"(?P<commit>[0-9a-f]{40}):refs/heads/"
     r"(?P<branch>[A-Za-z0-9_][A-Za-z0-9._-]*(?:/[A-Za-z0-9_][A-Za-z0-9._-]*)*)"
 )
+GIT, PUSH = (re.compile(rf"\b{word}\b", re.IGNORECASE) for word in ("git", "push"))
 ORIGIN = re.compile(
     r"(?:git@github\.com:|ssh://git@github\.com/|https://(?:[^/@\s]+@)?github\.com/)"
     r"([^/\s]+/[^/\s]+?)(?:\.git)?/?"
@@ -92,6 +93,7 @@ class Record:
     tried_at: float
     read: bool = False
     pushes: tuple[Push, ...] = ()
+    whole: bool | None = None
 
 
 type Records = Mapping[str, Record]
@@ -125,6 +127,39 @@ def parse_line(line: str) -> Push | None:
 def parse(text: str) -> tuple[Push, ...]:
     found = (parse_line(line) for line in text.split("\n"))
     return tuple(dict.fromkeys(push for push in found if push is not None))[:MAX_PUSHES]
+
+
+def like_push(line: str) -> bool:
+    git = GIT.search(line)
+    return "refs/heads/" in line.lower() or (
+        git is not None and PUSH.search(line, git.end()) is not None
+    )
+
+
+def continued(lines: Sequence[str]) -> list[list[str]]:
+    groups: list[list[str]] = []
+    more = False
+    for line in lines:
+        bare = line.rstrip(" \t\r")
+        part = bare.removesuffix("\\")
+        if more:
+            groups[-1].append(part)
+        elif part != bare:
+            groups.append([part])
+        more = part != bare
+    return groups
+
+
+def understood(text: str) -> bool:
+    lines = text.split("\n")
+    found = [(parse_line(line), line) for line in lines]
+    # A shell joins continued lines, which the parser reads one by one and so never accepts.
+    joined = (space.join(parts) for parts in continued(lines) for space in ("", " "))
+    return (
+        len({push for push, _ in found if push is not None}) <= MAX_PUSHES
+        and not any(push is None and like_push(line) for push, line in found)
+        and not any(map(like_push, joined))
+    )
 
 
 def read_text(key: str, context: Context, deadline: Deadline) -> str:
@@ -227,14 +262,17 @@ def read_task(
 ) -> Record:
     before = before or Record(None, 0.0)
     tried_at = before.tried_at if deadline.expired() else context.now
-    pushes = before.pushes
-    if not before.read or updated is None or before.updated != updated:
+    pushes, whole = before.pushes, before.whole
+    known = before.read and updated is not None and before.updated == updated
+    if not known or whole is None:
         try:
-            pushes = carried(parse(read_text(key, context, deadline)), before)
+            text = read_text(key, context, deadline)
+            pushes, whole = carried(parse(text), before), understood(text)
         except (BudgetExpired, OSError, ValueError):
-            return Record(None, tried_at, pushes=pushes)
+            if not known:
+                return Record(None, tried_at, pushes=pushes)
     return Record(
-        updated, tried_at, True, tuple(compared(push, context, deadline) for push in pushes)
+        updated, tried_at, True, tuple(compared(push, context, deadline) for push in pushes), whole
     )
 
 
@@ -255,14 +293,40 @@ def unread(records: Records) -> dict[str, Record]:
     return {key: replace(record, read=False) for key, record in records.items()}
 
 
-def settled(
-    records: Records, defaults: Mapping[str, str], pulls: Mapping[str, Entry]
-) -> dict[str, Record]:
-    heads = {(slug.lower(), pull.head) for slug, entry in pulls.items() for pull in entry.pulls}
+def waiting_branches(records: Records) -> tuple[tuple[str, str], ...]:
+    return tuple(
+        dict.fromkeys(
+            (push.repository.lower(), push.branch)
+            for record in records.values()
+            if record.read
+            for push in record.pushes
+            if push.listed
+        )
+    )
 
-    def mark(push: Push) -> Push:
+
+def pulled_heads(pulls: Mapping[str, Entry]) -> set[tuple[str, str]]:
+    return {
+        (slug.lower(), pull.head)
+        for slug, entry in pulls.items()
+        for pull in entry.pulls
+        if pull.head is not None
+    }
+
+
+def settled(
+    records: Records,
+    defaults: Mapping[str, str],
+    heads: Collection[tuple[str, str]],
+    done: Collection[tuple[str, str, str, str]] = (),
+) -> dict[str, Record]:
+    def mark(key: str, push: Push) -> Push:
         slug = push.repository.lower()
-        seen = push.pulled or (slug, push.commit) in heads
+        seen = (
+            push.pulled
+            or (slug, push.commit) in heads
+            or (key, slug, push.branch, push.commit) in done
+        )
         return replace(
             push,
             pulled=seen,
@@ -271,7 +335,7 @@ def settled(
         )
 
     return {
-        key: replace(record, pushes=tuple(map(mark, record.pushes)))
+        key: replace(record, pushes=tuple(mark(key, push) for push in record.pushes))
         for key, record in records.items()
     }
 
@@ -350,6 +414,7 @@ def decode(data: object) -> dict[str, Record]:
                 float(row["tried_at"]),
                 row["read"] is True,
                 tuple(map(decode_push, row["pushes"])),
+                row["whole"] if type(row.get("whole")) is bool else None,
             )
             for key, row in data.items()
         }

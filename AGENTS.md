@@ -153,6 +153,10 @@ installed wheel build. `scripts/migrate_layout.py` converts open branches using
   `poll_updates.py`, `poll_workflows.py`, `stalled_probe.py`, `reviewed_merges.py`, `task_list.py` and `updates.py`
   handle the remaining poll rounds. `work.py` builds read-only `slimemold work`; `waiting.py` holds
   what waits for the maintainer (`waiting.json`), read by both `work` and the digest.
+  `waiting_pushed.py` records which of those pushes are on GitHub and whether the task's owner was
+  told (`waiting-pushed.json`), apart from `waiting.json` so that an older build cannot drop it;
+  `commands/waiting_push.py` reads the branches and sends, through `commands/waiting_message.py`,
+  which trial answers use too.
   `waiting_pushes.py` finds the pushes a waiting task's text asks the maintainer for. That text is
   untrusted: a command is always rebuilt from parsed parts, and Git runs in the named clone only
   through `spore_checkout.git`.

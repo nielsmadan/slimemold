@@ -16,6 +16,7 @@ from slimemold.cli import main
 from slimemold.commands import clock_jobs as _cmd_clock_jobs
 from slimemold.commands import common as _cmd_common
 from slimemold.commands import poll as _cmd_poll
+from slimemold.commands import waiting_push as _cmd_waiting_push
 from slimemold.diagnostics.digest import (
     MESSAGE_LIMIT,
     Sources,
@@ -67,10 +68,13 @@ class Waits:
         self.answer: Requests | Exception = Requests(())
         self.asked: list[tuple[str, str]] = []
         self.clock = NOW
+        self.branches: dict[tuple[str, str], str] | Exception = {}
+        self.branches_asked: list[list[tuple[str, str]]] = []
         monkeypatch.setenv("GH_TOKEN_O", "secret")
         monkeypatch.delenv("GH_TOKEN", raising=False)
         monkeypatch.setattr(_cmd_poll, "review_requests", self.search)
         monkeypatch.setattr(_cmd_poll, "fetch", self.fetch)
+        monkeypatch.setattr(_cmd_waiting_push, "branch_heads", self.heads)
         monkeypatch.setattr(_cmd_poll, "store_pull_list", lambda *_: True)
         monkeypatch.setattr(time, "time", lambda: float(self.clock))
         self.names('maintainer_names = ["Ada", "the keeper"]\n')
@@ -85,6 +89,13 @@ class Waits:
         if isinstance(self.answer, Exception):
             raise self.answer
         return self.answer
+
+    def heads(self, wanted: list[tuple[str, str]], token: str) -> dict[tuple[str, str], str]:
+        assert token == os.environ["GH_TOKEN_O"]
+        self.branches_asked.append(wanted)
+        if isinstance(self.branches, Exception):
+            raise self.branches
+        return {pair: self.branches[pair] for pair in wanted if pair in self.branches}
 
     def fetch(self, *_: object, **__: object) -> Snapshot:
         return Snapshot("m", "SUCCESS", None, (), ())
