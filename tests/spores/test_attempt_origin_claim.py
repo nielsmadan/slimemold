@@ -432,7 +432,11 @@ def test_the_whole_new_set_is_checked_and_later_claims_keep_earlier_ones(task: C
     merged |= task.merge(PULL, SECOND)
     task.accept(PULL, SECOND, THIRD)
     partial = task.finish({PULL: merged[PULL]}, code=1)
-    assert partial["detail"] == "report does not match the task's completion evidence"
+    assert partial["detail"] == (
+        "report does not match the task's completion evidence: "
+        f"{SECOND}: accepted '{merged[SECOND]}', reported nothing; "
+        f"{THIRD}: accepted '{merged[THIRD]}', reported nothing"
+    )
     task.site.new_exchange()
     finish = ("spore", "finish", "--attempt", task.attempt)
     retried = task.run(*finish, "--retry", partial["challenge"])[0]

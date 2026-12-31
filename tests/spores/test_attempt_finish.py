@@ -23,6 +23,7 @@ from slimemold.spores.attempt_finish import (
     PullRequests,
     Task,
     finish_attempt,
+    mismatch_text,
 )
 from slimemold.spores.dispatch import NAME, transaction
 
@@ -419,3 +420,45 @@ def test_claude_host_sibling_cannot_report_for_the_native_child(ready: Worker) -
     )
     with pytest.raises(ValueError, match="caller does not own exactly one ready dispatch attempt"):
         finish_attempt(ready.directory, REPORT, ready.call, unexpected)
+
+
+def test_mismatch_names_the_outcome_the_lead_accepted() -> None:
+    assert mismatch_text("merged", "diagnosed", {"cause": "Timer expired"}, {}) == (
+        "report does not match the task's completion evidence: "
+        "outcome: accepted 'merged', reported 'diagnosed'; "
+        "cause: accepted 'Timer expired', reported nothing"
+    )
+
+
+def test_mismatch_shows_the_accepted_and_reported_text() -> None:
+    assert mismatch_text(
+        "diagnosed", "diagnosed", {"march": "Carrot, leek and pea"}, {"march": "carrot, leek, pea"}
+    ) == (
+        "report does not match the task's completion evidence: "
+        "march: accepted 'Carrot, leek and pea', reported 'carrot, leek, pea'"
+    )
+
+
+def test_mismatch_names_missing_and_extra_evidence() -> None:
+    assert mismatch_text(
+        "diagnosed", "diagnosed", {"cause": "Timer expired"}, {"effect": "Job skipped"}
+    ) == (
+        "report does not match the task's completion evidence: "
+        "cause: accepted 'Timer expired', reported nothing; "
+        "effect: accepted nothing, reported 'Job skipped'"
+    )
+
+
+def test_mismatch_cuts_each_text_at_five_hundred_characters() -> None:
+    accepted, reported = "e" * 600, "r" * 600
+    assert mismatch_text("diagnosed", "diagnosed", {"note": accepted}, {"note": reported}) == (
+        "report does not match the task's completion evidence: "
+        f"note: accepted '{accepted[:500]}', reported '{reported[:500]}'"
+    )
+
+
+def test_mismatch_keeps_control_characters_out_of_the_text() -> None:
+    assert mismatch_text("diagnosed", "diagnosed", {"note": "done\x1b[2K"}, {"note": "done"}) == (
+        "report does not match the task's completion evidence: "
+        "note: accepted 'done?[2K', reported 'done'"
+    )
