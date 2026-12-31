@@ -791,6 +791,7 @@ class Waiting:
         self.now = 0.0
         self.tables = list(tables)
         self.ends = False
+        self.timeouts: list[float] = []
         monkeypatch.setattr(fork_start, "time", SimpleNamespace(monotonic=lambda: self.now))
         monkeypatch.setattr(fork_start, "datetime", SimpleNamespace(now=self.wall_time))
         monkeypatch.setattr(fork_start, "processes", self.processes)
@@ -799,7 +800,8 @@ class Waiting:
     def wall_time(self, zone: object) -> datetime:
         return BEGAN + timedelta(seconds=self.now)
 
-    def processes(self) -> dict[int, Process]:
+    def processes(self, *, timeout: float = fork_start.PROCESS_SECONDS) -> dict[int, Process]:
+        self.timeouts.append(timeout)
         return self.tables.pop(0) if len(self.tables) > 1 else self.tables[0]
 
     def only_pane(self, server: object, record: object, missing: Refused) -> None:
@@ -813,6 +815,26 @@ class Waiting:
         pane = fork_start.ForkPane("%5", ROOT, "fork")
         fork_start.await_claude(cast("Any", None), cast("Any", None), pane, self.sleep)
         return self.now
+
+
+def test_await_harness_clamps_process_timeout_to_remaining_window(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    waiting = Waiting(monkeypatch, LAUNCHER_RUNS)
+
+    def advance(seconds: float) -> None:
+        if waiting.now == 0.0:
+            waiting.now = 25.0
+        elif waiting.now == 25.0:
+            waiting.now = 29.0
+        else:
+            waiting.now = 31.0
+
+    monkeypatch.setattr(waiting, "sleep", advance)
+    with pytest.raises(ValueError, match="did not stay"):
+        waiting.run()
+
+    assert waiting.timeouts == [10.0, 5.0, 3.0, 3.0]
 
 
 def test_a_claude_counts_once_it_has_stayed(monkeypatch: pytest.MonkeyPatch) -> None:

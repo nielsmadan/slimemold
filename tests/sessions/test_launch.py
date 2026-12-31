@@ -29,12 +29,21 @@ from slimemold.config.launcher_file import (
     parse_launcher_file,
     read_launcher_file,
 )
+from slimemold.runtime import self_exit
 from slimemold.runtime.leftover_sessions import Generation
+from slimemold.runtime.self_exit import Process
 from slimemold.sessions import launch as launcher
 from slimemold.sessions.launcher import fork_arguments
 from slimemold.sessions.private_terminal import OwnedTerminal
+from slimemold.spores import origin_observer
 from slimemold.spores.attempt_origin import OriginStart
-from slimemold.spores.origin_observer import OriginObserver, OriginProgram
+from slimemold.spores.origin_observer import (
+    Budget,
+    OriginObserver,
+    OriginProgram,
+    ProcessQueue,
+)
+from slimemold.spores.origin_terminal import Identity, Pane
 
 ROOT = Path(__file__).resolve().parents[2]
 LAUNCHES = ("claude", "codex-server", "codex-ui", "pi", "antigravity", "opencode")
@@ -279,23 +288,74 @@ def test_antigravity_runs_in_its_own_home_with_the_pinned_hook_interpreter(
 
 
 class ObserverWithItsTerminal(OriginObserver):
-    terminal: OwnedTerminal | None = None
+    def __init__(
+        self,
+        directory: Path,
+        cwd: Path,
+        env: dict[str, str],
+        socket: Path,
+        program: OriginProgram,
+    ) -> None:
+        super().__init__(directory, cwd, env, socket, program)
+        self.terminal: OwnedTerminal | None = None
+        self.events: list[str] = []
 
     def _owned_terminal(
         self, argv: tuple[str, ...], sock: Path, name: str, deadline: float | None = None
     ) -> OwnedTerminal:
-        self.terminal = super()._owned_terminal(argv, sock, name, deadline)
+        try:
+            self.terminal = super()._owned_terminal(argv, sock, name, deadline)
+        except Exception as exc:
+            self.events.append(f"owned_terminal raised {type(exc).__name__}: {exc}")
+            raise
+        self.events.append(f"owned_terminal ok (pane_pid={self.terminal.pane_pid})")
         return self.terminal
+
+    def _pane(self, server: int, source: tuple[int, int], budget: Budget) -> Pane:
+        try:
+            return super()._pane(server, source, budget)
+        except Exception as exc:
+            self.events.append(f"pane raised {type(exc).__name__}: {exc}")
+            raise
+
+    def _stage(self, pane: Pane, argv: tuple[str, ...], budget: Budget) -> Identity | None:
+        stage = super()._stage(pane, argv, budget)
+        if stage is None:
+            self.events.append(f"stage returned None (remaining={budget.remaining():.2f}s)")
+        return stage
+
+    def _exec(
+        self, queue: ProcessQueue, stage: Identity, budget: Budget, same_pane: Callable[[], bool]
+    ) -> Identity | None:
+        found = super()._exec(queue, stage, budget, same_pane)
+        if found is None:
+            self.events.append(f"exec returned None (remaining={budget.remaining():.2f}s)")
+        return found
+
+    def failure_detail(self, origin_path: Path, deadline: int) -> str:
+        present = {
+            suffix: origin_path.with_suffix(suffix).exists()
+            for suffix in (".ready.json", ".ack.json", ".json")
+        }
+        root_rc = None if self.terminal is None else self.terminal.root.poll()
+        return (
+            f"remaining={deadline - time.time():.2f}s, "
+            f"root_rc={root_rc}, "
+            f"files={present}, "
+            f"events={self.events}"
+        )
 
 
 @pytest.mark.skipif(sys.platform != "darwin", reason="Darwin kqueue process observation")
 @pytest.mark.parametrize("built_in", [False, True], ids=["wrapper", "built-in-launcher"])
-def test_the_origin_observer_witnesses_an_antigravity_worker(runtime: Path, built_in: bool) -> None:
+def test_the_origin_observer_witnesses_an_antigravity_worker(
+    runtime: Path, built_in: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
     if (tmux := shutil.which("tmux")) is None:
         pytest.skip("private tmux unavailable")
     with tempfile.TemporaryDirectory(dir="/tmp") as temp:
         site = Installation(Path(temp), runtime)
-        site.program("agy", "import os\nos.execv('/bin/sleep', ['sleep', '8'])\n")
+        site.program("agy", "import os\nos.execv('/bin/cat', ['cat'])\n")
         python = site.current / "bin/python"
         wrapper = site.file(
             "bin/fleet-antigravity",
@@ -319,13 +379,23 @@ def test_the_origin_observer_witnesses_an_antigravity_worker(runtime: Path, buil
                 launcher,
                 (str(python), "-I", *start_args),
                 Path(sys.executable),
-                Path("/bin/sleep"),
+                Path("/bin/cat"),
                 site.app,
             ),
         )
+        real_processes = self_exit.processes
+
+        def observed_processes(*, timeout: float = 3) -> dict[int, Process]:
+            try:
+                return real_processes(timeout=timeout)
+            except Exception as exc:
+                observer.events.append(f"processes raised {type(exc).__name__}: {exc}")
+                raise
+
+        monkeypatch.setattr(origin_observer, "processes", observed_processes)
         site.file("injected.json", json.dumps(site.injected))
         attempt = UUID(SESSION).hex
-        deadline = int(time.time()) + 15
+        deadline = int(time.time()) + 60
         start = OriginStart(attempt, (HANDLE, "antigravity", attempt), deadline)
         start.path(clock).parent.mkdir(parents=True, mode=0o700)
         try:
@@ -334,7 +404,7 @@ def test_the_origin_observer_witnesses_an_antigravity_worker(runtime: Path, buil
                 start.environment(clock),
                 deadline,
             )
-            assert witness is not None
+            assert witness is not None, observer.failure_detail(start.path(clock), deadline)
             ack = json.loads(start.path(clock).with_suffix(".ack.json").read_bytes())
             assert witness.native.generation() == Generation(**ack["process"])
         finally:

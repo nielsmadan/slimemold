@@ -686,4 +686,12 @@ def test_native_disk_reading_of_the_startup_volume() -> None:
 def test_native_available_space_for_a_regular_file(tmp_path: Path) -> None:
     path = tmp_path / "file"
     path.touch()
-    assert sampling.read_disk(str(path)).available_known
+    attempts: list[str] = []
+    for attempt in range(5):
+        reading = sampling.read_disk(str(path))
+        if reading.available_known and reading.available_source == "macos_important":
+            return
+        attempts.append(f"attempt {attempt + 1}: {reading!r}")
+        if attempt < 4:
+            time.sleep(0.1)
+    raise AssertionError("no native available-space reading: " + "; ".join(attempts))
