@@ -1671,7 +1671,11 @@ def _finish_ctx(target: StartTarget, deps: Deps) -> _StartCtx:
 
 
 def _check_before_stop(
-    ctx: _StartCtx, record: StartRecord, *, already_stopped: bool = False
+    ctx: _StartCtx,
+    record: StartRecord,
+    *,
+    already_stopped: bool = False,
+    last_error: tuple[str, str] | None = None,
 ) -> StartReply | None:
     now = ctx.now()
     timeout = ctx.budget.call_timeout()
@@ -1694,14 +1698,25 @@ def _check_before_stop(
             return guarded[1]
     if bellhop in ("unknown_attempt", "starting"):
         return None
-    _settled, reply = _mirror_attempt_state(
-        ctx,
-        record,
-        _attempt_dict(status),
-        lock_save=True,
-        allow_live_only=True,
-        already_stopped=already_stopped,
-    )
+    reply: StartReply | None
+    if bellhop == "failed" and last_error is not None and last_error[0] != "not_ready_timeout":
+        _settled, reply = _fail_attempt(
+            ctx,
+            record,
+            last_error,
+            notify_bellhop=False,
+            lock_save=True,
+            already_stopped=already_stopped,
+        )
+    else:
+        _settled, reply = _mirror_attempt_state(
+            ctx,
+            record,
+            _attempt_dict(status),
+            lock_save=True,
+            allow_live_only=True,
+            already_stopped=already_stopped,
+        )
     return reply or _defer_unavailable(ctx.now(), "bellhop_unavailable", "start not settled")
 
 
@@ -1895,13 +1910,17 @@ def _poll_finish(
         )
         if done_reply is not None:
             return done_reply
-        if step_error is not None:
+        if step_error is not None and (
+            last_error is None
+            or last_error[0] == "not_ready_timeout"
+            or step_error[0] != "not_ready_timeout"
+        ):
             last_error = step_error
         if expired_early:
             break
         deps.sleep(min(POLL_SECONDS, max(0.0, deadline - deps.wall())))
     ctx = _finish_ctx(target, deps)
-    if (already := _check_before_stop(ctx, record)) is not None:
+    if (already := _check_before_stop(ctx, record, last_error=last_error)) is not None:
         return already
     reason, msg = last_error or (
         "not_ready_timeout",

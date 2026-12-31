@@ -2339,3 +2339,68 @@ def test_twelve_view_guard_combinations_never_stop_before_checking_view(
         assert stored.state == "live" and stored.session_id == "bound-live"
     else:
         assert stored.state == "opening"
+
+
+@pytest.mark.parametrize("end_case", ["status_failed_deadline", "attempt_expired"])
+def test_mismatch_survives_deadline_status_failed_and_attempt_expired(
+    tmp_path: Path, end_case: str
+) -> None:
+    target = _target(tmp_path)
+    clock = Clock()
+    now = int(clock.wall())
+    start_record.save(
+        target.state_dir,
+        StartRecord(
+            agent="demo",
+            attempt_id="att-mm-end",
+            state="opening",
+            source="wake",
+            harness="claude",
+            created_at=now,
+            deadline=now + 10,
+            updated_at=now,
+            session_id="sess-mm",
+            socket=str(target.runtime_dir / "claude-demo-att-mm-end.tmux"),
+            tmux_server=Generation(200, now),
+            starter=Generation(300, now),
+        ),
+    )
+    complete_calls = [0]
+
+    def complete_seq() -> BellhopReply:
+        complete_calls[0] += 1
+        if end_case == "attempt_expired" and complete_calls[0] >= 2:
+            return BellhopReply(False, {}, "attempt_expired", "deadline passed")
+        return BellhopReply(False, {}, "attempt_mismatch", "wrong session")
+
+    status_reply = (
+        BellhopReply(
+            True,
+            {
+                "status": "ok",
+                "attempt": {
+                    "attempt_id": "att-mm-end",
+                    "state": "failed",
+                    "reason": "deadline passed",
+                },
+            },
+        )
+        if end_case == "status_failed_deadline"
+        else BellhopReply(
+            True, {"status": "ok", "attempt": {"attempt_id": "att-mm-end", "state": "starting"}}
+        )
+    )
+    bh = FakeBellhop(status_reply=status_reply)
+    bh.complete = lambda *_a: complete_seq()  # type: ignore[method-assign]
+    stops: list[StartRecord] = []
+    deps = _deps(
+        bh,
+        clock,
+        hls={"sessions": [{"session": {"id": "sess-mm"}, "process": {"pid": 211}}]},
+        stop_result="stopped",
+        stops=stops,
+    )
+    res = finish_attempt(target, "att-mm-end", 210, 200, deps)
+    assert res.outcome == "failed" and res.reason == "wrong_session"
+    assert ("view", "demo") in bh.calls
+    assert [r.attempt_id for r in stops] == ["att-mm-end"]
