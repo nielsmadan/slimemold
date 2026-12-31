@@ -1785,3 +1785,178 @@ def test_antigravity_launch_record_and_session_start_times(tmp_path: Path) -> No
     path.write_text(json.dumps({**record, "child": {"pid": 21, "started_at": START}}))
     with pytest.raises(ValueError, match="antigravity launch has a child"):
         leftover_sessions.member(path)
+
+
+def test_retry_store_read_succeeds_after_single_change() -> None:
+    calls = 0
+    sleeps: list[float] = []
+    now = 0.0
+
+    def clock() -> float:
+        return now
+
+    def sleep(seconds: float) -> None:
+        nonlocal now
+        sleeps.append(seconds)
+        now += seconds
+
+    def read() -> str:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise leftover_sessions.StoreChangedError("Bellhop database changed while it was read")
+        return "ok"
+
+    assert leftover_sessions.retry_store_read(read, clock=clock, sleep=sleep) == "ok"
+    assert calls == 2
+    assert sleeps == [leftover_sessions.STORE_READ_PAUSES[0]]
+
+
+def test_retry_store_read_raises_last_error_after_limits_without_waiting() -> None:
+    calls = 0
+    sleeps: list[float] = []
+    now = 0.0
+
+    def clock() -> float:
+        return now
+
+    def sleep(seconds: float) -> None:
+        nonlocal now
+        sleeps.append(seconds)
+        now += seconds
+
+    def always_changing() -> str:
+        nonlocal calls
+        calls += 1
+        raise leftover_sessions.StoreChangedError(f"change #{calls}")
+
+    with pytest.raises(leftover_sessions.StoreChangedError, match="change #5"):
+        leftover_sessions.retry_store_read(always_changing, clock=clock, sleep=sleep)
+    assert calls == 5
+    assert sleeps == list(leftover_sessions.STORE_READ_PAUSES)
+
+    calls = 0
+    sleeps.clear()
+    now = 0.0
+
+    def slow_changing() -> str:
+        nonlocal calls, now
+        calls += 1
+        now += 0.6
+        raise leftover_sessions.StoreChangedError(f"slow #{calls}")
+
+    with pytest.raises(leftover_sessions.StoreChangedError, match="slow #2"):
+        leftover_sessions.retry_store_read(slow_changing, clock=clock, sleep=sleep)
+    assert calls == 2
+    assert sleeps == [leftover_sessions.STORE_READ_PAUSES[0]]
+
+    calls = 0
+    sleeps.clear()
+    now = 0.0
+
+    def oversleep(seconds: float) -> None:
+        nonlocal now
+        sleeps.append(seconds)
+        now += 0.04
+
+    def near_deadline() -> str:
+        nonlocal calls, now
+        calls += 1
+        now = 0.99
+        raise leftover_sessions.StoreChangedError(f"near #{calls}")
+
+    with pytest.raises(leftover_sessions.StoreChangedError, match="near #1"):
+        leftover_sessions.retry_store_read(near_deadline, clock=clock, sleep=oversleep)
+    assert calls == 1
+    assert sleeps == [pytest.approx(0.01)]
+
+
+def test_vanished_wal_raises_store_changed(tmp_path: Path) -> None:
+    wal = tmp_path / "bellhop.sqlite-wal"
+    wal.write_bytes(b"wal-bytes")
+    wal.chmod(0o600)
+    expected = leftover_sessions.version(wal.stat())
+    wal.unlink()
+    with pytest.raises(FileNotFoundError):
+        leftover_sessions.copy_snapshot_file(wal, tmp_path / "copy-main", expected)
+    with pytest.raises(leftover_sessions.StoreChangedError, match="changed before copy"):
+        leftover_sessions.copy_snapshot_file(
+            wal, tmp_path / "copy-wal", expected, missing_is_change=True
+        )
+
+
+def test_wrong_mode_fails_on_first_try_without_retry(tmp_path: Path) -> None:
+    db = tmp_path / "bellhop.sqlite"
+    db.write_bytes(b"data")
+    db.chmod(0o644)
+    calls = 0
+    sleeps: list[float] = []
+
+    def read() -> leftover_sessions.StoreVersion:
+        nonlocal calls
+        calls += 1
+        return leftover_sessions.store_version(db)
+
+    with pytest.raises(ValueError, match="unexpected Bellhop database file") as exc_info:
+        leftover_sessions.retry_store_read(read, clock=lambda: 0.0, sleep=sleeps.append)
+    assert type(exc_info.value) is ValueError
+    assert calls == 1
+    assert sleeps == []
+
+
+def test_nonempty_journal_is_retryable_while_missing_db_is_plain_error(tmp_path: Path) -> None:
+    missing = tmp_path / "missing.sqlite"
+    with pytest.raises(ValueError, match="missing or needs journal recovery") as missing_exc:
+        leftover_sessions.store_files(missing)
+    assert type(missing_exc.value) is ValueError
+
+    db = tmp_path / "bellhop.sqlite"
+    db.write_bytes(b"data")
+    db.chmod(0o600)
+    journal = tmp_path / "bellhop.sqlite-journal"
+    journal.write_bytes(b"pending")
+    journal.chmod(0o600)
+    with pytest.raises(
+        leftover_sessions.StoreChangedError, match="missing or needs journal recovery"
+    ):
+        leftover_sessions.store_files(db)
+
+
+def test_database_error_retries_when_store_changed(tmp_path: Path) -> None:
+    db = tmp_path / "bellhop.sqlite"
+    db.write_bytes(b"v1")
+    db.chmod(0o600)
+    calls = 0
+    sleeps: list[float] = []
+
+    def read() -> str:
+        nonlocal calls
+        calls += 1
+        with leftover_sessions.readable_store(db):
+            if calls == 1:
+                db.write_bytes(b"v2-longer")
+                raise sqlite3.DatabaseError("database disk image is malformed")
+            return "ok"
+
+    assert leftover_sessions.retry_store_read(read, clock=lambda: 0.0, sleep=sleeps.append) == "ok"
+    assert calls == 2
+    assert sleeps == [leftover_sessions.STORE_READ_PAUSES[0]]
+
+
+def test_database_error_fails_immediately_when_store_unchanged(tmp_path: Path) -> None:
+    db = tmp_path / "bellhop.sqlite"
+    db.write_bytes(b"corrupt")
+    db.chmod(0o600)
+    calls = 0
+    sleeps: list[float] = []
+
+    def read() -> str:
+        nonlocal calls
+        calls += 1
+        with leftover_sessions.readable_store(db):
+            raise sqlite3.DatabaseError("database disk image is malformed")
+
+    with pytest.raises(sqlite3.DatabaseError, match="malformed"):
+        leftover_sessions.retry_store_read(read, clock=lambda: 0.0, sleep=sleeps.append)
+    assert calls == 1
+    assert sleeps == []

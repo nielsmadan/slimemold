@@ -241,7 +241,7 @@ def fleet(project: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Pat
     )
 
     monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "data"))
-    monkeypatch.setattr(terminal, "bound_sessions", lambda store: BOUND)
+    monkeypatch.setattr(terminal, "bound_sessions", lambda store, *, retry=False: BOUND)
     monkeypatch.setattr(terminal, "processes", dict)
     monkeypatch.setattr(
         terminal,
@@ -354,7 +354,7 @@ def test_status_keeps_independent_evidence_when_the_reporter_prints_invalid_byte
 def test_status_reports_what_it_could_not_read_and_still_answers(
     fleet: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    def down(*_: object) -> object:
+    def down(*_: object, **__: object) -> object:
         raise ValueError("unsupported Bellhop binding schema")
 
     def broken(*_: object) -> object:
@@ -415,7 +415,7 @@ def test_status_tells_a_running_bound_process_from_one_that_has_ended(
         200: Process(1, began, "agent"),
         400: Process(1, later, "another"),
     }
-    monkeypatch.setattr(terminal, "bound_sessions", lambda store: bound)
+    monkeypatch.setattr(terminal, "bound_sessions", lambda store, *, retry=False: bound)
     monkeypatch.setattr(terminal, "processes", lambda: table)
     assert main(["cycle", "status", "--json", "--config", str(fleet)]) == 0
     document = json.loads(capsys.readouterr().out)

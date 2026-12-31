@@ -68,7 +68,7 @@ def read_inventory(directory: Path, store: Path) -> tuple[Inventory | None, tupl
     except (OSError, TypeError, ValueError, RecursionError):
         return None, ("unreadable_launch_record",)
     try:
-        source, bindings = snapshot_bindings(store)
+        source, bindings = snapshot_bindings(store, retry=True)
     except (OSError, TypeError, ValueError, OverflowError, sqlite3.Error):
         return None, ("binding_snapshot_unavailable",)
     dispatch = read_snapshot(directory.parent, include_jobs=True)

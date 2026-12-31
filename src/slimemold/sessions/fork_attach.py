@@ -30,7 +30,12 @@ from slimemold.runtime.bindings import binding_store, require_binding_schema
 from slimemold.runtime.events import printable
 from slimemold.runtime.files import read_file, replace_file
 from slimemold.runtime.layout import HOME_KEYS, Engine
-from slimemold.runtime.leftover_sessions import readable_store, store_version
+from slimemold.runtime.leftover_sessions import (
+    StoreChangedError,
+    readable_store,
+    retry_store_read,
+    store_version,
+)
 from slimemold.runtime.process_group import signal_unreaped_group
 from slimemold.runtime.self_exit import processes
 from slimemold.scheduler.clock_io import child_environment
@@ -1188,15 +1193,21 @@ def _standing_role(original: Original) -> str:
         ) from None
 
 
-def _all_binding_sockets(store: Path) -> dict[str, tuple[str, Path | None]]:
-    with readable_store(store) as (source, readable, immutable):
-        uri = readable.absolute().as_uri() + ("?mode=ro&immutable=1" if immutable else "?mode=ro")
-        with closing(sqlite3.connect(uri, uri=True, timeout=1)) as db:
-            db.execute("PRAGMA query_only = ON")
-            require_binding_schema(db)
-            found = db.execute("SELECT agent, state, tmux_target FROM bindings").fetchall()
-        if store_version(store) != source:
-            raise ValueError("Bellhop database changed while it was read")
+def _all_binding_sockets(store: Path, *, retry: bool = False) -> dict[str, tuple[str, Path | None]]:
+    def read() -> list[tuple[object, object, object]]:
+        with readable_store(store) as (source, readable, immutable):
+            uri = readable.absolute().as_uri() + (
+                "?mode=ro&immutable=1" if immutable else "?mode=ro"
+            )
+            with closing(sqlite3.connect(uri, uri=True, timeout=1)) as db:
+                db.execute("PRAGMA query_only = ON")
+                require_binding_schema(db)
+                found = db.execute("SELECT agent, state, tmux_target FROM bindings").fetchall()
+            if store_version(store) != source:
+                raise StoreChangedError("Bellhop database changed while it was read")
+        return found
+
+    found = retry_store_read(read) if retry else read()
     result: dict[str, tuple[str, Path | None]] = {}
     for row_agent, state, raw_target in found:
         if not isinstance(row_agent, str) or not isinstance(state, str) or row_agent in result:

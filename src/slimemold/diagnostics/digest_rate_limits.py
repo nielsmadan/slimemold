@@ -40,7 +40,7 @@ def valid_listing(listing: Mapping[str, object]) -> bool:
 
 def collect(names: Sequence[str], env: Mapping[str, str]) -> tuple[str, ...]:
     store = binding_store(env)
-    version, bindings = terminal.binding_snapshot(store)
+    version, bindings = terminal.binding_snapshot(store, retry=True)
     listing = Services(env).call("bellhop", "agents", "--read-only", timeout=5)
     if not valid_listing(listing):
         raise ValueError("unavailable agent inventory")
