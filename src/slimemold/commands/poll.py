@@ -344,15 +344,22 @@ def run_poll(config: Path, paths: _common.ClockPaths, recipients: frozenset[str]
             if (item := poll_updates.finding(repo.slug, pull, now))
             if (event := poll_updates.event_for(item, repo, assigned))
         )
+    workflows_began = time.monotonic()
     try:
         wf_evaluated: dict[str, poll_workflows.RepoState] = {}
         wf_read: dict[str, frozenset[str]] = {}
         workflow_lines, workflows_failed = preview_workflows(
-            settings, read, state, deadline, int(now), observed=(wf_evaluated, wf_read)
+            settings,
+            read,
+            state,
+            workflows_began + poll_workflows.PREVIEW_SECONDS,
+            int(now),
+            observed=(wf_evaluated, wf_read),
         )
     except (OSError, ValueError) as exc:
         _common.to_stderr(json.dumps(_common.error_event("poll", exc)))
         return 1
+    deadline += time.monotonic() - workflows_began
     try:
         reminder_lines, reminders_failed = preview_red_reminders(
             config,
@@ -563,6 +570,32 @@ def _read_workflow_runs(repo: PollRepo, branch: str, deadline: float, now: int) 
     return replace(result, tag_passes=tuple(passes))
 
 
+def _read_workflows_together(
+    due: Sequence[tuple[PollRepo, str]], deadline: float, now: int
+) -> dict[str, concurrent.futures.Future[WorkflowRuns | None]]:
+    """One finished read per repository; `None` where the time was up before it began."""
+    limited: list[RateLimited] = []
+
+    def read(repo: PollRepo, branch: str) -> WorkflowRuns | None:
+        if limited:
+            raise limited[0]
+        if time.monotonic() >= deadline:
+            return None
+        try:
+            return _read_workflow_runs(repo, branch, deadline, now)
+        except RateLimited as exc:
+            limited.append(exc)
+            raise
+
+    executor = concurrent.futures.ThreadPoolExecutor(max_workers=poll_workflows.PREVIEW_WORKERS)
+    try:
+        reads = {repo.slug: executor.submit(read, repo, branch) for repo, branch in due}
+        concurrent.futures.wait(reads.values())
+    finally:
+        executor.shutdown(wait=False, cancel_futures=True)
+    return reads
+
+
 def preview_workflows(  # noqa: PLR0913
     settings: PollSettings,
     snapshots: Mapping[str, Snapshot],
@@ -578,16 +611,15 @@ def preview_workflows(  # noqa: PLR0913
     failed = False
     if observed is not None:
         observed[0].update(previous.repos)
-    for repo in settings.repos:
-        snap = snapshots.get(repo.slug)
-        branch = _poll_model.branch_name(snap.branch) if snap else None
-        if not branch:
-            continue
-        if time.monotonic() >= deadline:
-            lines.append({"event": "poll", "status": "workflows-skipped", "repo": repo.slug})
-            continue
+    due = [
+        (repo, branch)
+        for repo in settings.repos
+        if (snap := snapshots.get(repo.slug)) and (branch := _poll_model.branch_name(snap.branch))
+    ]
+    reads = _read_workflows_together(due, deadline, now)
+    for repo, branch in due:
         try:
-            result = _read_workflow_runs(repo, branch, deadline, now)
+            result = reads[repo.slug].result()
         except ActionsWithheld:
             failed = True
             lines.append(poll_workflows.withheld_line(repo.slug))
@@ -622,6 +654,9 @@ def preview_workflows(  # noqa: PLR0913
                     "error": str(exc),
                 }
             )
+            continue
+        if result is None:
+            lines.append({"event": "poll", "status": "workflows-skipped", "repo": repo.slug})
             continue
         if result.failed_events:
             lines.append(

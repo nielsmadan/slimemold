@@ -1023,3 +1023,86 @@ def test_rate_limited_tag_lookup_stops_reading_further_repositories(
     refuse_tag_passes(monkeypatch, RateLimited("GitHub rate limited workflow runs with HTTP 403"))
     assert world.run() == 0
     assert [slug for slug, _ in world.read_calls] == ["o/r1"]
+
+
+def test_preview_reads_workflows_after_a_survey_that_used_up_its_time(
+    world: WorkflowWorld, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    world.runs_by_repo["o/n"] = (make_run(slug="o/n"),)
+    clock = [time.monotonic()]
+    survey = poll.survey
+
+    def slow_survey(*args: object) -> object:
+        found = survey(*args)  # type: ignore[arg-type]
+        clock[0] += _cmd_poll_rounds.POLL_SECONDS
+        return found
+
+    monkeypatch.setattr(_cmd_poll, "survey", slow_survey)
+    monkeypatch.setattr(time, "monotonic", lambda: clock[0])
+    assert world.preview() == 0
+    lines = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    assert [line["workflow"] for line in lines if line.get("kind") == "workflow-red"] == ["Nightly"]
+
+
+def test_slow_workflow_reads_leave_the_later_preview_steps_their_time(
+    world: WorkflowWorld, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    clock = [time.monotonic()]
+    left: list[float] = []
+
+    def slow_runs(slug: str, branch: str, token: str) -> WorkflowRuns:
+        clock[0] += poll_workflows.PREVIEW_SECONDS
+        return WorkflowRuns(())
+
+    def owners(_config: object, _paths: object, _recipients: object, deadline: float) -> bool:
+        left.append(deadline - clock[0])
+        return False
+
+    monkeypatch.setattr(_cmd_poll, "fetch_workflow_runs", slow_runs)
+    monkeypatch.setattr(_cmd_poll_rounds, "preview_owners", owners)
+    monkeypatch.setattr(time, "monotonic", lambda: clock[0])
+    assert world.preview() == 0
+    expected = _cmd_poll_rounds.POLL_SECONDS + _cmd_poll_rounds.POLL_SEND_SECONDS
+    assert left == [pytest.approx(expected)]
+
+
+def preview_settings(*slugs: str) -> tuple[poll.Settings, dict[str, poll.Snapshot]]:
+    settings = poll.Settings(
+        dev="dev",
+        review=None,
+        maintainer="maintainer",
+        alerts_room="room",
+        reviewers={},
+        repos=tuple(make_repo(name) for name in slugs),
+    )
+    snapshot = poll.Snapshot(HEAD, None, None, (), (), branch="main")
+    return settings, dict.fromkeys(slugs, snapshot)
+
+
+def test_preview_names_repositories_its_time_did_not_reach(tmp_path: Path) -> None:
+    settings, snapshots = preview_settings("o/r1", "o/r2")
+    lines, _ = _cmd_poll.preview_workflows(settings, snapshots, tmp_path, time.monotonic() - 1, NOW)
+    assert [(line["status"], line["repo"]) for line in lines] == [
+        ("workflows-skipped", "o/r1"),
+        ("workflows-skipped", "o/r2"),
+    ]
+
+
+def test_rate_limit_stops_the_preview_reading_further_repositories(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    settings, snapshots = preview_settings("o/r1", "o/r2")
+    calls: list[str] = []
+
+    def refuse(slug: str, branch: str, token: str) -> WorkflowRuns:
+        calls.append(slug)
+        raise RateLimited("GitHub rate limited workflow runs with HTTP 429")
+
+    monkeypatch.setenv("GH_TOKEN_O", "secret")
+    monkeypatch.setattr(_cmd_poll, "fetch_workflow_runs", refuse)
+    monkeypatch.setattr(poll_workflows, "PREVIEW_WORKERS", 1)
+    lines, _ = _cmd_poll.preview_workflows(
+        settings, snapshots, tmp_path, time.monotonic() + 60, NOW
+    )
+    assert calls == ["o/r1"]
+    assert [(line["status"], line["repo"]) for line in lines] == [("workflows-unread", "o/r1")]
