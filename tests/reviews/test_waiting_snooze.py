@@ -1,6 +1,7 @@
 import json
 import threading
 import time
+from dataclasses import asdict, replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -461,6 +462,34 @@ def test_damaged_json_is_reported_on_read_and_replaced_on_write_and_poll(
     snooze_file.write_text("{damaged json")
     waits.poll(at=NOW + 60)
     assert not snooze_file.exists()
+
+
+def snoozes_of_size(size: int) -> tuple[waiting.Snooze, ...]:
+    entry = waiting.Snooze("task", "P-1", utc(NOW + DAY), utc(NOW), utc(NOW), "字")
+    data = {"version": waiting.SNOOZE_VERSION, "snoozes": [asdict(entry)]}
+    bare = len(json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode()) + 1
+    return (replace(entry, reason="字" + "x" * (size - bare)),)
+
+
+def test_a_snoozed_list_that_fills_the_file_is_read_back(tmp_path: Path) -> None:
+    path = tmp_path / waiting.SNOOZES
+    full = snoozes_of_size(waiting.SNOOZE_LIMIT)
+
+    waiting.save_snoozes(path, full)
+
+    assert path.stat().st_size == waiting.SNOOZE_LIMIT
+    assert waiting.load_snoozes(path) == full
+
+
+def test_a_snoozed_list_too_large_to_read_leaves_the_stored_one(tmp_path: Path) -> None:
+    path = tmp_path / waiting.SNOOZES
+    before = snoozes_of_size(400)
+    waiting.save_snoozes(path, before)
+
+    with pytest.raises(waiting.SnoozeError, match="no room for another snoozed item"):
+        waiting.save_snoozes(path, snoozes_of_size(waiting.SNOOZE_LIMIT + 1))
+
+    assert waiting.load_snoozes(path) == before
 
 
 def test_foreign_version_and_unopenable_file_stay_untouched_and_error(

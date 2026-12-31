@@ -1072,7 +1072,10 @@ def save_snoozes(path: Path, snoozes: Sequence[Snooze]) -> None:
         path.unlink(missing_ok=True)
         return
     payload = {"version": SNOOZE_VERSION, "snoozes": [asdict(entry) for entry in snoozes]}
-    replace_file(path, json.dumps(payload) + "\n", durable=True)
+    contents = json.dumps(payload, ensure_ascii=False, separators=(",", ":")) + "\n"
+    if len(contents.encode()) > SNOOZE_LIMIT:
+        raise SnoozeError(f"{path}: no room for another snoozed item; bring one back first")
+    replace_file(path, contents, durable=True)
 
 
 def visible(stored: Stored, answers: waiting_answers.Answers) -> Stored:
