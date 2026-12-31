@@ -168,7 +168,8 @@ def gone_in_round(
 
     @cache
     def panes(socket: str) -> dict[str, int]:
-        return inventory(socket, env, timeout=_remaining(deadline))
+        left = _remaining(deadline)
+        return inventory(socket, env) if left is None else inventory(socket, env, timeout=left)
 
     def gone(pid: int, stamp: str | None) -> bool:
         if stamp is None:
@@ -202,9 +203,10 @@ def server_gone(
     try:
         _remaining(deadline)
         pid, target, started, _ = recorded(env, agent, sid, "failed")
-        return (
-            server_ended(pid, started, deadline=deadline)
-            and pane_root(target, env, timeout=_remaining(deadline)) is None
-        )
+        if not server_ended(pid, started, deadline=deadline):
+            return False
+        left = _remaining(deadline)
+        found = pane_root(target, env) if left is None else pane_root(target, env, timeout=left)
+        return found is None
     except (ValueError, OSError, sqlite3.Error, subprocess.SubprocessError):
         return False

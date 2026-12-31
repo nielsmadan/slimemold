@@ -110,7 +110,10 @@ def _cleanup_failed_open(  # noqa: PLR0913
     cleanup_deadline: float | None = None,
 ) -> None:
     try:
-        stop_bootstrap(root, deadline=cleanup_deadline)
+        if cleanup_deadline is None:
+            stop_bootstrap(root)
+        else:
+            stop_bootstrap(root, deadline=cleanup_deadline)
     except (OSError, subprocess.SubprocessError) as stop_exc:
         raise TerminalCleanupError(f"{exc}; stop_bootstrap failed: {stop_exc}") from stop_exc
     finally:

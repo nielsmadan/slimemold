@@ -79,10 +79,12 @@ ReplyOutcome = Literal["started", "already_running", "deferred", "failed"]
 StopResult = Literal["stopped", "gone", "unverified"]
 TerminalState = Literal["alive", "gone", "unknown"]
 BellhopState = Literal["starting", "live", "failed", "unknown_attempt", "unreachable", "unknown"]
+ViewState = Literal["none", "live", "blocked", "unreachable"]
 SettlementAction = Literal[
     "keep_active",
     "defer_unknown",
     "mirror_live",
+    "verify_gone_and_fail",
     "stop_and_fail",
     "fail_after_bellhop_failed",
     "fail_without_stop",
@@ -98,7 +100,7 @@ def classify_exception(
 ) -> tuple[bool, str]:
     if isinstance(exc, TransientOpenError):
         return False, exc.reason
-    if isinstance(exc, (FileExistsError, ValueError, RecursionError)):
+    if isinstance(exc, (ValueError, RecursionError)):
         return True, permanent_reason
     if isinstance(exc, (TimeoutError, subprocess.TimeoutExpired)):
         return False, "timeout"
@@ -145,6 +147,16 @@ def observe_bellhop(status: BellhopReply) -> BellhopState:
     return "unknown"
 
 
+def observe_view(view: Snapshot | str) -> ViewState:
+    if isinstance(view, str):
+        return "unreachable"
+    if view.live is not None:
+        return "live"
+    if view.blocked:
+        return "blocked"
+    return "none"
+
+
 def decide_settlement(  # noqa: PLR0911, PLR0913
     record: StartRecord,
     effective: int,
@@ -153,7 +165,10 @@ def decide_settlement(  # noqa: PLR0911, PLR0913
     terminal: TerminalState,
     starter: TerminalState,
     bellhop: BellhopState,
+    view: ViewState,
 ) -> SettlementAction:
+    if view == "live":
+        return "mirror_live"
     if bellhop == "live":
         return "mirror_live"
     if bellhop in ("unreachable", "unknown"):
@@ -165,16 +180,16 @@ def decide_settlement(  # noqa: PLR0911, PLR0913
             return "keep_active"
         if record.tmux_server is None and starter in ("alive", "unknown"):
             return "keep_active"
-    if bellhop == "failed":
-        if record.tmux_server is not None and terminal == "unknown":
-            return "defer_unknown"
-        return (
-            "stop_and_fail"
-            if record.tmux_server is not None and terminal == "alive"
-            else "fail_after_bellhop_failed"
-        )
     if record.tmux_server is not None:
-        return "defer_unknown" if terminal == "unknown" else "stop_and_fail"
+        if terminal == "unknown":
+            return "defer_unknown"
+        if terminal == "gone":
+            return "verify_gone_and_fail"
+        if view in ("blocked", "unreachable"):
+            return "defer_unknown"
+        return "stop_and_fail" if now >= effective else "keep_active"
+    if bellhop == "failed":
+        return "fail_after_bellhop_failed"
     return "fail_without_stop"
 
 
@@ -806,6 +821,73 @@ def _settle_action_reason(bellhop: BellhopState, expired: bool) -> str:
     return "not_ready_timeout" if expired else "crashed"
 
 
+def _observe_view(ctx: _StartCtx) -> tuple[ViewState, str | None, str, str]:
+    timeout = ctx.budget.call_timeout()
+    if timeout <= 0:
+        return "unreachable", None, "lock_busy", "call deadline expired before checking live view"
+    try:
+        view = ctx.deps.bellhop.view(ctx.target.agent, timeout)
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        return "unreachable", None, "bellhop_unavailable", str(exc) or type(exc).__name__
+    state = observe_view(view)
+    if isinstance(view, str):
+        return state, None, "bellhop_unavailable", view
+    if state == "live":
+        return state, view.live, "", ""
+    if state == "blocked":
+        return state, None, "binding_unclear", view.blocked or "binding unclear"
+    return state, None, "", ""
+
+
+def _save_live_record(
+    ctx: _StartCtx, record: StartRecord, session_id: str, *, lock_save: bool
+) -> tuple[StartRecord | None, StartReply | None]:
+    if lock_save:
+        return _save_under_lock(ctx, record.attempt_id, state="live", session_id=session_id)
+    return _save_settled(ctx.target, record, ctx.now(), state="live", session_id=session_id), None
+
+
+def _view_guard_before_stop(
+    ctx: _StartCtx, record: StartRecord, *, bellhop: BellhopState, lock_save: bool
+) -> tuple[StartRecord | None, StartReply | None] | None:
+    view_state, view_live, defer_reason, view_detail = _observe_view(ctx)
+    now = ctx.now()
+    action = decide_settlement(
+        record,
+        now,
+        now,
+        terminal="alive",
+        starter="gone",
+        bellhop=bellhop,
+        view=view_state,
+    )
+    if action == "mirror_live" and view_live is not None:
+        return _save_live_record(ctx, record, view_live, lock_save=lock_save)
+    if action == "defer_unknown":
+        return None, _defer_unavailable(
+            now, defer_reason or "bellhop_unavailable", view_detail or "live view unavailable"
+        )
+    return None
+
+
+def _confirm_gone(
+    ctx: _StartCtx,
+    record: StartRecord,
+    *,
+    starter: bool = False,
+) -> TerminalState:
+    timeout = ctx.budget.call_timeout()
+    if timeout <= 0:
+        return "unknown"
+    try:
+        table = ctx.deps.processes(timeout)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return "unknown"
+    if starter:
+        return observe_starter(record, table, ctx.deps.self_pid())
+    return observe_terminal(record, table, ctx.deps.self_pid())
+
+
 def _apply_settlement_action(  # noqa: PLR0913
     ctx: _StartCtx,
     record: StartRecord,
@@ -819,10 +901,35 @@ def _apply_settlement_action(  # noqa: PLR0913
 ) -> tuple[StartRecord | None, StartReply | None]:
     now = ctx.now()
     effective = effective_deadline(record, ctx.target.tick_interval_secs, now)
+    prelim = decide_settlement(
+        record,
+        effective,
+        now,
+        terminal=obs_terminal,
+        starter=obs_starter,
+        bellhop=bellhop,
+        view="none",
+    )
+    view_state: ViewState = "none"
+    view_live: str | None = None
+    defer_reason = ""
+    view_detail = ""
+    if prelim == "stop_and_fail" and not already_stopped:
+        view_state, view_live, defer_reason, view_detail = _observe_view(ctx)
+        now = ctx.now()
+        effective = effective_deadline(record, ctx.target.tick_interval_secs, now)
     action = decide_settlement(
-        record, effective, now, terminal=obs_terminal, starter=obs_starter, bellhop=bellhop
+        record,
+        effective,
+        now,
+        terminal=obs_terminal,
+        starter=obs_starter,
+        bellhop=bellhop,
+        view=view_state,
     )
     if action == "mirror_live":
+        if view_live is not None:
+            return _save_live_record(ctx, record, view_live, lock_save=lock_save)
         return _mirror_attempt_state(
             ctx,
             record,
@@ -832,23 +939,31 @@ def _apply_settlement_action(  # noqa: PLR0913
             already_stopped=already_stopped,
         )
     if action == "defer_unknown":
-        reason = (
+        reason = defer_reason or (
             "terminal_stop_unverified"
             if obs_terminal == "unknown"
             or (record.socket is not None and record.tmux_server is None)
             else "bellhop_unavailable"
         )
         return None, _defer_unavailable(
-            now, reason, "cannot settle start while ownership or process state is unknown"
+            now,
+            reason,
+            view_detail or "cannot settle start while ownership or process state is unknown",
         )
     if action == "keep_active":
         return record, _active_reply(record, effective, now, wake=False)
+    if action == "verify_gone_and_fail" and _confirm_gone(ctx, record) != "gone":
+        return None, _defer_unavailable(
+            ctx.now(),
+            "process_table_unavailable",
+            "terminal did not confirm exited on second process check",
+        )
     expired = now >= effective
     fail_reason = _settle_action_reason(bellhop, expired)
     attempt = _attempt_dict(status)
     msg = (
         str(attempt.get("reason") or "failed")
-        if action == "fail_after_bellhop_failed"
+        if bellhop == "failed"
         else "attempt was not present in Bellhop"
         if bellhop == "unknown_attempt"
         else f"settled previous start: {fail_reason}"
@@ -859,9 +974,38 @@ def _apply_settlement_action(  # noqa: PLR0913
         (fail_reason, msg),
         notify_bellhop=(bellhop == "starting"),
         lock_save=lock_save,
-        already_stopped=already_stopped or action == "fail_without_stop",
+        already_stopped=already_stopped or action in ("fail_without_stop", "verify_gone_and_fail"),
     )
     return (saved, None) if saved is not None and not lock_save else (saved, reply)
+
+
+def _mirror_live_only(
+    ctx: _StartCtx,
+    record: StartRecord,
+    status: BellhopReply,
+    *,
+    lock_save: bool,
+    already_stopped: bool,
+) -> tuple[StartRecord | None, StartReply | None]:
+    bellhop = observe_bellhop(status)
+    if bellhop not in ("live", "failed"):
+        return None, _defer_unavailable(
+            ctx.now(),
+            "bellhop_unavailable",
+            status.error_message or "could not confirm settled attempt state",
+        )
+    if bellhop == "failed" and not already_stopped and record.tmux_server is not None:
+        guarded = _view_guard_before_stop(ctx, record, bellhop="failed", lock_save=lock_save)
+        if guarded is not None:
+            return guarded
+    return _mirror_attempt_state(
+        ctx,
+        record,
+        _attempt_dict(status),
+        lock_save=lock_save,
+        allow_live_only=True,
+        already_stopped=already_stopped,
+    )
 
 
 def _mirror_status(  # noqa: PLR0913
@@ -888,18 +1032,11 @@ def _mirror_status(  # noqa: PLR0913
         )
     bellhop = observe_bellhop(status)
     if allow_live_only:
-        if bellhop not in ("live", "failed"):
-            return None, _defer_unavailable(
-                ctx.now(),
-                "bellhop_unavailable",
-                status.error_message or "could not confirm settled attempt state",
-            )
-        return _mirror_attempt_state(
+        return _mirror_live_only(
             ctx,
             record,
-            _attempt_dict(status),
+            status,
             lock_save=lock_save,
-            allow_live_only=True,
             already_stopped=already_stopped,
         )
     if bellhop in ("unreachable", "unknown"):
@@ -957,6 +1094,47 @@ def _settle_sandbox_record(
     return saved, None
 
 
+def _settle_with_process_check(
+    ctx: _StartCtx, existing: StartRecord, effective: int, *, wake: bool
+) -> tuple[StartRecord | None, StartReply | None]:
+    table_timeout = ctx.budget.call_timeout()
+    table: Mapping[int, Process] | None = None
+    defer_reason = "process_table_unavailable"
+    defer_msg = "process list is incomplete"
+    if table_timeout <= 0:
+        defer_reason = "lock_busy"
+        defer_msg = "call deadline expired before checking process state"
+    else:
+        try:
+            table = ctx.deps.processes(table_timeout)
+        except (OSError, ValueError, subprocess.SubprocessError):
+            defer_msg = "could not inspect process list"
+    now = ctx.now()
+    if table is None or not is_complete_table(table, ctx.deps.self_pid()):
+        return None, _defer_unavailable(now, defer_reason, defer_msg)
+    terminal = observe_terminal(existing, table, ctx.deps.self_pid())
+    starter = observe_starter(existing, table, ctx.deps.self_pid())
+    if now < effective and not needs_settlement(existing, table, now):
+        return existing, _active_reply(existing, effective, now, wake=wake)
+    if (
+        now < effective
+        and existing.tmux_server is None
+        and existing.socket is None
+        and starter == "gone"
+    ):
+        confirmed = _confirm_gone(ctx, existing, starter=True)
+        now = ctx.now()
+        if confirmed == "alive":
+            return existing, _active_reply(existing, effective, now, wake=wake)
+        if confirmed == "unknown":
+            return None, _defer_unavailable(
+                now,
+                "process_table_unavailable",
+                "starter did not confirm exited on second process check",
+            )
+    return _mirror_status(ctx, existing, terminal=terminal, starter=starter)
+
+
 def settle_existing(
     target: StartTarget,
     existing: StartRecord,
@@ -972,26 +1150,7 @@ def settle_existing(
     effective = effective_deadline(existing, target.tick_interval_secs, now)
     if existing.state == "requested" and existing.sandboxed_request:
         return _settle_sandbox_record(target, existing, effective, now)
-    table_timeout = budget.call_timeout()
-    table: Mapping[int, Process] | None = None
-    defer_reason = "process_table_unavailable"
-    defer_msg = "process list is incomplete"
-    if table_timeout <= 0:
-        defer_reason = "lock_busy"
-        defer_msg = "call deadline expired before checking process state"
-    else:
-        try:
-            table = deps.processes(table_timeout)
-        except (OSError, ValueError, subprocess.SubprocessError):
-            defer_msg = "could not inspect process list"
-    now = ctx.now()
-    if table is None or not is_complete_table(table, deps.self_pid()):
-        return None, _defer_unavailable(now, defer_reason, defer_msg)
-    terminal = observe_terminal(existing, table, deps.self_pid())
-    starter = observe_starter(existing, table, deps.self_pid())
-    if now < effective and not needs_settlement(existing, table, now):
-        return existing, _active_reply(existing, effective, now, wake=wake)
-    return _mirror_status(ctx, existing, terminal=terminal, starter=starter)
+    return _settle_with_process_check(ctx, existing, effective, wake=wake)
 
 
 def _command_argv(
@@ -1511,7 +1670,9 @@ def _finish_ctx(target: StartTarget, deps: Deps) -> _StartCtx:
     return _StartCtx(target, deps, _budget(deps, deps.wall() + BELLHOP_CALL_SECONDS * 2))
 
 
-def _check_before_stop(ctx: _StartCtx, record: StartRecord) -> StartReply | None:
+def _check_before_stop(
+    ctx: _StartCtx, record: StartRecord, *, already_stopped: bool = False
+) -> StartReply | None:
     now = ctx.now()
     timeout = ctx.budget.call_timeout()
     if timeout <= 0:
@@ -1522,35 +1683,43 @@ def _check_before_stop(ctx: _StartCtx, record: StartRecord) -> StartReply | None
         status = ctx.deps.bellhop.status(ctx.target.agent, record.attempt_id, timeout)
     except (OSError, ValueError, subprocess.SubprocessError) as exc:
         return _defer_unavailable(ctx.now(), "bellhop_unavailable", str(exc) or type(exc).__name__)
-    if not status.unreachable and status.error_code == "attempt_unknown":
-        return None
-    if status.unreachable or not status.ok:
+    bellhop = observe_bellhop(status)
+    if bellhop in ("unreachable", "unknown"):
         return _defer_unavailable(
             ctx.now(), "bellhop_unavailable", status.error_message or "Bellhop could not be reached"
         )
-    attempt = _attempt_dict(status)
-    if attempt.get("state") == "starting":
+    if not already_stopped and record.tmux_server is not None and bellhop != "live":
+        guarded = _view_guard_before_stop(ctx, record, bellhop=bellhop, lock_save=True)
+        if guarded is not None:
+            return guarded[1]
+    if bellhop in ("unknown_attempt", "starting"):
         return None
     _settled, reply = _mirror_attempt_state(
-        ctx, record, attempt, lock_save=True, allow_live_only=True
+        ctx,
+        record,
+        _attempt_dict(status),
+        lock_save=True,
+        allow_live_only=True,
+        already_stopped=already_stopped,
     )
     return reply or _defer_unavailable(ctx.now(), "bellhop_unavailable", "start not settled")
 
 
-def _fail_complete_after_check(
-    ctx: _StartCtx,
-    record: StartRecord,
-    code: str,
-    message: str,
-    *,
-    notify_bellhop: bool,
-) -> tuple[bool, StartReply | None]:
-    if (already := _check_before_stop(ctx, record)) is not None:
-        return True, already
-    _saved, outcome = _fail_attempt(
-        ctx, record, (code, message), notify_bellhop=notify_bellhop, lock_save=True
-    )
-    return True, outcome
+def _handle_attempt_settled(ctx: _StartCtx, record: StartRecord) -> tuple[bool, StartReply | None]:
+    timeout = ctx.budget.call_timeout()
+    if timeout <= 0:
+        return False, None
+    try:
+        status = ctx.deps.bellhop.status(ctx.target.agent, record.attempt_id, timeout)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return False, None
+    bellhop = observe_bellhop(status)
+    if bellhop == "live" and isinstance(sid := _attempt_dict(status).get("session_id"), str):
+        _saved, live = _save_live_record(ctx, record, sid, lock_save=True)
+        return True, live
+    if bellhop == "failed":
+        return False, _failed("crashed", str(_attempt_dict(status).get("reason") or "failed"))
+    return False, None
 
 
 def _handle_complete_error(
@@ -1559,19 +1728,10 @@ def _handle_complete_error(
     if reply.unreachable or reply.error_code in RETRYABLE_COMPLETE_CODES:
         return False, None
     if reply.error_code == "attempt_settled":
-        settled, status_reply = _mirror_status(ctx, record, lock_save=True, allow_live_only=True)
-        done = settled is not None or (
-            status_reply is not None
-            and status_reply.reason in ("superseded", "terminal_stop_unverified")
-        )
-        return (True, status_reply) if done else (False, None)
+        return _handle_attempt_settled(ctx, record)
     if reply.error_code == "attempt_expired":
-        return _fail_complete_after_check(
-            ctx,
-            record,
-            "not_ready_timeout",
-            reply.error_message or "attempt passed its deadline",
-            notify_bellhop=False,
+        return True, _failed(
+            "not_ready_timeout", reply.error_message or "attempt passed its deadline"
         )
     if not classify_bellhop_code(reply.error_code):
         return False, None
@@ -1582,9 +1742,7 @@ def _handle_complete_error(
         if reply.error_code == "attempt_mismatch"
         else "complete_failed"
     )
-    return _fail_complete_after_check(
-        ctx, record, code, reply.error_message or code, notify_bellhop=True
-    )
+    return False, _failed(code, reply.error_message or code)
 
 
 def _complete_or_fail_once(
@@ -1630,14 +1788,7 @@ def _lookup_session_id(
         return None, live
     if state == "failed":
         msg = str(attempt.get("reason") or "attempt failed")
-        _saved, failed = _fail_attempt(
-            _finish_ctx(target, deps),
-            record,
-            ("crashed", msg),
-            notify_bellhop=False,
-            lock_save=True,
-        )
-        return None, failed
+        return None, _failed("crashed", msg)
     sid = attempt.get("session_id")
     return (sid if isinstance(sid, str) and sid else None), None
 
@@ -1650,6 +1801,70 @@ def _settled_finish_reply(record: StartRecord) -> StartReply | None:
     return None
 
 
+def _poll_exited_terminal(
+    target: StartTarget, record: StartRecord, deps: Deps, deadline: float
+) -> StartReply | None:
+    left = deadline - deps.wall()
+    try:
+        confirm = deps.processes(min(BELLHOP_CALL_SECONDS, left)) if left > 0 else {}
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+    if observe_terminal(record, confirm, deps.self_pid()) != "gone":
+        return None
+    ctx = _finish_ctx(target, deps)
+    if (already := _check_before_stop(ctx, record, already_stopped=True)) is not None:
+        return already
+    _saved, failed = _fail_attempt(
+        ctx,
+        record,
+        ("exited_before_ready", "private tmux server exited before session became ready"),
+        notify_bellhop=True,
+        lock_save=True,
+        already_stopped=True,
+    )
+    return failed
+
+
+def _poll_attempt_once(  # noqa: PLR0913
+    target: StartTarget,
+    record: StartRecord,
+    *,
+    expected_session: str | None,
+    pane_pid: int,
+    table: Mapping[int, Process],
+    deps: Deps,
+    deadline: float,
+) -> tuple[StartReply | None, tuple[str, str] | None, bool]:
+    session_id = expected_session
+    error: tuple[str, str] | None = None
+    with suppress(OSError, ValueError, RuntimeError, subprocess.SubprocessError):
+        if session_id is None and (left := deadline - deps.wall()) > 0:
+            session_id, lookup_reply = _lookup_session_id(
+                target, record, deps, min(BELLHOP_CALL_SECONDS, left)
+            )
+            if lookup_reply is not None:
+                if lookup_reply.outcome == "already_running" or lookup_reply.reason == "superseded":
+                    return lookup_reply, None, False
+                error = (
+                    lookup_reply.reason or "crashed",
+                    lookup_reply.message or "attempt failed",
+                )
+        if session_id is not None and is_complete_table(table, deps.self_pid()):
+            done, reply = _complete_or_fail_once(
+                target, record, (session_id, pane_pid, table), deps, deadline
+            )
+            if reply is not None:
+                if done and (reply.outcome != "failed" or reply.reason == "superseded"):
+                    return reply, None, False
+                if reply.outcome == "failed":
+                    return (
+                        None,
+                        (reply.reason or "complete_failed", reply.message or "complete_failed"),
+                        done,
+                    )
+    return None, error, False
+
+
 def _poll_finish(
     target: StartTarget, record: StartRecord, pane_pid: int, server_pid: int, deps: Deps
 ) -> StartReply:
@@ -1658,6 +1873,7 @@ def _poll_finish(
     expected_session = record.session_id if record.harness in ("claude", "pi") else None
     deadline = effective_deadline(record, target.tick_interval_secs, int(deps.wall()))
     self_pid = deps.self_pid()
+    last_error: tuple[str, str] | None = None
     while (remaining := deadline - deps.wall()) > 0:
         try:
             table = deps.processes(min(BELLHOP_CALL_SECONDS, remaining))
@@ -1665,51 +1881,34 @@ def _poll_finish(
             deps.sleep(min(POLL_SECONDS, max(0.0, deadline - deps.wall())))
             continue
         if observe_terminal(record, table, self_pid) == "gone" and record.tmux_server is not None:
-            left = deadline - deps.wall()
-            try:
-                confirm = deps.processes(min(BELLHOP_CALL_SECONDS, left)) if left > 0 else {}
-            except (OSError, ValueError, subprocess.SubprocessError):
-                confirm = {}
-            if observe_terminal(record, confirm, self_pid) == "gone":
-                ctx = _finish_ctx(target, deps)
-                if (already := _check_before_stop(ctx, record)) is not None:
-                    return already
-                _saved, failed = _fail_attempt(
-                    ctx,
-                    record,
-                    (
-                        "exited_before_ready",
-                        "private tmux server exited before session became ready",
-                    ),
-                    notify_bellhop=True,
-                    lock_save=True,
-                    already_stopped=True,
-                )
-                return failed
-        session_id = expected_session
-        with suppress(OSError, ValueError, RuntimeError, subprocess.SubprocessError):
-            if session_id is None and (left := deadline - deps.wall()) > 0:
-                session_id, settled_reply = _lookup_session_id(
-                    target, record, deps, min(BELLHOP_CALL_SECONDS, left)
-                )
-                if settled_reply is not None:
-                    return settled_reply
-            if session_id is not None and is_complete_table(table, self_pid):
-                done, reply = _complete_or_fail_once(
-                    target, record, (session_id, pane_pid, table), deps, deadline
-                )
-                if done and reply is not None:
-                    return reply
+            exited = _poll_exited_terminal(target, record, deps, deadline)
+            if exited is not None:
+                return exited
+        done_reply, step_error, expired_early = _poll_attempt_once(
+            target,
+            record,
+            expected_session=expected_session,
+            pane_pid=pane_pid,
+            table=table,
+            deps=deps,
+            deadline=deadline,
+        )
+        if done_reply is not None:
+            return done_reply
+        if step_error is not None:
+            last_error = step_error
+        if expired_early:
+            break
         deps.sleep(min(POLL_SECONDS, max(0.0, deadline - deps.wall())))
     ctx = _finish_ctx(target, deps)
     if (already := _check_before_stop(ctx, record)) is not None:
         return already
+    reason, msg = last_error or (
+        "not_ready_timeout",
+        f"attempt {attempt_id} did not become ready before deadline",
+    )
     _saved, timed_out = _fail_attempt(
-        ctx,
-        record,
-        ("not_ready_timeout", f"attempt {attempt_id} did not become ready before deadline"),
-        notify_bellhop=True,
-        lock_save=True,
+        ctx, record, (reason, msg), notify_bellhop=True, lock_save=True
     )
     return timed_out
 
@@ -1900,6 +2099,7 @@ __all__ = [
     "observe_bellhop",
     "observe_starter",
     "observe_terminal",
+    "observe_view",
     "parse_wake_request",
     "safe_message",
     "sandbox_request_deadline",

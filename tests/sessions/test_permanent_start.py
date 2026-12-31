@@ -597,9 +597,53 @@ def test_point_b_failed_finish_stops_terminal_before_fail_and_unverified_blocks_
         stops=stops_w,
     )
     wrong = finish_attempt(target, "att-wrong", 210, 200, deps_w)
+    assert clock.wall() >= now + 10
     assert wrong.outcome == "failed" and wrong.reason == "wrong_session"
     assert [r.attempt_id for r in stops_w] == ["att-wrong"]
     assert ("fail", "demo", "att-wrong", "wrong_session") in bh_wrong.calls
+
+
+def test_complete_mismatch_then_success_never_stops_before_deadline(tmp_path: Path) -> None:
+    target = _target(tmp_path)
+    clock = Clock()
+    now = int(clock.wall())
+    start_record.save(
+        target.state_dir,
+        StartRecord(
+            agent="demo",
+            attempt_id="att-mm-ok",
+            state="opening",
+            source="wake",
+            harness="claude",
+            created_at=now,
+            deadline=now + 120,
+            updated_at=now,
+            session_id="sess-ok",
+            socket=str(target.runtime_dir / "claude-demo-att-mm-ok.tmux"),
+            tmux_server=Generation(200, now),
+            starter=Generation(300, now),
+        ),
+    )
+    replies = iter(
+        [
+            BellhopReply(False, {}, "attempt_mismatch", "wrong session"),
+            BellhopReply(True, {"status": "ok"}),
+        ]
+    )
+    bh = FakeBellhop()
+    bh.complete = lambda *_a: next(replies)  # type: ignore[method-assign]
+    stops: list[StartRecord] = []
+    deps = _deps(
+        bh,
+        clock,
+        hls={"sessions": [{"session": {"id": "sess-ok"}, "process": {"pid": 211}}]},
+        stop_result="stopped",
+        stops=stops,
+    )
+    res = finish_attempt(target, "att-mm-ok", 210, 200, deps)
+    assert res.outcome == "already_running" and res.session_id == "sess-ok"
+    assert clock.wall() < now + 120
+    assert not stops
 
 
 def test_point_c_save_failure_after_open_stops_owned_terminal(
@@ -1326,7 +1370,7 @@ def test_living_terminal_blocks_settlement_and_gone_terminal_settles_at_once(
         source="clock",
     )
     assert reply_gone.outcome == "started" and reply_gone.attempt_id == "att-after-gone"
-    assert [r.attempt_id for r in stops_gone] == ["att-gone-srv"]
+    assert not stops_gone
     assert ("fail", "demo", "att-gone-srv", "crashed") in bh_gone.calls
 
 
@@ -1375,9 +1419,37 @@ def test_binding_unclear_defers_and_keeps_sandbox_request(tmp_path: Path) -> Non
         ("opening_no_tmux_server_legacy", "starting", "no_starter", "deferred", 0, 0),
         ("opening_legacy_bellhop_failed", "failed", "no_starter", "deferred", 0, 0),
         ("opening_with_server_alive_no_finisher", "starting", "server_only", "deferred", 0, 0),
-        ("opening_with_server_gone_alive_starter", "starting", "starter_only", "started", 1, 1),
+        ("opening_with_server_gone_alive_starter", "starting", "starter_only", "started", 0, 1),
+        (
+            "opening_first_ps_missing_server_second_alive",
+            "starting",
+            "flaky_server",
+            "deferred",
+            0,
+            0,
+        ),
+        (
+            "pre_first_ps_missing_starter_second_alive",
+            "starting",
+            "flaky_starter",
+            "deferred",
+            0,
+            0,
+        ),
+        ("opening_both_ps_missing_server", "starting", "starter_only", "started", 0, 1),
         ("opening_with_server_past_deadline_alive", "starting", "expired_server", "started", 1, 1),
         ("opening_after_bellhop_failed_expired", "failed", "expired_server", "started", 1, 1),
+        ("opening_pruned_attempt_view_live", "unknown", "expired_server", "already_running", 0, 0),
+        (
+            "opening_bellhop_failed_rebound_view_live",
+            "failed",
+            "expired_server",
+            "already_running",
+            0,
+            0,
+        ),
+        ("opening_expired_view_unreachable", "starting", "expired_server", "deferred", 0, 0),
+        ("opening_expired_view_blocked", "starting", "expired_server", "deferred", 0, 0),
         ("opening_with_server_incomplete_ps", "starting", "empty_table", "deferred", 0, 0),
         ("opening_after_complete_live", "live", "starter_only", "already_running", 0, 0),
         ("opening_after_complete_live_expired", "live", "expired_server", "already_running", 0, 0),
@@ -1487,6 +1559,45 @@ def test_crash_between_every_two_saves_matrix(  # noqa: PLR0913, PLR0917
             tmux_server=Generation(200, created),
             starter=Generation(100, now),
         ),
+        "opening_first_ps_missing_server_second_alive": StartRecord(
+            agent="demo",
+            attempt_id="old-att",
+            state="opening",
+            source="wake",
+            harness="claude",
+            created_at=created,
+            deadline=deadline,
+            updated_at=created,
+            session_id="old-sess",
+            socket=sock,
+            tmux_server=Generation(200, created),
+            starter=Generation(888, created),
+        ),
+        "pre_first_ps_missing_starter_second_alive": StartRecord(
+            agent="demo",
+            attempt_id="old-att",
+            state="requested",
+            source="wake",
+            harness="claude",
+            created_at=created,
+            deadline=deadline,
+            updated_at=created,
+            starter=Generation(888, created),
+        ),
+        "opening_both_ps_missing_server": StartRecord(
+            agent="demo",
+            attempt_id="old-att",
+            state="opening",
+            source="wake",
+            harness="claude",
+            created_at=created,
+            deadline=deadline,
+            updated_at=created,
+            session_id="old-sess",
+            socket=sock,
+            tmux_server=Generation(200, created),
+            starter=Generation(888, created),
+        ),
         "opening_with_server_past_deadline_alive": StartRecord(
             agent="demo",
             attempt_id="old-att",
@@ -1530,6 +1641,62 @@ def test_crash_between_every_two_saves_matrix(  # noqa: PLR0913, PLR0917
             starter=Generation(888, created),
         ),
         "opening_after_bellhop_failed_expired": StartRecord(
+            agent="demo",
+            attempt_id="old-att",
+            state="opening",
+            source="wake",
+            harness="claude",
+            created_at=created,
+            deadline=deadline,
+            updated_at=created,
+            session_id="old-sess",
+            socket=sock,
+            tmux_server=Generation(200, created),
+            starter=Generation(888, created),
+        ),
+        "opening_pruned_attempt_view_live": StartRecord(
+            agent="demo",
+            attempt_id="old-att",
+            state="opening",
+            source="wake",
+            harness="claude",
+            created_at=created,
+            deadline=deadline,
+            updated_at=created,
+            session_id="old-sess",
+            socket=sock,
+            tmux_server=Generation(200, created),
+            starter=Generation(888, created),
+        ),
+        "opening_bellhop_failed_rebound_view_live": StartRecord(
+            agent="demo",
+            attempt_id="old-att",
+            state="opening",
+            source="wake",
+            harness="claude",
+            created_at=created,
+            deadline=deadline,
+            updated_at=created,
+            session_id="old-sess",
+            socket=sock,
+            tmux_server=Generation(200, created),
+            starter=Generation(888, created),
+        ),
+        "opening_expired_view_unreachable": StartRecord(
+            agent="demo",
+            attempt_id="old-att",
+            state="opening",
+            source="wake",
+            harness="claude",
+            created_at=created,
+            deadline=deadline,
+            updated_at=created,
+            session_id="old-sess",
+            socket=sock,
+            tmux_server=Generation(200, created),
+            starter=Generation(888, created),
+        ),
+        "opening_expired_view_blocked": StartRecord(
             agent="demo",
             attempt_id="old-att",
             state="opening",
@@ -1649,40 +1816,26 @@ def test_crash_between_every_two_saves_matrix(  # noqa: PLR0913, PLR0917
         },
         "empty_table": {},
     }
-    if bellhop_state == "live":
-        status_reply: BellhopReply | None = BellhopReply(
-            True,
-            {
-                "status": "ok",
-                "attempt": {"attempt_id": "old-att", "state": "live", "session_id": "old-sess"},
-            },
-        )
-        view_res = Snapshot("old-sess", frozenset({"old-sess"}))
-    elif bellhop_state == "failed":
-        status_reply = BellhopReply(
-            True,
-            {"status": "ok", "attempt": {"attempt_id": "old-att", "state": "failed"}},
-        )
-        view_res = Snapshot(None, frozenset())
-    elif bellhop_state == "starting":
-        status_reply = BellhopReply(
-            True, {"status": "ok", "attempt": {"attempt_id": "old-att", "state": "starting"}}
-        )
-        view_res = Snapshot(None, frozenset())
-    else:
-        status_reply = None
-        view_res = Snapshot(None, frozenset())
-    bh = FakeBellhop(view_result=view_res, status_reply=status_reply)
+    bh = _matrix_bellhop(step, bellhop_state)
     stops: list[StartRecord] = []
     opened: list[tuple[str, ...]] = []
-    deps = _deps(
-        bh,
-        clock,
-        table=tables[table_mode],
-        stop_result="stopped" if table_mode == "expired_server" else "gone",
-        stops=stops,
-        opened_argv=opened,
-        attempt_id="new-att",
+    deps = Deps(
+        **{
+            **_deps(
+                bh,
+                clock,
+                table=tables.get(table_mode),
+                stop_result="stopped" if table_mode == "expired_server" else "gone",
+                stops=stops,
+                opened_argv=opened,
+                attempt_id="new-att",
+            ).__dict__,
+            **(
+                {"processes": _flaky_processes(table_mode, now, created)}
+                if table_mode in ("flaky_server", "flaky_starter")
+                else {}
+            ),
+        }
     )
     reply = start_permanent(target, deps, source="clock")
     assert reply.outcome == expected_outcome
@@ -1690,9 +1843,58 @@ def test_crash_between_every_two_saves_matrix(  # noqa: PLR0913, PLR0917
     assert len(opened) == max_sessions
     if bellhop_state in ("live", "failed") or expected_outcome == "deferred":
         assert all(c[0] != "fail" for c in bh.calls)
-    if step in ("opening_after_complete_live", "opening_after_complete_live_expired"):
+    if step in (
+        "opening_after_complete_live",
+        "opening_after_complete_live_expired",
+        "opening_pruned_attempt_view_live",
+        "opening_bellhop_failed_rebound_view_live",
+    ):
         saved_after = start_record.load(target.state_dir, "demo")
         assert saved_after is not None and saved_after.state == "live"
+
+
+def _matrix_bellhop(step: str, bellhop_state: str) -> FakeBellhop:
+    statuses: dict[str, BellhopReply | None] = {
+        "live": BellhopReply(
+            True,
+            {
+                "status": "ok",
+                "attempt": {"attempt_id": "old-att", "state": "live", "session_id": "old-sess"},
+            },
+        ),
+        "failed": BellhopReply(
+            True, {"status": "ok", "attempt": {"attempt_id": "old-att", "state": "failed"}}
+        ),
+        "starting": BellhopReply(
+            True, {"status": "ok", "attempt": {"attempt_id": "old-att", "state": "starting"}}
+        ),
+    }
+    views: dict[str, Snapshot | str] = {
+        "opening_pruned_attempt_view_live": Snapshot("pruned-live", frozenset({"pruned-live"})),
+        "opening_bellhop_failed_rebound_view_live": Snapshot(
+            "rebound-live", frozenset({"rebound-live"})
+        ),
+        "opening_expired_view_unreachable": "bellhop view down",
+        "opening_expired_view_blocked": Snapshot(None, frozenset(), blocked="unclear"),
+    }
+    default_view = (
+        Snapshot("old-sess", frozenset({"old-sess"}))
+        if bellhop_state == "live"
+        else Snapshot(None, frozenset())
+    )
+    return FakeBellhop(
+        view_result=views.get(step, default_view), status_reply=statuses.get(bellhop_state)
+    )
+
+
+def _flaky_processes(
+    table_mode: str, now: int, created: int
+) -> Callable[[float], Mapping[int, Process]]:
+    missing = {1: _proc(1, now, parent=0), 100: _proc(100, now)}
+    pid = 200 if table_mode == "flaky_server" else 888
+    present = {1: _proc(1, now, parent=0), 100: _proc(100, now), pid: _proc(pid, created)}
+    seq = iter([missing, present])
+    return lambda _to: next(seq, present)
 
 
 def test_single_classification_table_for_codes_and_exceptions(
@@ -1750,7 +1952,7 @@ def test_single_classification_table_for_codes_and_exceptions(
         ),
         source="clock",
     )
-    assert r_exists.outcome == "failed" and r_exists.reason == "spawn_failed"
+    assert r_exists.outcome == "deferred" and r_exists.reason == "spawn_unavailable"
     assert not stops
 
     relay_target = StartTarget(
