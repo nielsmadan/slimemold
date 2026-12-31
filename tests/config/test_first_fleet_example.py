@@ -1,5 +1,6 @@
 import re
 import tomllib
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -21,9 +22,16 @@ def test_getting_started_shows_the_example_file(path: Path) -> None:
     assert path.read_text(encoding="utf-8") in blocks
 
 
-def test_slimemold_accepts_the_example() -> None:
+def test_slimemold_accepts_the_example(tmp_path: Path) -> None:
     home = Path("/home/example")
-    settings = load_settings(EXAMPLE / "config/config.toml", account_home=home)
+    program = tmp_path / "bin/slimemold"
+    program.parent.mkdir(parents=True)
+    program.write_text("#!/bin/sh\n", encoding="utf-8")
+    program.chmod(0o700)
+    settings = replace(
+        load_settings(EXAMPLE / "config/config.toml", account_home=home),
+        program=program,
+    )
     launcher = parse_launcher_file(
         tomllib.loads((EXAMPLE / "config/launcher.toml").read_text(encoding="utf-8")), home, ""
     )
