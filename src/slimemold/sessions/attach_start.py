@@ -26,7 +26,7 @@ TIMED_OUT = 4
 UNAVAILABLE = 69
 PAUSED = 75
 INTERRUPTED = 130
-UNCLEAR = 'check it as "An agent that stays unclear" in the README describes'
+UNCLEAR = 'check it as "An agent that stays unclear" in docs/reference.md describes'
 SEE_SESSIONS = "see slimemold sessions"
 
 
