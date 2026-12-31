@@ -9,7 +9,7 @@ from pathlib import Path
 
 from slimemold.config import service_policy
 from slimemold.runtime import process_group
-from slimemold.runtime.files import replace_file
+from slimemold.runtime.files import installed_in, replace_file
 from slimemold.runtime.layout import HOME_KEYS, Agent, Engine, required_string, valid_name
 from slimemold.scheduler.nudge import NudgeSettings, parse_nudge
 
@@ -154,10 +154,40 @@ def home_variables(agent: Agent, settings: Settings) -> str:
     return ", ".join(f"{key} = {quoted(home)}" for key, home in homes.items())
 
 
+def executable_program(program: Path) -> Path:
+    if process_group.executable_identity(program) is None:
+        raise ValueError(f"program: expected an executable file: {program}")
+    return program
+
+
+def installed_program(program: Path) -> bool:
+    try:
+        target = program.resolve(strict=True)
+    except OSError:
+        return False
+    runtime = target.parent.parent
+    packaged = runtime.glob("lib/python*/site-packages/slimemold/launch.py")
+    return (
+        target.name == "slimemold"
+        and target.parent.name == "bin"
+        and process_group.executable_identity(target) is not None
+        and process_group.executable_identity(runtime / "bin/python") is not None
+        and any(
+            installed_in(runtime, launcher)
+            # Releases up to 0.6.2 have launch.py but not the command the entries call.
+            and launcher.with_name("commands").joinpath("launch.py").is_file()
+            for launcher in packaged
+        )
+    )
+
+
 def slimemold_program(configured: Path | None) -> Path:
     if configured is not None:
-        if process_group.executable_identity(configured) is None:
-            raise ValueError(f"program: expected an executable file: {configured}")
+        if not installed_program(executable_program(configured)):
+            raise ValueError(
+                f"program: {configured} is not the slimemold of an installed Slime Mold with the "
+                "`launch` command; set program to one, or remove the setting"
+            )
         return configured
     called = Path(sys.argv[0]).absolute()
     on_path = shutil.which("slimemold")
@@ -168,15 +198,22 @@ def slimemold_program(configured: Path | None) -> Path:
     )
     for candidate in candidates:
         # The path keeps its links, so an entry follows the next deploy.
-        if process_group.executable_identity(candidate) is not None:
+        if installed_program(candidate):
             return candidate
-    raise ValueError("cannot locate the slimemold executable; set program in the sync config")
+    raise ValueError(
+        "cannot locate an installed slimemold with the `launch` command (a checkout's .venv "
+        "cannot start agents); run sync with one or set program to it in the sync config"
+    )
 
 
 def launch_prefix(settings: Settings, harness: str) -> list[str]:
     if settings.wrapper_dir is not None:
         return [str(settings.wrapper_dir / f"fleet-{harness}")]
-    program = slimemold_program(settings.program)
+    program = (
+        slimemold_program(None)
+        if settings.program is None
+        else executable_program(settings.program)
+    )
     return [str(program), "launch", "--config", str(settings.built_in_launcher), harness]
 
 

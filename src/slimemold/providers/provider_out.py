@@ -152,8 +152,10 @@ def moved_on(config: Path, settings: Settings, agents: Sequence[Agent]) -> str |
 def with_program(directory: Path, settings: Settings, *, deliberate: bool) -> Settings:
     if settings.wrapper_dir is not None:
         return settings
-    if deliberate or settings.program is not None:
+    if deliberate:
         return replace(settings, program=slimemold_program(settings.program))
+    if settings.program is not None:
+        return settings
     # The clock runs by a versioned path, which must not get into the entries.
     raw = read_file(directory / PROGRAM, PROGRAM_LIMIT)
     if raw is None:

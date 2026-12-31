@@ -12,6 +12,7 @@ from typing import Literal
 from uuid import UUID, uuid4
 
 from slimemold.adapters.codex.codex_host import HOOK_TRUST
+from slimemold.runtime.files import installed_in
 from slimemold.runtime.launch_records import AGENT, LAUNCH
 from slimemold.runtime.layout import valid_name
 from slimemold.runtime.self_exit import SIDE_SESSION
@@ -66,12 +67,7 @@ class _Invocation:
 
 
 def runtime_python(prefix: Path, origin: Path, *, isolated: bool) -> Path:
-    try:
-        pinned = prefix.is_absolute() and prefix.resolve(strict=True) == prefix and prefix.is_dir()
-        installed = origin.resolve(strict=True).is_relative_to(prefix)
-    except (OSError, ValueError):
-        pinned = installed = False
-    if not (isolated and pinned and installed):
+    if not (isolated and installed_in(prefix, origin)):
         raise StartHeld(
             "unavailable", "expected an isolated Slime Mold package in the resolved runtime"
         )
