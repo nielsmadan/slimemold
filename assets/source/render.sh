@@ -12,9 +12,9 @@ for theme in light dark; do
   "$chrome" --headless=new --disable-gpu --hide-scrollbars --virtual-time-budget=1500 \
     --user-data-dir="$work/profile-$theme" --force-device-scale-factor=2 \
     --default-background-color=00000000 --window-size=1280,1150 \
-    --screenshot="$work/overview-$theme.png" "file://$work/overview-$theme.svg" >/dev/null 2>&1 || true
-  [ -s "$work/overview-$theme.png" ] || { echo "no picture for $theme" >&2; exit 1; }
+    --screenshot="$work/overview-$theme.png" "file://$work/overview-$theme.svg" >"$work/chrome.log" 2>&1 &&
+    [ -s "$work/overview-$theme.png" ] || { cat "$work/chrome.log" >&2; echo "no picture for $theme" >&2; exit 1; }
   # Some Chrome builds draw less than the window height, so the window is taller than the picture.
   sips --cropToHeightWidth 1900 2560 --cropOffset 1 0 "$work/overview-$theme.png" >/dev/null
-  mv "$work/overview-$theme.png" "$out/"
 done
+mv "$work/overview-light.png" "$work/overview-dark.png" "$out/"
