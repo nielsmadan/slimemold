@@ -324,7 +324,7 @@ def child_environment(
     homes = {
         HOME_VARIABLES[name]: str(profile.home)
         for name, profile in launch.file.harnesses.items()
-        if name != "antigravity"
+        if name != "antigravity" and (name != "opencode" or launch.harness == "opencode")
     }
     return {
         **handoff.process,

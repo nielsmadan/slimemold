@@ -64,7 +64,6 @@ def shared_env(site: Installation) -> dict[str, str]:
         "CLAUDE_CONFIG_DIR": str(site.home / "homes/claude"),
         "CODEX_HOME": str(site.home / "homes/codex"),
         "PI_CODING_AGENT_DIR": str(site.home / "homes/pi/agent"),
-        "OPENCODE_CONFIG_DIR": str(site.home / "homes/opencode"),
         "FIXTURE_STORE": str(site.store),
         "FIXTURE_FIXED": "every harness",
         "FIXTURE_GITCONFIG": str(site.home / "gitconfig"),
@@ -210,6 +209,7 @@ def test_opencode_gets_its_command_isolation_env_and_db(site: Installation) -> N
     assert result.env == {
         **shared_env(site),
         **secrets("FIXTURE_GIT_TOKEN"),
+        "OPENCODE_CONFIG_DIR": str(site.home / "homes/opencode"),
         "OPENCODE_DB": str(site.home / "homes/opencode/opencode.db"),
         "OPENCODE_CONFIG_CONTENT": json.dumps(
             {"model": "provider/model#high", "instructions": [str(site.prompt)]}
@@ -236,6 +236,18 @@ def test_opencode_gets_its_command_isolation_env_and_db(site: Installation) -> N
         "model": "provider/model",
         "instructions": [str(site.prompt)],
     }
+
+
+@pytest.mark.parametrize("launch", LAUNCHES)
+def test_only_opencode_gets_its_config_directory_and_database(
+    site: Installation, launch: str
+) -> None:
+    result = site.launch(launch)
+    home = site.home / "homes/opencode"
+    paired = {"OPENCODE_CONFIG_DIR": str(home), "OPENCODE_DB": str(home / "opencode.db")}
+    assert {name: value for name, value in result.env.items() if name in paired} == (
+        paired if launch == "opencode" else {}
+    )
 
 
 def test_opencode_identity_env_overrides_harness_env(site: Installation) -> None:

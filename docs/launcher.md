@@ -62,7 +62,9 @@ Codex, whose command line takes none.
   environment (overriding `[opencode.env]`). `OPENCODE_CONFIG_CONTENT` and `OPENCODE_CONFIG_DIR`
   are reserved and cannot be set in the launcher file; installations can set `OPENCODE_DB` under
   `[opencode.env]` to isolate the session database from personal configuration while keeping `HOME`
-  and `XDG_*` intact.
+  and `XDG_*` intact. Only an OpenCode launch gets `OPENCODE_CONFIG_DIR` and `[opencode.env]`, so
+  an `opencode` command run inside another harness sees neither the configured directory nor its
+  database.
 
 The stages pass the arguments on unread, and `plan_launch` in `sessions/launcher.py` alone turns them into
 a command, an identity and join hints. Besides the form that Bellhop uses, which starts a new
@@ -557,6 +559,7 @@ neither, it uses the prompt file's stem and a fresh ID of 32 lowercase hex digit
 
 The wrapper owns harness homes, the executable search path, caller terminal metadata, Git identity,
 credential selection and injection, and any hold log. Build an explicit environment for the child.
+Set `OPENCODE_CONFIG_DIR`, and `OPENCODE_DB` if you use it, together and only for the `opencode` role.
 Preserve the account `HOME` and configured `XDG_STATE_HOME` used by the same Bellhop and clock
 instance through injection; bindings and launch records depend on them. The remote Codex UI gets
 neither provider nor Git credentials, even when the injector provides both. Don't forward an injected `SLIMEMOLD_PYTHON` override to Pi: the installed extension can
