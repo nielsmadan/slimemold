@@ -49,6 +49,8 @@ fail_under = 80
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "--strict-config --strict-markers"
+# Each test removes its own folder; otherwise a later run spends minutes deleting them.
+tmp_path_retention_policy = "failed"
 filterwarnings = ["error"]
 markers = [
     "host_capability: tests requiring host kernel capabilities unavailable inside an outer sandbox (nested macOS sandbox-exec or setpriority)",
