@@ -16,16 +16,17 @@ the programs that start them, give them work and notice when something breaks.
 
 > [!WARNING]
 > **Slime Mold is pre-alpha.** It runs on one Mac today. Commands, files and formats change without
-> notice. You can read the code and follow along, but it is not ready for you to install.
+> notice. You can try it with [Getting started](docs/user/getting-started.md), but do not depend on
+> it yet.
 
 ## The plan
 
 1. **Building blocks** for a software factory. The ones listed below exist today and are still
    changing.
-2. **A guide on setup.** Planned.
-3. **Example configurations** to get started. Planned. Today there are only sample files for single
-   parts, such as the [launcher](docs/launcher.example.toml) and the
-   [clock](docs/clock-service.example.toml).
+2. **A guide on setup.** [Getting started](docs/user/getting-started.md) takes you to a first agent
+   and a first spore. The [other guides](docs/user/README.md) are planned.
+3. **Example configurations** to get started. The first is
+   [`examples/first-fleet`](examples/first-fleet), the one from Getting started; more are planned.
 
 From there you continue on your own: change the agents, the rules and the schedule until the factory
 fits your work.
@@ -118,6 +119,8 @@ Lightbooth.
 
 ## Documentation
 
+- [Getting started](docs/user/getting-started.md): from nothing to a first agent and a first spore
+- [User guides](docs/user/README.md): all guides, those still planned included
 - [Reference](docs/reference.md): every command and file, in detail
 - [Documentation map](docs/overview.md): all other documents
 - [Slime Mold diaries](https://nlsmdn.com/series/slimemold-diaries/): a blog series on how it is built

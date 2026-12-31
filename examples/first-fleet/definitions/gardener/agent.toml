@@ -1,0 +1,4 @@
+harness = "claude"
+model = "haiku"
+effort = "low"
+wake = "09:00"
