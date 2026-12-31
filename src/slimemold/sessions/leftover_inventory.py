@@ -38,7 +38,7 @@ def inspect_inventory(
     except (OSError, TypeError, ValueError, RecursionError):
         return report("partial", {"unreadable_launch_record"})
     try:
-        source, current = snapshot_bindings(store, scratch_dir=scratch_dir)
+        source, current = snapshot_bindings(store, scratch_dir=scratch_dir, retry=True)
     except (OSError, TypeError, ValueError, OverflowError, sqlite3.Error):
         return report("unavailable", {"binding_snapshot_unavailable"})
     try:

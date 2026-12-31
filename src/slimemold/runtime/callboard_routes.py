@@ -5,7 +5,13 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from slimemold.runtime.layout import valid_name
-from slimemold.runtime.leftover_sessions import StoreVersion, readable_store, retried, store_files
+from slimemold.runtime.leftover_sessions import (
+    StoreChangedError,
+    StoreVersion,
+    readable_store,
+    retry_store_read,
+    store_files,
+)
 
 WAL_COPY_LIMIT = 256 * 1024 * 1024
 
@@ -66,7 +72,7 @@ def known_handles(env: Mapping[str, str]) -> frozenset[str] | None:
 
 def read_known_handles(path: Path) -> frozenset[str]:
     try:
-        found = retried(lambda: _all_local_handles(path))
+        found = retry_store_read(lambda: _all_local_handles(path))
     except SnapshotTooLarge:
         raise
     except (OSError, ValueError, sqlite3.Error) as exc:
@@ -87,13 +93,13 @@ def _all_local_handles(path: Path) -> list[tuple[object]]:
             db.execute("PRAGMA trusted_schema = OFF")
             found = db.execute("SELECT handle FROM participants WHERE peer IS NULL").fetchall()
     if roster_version(path) != version:
-        raise ValueError("store changed during read")
+        raise StoreChangedError("store changed during read")
     return found
 
 
 def read_roster(path: Path) -> Roster:
     try:
-        found = retried(lambda: participants(path))
+        found = retry_store_read(lambda: participants(path))
     except SnapshotTooLarge:
         raise
     except (OSError, ValueError, sqlite3.Error) as exc:
@@ -123,5 +129,5 @@ def participants(path: Path) -> list[tuple[object, object]]:
                 "AND peer IS NULL AND pruned_at IS NULL AND route IS NOT NULL"
             ).fetchall()
     if roster_version(path) != version:
-        raise ValueError("store changed during read")
+        raise StoreChangedError("store changed during read")
     return found

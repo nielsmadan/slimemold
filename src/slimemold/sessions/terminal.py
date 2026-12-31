@@ -26,11 +26,12 @@ from slimemold.runtime.launch_records import Kind, clock_directory, state_home
 from slimemold.runtime.layout import Agent, load_agents, valid_name
 from slimemold.runtime.leftover_sessions import (
     Generation,
+    StoreChangedError,
     StoreVersion,
     dispatch_attempt,
     generation,
     readable_store,
-    retried,
+    retry_store_read,
     store_version,
 )
 from slimemold.runtime.self_exit import Process, ancestors, processes
@@ -593,17 +594,30 @@ CAUSE_COLUMN = 6
 
 
 def live_rows(
-    store: Path, wait: float = 1, *, cause: bool = False, include_starting: bool = False
+    store: Path,
+    wait: float = 1,
+    *,
+    cause: bool = False,
+    include_starting: bool = False,
+    retry: bool = False,
 ) -> tuple[StoreVersion, list[LiveRow]]:
-    with readable_store(store) as (source, readable, immutable):
-        uri = readable.absolute().as_uri() + ("?mode=ro&immutable=1" if immutable else "?mode=ro")
-        with closing(sqlite3.connect(uri, uri=True, timeout=wait)) as db:
-            db.execute("PRAGMA query_only = ON")
-            require_binding_schema(db)
-            query = LIVE_WITH_CAUSE if cause else (LIVE_OR_STARTING if include_starting else LIVE)
-            found = db.execute(query).fetchall()
-        if store_version(store) != source:
-            raise ValueError("Bellhop database changed while it was read")
+    def read() -> tuple[StoreVersion, list[LiveRow]]:
+        with readable_store(store) as (source, readable, immutable):
+            uri = readable.absolute().as_uri() + (
+                "?mode=ro&immutable=1" if immutable else "?mode=ro"
+            )
+            with closing(sqlite3.connect(uri, uri=True, timeout=wait)) as db:
+                db.execute("PRAGMA query_only = ON")
+                require_binding_schema(db)
+                query = (
+                    LIVE_WITH_CAUSE if cause else (LIVE_OR_STARTING if include_starting else LIVE)
+                )
+                found = db.execute(query).fetchall()
+            if store_version(store) != source:
+                raise StoreChangedError("Bellhop database changed while it was read")
+        return source, found
+
+    source, found = retry_store_read(read) if retry else read()
     names = [line[0] for line in found]
     typed = all(isinstance(value, str) for line in found for value in line[:2])
     if not typed or len(set(names)) != len(names):
@@ -623,14 +637,16 @@ def binding_of(line: LiveRow) -> Binding:
 
 
 def binding_snapshot(
-    store: Path, *, include_starting: bool = False
+    store: Path, *, include_starting: bool = False, retry: bool = False
 ) -> tuple[StoreVersion, dict[str, Binding]]:
-    source, found = live_rows(store, include_starting=include_starting)
+    source, found = live_rows(store, include_starting=include_starting, retry=retry)
     return source, {str(line[0]): binding_of(line) for line in found}
 
 
-def bound_with_cause(store: Path, name: str, wait: float) -> tuple[Binding, str | None] | None:
-    _, found = live_rows(store, wait, cause=True)
+def bound_with_cause(
+    store: Path, name: str, wait: float, *, retry: bool = False
+) -> tuple[Binding, str | None] | None:
+    _, found = live_rows(store, wait, cause=True, retry=retry)
     line = next((line for line in found if line[0] == name), None)
     if line is None:
         return None
@@ -638,8 +654,8 @@ def bound_with_cause(store: Path, name: str, wait: float) -> tuple[Binding, str 
     return binding_of(line), cause if isinstance(cause, str) else None
 
 
-def bound_sessions(store: Path) -> dict[str, Binding]:
-    return binding_snapshot(store)[1]
+def bound_sessions(store: Path, *, retry: bool = False) -> dict[str, Binding]:
+    return binding_snapshot(store, retry=retry)[1]
 
 
 def bindings_unchanged(store: Path, source: StoreVersion) -> bool:
@@ -708,11 +724,13 @@ def command(
     )
 
 
-def looked(env: Mapping[str, str], run: Run, *, probe_panes: bool = True) -> tuple[Seen, list[str]]:
+def looked(
+    env: Mapping[str, str], run: Run, *, probe_panes: bool = True, retry: bool = False
+) -> tuple[Seen, list[str]]:
     problems: list[str] = []
     bound: dict[str, Binding] | None
     try:
-        bound = bound_sessions(binding_store(env))
+        bound = bound_sessions(binding_store(env), retry=retry)
     except (OSError, ValueError, sqlite3.Error) as exc:
         bound = None
         problems.append(f"bindings unavailable: {exc}")
@@ -726,9 +744,14 @@ def looked(env: Mapping[str, str], run: Run, *, probe_panes: bool = True) -> tup
 
 
 def observed(
-    agents: Sequence[Agent], env: Mapping[str, str], run: Run, *, probe_panes: bool = True
+    agents: Sequence[Agent],
+    env: Mapping[str, str],
+    run: Run,
+    *,
+    probe_panes: bool = True,
+    retry: bool = False,
 ) -> Inventory:
-    seen, problems = looked(env, run, probe_panes=probe_panes)
+    seen, problems = looked(env, run, probe_panes=probe_panes, retry=retry)
     reported, noted, usable = reporter_answer(run)
     problems.extend(noted)
     native = native_sessions(reported, socket.gethostname())
@@ -960,7 +983,7 @@ def _base_listing(
     root = state_home(env)
     clock = clock_directory(root) if root is not None else None
     version = read_version(clock) if clock is not None else None
-    view = observed(agents, env, run)
+    view = observed(agents, env, run, retry=True)
     if not any(item.unique for item in view.unmanaged):
         return view.managed, [item.row for item in view.unmanaged], view.problems
     snapshot = (
@@ -1466,7 +1489,7 @@ def verified_unmanaged_target(
         raise ValueError(f"the session for {name!r} changed while checking; run it again")
     store = binding_store(env)
     try:
-        bound = retried(lambda: bound_sessions(store))
+        bound = bound_sessions(store, retry=True)
     except (OSError, ValueError, sqlite3.Error) as exc:
         raise ValueError(f"cannot verify {name!r}: Bellhop bindings unavailable") from exc
     named = expected is None or expected.handle is not None
@@ -1479,7 +1502,7 @@ def verified_unmanaged_target(
     if native_place(name, binding, run) != chosen:
         raise ValueError(f"the tmux session for {name!r} changed while checking; run it again")
     try:
-        now_managed = managed(retried(lambda: bound_sessions(store)))
+        now_managed = managed(bound_sessions(store, retry=True))
     except (OSError, ValueError, sqlite3.Error) as exc:
         raise ValueError(f"cannot verify {name!r}: Bellhop bindings unavailable") from exc
     if now_managed:
@@ -1577,7 +1600,7 @@ def attachment(
         view = Inventory(seen, rows(agents, seen, {}), [], problems)
         listed, all_problems = view.rows(), view.problems
     else:
-        view = observed(agents, env, run)
+        view = observed(agents, env, run, retry=True)
         merged, all_problems = merge_side_sessions(
             agents, view.managed, [item.row for item in view.unmanaged], env, view.problems
         )

@@ -2145,7 +2145,9 @@ def test_digest_rate_limit_observation(
         "activity": {"problem": None if case == "cleared" else "rate_limit"},
     }
     rows = {("claude", "other" if case == "mismatch" else "s1"): [record]}
-    monkeypatch.setattr(terminal, "binding_snapshot", lambda path: (None, {"sample": binding}))
+    monkeypatch.setattr(
+        terminal, "binding_snapshot", lambda path, *, retry=False: (None, {"sample": binding})
+    )
     monkeypatch.setattr(terminal, "bindings_unchanged", lambda *args: case != "replaced")
     monkeypatch.setattr(
         digest_rate_limits, "processes", lambda: {100: Process(1, started, "claude")}

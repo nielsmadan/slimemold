@@ -17,7 +17,7 @@ from slimemold.commands import sessions as _cmd_sessions
 from slimemold.runtime import callboard_routes, leftover_sessions
 from slimemold.runtime.layout import Agent
 from slimemold.runtime.self_exit import Process
-from slimemold.sessions import terminal
+from slimemold.sessions import attach_start, earlier_sessions, session_capture, terminal
 from slimemold.sessions.terminal import (
     Binding,
     Pane,
@@ -2184,3 +2184,53 @@ def test_attach_a_known_agent_works_without_a_routing_file(
     main(["attach", "alder", "--config", str(config)])
     assert attached == [["tmux", "tmux", "-S", MAIN, "attach-session", "-t", "$4"]]
     assert capsys.readouterr().err == ""
+
+
+def test_earlier_sessions_live_session_keys_stops_on_store_change(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db_path = tmp_path / "state/bellhop/bellhop.sqlite"
+    db_path.parent.mkdir(parents=True)
+    store(db_path, ALDER_LIVE)
+    env = {"HOME": str(tmp_path), "XDG_STATE_HOME": str(tmp_path / "state")}
+    real_version = leftover_sessions.store_version
+    calls = 0
+
+    def changed(path: Path) -> leftover_sessions.StoreVersion:
+        nonlocal calls
+        calls += 1
+        db, wal, journal = real_version(path)
+        return (db._replace(size=db.size + 1), wal, journal)
+
+    monkeypatch.setattr(terminal, "store_version", changed)
+    with pytest.raises(
+        attach_start.Stop,
+        match="Bellhop's bindings could not be read to check earlier sessions",
+    ):
+        earlier_sessions.live_session_keys({}, env)
+    assert calls == 1
+
+
+def test_session_capture_require_still_ended_refuses_on_store_change(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db_path = tmp_path / "state/bellhop/bellhop.sqlite"
+    db_path.parent.mkdir(parents=True)
+    store(db_path, ALDER_LIVE)
+    env = {"HOME": str(tmp_path), "XDG_STATE_HOME": str(tmp_path / "state")}
+    real_version = leftover_sessions.store_version
+    calls = 0
+
+    def changed(path: Path) -> leftover_sessions.StoreVersion:
+        nonlocal calls
+        calls += 1
+        db, wal, journal = real_version(path)
+        return (db._replace(size=db.size + 1), wal, journal)
+
+    monkeypatch.setattr(session_capture, "processes", dict)
+    monkeypatch.setattr(terminal, "store_version", changed)
+    ended = session_capture.Ended("sid-1", tmp_path, frozenset())
+    with pytest.raises(session_capture.Refused) as exc_info:
+        session_capture.require_still_ended(ended, env, "pi")
+    assert exc_info.value.reason is session_capture.Reason.SESSION_CHANGED
+    assert calls == 1

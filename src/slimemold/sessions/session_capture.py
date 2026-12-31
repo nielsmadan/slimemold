@@ -318,7 +318,7 @@ def live_session(
     agent: str, env: Mapping[str, str], run: terminal.Run, harness: SessionHarness
 ) -> Live:
     try:
-        bound = terminal.bound_sessions(binding_store(env))
+        bound = terminal.bound_sessions(binding_store(env), retry=True)
     except (OSError, ValueError, sqlite3.Error):
         raise Refused(Reason.UNVERIFIED) from None
     binding = bound.get(agent)

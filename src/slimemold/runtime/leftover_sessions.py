@@ -6,7 +6,7 @@ import tempfile
 import time
 from collections import Counter, defaultdict
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
-from contextlib import closing, contextmanager, nullcontext, suppress
+from contextlib import closing, contextmanager, suppress
 from dataclasses import dataclass
 from datetime import datetime
 from itertools import islice
@@ -36,6 +36,8 @@ FINISH_GRACE = 6 * 3600
 EXIT_GRACE = 5
 READ_TRIES = 3
 READ_WAIT = 0.2
+STORE_READ_PAUSES = (0.03, 0.07, 0.15, 0.3)
+STORE_READ_DEADLINE = 1.0
 READ_ERRORS = (OSError, TypeError, ValueError, RecursionError)
 HARNESSES = frozenset(kind.harness for kind in Kind)
 
@@ -44,6 +46,10 @@ type LaunchKey = tuple[str, str, str]
 type StoreVersion = tuple[FileVersion, FileVersion | None, FileVersion | None]
 type Status = Literal["ok", "partial", "unavailable"]
 type Reason = Literal["duplicate", "unbound", "ended", "finished"]
+
+
+class StoreChangedError(ValueError):
+    pass
 
 
 class FileVersion(NamedTuple):
@@ -257,8 +263,10 @@ def store_files(path: Path) -> StoreVersion:
     database = database_file(path)
     wal = database_file(companion(path, "-wal"))
     journal = database_file(companion(path, "-journal"))
-    if database is None or (journal is not None and journal.size):
+    if database is None:
         raise ValueError("Bellhop database is missing or needs journal recovery")
+    if journal is not None and journal.size:
+        raise StoreChangedError("Bellhop database is missing or needs journal recovery")
     return database, wal, journal
 
 
@@ -270,21 +278,29 @@ def store_version(path: Path) -> StoreVersion:
     return source
 
 
-def copy_snapshot_file(path: Path, target: Path, source: FileVersion) -> None:
-    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as reader:
+def copy_snapshot_file(
+    path: Path, target: Path, source: FileVersion, *, missing_is_change: bool = False
+) -> None:
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError as exc:
+        if missing_is_change:
+            raise StoreChangedError(f"Bellhop database changed before copy: {path}") from exc
+        raise
+    with os.fdopen(fd, "rb") as reader:
         if version(os.fstat(reader.fileno())) != source:
-            raise ValueError("Bellhop database changed before copy")
+            raise StoreChangedError("Bellhop database changed before copy")
         flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
         with os.fdopen(os.open(target, flags, 0o600), "wb") as writer:
             remaining = source.size
             while remaining:
                 chunk = reader.read(min(remaining, COPY_CHUNK))
                 if not chunk:
-                    raise ValueError("Bellhop database shrank during copy")
+                    raise StoreChangedError("Bellhop database shrank during copy")
                 writer.write(chunk)
                 remaining -= len(chunk)
         if version(os.fstat(reader.fileno())) != source:
-            raise ValueError("Bellhop database changed during copy")
+            raise StoreChangedError("Bellhop database changed during copy")
 
 
 def binding_generation(pid: object, stamp: object) -> Generation | None:
@@ -337,6 +353,43 @@ def retried[T](read: Callable[[], T]) -> T:
     return read()
 
 
+def retry_store_read[T](
+    read: Callable[[], T],
+    *,
+    pauses: Sequence[float] = STORE_READ_PAUSES,
+    clock: Callable[[], float] = time.monotonic,
+    sleep: Callable[[float], None] = time.sleep,
+) -> T:
+    start = clock()
+    for pause in pauses:
+        try:
+            return read()
+        except StoreChangedError:
+            remaining = STORE_READ_DEADLINE - (clock() - start)
+            if remaining <= 0:
+                raise
+            sleep(min(pause, remaining))
+            if clock() - start >= STORE_READ_DEADLINE:
+                raise
+    return read()
+
+
+def _reraise_if_store_changed(
+    path: Path,
+    source: StoreVersion,
+    probe: Callable[[Path], StoreVersion],
+    exc: sqlite3.DatabaseError,
+) -> None:
+    try:
+        current = probe(path)
+    except StoreChangedError as probe_exc:
+        raise probe_exc from exc
+    except (OSError, ValueError):
+        return
+    if current != source:
+        raise StoreChangedError("Bellhop database changed while it was read") from exc
+
+
 @contextmanager
 def readable_store(
     path: Path,
@@ -348,27 +401,41 @@ def readable_store(
     database, wal, _ = source
     # SQLite's ordinary read-only open can write WAL sidecars.
     if wal is None or not wal.size:
-        yield source, path, True
+        try:
+            yield source, path, True
+        except sqlite3.DatabaseError as exc:
+            _reraise_if_store_changed(path, source, probe, exc)
+            raise
         return
-    scratch = (
-        tempfile.TemporaryDirectory(prefix="slimemold-health-", dir="/tmp")
-        if scratch_dir is None
-        else nullcontext(str(scratch_dir))
-    )
-    with scratch as directory:
+    with tempfile.TemporaryDirectory(
+        prefix="slimemold-health-",
+        dir=scratch_dir or "/tmp",  # noqa: S108
+    ) as directory:
         snapshot = Path(directory) / path.name
         copy_snapshot_file(path, snapshot, database)
-        copy_snapshot_file(companion(path, "-wal"), companion(snapshot, "-wal"), wal)
+        copy_snapshot_file(
+            companion(path, "-wal"), companion(snapshot, "-wal"), wal, missing_is_change=True
+        )
         if source != probe(path):
-            raise ValueError("Bellhop database changed while taking snapshot")
-        yield source, snapshot, False
+            raise StoreChangedError("Bellhop database changed while taking snapshot")
+        try:
+            yield source, snapshot, False
+        except sqlite3.DatabaseError as exc:
+            _reraise_if_store_changed(path, source, probe, exc)
+            raise
 
 
 def snapshot_bindings(
-    path: Path, *, scratch_dir: Path | None = None
+    path: Path, *, scratch_dir: Path | None = None, retry: bool = False
 ) -> tuple[StoreVersion, dict[str, Binding]]:
-    with readable_store(path, scratch_dir=scratch_dir) as (source, readable, immutable):
-        return source, read_bindings(readable, immutable=immutable)
+    def read() -> tuple[StoreVersion, dict[str, Binding]]:
+        with readable_store(path, scratch_dir=scratch_dir) as (source, readable, immutable):
+            bindings = read_bindings(readable, immutable=immutable)
+        if store_version(path) != source:
+            raise StoreChangedError("Bellhop database changed while it was read")
+        return source, bindings
+
+    return retry_store_read(read) if retry else read()
 
 
 def consistent_pair(cohort: Sequence[Member]) -> bool:

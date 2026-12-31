@@ -283,8 +283,8 @@ def test_binding_snapshot_changed_during_attribution_is_withheld(
 ) -> None:
     fleet.pi(10, 1, "managed", "native")
 
-    def snapshot(path: Path) -> tuple[StoreVersion, dict[str, Binding]]:
-        seen = snapshot_bindings(path)
+    def snapshot(path: Path, *, retry: bool = False) -> tuple[StoreVersion, dict[str, Binding]]:
+        seen = snapshot_bindings(path, retry=retry)
         fleet.bind("managed", Kind.PI, "changed", 10)
         return seen
 
@@ -314,8 +314,8 @@ def test_launch_record_removed_during_attribution_is_withheld(
 ) -> None:
     path = fleet.pi(10, 1, "managed", "native")
 
-    def snapshot(store: Path) -> tuple[StoreVersion, dict[str, Binding]]:
-        seen = snapshot_bindings(store)
+    def snapshot(store: Path, *, retry: bool = False) -> tuple[StoreVersion, dict[str, Binding]]:
+        seen = snapshot_bindings(store, retry=retry)
         path.unlink()
         return seen
 

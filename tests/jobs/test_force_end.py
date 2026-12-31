@@ -14,7 +14,7 @@ import pytest
 
 from slimemold.jobs import force_end
 from slimemold.jobs.force_end import ForceHooks
-from slimemold.runtime import bindings, launch_records
+from slimemold.runtime import bindings, launch_records, leftover_sessions
 from slimemold.runtime.launch_records import Kind
 from slimemold.runtime.leftover_sessions import Generation
 from slimemold.runtime.self_exit import Process
@@ -923,3 +923,49 @@ def test_force_end_kill_errors_finish_wait_and_paneless_reverify(
     )
     assert aborted_kill.status == "not_observed"
     assert killed4 == [(740, signal.SIGTERM)]
+
+
+def test_force_end_stops_when_store_changes_during_final_check(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    directory = tmp_path / "clock"
+    env = {"HOME": str(tmp_path), "XDG_STATE_HOME": str(tmp_path / "state")}
+    attempt, table, _ = _pin_attempt(
+        directory, monkeypatch, "pi", task="task-store-change", base_pid=760
+    )
+    _seed_binding_db(env, [])
+    real_version = leftover_sessions.store_version
+    calls = 0
+
+    def changed_on_final_check(path: Path) -> leftover_sessions.StoreVersion:
+        nonlocal calls
+        calls += 1
+        version = real_version(path)
+        if calls == 2:
+            db, wal, journal = version
+            return (db._replace(size=db.size + 1), wal, journal)
+        return version
+
+    monkeypatch.setattr(terminal, "store_version", changed_on_final_check)
+    killed: list[tuple[int, int]] = []
+    closed: list[tuple[str, str, int]] = []
+
+    def record_close(socket: str, pane: str, pid: int) -> tuple[bool | None, str]:
+        closed.append((socket, pane, pid))
+        return True, "closed"
+
+    result = force_end.force_end(
+        directory,
+        attempt,
+        env,
+        hooks=ForceHooks(
+            processes=lambda: dict(table),
+            kill=lambda pid, sig: killed.append((pid, sig)),
+            close=record_close,
+            own_pid=lambda: OWN_PID,
+        ),
+    )
+    assert result.status == "refused"
+    assert killed == []
+    assert closed == []
+    assert calls == 2
