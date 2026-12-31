@@ -408,9 +408,11 @@ class StartReply:
         elif self.outcome == "already_running":
             payload["session_id"] = self.session_id
         elif self.outcome == "deferred":
-            retry_at = self.retry_at or 0
-            if now is not None and retry_at <= now:
-                retry_at = capped_retry(None, now, BUSY_RETRY_SECONDS)
+            retry_at = (
+                capped_retry(self.retry_at, now, BUSY_RETRY_SECONDS)
+                if now is not None
+                else (self.retry_at or 0)
+            )
             payload["retry_at"] = format_utc(retry_at)
             if not wake:
                 payload["reason"] = self.reason
@@ -541,6 +543,7 @@ class Deps:
     new_attempt_id: Callable[[], str] = lambda: uuid4().hex
     new_session_id: Callable[[], str] = lambda: str(uuid4())
     self_pid: Callable[[], int] = os.getpid
+    recheck_target: Callable[[], StartTarget | StartReply] | None = None
 
 
 @dataclass(frozen=True)
@@ -1570,9 +1573,42 @@ def _open_after_policy(
     return _open_session(ctx, existing, spec)
 
 
+def _target_identity(target: StartTarget) -> tuple[object, ...]:
+    return (
+        target.agent,
+        target.harness,
+        target.model,
+        target.effort,
+        target.cwd,
+        target.prompt_path,
+        target.launch_prefix,
+        target.runtime_dir,
+        target.state_dir,
+        dict(target.env),
+        dict(target.passed_env) if target.passed_env is not None else None,
+    )
+
+
+def _check_target_unchanged(ctx: _StartCtx) -> StartReply | None:
+    if ctx.deps.recheck_target is None:
+        return None
+    fresh = ctx.deps.recheck_target()
+    if isinstance(fresh, StartReply):
+        return fresh
+    if _target_identity(fresh) != _target_identity(ctx.target):
+        return _deferred(
+            capped_retry(None, ctx.now(), BUSY_RETRY_SECONDS),
+            "config_out_of_sync",
+            "the entry changed; asked again",
+        )
+    return None
+
+
 def _run_locked_start(
     ctx: _StartCtx, spec: _StartSpec
 ) -> tuple[StartReply, tuple[StartRecord, OwnedHandle] | None]:
+    if (changed := _check_target_unchanged(ctx)) is not None:
+        return changed, None
     try:
         existing = start_record.load(ctx.target.state_dir, ctx.target.agent)
     except (OSError, ValueError, RecursionError) as exc:
@@ -1997,6 +2033,8 @@ def _launch_fulfilled(ctx: _StartCtx, record: StartRecord) -> StartReply:
 
 
 def _fulfill_locked(ctx: _StartCtx, record: StartRecord) -> StartReply:
+    if (changed := _check_target_unchanged(ctx)) is not None:
+        return changed
     now = ctx.now()
     effective = effective_deadline(record, ctx.target.tick_interval_secs, now)
     result: StartReply | None = None

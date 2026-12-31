@@ -428,10 +428,14 @@ def _read_bellhop_entry(
         ):
             return _defer_sync(agent_name, f"no wake_command in {settings.bellhop_config}")
     if "command" not in entry:
-        hold = _provider_hold(config_path.parent, agent_name, int(time.time()))
+        now = int(time.time())
+        hold = _provider_hold(config_path.parent, agent_name, now)
         if hold is not None:
             return StartReply(
-                "deferred", retry_at=hold.retry_at, reason=hold.reason, message=hold.message
+                "deferred",
+                retry_at=capped_retry(hold.retry_at, now),
+                reason=hold.reason,
+                message=hold.message,
             )
         return _defer_sync(
             agent_name,
@@ -902,7 +906,12 @@ def _stop_terminal(target: StartTarget, record: StartRecord, timeout: float) -> 
 
 
 def _make_deps(
-    settings: SyncSettings, config_path: Path, paths: _common.ClockPaths, target: StartTarget
+    settings: SyncSettings,
+    config_path: Path,
+    paths: _common.ClockPaths,
+    target: StartTarget,
+    *,
+    recheck_target: Callable[[], StartTarget | StartReply] | None = None,
 ) -> Deps:
     scope = _PolicyScope(config_path, paths, settings)
     return Deps(
@@ -916,7 +925,21 @@ def _make_deps(
             scope, tgt, rec, handle, timeout
         ),
         stop_terminal=_stop_terminal,
+        recheck_target=recheck_target,
     )
+
+
+def _make_recheck(
+    agent: str, config_path: Path, paths: _common.ClockPaths, *, is_service: bool, wake: bool
+) -> Callable[[], StartTarget | StartReply]:
+    def recheck() -> StartTarget | StartReply:
+        try:
+            loaded = _load_target(agent, config_path, paths, is_service=is_service, wake=wake)
+        except (LookupError, OSError, ValueError) as exc:
+            return _defer_sync(agent, f"entry changed ({exc})")
+        return loaded if isinstance(loaded, StartReply) else loaded[0]
+
+    return recheck
 
 
 def _read_wake_request(agent: str) -> tuple[WakeRequest | None, str | None, StartReply | None]:
@@ -1102,7 +1125,14 @@ def run_start(args: argparse.Namespace) -> int:
                 message=safe_message(str(exc) or type(exc).__name__),
             )
             return _emit(reply, wake=args.wake, as_json=args.json, request_id=request_id)
-        deps = _make_deps(settings, config_path, paths, target)
+        recheck = (
+            None
+            if args.finish is not None
+            else _make_recheck(
+                args.agent, config_path, paths, is_service=is_service, wake=args.wake
+            )
+        )
+        deps = _make_deps(settings, config_path, paths, target, recheck_target=recheck)
         if args.finish is not None:
             if args.pane_pid is None or args.server_pid is None:
                 return _emit(

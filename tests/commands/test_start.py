@@ -5,8 +5,10 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
-from contextlib import ExitStack
+from collections.abc import Iterator
+from contextlib import ExitStack, contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
@@ -17,6 +19,7 @@ from slimemold.cli import main
 from slimemold.commands import common as _common
 from slimemold.commands import start as cmd
 from slimemold.config import recipient_list, service_policy
+from slimemold.config import sync as sync_mod
 from slimemold.config.sync import Settings as SyncSettings
 from slimemold.fleet_cycle import restart_record
 from slimemold.providers import (
@@ -28,18 +31,22 @@ from slimemold.providers import (
     provider_started,
 )
 from slimemold.runtime import start_record
+from slimemold.runtime.files import replace_file as real_replace_file
 from slimemold.runtime.leftover_sessions import Generation
 from slimemold.runtime.self_exit import Process
-from slimemold.runtime.start_record import StartBusyError, StartRecord, StartSource
+from slimemold.runtime.start_record import StartBusyError, StartRecord, StartSource, format_utc
 from slimemold.scheduler.clock_io import Snapshot
 from slimemold.sessions.permanent_start import (
     Budget,
+    Deps,
     PolicyHold,
     PolicyInput,
     StartReply,
     StartTarget,
     TransientOpenError,
+    fulfill_requested,
     socket_name,
+    start_permanent,
 )
 from slimemold.sessions.private_terminal import PrivateTerminalSpawner, TerminalCleanupError
 from slimemold.spores import origin_terminal
@@ -167,7 +174,7 @@ def test_wake_cli_emits_v1_json_and_exits_zero_for_all_outcomes(
     settings = _sync_settings(tmp_path, cfg_path)
     monkeypatch.setattr(cmd, "_resolve_paths", lambda _arg: (cfg_path, paths, False))
     monkeypatch.setattr(cmd, "_load_target", lambda *_a, **_kw: (target, settings, None, cfg_path))
-    monkeypatch.setattr(cmd, "_make_deps", lambda *_a: SimpleNamespace())
+    monkeypatch.setattr(cmd, "_make_deps", lambda *_a, **_kw: SimpleNamespace())
 
     future = int(time.time()) + 120
     cases = [
@@ -224,7 +231,7 @@ def test_direct_cli_exit_codes_and_error_handling(
     settings = _sync_settings(tmp_path, cfg_path)
     monkeypatch.setattr(cmd, "_resolve_paths", lambda _arg: (cfg_path, paths, False))
     monkeypatch.setattr(cmd, "_load_target", lambda *_a, **_kw: (target, settings, None, cfg_path))
-    monkeypatch.setattr(cmd, "_make_deps", lambda *_a: SimpleNamespace())
+    monkeypatch.setattr(cmd, "_make_deps", lambda *_a, **_kw: SimpleNamespace())
 
     future = int(time.time()) + 120
     for reply, expected_code in (
@@ -705,7 +712,7 @@ def test_run_start_catches_lock_and_save_errors_with_fixed_wake_reply(
     settings = _sync_settings(tmp_path, cfg_path)
     monkeypatch.setattr(cmd, "_resolve_paths", lambda _arg: (cfg_path, paths, False))
     monkeypatch.setattr(cmd, "_load_target", lambda *_a, **_kw: (target, settings, None, cfg_path))
-    monkeypatch.setattr(cmd, "_make_deps", lambda *_a: SimpleNamespace())
+    monkeypatch.setattr(cmd, "_make_deps", lambda *_a, **_kw: SimpleNamespace())
     req = json.dumps(
         {
             "schema_version": 1,
@@ -1373,34 +1380,259 @@ def test_switch_off_blocker_settles_sandbox_request_and_holds_lock(
     assert settled is not None and settled.state == "failed"
 
 
-def test_waiting_agent_defers_instead_of_starting_out_provider(tmp_path: Path) -> None:
+def test_waiting_agent_defers_instead_of_starting_out_provider(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
     cfg_path, paths = _write_config_tree(tmp_path)
     save_dir = cfg_path.parent
     bh_cfg = paths.config_home / "bellhop/config.toml"
     bh_cfg.write_text(
         "\n".join(
-            ln for ln in bh_cfg.read_text(encoding="utf-8").splitlines() if "command =" not in ln
+            ln
+            for ln in bh_cfg.read_text(encoding="utf-8").splitlines()
+            if not ln.startswith("command =")
         )
         + "\n",
         encoding="utf-8",
     )
-    now = int(time.time())
+    now = 1_700_000_000
+    monkeypatch.setattr(time, "time", lambda: float(now))
+    monkeypatch.setattr(cmd, "_resolve_paths", lambda _arg: (cfg_path, paths, False))
+
+    def wake_reply() -> dict[str, object]:
+        req = json.dumps(
+            {
+                "schema_version": 1,
+                "agent": "demo",
+                "request_id": "wk_out",
+                "deadline": format_utc(now + 30),
+            }
+        )
+        monkeypatch.setattr(sys, "stdin", io.StringIO(req + "\n"))
+        assert main(["start", "demo", "--config", str(cfg_path), "--wake"]) == 0
+        payload: dict[str, object] = json.loads(capsys.readouterr().out)
+        return payload
+
+    # Long provider outage (1 day) is capped at 15 minutes (900 s) in real --wake JSON.
     provider_record.save(
         save_dir,
         provider_record.Record(
-            {"anthropic": provider_record.Outage(now + 3600, now, "clock")},
+            {"anthropic": provider_record.Outage(now + 86400, now, "clock")},
             {},
             {"demo": ["anthropic"]},
         ),
     )
-    reply = cmd._load_target("demo", cfg_path, paths, is_service=False, wake=False)
-    assert isinstance(reply, StartReply)
-    assert reply.outcome == "deferred" and reply.reason == "provider_out"
-    assert reply.retry_at == now + 3600
+    long_out = wake_reply()
+    assert long_out["outcome"] == "deferred" and long_out["retry_at"] == format_utc(now + 900)
+
+    # Shorter provider outage (120 s) is preserved.
+    provider_record.save(
+        save_dir,
+        provider_record.Record(
+            {"anthropic": provider_record.Outage(now + 120, now, "clock")},
+            {},
+            {"demo": ["anthropic"]},
+        ),
+    )
+    short_out = wake_reply()
+    assert short_out["outcome"] == "deferred" and short_out["retry_at"] == format_utc(now + 120)
+
+    # None retry_at defaults within the cap (60 s).
+    monkeypatch.setattr(
+        cmd, "_provider_hold", lambda *_a: PolicyHold("provider_out", "out", retry_at=None)
+    )
+    none_out = wake_reply()
+    assert none_out["outcome"] == "deferred" and none_out["retry_at"] == format_utc(now + 60)
+
+    # Direct StartReply.to_json also enforces the 15-minute cap for every deferred reply.
+    direct = StartReply("deferred", retry_at=now + 86400, reason="paused", message="p").to_json(
+        wake=True, now=now
+    )
+    assert direct["retry_at"] == format_utc(now + 900)
 
     # Even without provider-out.json, an entry with no command defers as waiting for provider.
+    monkeypatch.undo()
     provider_record.save(save_dir, provider_record.Record({}, {}, {}))
-    wait_reply = cmd._load_target("demo", cfg_path, paths, is_service=False, wake=False)
+    wait_reply = cmd._load_target("demo", cfg_path, paths, is_service=False, wake=True)
     assert isinstance(wait_reply, StartReply)
     assert wait_reply.outcome == "deferred" and wait_reply.reason == "provider_out"
     assert wait_reply.message is not None and "run slimemold sync" in wait_reply.message
+
+
+def _recording_deps(
+    announced: list[str],
+    opened: list[str],
+    *,
+    sandboxed: bool = False,
+    recheck_target: object = None,
+) -> Deps:
+    class FakeBellhop:
+        def view(self, *_a: object) -> Snapshot:
+            return Snapshot(live=None, seen=frozenset())
+
+        def announce(self, *_a: object) -> object:
+            announced.append("announce")
+            return SimpleNamespace(
+                ok=True, error_code=None, message="ok", payload={}, transient=False
+            )
+
+    def open_term(*_a: object) -> object:
+        opened.append("open")
+        return SimpleNamespace(
+            pane_pid=1, server_pid=2, socket=Path("x.sock"), stop=lambda: "stopped"
+        )
+
+    return Deps(
+        bellhop=FakeBellhop(),  # type: ignore[arg-type]
+        hls_sessions=lambda _t: {"sessions": []},
+        processes=lambda _t: {
+            os.getpid(): Process(parent=1, start=datetime.now(UTC), executable=sys.executable)
+        },
+        policy=lambda _req: None,
+        sandbox_check=lambda *_a: sandboxed,
+        open_terminal=open_term,  # type: ignore[arg-type]
+        spawn_finisher=lambda *_a: None,
+        stop_terminal=lambda *_a: "stopped",
+        recheck_target=recheck_target,  # type: ignore[arg-type]
+    )
+
+
+def _capture_start_replies(monkeypatch: pytest.MonkeyPatch) -> list[StartReply]:
+    seen_replies: list[StartReply] = []
+    orig_start_permanent = start_permanent
+
+    def capture_start(*a: object, **kw: object) -> StartReply:
+        reply = orig_start_permanent(*a, **kw)  # type: ignore[arg-type]
+        seen_replies.append(reply)
+        return reply
+
+    monkeypatch.setattr(cmd, "start_permanent", capture_start)
+    return seen_replies
+
+
+def test_wake_waiting_on_switch_off_lock_rechecks_entry_and_defers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    cfg_path, paths = _write_config_tree(tmp_path)
+    _write_installed_program(tmp_path)
+    save_dir = cfg_path.parent
+    bh_cfg = paths.config_home / "bellhop/config.toml"
+    (save_dir / "agents/demo/agent.toml").write_text(
+        'harness = "claude"\nmodel = "model-a"\neffort = "low"\nmanaged_start = true\n',
+        encoding="utf-8",
+    )
+    provider_out.sync_available(cfg_path, time.time, check_wake_ability=lambda: ("supported", "ok"))
+    (save_dir / "agents/demo/agent.toml").write_text(
+        'harness = "claude"\nmodel = "model-a"\neffort = "low"\nmanaged_start = false\n',
+        encoding="utf-8",
+    )
+
+    paused_before_write = threading.Event()
+    release_write = threading.Event()
+    caller_waiting = threading.Event()
+    announced: list[str] = []
+    opened: list[str] = []
+    real_lock = start_record.start_lock
+
+    @contextmanager
+    def tracked_lock(state_dir: Path, agent: str, *, wait: float = 5.0) -> Iterator[None]:
+        if wait > 0:
+            caller_waiting.set()
+        with real_lock(state_dir, agent, wait=wait):
+            yield
+
+    def paused_replace(path: Path, text: str, **kw: bool) -> None:
+        if path.resolve() == bh_cfg.resolve():
+            paused_before_write.set()
+            assert release_write.wait(timeout=5.0)
+        real_replace_file(path, text, **kw)
+
+    monkeypatch.setattr(cmd, "_resolve_paths", lambda _arg: (cfg_path, paths, False))
+    monkeypatch.setattr(
+        cmd,
+        "_make_deps",
+        lambda *_a, recheck_target=None: _recording_deps(
+            announced, opened, recheck_target=recheck_target
+        ),
+    )
+    monkeypatch.setattr(start_record, "start_lock", tracked_lock)
+    monkeypatch.setattr(sync_mod, "replace_file", paused_replace)
+
+    sync_error: list[BaseException] = []
+
+    def run_sync() -> None:
+        try:
+            provider_out.sync_available(cfg_path, time.time, settle_managed=cmd.switch_off_blocker)
+        except BaseException as exc:  # noqa: BLE001
+            sync_error.append(exc)
+
+    t_sync = threading.Thread(target=run_sync)
+    t_sync.start()
+    assert paused_before_write.wait(timeout=5.0)
+
+    seen_replies = _capture_start_replies(monkeypatch)
+    monkeypatch.setattr(
+        sys,
+        "stdin",
+        io.StringIO(
+            json.dumps(
+                {
+                    "schema_version": 1,
+                    "agent": "demo",
+                    "request_id": "wk_race",
+                    "deadline": format_utc(int(time.time()) + 30),
+                }
+            )
+            + "\n"
+        ),
+    )
+    wake_code: list[int] = []
+    t_wake = threading.Thread(
+        target=lambda: wake_code.append(
+            main(["start", "demo", "--config", str(cfg_path), "--wake"])
+        )
+    )
+    t_wake.start()
+    assert caller_waiting.wait(timeout=5.0)
+    time.sleep(0.05)
+    release_write.set()
+    t_sync.join(timeout=5.0)
+    t_wake.join(timeout=5.0)
+    assert not sync_error and wake_code == [0]
+    assert json.loads(capsys.readouterr().out)["outcome"] == "deferred"
+    assert len(seen_replies) == 1 and seen_replies[0].reason == "config_out_of_sync"
+    assert "no wake_command" in (seen_replies[0].message or "") and not announced and not opened
+
+
+def test_recheck_target_guards_sandbox_branch_and_fulfill_requested(tmp_path: Path) -> None:
+    _cfg_path, paths = _write_config_tree(tmp_path)
+    target = _target_for(tmp_path, paths)
+    changed = StartTarget(**{**target.__dict__, "model": "other-model"})
+    announced: list[str] = []
+    opened: list[str] = []
+    deps = _recording_deps(announced, opened, sandboxed=True, recheck_target=lambda: changed)
+    req = SimpleNamespace(request_id="wk_sb", deadline=int(time.time()) + 30)
+    sb_reply = start_permanent(target, deps, wake_request=req)  # type: ignore[arg-type]
+    assert sb_reply.outcome == "deferred" and sb_reply.message == "the entry changed; asked again"
+    assert start_record.load(paths.state_dir, "demo") is None
+
+    now = int(time.time())
+    start_record.save(
+        paths.state_dir,
+        StartRecord(
+            agent="demo",
+            attempt_id="sb-1",
+            state="requested",
+            source="wake",
+            harness="claude",
+            created_at=now,
+            deadline=now + 600,
+            updated_at=now,
+            for_wake=True,
+            sandboxed_request=True,
+        ),
+    )
+    ff_reply = fulfill_requested(target, deps)
+    assert ff_reply is not None
+    assert ff_reply.outcome == "deferred" and ff_reply.message == "the entry changed; asked again"
+    assert announced == [] and opened == []
