@@ -2,6 +2,7 @@ import re
 import tomllib
 from binascii import crc32
 from collections.abc import Callable, Mapping, Sequence
+from concurrent.futures import Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 
@@ -19,6 +20,7 @@ DECIDED = (APPROVED, CHANGES)
 STEWARD, MAINTAINER, AUTHOR = "steward", "maintainer", "author"
 AFTER, ALONE = "after", "alone"
 UNCLAIMED_RUNS = 3
+READ_WORKERS = 4
 TOP = {"dev", "review", "maintainer", "alerts_room", "commit_emails", "reviewers", "repo"}
 BOT_EMAIL = re.compile(r"^(?:\d+\+)?[^@\s]+\[bot\]@users\.noreply\.github\.com$", re.IGNORECASE)
 BOT_EMAILS = frozenset({"bot@renovateapp.com"})
@@ -945,22 +947,52 @@ def in_turn(settings: Settings, resume: str | None) -> list[Repo]:
     return [*settings.repos[start:], *settings.repos[:start]]
 
 
-def survey(
+def read_together[K, T](
+    wanted: Sequence[K], read: Callable[[K], T], workers: int
+) -> list[tuple[K, Future[T]]]:
+    """One finished read each, in the order given, whichever answer came first."""
+    executor = ThreadPoolExecutor(max_workers=workers)
+    try:
+        reads = [(item, executor.submit(read, item)) for item in wanted]
+        wait([answer for _, answer in reads])
+    finally:
+        executor.shutdown(wait=False, cancel_futures=True)
+    return reads
+
+
+def read_in_turn(
+    settings: Settings,
+    resume: str | None,
+    read: Callable[[Repo], Snapshot],
+    expired: Callable[[], bool],
+    workers: int,
+) -> list[tuple[Repo, Future[Snapshot]]]:
+    def read_in_time(repo: Repo) -> Snapshot:
+        if expired():
+            raise ReadDeadline
+        return read(repo)
+
+    return read_together(in_turn(settings, resume), read_in_time, workers)
+
+
+def survey(  # noqa: PLR0913
     settings: Settings,
     read: Callable[[Repo], Snapshot],
     unreachable: type[Exception],
     expired: Callable[[], bool],
     known: Known = Known(),
+    *,
+    workers: int = 1,
 ) -> tuple[list[dict[str, object]], bool]:
     lines: list[dict[str, object]] = []
     turns = known.turns
     failed = False
-    for repo in in_turn(settings, known.resume):
-        if expired():
+    for repo, answer in read_in_turn(settings, known.resume, read, expired, workers):
+        try:
+            snapshot = answer.result()
+        except ReadDeadline:
             lines.append({"event": "poll", "status": "skipped", "repo": repo.slug})
             continue
-        try:
-            snapshot = read(repo)
         except unreachable as exc:
             lines.append(
                 {"event": "poll", "status": "unreachable", "repo": repo.slug, "error": str(exc)}
