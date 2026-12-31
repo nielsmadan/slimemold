@@ -26,7 +26,7 @@ use it. Most of them are still **planned**. Until a page exists, the facts are i
 | have agents start, restart and wake at fixed times, for unread messages or when a team goes quiet, with the clock as a service and its rules installed | [Schedules and the clock](schedules-and-the-clock.md) | ready |
 | hand out single tasks to short-lived workers, and choose and compare the models they run on | [Spores and levels](spores-and-levels.md) | ready |
 | limit what a spore can read and write, and which projects a model may see | [Sandboxes and private projects](sandboxes-and-private-projects.md) | ready |
-| run the same work every week, when something new turns up, or once an event has happened | Jobs, triggers and watches | planned |
+| run the same work every week, when something new turns up, or once an event has happened | [Jobs, triggers and watches](jobs-triggers-and-watches.md) | ready |
 | see what each agent uses, stay within my subscriptions, and keep working when one is used up | [Usage and limits](usage-and-limits.md) | ready |
 | hear about failures, and get one summary a day | [Alerts and the daily digest](alerts-and-the-daily-digest.md) | ready |
 | have agents told about failed checks and pull requests that need attention | [GitHub poll](github-poll.md) | ready |
