@@ -1777,11 +1777,14 @@ def test_exclusion_check_timeout_stops_grandchild_after_parent_exits(
     assert yard.starts == []
 
 
-def _cleanup_spawned(spawned: list[subprocess.Popen[bytes]]) -> None:
+def _cleanup_spawned(spawned: list[subprocess.Popen[bytes]], *, group: bool = True) -> None:
     for proc in spawned:
         if proc.returncode is None:
             with suppress(ProcessLookupError, PermissionError):
-                os.killpg(proc.pid, signal.SIGKILL)
+                if group:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                else:
+                    proc.kill()
             with suppress(ChildProcessError, subprocess.TimeoutExpired):
                 proc.wait(timeout=5.0)
         for stream in (proc.stdout, proc.stderr, proc.stdin):
@@ -2002,6 +2005,227 @@ def test_ringleader_run_popen_failure_preserves_error_and_replays_noted_signal(
     assert isinstance(exc_info.value.__context__, FileNotFoundError)
     assert stopped == []
     assert signal.getsignal(signal.SIGTERM) == before
+
+
+def _write_fake_rl(tmp_path: Path, body: str) -> str:
+    script = tmp_path / "fake-rl"
+    script.write_text(f"#!{sys.executable} -I\n{body}\n", encoding="utf-8")
+    script.chmod(0o755)
+    return str(script)
+
+
+@pytest.mark.parametrize("action", ["fork-checkpoint", "fork-checkpoint-discard"])
+@pytest.mark.parametrize("ending", [signal.SIGHUP, signal.SIGINT, signal.SIGTERM])
+def test_ringleader_ask_status_kills_child_when_interrupted_before_popen_returns(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    action: str,
+    ending: signal.Signals,
+) -> None:
+    before = signal.getsignal(ending)
+    program = _write_fake_rl(tmp_path, "import time; time.sleep(60)")
+    spawned: list[subprocess.Popen[bytes]] = []
+    real_popen = subprocess.Popen
+
+    class SignalingPopen(real_popen):  # type: ignore[misc, valid-type]
+        def __init__(self, *args: object, **kwargs: object) -> None:
+            super().__init__(*args, **kwargs)
+            if _is_spawn_target(args, program) and not spawned:
+                spawned.append(self)
+                assert self.poll() is None
+                os.kill(os.getpid(), ending)
+
+    rl = fork_attach.Ringleader(program, tmp_path, tmp_path, {"PATH": os.defpath})
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(subprocess, "Popen", SignalingPopen)
+            with pytest.raises(fork_attach.Interrupted), fork_attach.interruptible():
+                rl.ask_status(action, "op-123", timeout=15.0)
+        assert len(spawned) == 1
+        assert spawned[0].returncode == -signal.SIGKILL.value
+        assert_gone([spawned[0].pid])
+        assert signal.getsignal(ending) == before
+    finally:
+        _cleanup_spawned(spawned, group=False)
+
+
+@pytest.mark.parametrize("action", ["fork-checkpoint", "fork-checkpoint-discard"])
+@pytest.mark.parametrize("ending", [signal.SIGHUP, signal.SIGINT, signal.SIGTERM])
+def test_ringleader_ask_status_kills_child_when_interrupted_between_popen_return_and_try(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    action: str,
+    ending: signal.Signals,
+) -> None:
+    before = signal.getsignal(ending)
+    program = _write_fake_rl(tmp_path, "import time; time.sleep(60)")
+    spawned: list[subprocess.Popen[bytes]] = []
+    real_popen = subprocess.Popen
+    fired = False
+    old_trace = sys.gettrace()
+
+    def wrapped_popen(*args: object, **kwargs: object) -> subprocess.Popen[bytes]:
+        proc: subprocess.Popen[bytes] = real_popen(*args, **kwargs)  # type: ignore[call-overload]
+        if _is_spawn_target(args, program) and not spawned:
+            spawned.append(proc)
+        return proc
+
+    def trace(frame: object, event: str, arg: object) -> Callable[..., object] | None:
+        nonlocal fired
+        if (
+            not fired
+            and event == "return"
+            and getattr(frame, "f_code", None) is wrapped_popen.__code__
+            and spawned
+        ):
+            fired = True
+            os.kill(os.getpid(), ending)
+            return None
+        return trace if not fired else None
+
+    rl = fork_attach.Ringleader(program, tmp_path, tmp_path, {"PATH": os.defpath})
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(subprocess, "Popen", wrapped_popen)
+            sys.settrace(trace)  # type: ignore[arg-type]
+            try:
+                with pytest.raises(fork_attach.Interrupted), fork_attach.interruptible():
+                    rl.ask_status(action, "op-123", timeout=15.0)
+            finally:
+                sys.settrace(old_trace)
+        assert fired
+        assert len(spawned) == 1
+        assert spawned[0].returncode == -signal.SIGKILL.value
+        assert_gone([spawned[0].pid])
+        assert signal.getsignal(ending) == before
+    finally:
+        _cleanup_spawned(spawned, group=False)
+
+
+def test_ringleader_ask_status_kills_child_on_timeout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    program = _write_fake_rl(tmp_path, "import time; time.sleep(60)")
+    spawned: list[subprocess.Popen[bytes]] = []
+    real_popen = subprocess.Popen
+
+    def capture_popen(*args: object, **kwargs: object) -> subprocess.Popen[bytes]:
+        proc: subprocess.Popen[bytes] = real_popen(*args, **kwargs)  # type: ignore[call-overload]
+        if _is_spawn_target(args, program) and not spawned:
+            spawned.append(proc)
+        return proc
+
+    rl = fork_attach.Ringleader(program, tmp_path, tmp_path, {"PATH": os.defpath})
+    try:
+        monkeypatch.setattr(subprocess, "Popen", capture_popen)
+        with pytest.raises(subprocess.TimeoutExpired) as exc_info:
+            rl.ask_status("fork-checkpoint", "op-123", timeout=0.1)
+        assert exc_info.value.timeout == 0.1
+        assert exc_info.value.cmd[0] == program
+        assert len(spawned) == 1
+        assert spawned[0].returncode == -signal.SIGKILL.value
+        assert_gone([spawned[0].pid])
+    finally:
+        _cleanup_spawned(spawned, group=False)
+
+
+def test_ringleader_ask_status_delivers_deferred_signal_when_child_exits_quickly(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    before = signal.getsignal(signal.SIGTERM)
+    program = _write_fake_rl(tmp_path, "pass")
+    spawned: list[subprocess.Popen[bytes]] = []
+    real_popen = subprocess.Popen
+
+    class SignalingPopen(real_popen):  # type: ignore[misc, valid-type]
+        def __init__(self, *args: object, **kwargs: object) -> None:
+            super().__init__(*args, **kwargs)
+            if _is_spawn_target(args, program) and not spawned:
+                spawned.append(self)
+                os.kill(os.getpid(), signal.SIGTERM)
+
+    rl = fork_attach.Ringleader(program, tmp_path, tmp_path, {"PATH": os.defpath})
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(subprocess, "Popen", SignalingPopen)
+            with pytest.raises(fork_attach.Interrupted), fork_attach.interruptible():
+                rl.ask_status("fork-checkpoint", "op-123", timeout=10.0)
+        assert len(spawned) == 1
+        assert spawned[0].returncode is not None
+        assert_gone([spawned[0].pid])
+        assert signal.getsignal(signal.SIGTERM) == before
+    finally:
+        _cleanup_spawned(spawned, group=False)
+
+
+def test_ringleader_ask_status_popen_failure_preserves_error_and_replays_noted_signal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    missing = str(tmp_path / "does-not-exist")
+    rl = fork_attach.Ringleader(missing, tmp_path, tmp_path, {"PATH": os.defpath})
+    before = signal.getsignal(signal.SIGTERM)
+
+    with pytest.raises(FileNotFoundError), fork_attach.interruptible():
+        rl.ask_status("fork-checkpoint", "op-123", timeout=10.0)
+    assert signal.getsignal(signal.SIGTERM) == before
+
+    def failing_popen(*args: object, **kwargs: object) -> subprocess.Popen[bytes]:
+        os.kill(os.getpid(), signal.SIGTERM)
+        raise FileNotFoundError("no such file")
+
+    monkeypatch.setattr(subprocess, "Popen", failing_popen)
+    with pytest.raises(fork_attach.Interrupted) as exc_info, fork_attach.interruptible():
+        rl.ask_status("fork-checkpoint", "op-123", timeout=10.0)
+    assert isinstance(exc_info.value.__context__, FileNotFoundError)
+    assert signal.getsignal(signal.SIGTERM) == before
+
+
+def test_interrupted_fork_checkpoint_start_kills_child_and_discards(
+    orchard: Orchard, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    before = signal.getsignal(signal.SIGTERM)
+    program = orchard.program.read_text()
+    orchard.program.write_text(
+        program.replace(
+            "def receipt",
+            "if action == 'fork-checkpoint':\n    import time; time.sleep(60)\ndef receipt",
+        )
+    )
+    spawned: list[subprocess.Popen[bytes]] = []
+    real_popen = subprocess.Popen
+
+    class SignalingPopen(real_popen):  # type: ignore[misc, valid-type]
+        def __init__(self, *args: object, **kwargs: object) -> None:
+            super().__init__(*args, **kwargs)
+            if (
+                _is_spawn_target(args, str(orchard.program))
+                and isinstance(args[0], (list, tuple))
+                and "fork-checkpoint" in args[0]
+                and not spawned
+            ):
+                spawned.append(self)
+                assert self.poll() is None
+                os.kill(os.getpid(), signal.SIGTERM)
+
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(subprocess, "Popen", SignalingPopen)
+            code, _ = orchard.refused()
+        calls = orchard.calls()
+        dropped = calls[-1]
+        assert all(call["action"] == "fork-checkpoint" for call in calls[:-1])
+        assert (code, dropped["action"]) == (attach_start.INTERRUPTED, "fork-checkpoint-discard")
+        assert len(spawned) == 1
+        spawned_argv = spawned[0].args
+        assert isinstance(spawned_argv, (list, tuple))
+        op_id = spawned_argv[spawned_argv.index("--operation-id") + 1]
+        assert op_id == dropped["given"]["--operation-id"]  # type: ignore[index]
+        assert spawned[0].returncode == -signal.SIGKILL.value
+        assert_gone([spawned[0].pid])
+        assert signal.getsignal(signal.SIGTERM) == before
+        assert orchard.starts == []
+    finally:
+        _cleanup_spawned(spawned, group=False)
 
 
 def test_stop_process_group_kills_grandchild_even_when_direct_child_already_exited(
