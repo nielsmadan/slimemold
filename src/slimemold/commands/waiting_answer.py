@@ -5,23 +5,12 @@ from dataclasses import replace
 from pathlib import Path
 from uuid import uuid4
 
-from slimemold.commands import common, poll_rounds
-from slimemold.config import recipient_list
-from slimemold.config.sync import load_settings
+from slimemold.commands import common, waiting_message
 from slimemold.diagnostics.alerts import lock
 from slimemold.reviews import waiting, waiting_answers, work
 from slimemold.reviews.poll import load_settings as load_poll
 from slimemold.reviews.waiting_answers import Answer, Answers
 from slimemold.runtime.events import STDOUT, Sink, stamp
-from slimemold.scheduler.clock_io import (
-    CLOCK,
-    NoConversation,
-    ServiceError,
-    Services,
-    identifier,
-    rows,
-)
-from slimemold.scheduler.journal import Journal
 
 EVENT = "waiting-answer"
 
@@ -65,16 +54,6 @@ def prepare(
     return Answer(uuid4().hex, item.key, outcome, waiting.moment(int(time.time())), text, recipient)
 
 
-def already_sent(services: Services, answer: Answer, agent: str, sender: str) -> bool:
-    try:
-        found = services.board(
-            "search", answer.id, "--in", "@" + agent, "--from", sender, "--include-archived"
-        )
-    except NoConversation:
-        return False
-    return bool(rows(found, "matches"))
-
-
 def record(state: Path, answer: Answer) -> Answer:
     with lock(state / waiting.LOCK, wait=waiting.LOCK_WAIT):
         answers = waiting_answers.load(state)
@@ -88,46 +67,19 @@ def record(state: Path, answer: Answer) -> Answer:
         return answer
 
 
-def post(services: Services, agent: str, answer: Answer, state: Path) -> str:
-    body = f"{answer.key}: the maintainer reported an error. Read the task. Answer {answer.id}."
-    try:
-        reply = services.board("dm", agent, body)
-    except ServiceError as exc:
-        if poll_rounds.definite_pre_storage_refusal(exc.payload):
-            record(state, replace(answer, sender=None))
-        reply = exc.payload
-    return "sent" if common.receipt(reply) else "pending"
-
-
-def notify(config: Path, paths: common.ClockPaths, as_clock: bool, answer: Answer) -> str:
-    agent = answer.asked_by
-    if agent is None:
-        return "no-recipient"
-    sync = config.with_name("config.toml")
-    try:
-        loaded = load_settings(sync, account_home=paths.home)
-        allowed = recipient_list.listed(sync, loaded)
-        jobs = common.scheduled(loaded.schedule_file)
-        gate = poll_rounds.clock_send_gate(
-            sync, agent, allowed, jobs, as_clock=as_clock, journal=Journal(paths.state_dir)
-        )
-        if gate:
-            return gate
-        services = Services(paths.env, allowed if as_clock else None, sync.parent)
-        sender = CLOCK if as_clock else identifier(services.board("who").get("you"))
-        if answer.sender:
-            if answer.sender != sender:
-                return "sender-changed"
-            if already_sent(services, answer, agent, sender):
-                return "sent"
-        record(paths.state_dir, replace(answer, sender=sender))
-        return post(services, agent, answer, paths.state_dir)
-    except (OSError, ValueError, ServiceError, RecursionError):
-        return "pending"
-
-
 def deliver(config: Path, paths: common.ClockPaths, as_clock: bool, answer: Answer) -> str:
-    result = notify(config, paths, as_clock, answer)
+    body = f"{answer.key}: the maintainer reported an error. Read the task. Answer {answer.id}."
+
+    def keep_sender(sender: str | None) -> None:
+        record(paths.state_dir, replace(answer, sender=sender))
+
+    result = waiting_message.notify(
+        config,
+        paths,
+        as_clock,
+        waiting_message.Message(answer.id, answer.asked_by, body, answer.sender),
+        keep_sender,
+    )
     if result == "sent":
         record(paths.state_dir, replace(answer, notify=False))
     return result

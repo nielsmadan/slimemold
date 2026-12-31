@@ -14,7 +14,7 @@ from typing import Any
 from slimemold.commands import common as _common
 from slimemold.commands import poll_rounds as _poll_rounds
 from slimemold.commands import spores as _spores
-from slimemold.commands import waiting_answer
+from slimemold.commands import waiting_answer, waiting_push
 from slimemold.config import recipient_list, service_policy
 from slimemold.config.sync import Settings as SyncSettings
 from slimemold.config.sync import load_settings
@@ -439,6 +439,7 @@ def run_poll_job(
     poll_deadline = deadline + _poll_rounds.POLL_SEND_SECONDS
     waiting_failed = waiting_round(config, delivery, sink, poll_deadline)
     waiting_answer.retry(config, delivery, sink, poll_deadline)
+    waiting_push.send(config, delivery, sink, poll_deadline)
     idle_failed = _poll_rounds.run_idle_round(config, delivery, sink, poll_deadline)
     _poll_rounds.task_round(config, delivery, sink, poll_deadline)
     stale_failed = _poll_rounds.run_stale_round(
@@ -1255,6 +1256,7 @@ def collect_waiting(
         fresh = fetch_waiting_repos(settings, paths.state_dir, deadline, extra_keys=search_keys)
     defaults = default_branches(settings, paths.state_dir, fresh[0] if fresh else {})
     pushes = read_pushes(task_read, paths, defaults, sink, deadline)
+    on_github = waiting_push.on_github(pushes, os.environ, sink, deadline, bounded_send)
     waiting_lock = (
         alerts_lock(paths.state_dir / waiting.LOCK)
         if started_at is None
@@ -1308,13 +1310,25 @@ def collect_waiting(
         )
         recorded_answers = waiting_answers.load(paths.state_dir)
         before = waiting.visible(before, recorded_answers)
+        tasks = (
+            before.tasks
+            if keep_tasks
+            else waiting.tasks_part(task_read, before.tasks, recorded_answers)
+        )
+        records = waiting_push.settle(
+            paths.state_dir,
+            sink,
+            before.pushes if keep_tasks or pushes is None else pushes,
+            (tasks, task_read),
+            defaults=defaults,
+            pulls=pulls,
+            on_github=on_github,
+        )
         stored = waiting.Stored(
             settings.maintainer,
             search,
             listed,
-            before.tasks
-            if keep_tasks
-            else waiting.tasks_part(task_read, before.tasks, recorded_answers),
+            tasks if keep_tasks else waiting.without_finished(tasks, task_read, records),
             next_collected_at,
             gone,
             before.search_started_at if keep_search or search_failed else search_started_at,
@@ -1326,9 +1340,7 @@ def collect_waiting(
                 whole=not keep_search and not search.problems and not listed.problems,
             ),
             listed_read_at,
-            waiting_pushes.settled(
-                before.pushes if keep_tasks or pushes is None else pushes, defaults, pulls
-            ),
+            records,
         )
         waiting.save(path, stored)
         if not keep_tasks and not task_read.failed:
