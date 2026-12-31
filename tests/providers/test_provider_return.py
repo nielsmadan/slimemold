@@ -441,3 +441,43 @@ def test_an_only_idle_restart_does_not_mark_an_agent_as_started_by_the_schedule(
     )
     agents = {agent.name: agent for agent in load_agents(settings.agents_dir)}
     assert provider_return.sides(agents["birch"], settings).scheduled is True
+
+
+@pytest.mark.parametrize("direction", ["switched_on", "switched_off"])
+def test_put_back_refuses_when_wake_command_disagrees_in_either_direction(
+    switch: Switch, direction: str
+) -> None:
+    scheduled(switch)
+    assert main([*OUT, "--yes"]) == 0
+    time_is_over(switch, "anthropic")
+    bellhop = switch.directory.parent / "bellhop/config.toml"
+    sides_file = switch.directory / SIDES
+    wake_line = (
+        'wake_command = ["/opt/bin/slimemold", "start", "--config", '
+        f'"{switch.directory / "config.toml"}", "--wake", "alder"]\n'
+    )
+    if direction == "switched_on":
+        # bellhop.toml has wake_command, saved sides.json still lacks it.
+        text = bellhop.read_text(encoding="utf-8").replace(
+            "[agents.alder]\n", f"[agents.alder]\n{wake_line}", 1
+        )
+        bellhop.write_text(text, encoding="utf-8")
+    else:
+        # Saved sides.json has wake_command, bellhop.toml still lacks it.
+        data = json.loads(sides_file.read_text(encoding="utf-8"))
+        for item in data["agents"]:
+            if item["agent"] == "alder":
+                item["held"] = item["held"].replace(
+                    "[agents.alder]\n", f"[agents.alder]\n{wake_line}", 1
+                )
+                for side in item["sides"]:
+                    side["entry"] = side["entry"].replace(
+                        "[agents.alder]\n", f"[agents.alder]\n{wake_line}", 1
+                    )
+        sides_file.write_text(json.dumps(data) + "\n", encoding="utf-8")
+    before_bellhop = bellhop.read_text(encoding="utf-8")
+    before_record = (switch.directory / NAME).read_text(encoding="utf-8")
+    with pytest.raises(ValueError, match="run slimemold sync"):
+        provider_return.put_back(switch.directory, bellhop, lambda: 3000.0, lambda _n: {})
+    assert bellhop.read_text(encoding="utf-8") == before_bellhop
+    assert (switch.directory / NAME).read_text(encoding="utf-8") == before_record

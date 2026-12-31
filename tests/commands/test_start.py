@@ -19,9 +19,15 @@ from slimemold.commands import start as cmd
 from slimemold.config import recipient_list, service_policy
 from slimemold.config.sync import Settings as SyncSettings
 from slimemold.fleet_cycle import restart_record
-from slimemold.providers import pace, pace_config, pace_notices, provider_record, provider_started
+from slimemold.providers import (
+    pace,
+    pace_config,
+    pace_notices,
+    provider_out,
+    provider_record,
+    provider_started,
+)
 from slimemold.runtime import start_record
-from slimemold.runtime.layout import Engine, load_agents
 from slimemold.runtime.leftover_sessions import Generation
 from slimemold.runtime.self_exit import Process
 from slimemold.runtime.start_record import StartBusyError, StartRecord, StartSource
@@ -59,11 +65,33 @@ def _write_config_tree(tmp_path: Path) -> tuple[Path, _common.ClockPaths]:
     program.parent.mkdir(parents=True, exist_ok=True)
     program.write_text("#!/bin/sh\n", encoding="utf-8")
     program.chmod(0o755)
-    bh_cfg = bh_dir / "config.toml"
-    bh_cfg.write_text(f'runtime_dir = "{runtime_dir}"\n', encoding="utf-8")
     launcher = sm_dir / "launcher.toml"
     launcher.write_text('pass = ["FLEET_ALLOWED"]\n', encoding="utf-8")
     launcher.chmod(0o600)
+    bh_cfg = bh_dir / "config.toml"
+    bh_cfg.write_text(
+        "\n".join(
+            [
+                f'runtime_dir = "{runtime_dir}"',
+                "# BEGIN slimemold managed agents",
+                "[agents.demo]",
+                'harness = "claude"',
+                f'cwd = "{workdir}"',
+                (
+                    f'command = ["{program}", "launch", "--config", "{launcher}", '
+                    f'"claude", "model-a", "low", "{prompts_dir / "demo.md"}"]'
+                ),
+                (
+                    f'wake_command = ["{program}", "start", "--config", '
+                    f'"{sm_dir / "config.toml"}", "--wake", "demo"]'
+                ),
+                f'env = {{ CLAUDE_CONFIG_DIR = "{claude_home}" }}',
+                "# END slimemold managed agents",
+                "",
+            ]
+        ),
+        encoding="utf-8",
+    )
     (prompts_dir / "demo.md").write_text("# demo\n", encoding="utf-8")
     demo_dir = agents_dir / "demo"
     demo_dir.mkdir(parents=True, exist_ok=True)
@@ -267,9 +295,9 @@ def test_load_target_isolates_caller_env_and_rejects_mismatched_bellhop(
     resolved_path, resolved_paths, is_service = cmd._resolve_paths(cfg_path)
     assert not is_service and resolved_path == cfg_path.absolute()
     assert resolved_paths.env["XDG_CONFIG_HOME"] == str(paths.config_home)
-    target, _settings, agent, resolved_cfg = cmd._load_target(
-        "demo", cfg_path, resolved_paths, is_service=False
-    )
+    loaded = cmd._load_target("demo", cfg_path, resolved_paths, is_service=False)
+    assert not isinstance(loaded, StartReply)
+    target, _settings, agent, resolved_cfg = loaded
     assert resolved_cfg == cfg_path
     assert agent.name == "demo"
     assert target.env["CLAUDE_CONFIG_DIR"] == str(tmp_path / "claude")
@@ -1053,34 +1081,153 @@ def test_emit_expired_started_exits_75_and_stop_owned_keeps_socket_on_error(
     assert sock.exists()
 
 
-def test_effective_engine_uses_provider_fallback(tmp_path: Path) -> None:
-    cfg_path, _paths = _write_config_tree(tmp_path)
-    save_dir = cfg_path.parent
-    agents_dir = tmp_path / "config" / "slimemold" / "agents"
-    (agents_dir / "strengths.toml").write_text(
-        '[std.anthropic]\nharness = "claude"\nmodel = "sonnet"\neffort = "low"\n'
-        '[std.openai]\nharness = "codex"\nmodel = "gpt-5"\neffort = "high"\n',
-        encoding="utf-8",
-    )
+def _write_installed_program(tmp_path: Path) -> Path:
+    version = tmp_path / "versions/1"
+    program = version / "bin/slimemold"
+    python_bin = version / "bin/python"
+    program.parent.mkdir(parents=True, exist_ok=True)
+    program.write_text("#!/bin/sh\n", encoding="utf-8")
+    program.chmod(0o755)
+    python_bin.write_text("#!/bin/sh\n", encoding="utf-8")
+    python_bin.chmod(0o755)
+    pkg = version / "lib/python3.13/site-packages/slimemold"
+    commands = pkg / "commands"
+    commands.mkdir(parents=True, exist_ok=True)
+    (pkg / "launch.py").write_text("", encoding="utf-8")
+    (commands / "launch.py").write_text("", encoding="utf-8")
+    (commands / "start.py").write_text("", encoding="utf-8")
+    stable = tmp_path / "bin/slimemold"
+    stable.unlink(missing_ok=True)
+    stable.symlink_to(program)
+    return stable
+
+
+def test_sync_to_start_expands_tilde_cwd(tmp_path: Path) -> None:
+    cfg_path, paths = _write_config_tree(tmp_path)
+    _write_installed_program(tmp_path)
+    agents_dir = cfg_path.parent / "agents"
     (agents_dir / "demo/agent.toml").write_text(
-        'harness = "claude"\nmodel = "sonnet"\neffort = "low"\nstrength = "std"\n',
+        'harness = "claude"\nmodel = "model-a"\neffort = "low"\ncwd = "~/work"\nmanaged_start = true\n',
         encoding="utf-8",
     )
-    agents = load_agents(agents_dir)
+    provider_out.sync_available(cfg_path, time.time, check_wake_ability=lambda: ("supported", "ok"))
+    bh_cfg = paths.config_home / "bellhop/config.toml"
+    assert 'cwd = "~/work"' in bh_cfg.read_text(encoding="utf-8")
+    loaded = cmd._load_target("demo", cfg_path, paths, is_service=False, wake=True)
+    assert not isinstance(loaded, StartReply)
+    assert loaded[0].cwd == paths.home / "work"
+    assert loaded[0].cwd.is_absolute()
+
+
+def test_new_start_reads_engine_from_bellhop_entry_and_defers_on_drift(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    cfg_path, paths = _write_config_tree(tmp_path)
+    _write_installed_program(tmp_path)
+    save_dir = cfg_path.parent
+    bh_cfg = paths.config_home / "bellhop/config.toml"
+    codex_home = tmp_path / "codex"
+    codex_home.mkdir()
+    cfg_path.write_text(
+        cfg_path.read_text(encoding="utf-8") + f'codex = "{codex_home}"\n', encoding="utf-8"
+    )
+    (save_dir / "agents/demo/agent.toml").write_text(
+        'harness = "claude"\nmodel = "model-a"\neffort = "low"\nmanaged_start = true\n',
+        encoding="utf-8",
+    )
+    provider_out.sync_available(cfg_path, time.time, check_wake_ability=lambda: ("supported", "ok"))
+    # Corrupt pace-move.json and switch agent.toml to codex; Bellhop still says claude.
+    (save_dir / "pace-move.json").write_text("{corrupt", encoding="utf-8")
+    (save_dir / "agents/demo/agent.toml").write_text(
+        'harness = "codex"\nmodel = "gpt-5"\neffort = "high"\nmanaged_start = false\n',
+        encoding="utf-8",
+    )
+    loaded = cmd._load_target("demo", cfg_path, paths, is_service=False, wake=True)
+    assert not isinstance(loaded, StartReply)
+    assert (loaded[0].harness, loaded[0].model, loaded[0].effort) == ("claude", "model-a", "low")
+
+    # --wake without wake_command defers (never fails) and asks for slimemold sync.
+    no_wake = bh_cfg.read_text(encoding="utf-8")
+    bh_cfg.write_text(
+        "\n".join(ln for ln in no_wake.splitlines() if "wake_command" not in ln) + "\n"
+    )
+    reply = cmd._load_target("demo", cfg_path, paths, is_service=False, wake=True)
+    assert isinstance(reply, StartReply) and reply.outcome == "deferred"
+    assert reply.message is not None and "run slimemold sync" in reply.message
+
+    # Unrecognized command defers and asks for slimemold sync.
+    bh_cfg.write_text(
+        no_wake.replace('"launch", "--config"', '"bogus", "--flag"'), encoding="utf-8"
+    )
+    bad_cmd = cmd._load_target("demo", cfg_path, paths, is_service=False)
+    assert isinstance(bad_cmd, StartReply) and bad_cmd.outcome == "deferred"
+    assert bad_cmd.message is not None and "run slimemold sync" in bad_cmd.message
+
+    # Missing entry and corrupt bellhop.toml defer, while --finish and switch_off_blocker ignore it.
+    bh_cfg.write_text("# empty\n", encoding="utf-8")
+    missing = cmd._load_target("demo", cfg_path, paths, is_service=False)
+    assert isinstance(missing, StartReply) and missing.outcome == "deferred"
+    assert missing.message is not None and "run slimemold sync" in missing.message
+
+    bh_cfg.write_text("bad = [", encoding="utf-8")
+    corrupt = cmd._load_target("demo", cfg_path, paths, is_service=False)
+    assert isinstance(corrupt, StartReply) and corrupt.outcome == "deferred"
+    assert corrupt.message is not None and "run slimemold sync" in corrupt.message
+
+    # Valid bellhop.toml without demo's entry: --finish and switch_off_blocker still use the record.
+    bh_cfg.write_text(f'runtime_dir = "{tmp_path / "run"}"\n', encoding="utf-8")
+
     now = int(time.time())
-    provider_record.save(
-        save_dir,
-        provider_record.Record(
-            {"anthropic": provider_record.Outage(now + 3600, now, "clock")},
-            {"demo": "openai"},
-            {},
+    start_record.save(
+        paths.state_dir,
+        StartRecord(
+            agent="demo",
+            attempt_id="att-fin",
+            state="opening",
+            source="clock",
+            harness="claude",
+            created_at=now,
+            deadline=now + 120,
+            updated_at=now,
+            starter=Generation(999999, now),
         ),
     )
-    assert cmd._effective_engine(save_dir, agents, agents[0]) == Engine("codex", "gpt-5", "high")
+    monkeypatch.setattr(cmd, "_resolve_paths", lambda _arg: (cfg_path, paths, False))
+    seen_harness: list[str] = []
 
-    # Corrupt pace-move.json must not discard a valid provider-out fallback move.
-    (save_dir / "pace-move.json").write_text("{corrupt", encoding="utf-8")
-    assert cmd._effective_engine(save_dir, agents, agents[0]) == Engine("codex", "gpt-5", "high")
+    def fake_settle(tgt: StartTarget, *_a: object, **_kw: object) -> tuple[None, StartReply]:
+        seen_harness.append(tgt.harness)
+        return None, StartReply("deferred", reason="start_in_progress", message="active")
+
+    monkeypatch.setattr(cmd, "settle_existing", fake_settle)
+    blocker = cmd.switch_off_blocker("demo", cfg_path)
+    assert blocker is not None and "still running" in blocker
+    assert seen_harness == ["claude"]
+
+    seen_finish: list[str] = []
+
+    def fake_finish(tgt: StartTarget, *_a: object, **_kw: object) -> StartReply:
+        seen_finish.append(tgt.harness)
+        return StartReply("already_running", session_id="s1")
+
+    monkeypatch.setattr(cmd, "finish_attempt", fake_finish)
+    code = main(
+        [
+            "start",
+            "--config",
+            str(cfg_path),
+            "--finish",
+            "att-fin",
+            "--pane-pid",
+            "1",
+            "--server-pid",
+            "2",
+            "--json",
+            "demo",
+        ]
+    )
+    assert code == 0 and json.loads(capsys.readouterr().out)["outcome"] == "already_running"
+    assert seen_finish == ["claude"]
 
 
 def test_switch_off_blocker_reports_record_and_settle_states(
@@ -1229,6 +1376,14 @@ def test_switch_off_blocker_settles_sandbox_request_and_holds_lock(
 def test_waiting_agent_defers_instead_of_starting_out_provider(tmp_path: Path) -> None:
     cfg_path, paths = _write_config_tree(tmp_path)
     save_dir = cfg_path.parent
+    bh_cfg = paths.config_home / "bellhop/config.toml"
+    bh_cfg.write_text(
+        "\n".join(
+            ln for ln in bh_cfg.read_text(encoding="utf-8").splitlines() if "command =" not in ln
+        )
+        + "\n",
+        encoding="utf-8",
+    )
     now = int(time.time())
     provider_record.save(
         save_dir,
@@ -1238,28 +1393,14 @@ def test_waiting_agent_defers_instead_of_starting_out_provider(tmp_path: Path) -
             {"demo": ["anthropic"]},
         ),
     )
-    hold = cmd._provider_hold(save_dir, "demo", now)
-    assert hold is not None and hold.reason == "provider_out" and hold.retry_at == now + 3600
-    assert cmd._load_target("demo", cfg_path, paths, is_service=False)[0].harness == "claude"
+    reply = cmd._load_target("demo", cfg_path, paths, is_service=False, wake=False)
+    assert isinstance(reply, StartReply)
+    assert reply.outcome == "deferred" and reply.reason == "provider_out"
+    assert reply.retry_at == now + 3600
 
-    # Moved agent whose outage expired before put_back still uses its moved engine.
-    agents_dir = cfg_path.parent / "agents"
-    (agents_dir / "strengths.toml").write_text(
-        '[std.anthropic]\nharness = "claude"\nmodel = "sonnet"\neffort = "low"\n'
-        '[std.openai]\nharness = "codex"\nmodel = "gpt-5"\neffort = "high"\n',
-        encoding="utf-8",
-    )
-    (agents_dir / "demo/agent.toml").write_text(
-        'harness = "claude"\nmodel = "sonnet"\neffort = "low"\nstrength = "std"\n',
-        encoding="utf-8",
-    )
-    provider_record.save(
-        save_dir,
-        provider_record.Record(
-            {"anthropic": provider_record.Outage(now - 10, now - 3600, "clock")},
-            {"demo": "openai"},
-            {},
-        ),
-    )
-    agents = load_agents(agents_dir)
-    assert cmd._effective_engine(save_dir, agents, agents[0]) == Engine("codex", "gpt-5", "high")
+    # Even without provider-out.json, an entry with no command defers as waiting for provider.
+    provider_record.save(save_dir, provider_record.Record({}, {}, {}))
+    wait_reply = cmd._load_target("demo", cfg_path, paths, is_service=False, wake=False)
+    assert isinstance(wait_reply, StartReply)
+    assert wait_reply.outcome == "deferred" and wait_reply.reason == "provider_out"
+    assert wait_reply.message is not None and "run slimemold sync" in wait_reply.message

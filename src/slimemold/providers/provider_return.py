@@ -3,7 +3,14 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 
-from slimemold.config.sync import Settings, merge_config, render_agent, with_reason
+from slimemold.config.sync import (
+    Settings,
+    has_wake_command,
+    managed_agents,
+    merge_config,
+    render_agent,
+    with_reason,
+)
 from slimemold.providers import pace_move
 from slimemold.providers.bellhop_reason import reasons
 from slimemold.providers.placement import Seat, place
@@ -222,6 +229,25 @@ def put_back(
         if not needs_render(before, now, nightly, tonight):
             return None
         fleet = kept(directory)
+        if bellhop.is_symlink():
+            raise ValueError(f"refusing to replace symlink: {bellhop}")
+        existing = bellhop.read_bytes().decode("utf-8")
+        saved_managed = {
+            found.agent
+            for found in fleet
+            if any(has_wake_command(side.entry) for side in found.sides)
+            or has_wake_command(found.held)
+        }
+        current_managed = {
+            name
+            for name, entry in managed_agents(existing).items()
+            if isinstance(entry, dict) and "wake_command" in entry
+        }
+        if saved_managed != current_managed:
+            raise ValueError(
+                "saved provider-out entries disagree with bellhop.toml on wake_command; "
+                "run slimemold sync"
+            )
         if tonight is not None and tonight.due(nightly):
             nightly = tonight.apply(
                 directory, [one.seat for one in fleet], nightly, before.active(now), now
@@ -230,9 +256,6 @@ def put_back(
         if not returning and not nightly.unfinished:
             return None
         after, entries = after_return(before, fleet, now, messages, nightly)
-        if bellhop.is_symlink():
-            raise ValueError(f"refusing to replace symlink: {bellhop}")
-        existing = bellhop.read_bytes().decode("utf-8")
         merged = merge_config(existing, entries)
         effective = {**nightly.destinations, **after.moved}
         places = {

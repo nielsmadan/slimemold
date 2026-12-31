@@ -7,6 +7,7 @@ from pathlib import Path
 
 from slimemold.config.sync import (
     Settings,
+    check_managed_bellhop_config,
     load_settings,
     managed_agents,
     render,
@@ -199,6 +200,10 @@ def _check_managed_switches(
         raise ValueError(
             "managed_start requires launcher_file without wrapper_dir; "
             "remove wrapper_dir or set managed_start = false"
+        )
+    if wants_managed:
+        check_managed_bellhop_config(
+            source.config, settings.bellhop_config, account_home=source.account_home
         )
     path = settings.bellhop_config
     if path.is_symlink() or (path.exists() and not path.is_file()):

@@ -252,6 +252,40 @@ def launch_lines(agent: Agent, settings: Settings, engine: Engine) -> list[str]:
     ]
 
 
+def bellhop_config_home(
+    config_path: Path, *, account_home: Path | None = None
+) -> tuple[Path, bool]:
+    service_home = service_policy.service_home()
+    default_cfg = (service_home / ".config/slimemold/config.toml").resolve()
+    if config_path.resolve() == default_cfg:
+        home = service_home if account_home is None else account_home
+        return home / ".config", True
+    return config_path.absolute().parent.parent, False
+
+
+def check_managed_bellhop_config(
+    config_path: Path,
+    bellhop_config: Path,
+    *,
+    config_home: Path | None = None,
+    is_service: bool | None = None,
+    account_home: Path | None = None,
+) -> None:
+    if config_home is None or is_service is None:
+        inferred_home, inferred_service = bellhop_config_home(
+            config_path, account_home=account_home
+        )
+        cfg_home = inferred_home if config_home is None else config_home
+        service = inferred_service if is_service is None else is_service
+    else:
+        cfg_home = config_home
+        service = is_service
+    expected = cfg_home / "bellhop/config.toml"
+    if expected.resolve() != bellhop_config.resolve():
+        label = "service" if service else "current XDG_CONFIG_HOME"
+        raise ValueError(f"bellhop_config does not match the {label} bellhop instance")
+
+
 def has_wake_command(entry: str) -> bool:
     parsed = tomllib.loads(entry)
     agents = parsed.get("agents")
