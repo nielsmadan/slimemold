@@ -4,7 +4,6 @@ launcher_file = "~/.config/slimemold/launcher.toml"
 bellhop_config = "~/.config/bellhop/config.toml"
 schedule_file = "~/project-leads/jobs.schedule"
 default_cwd = "~/project-leads/repos"
-# Add poll.toml beside config.toml once you set up the GitHub poll (planned guide).
 
 [homes]
 claude = "~/project-leads/claude"

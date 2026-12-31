@@ -375,9 +375,8 @@ with attribution). Costs are API prices of a benchmark task, not subscription co
 ## Example: project leads
 
 [`examples/project-leads`](../../examples/project-leads) sets up two made-up repositories
-(`sprout` and `compost`) with one lead each and one level file with three levels (`low`, `mid`,
-`high`). The GitHub poll is covered in a later planned guide; `config.toml` only marks where
-`poll.toml` will go.
+(`sprout` and `compost`) with one lead each, one level file with three levels (`low`, `mid`,
+`high`), and the smallest `poll.toml` for both repositories (see [GitHub poll](github-poll.md)).
 
 **`config/config.toml`:**
 
@@ -388,10 +387,25 @@ launcher_file = "~/.config/slimemold/launcher.toml"
 bellhop_config = "~/.config/bellhop/config.toml"
 schedule_file = "~/project-leads/jobs.schedule"
 default_cwd = "~/project-leads/repos"
-# Add poll.toml beside config.toml once you set up the GitHub poll (planned guide).
 
 [homes]
 claude = "~/project-leads/claude"
+```
+
+**`config/poll.toml`:**
+
+```toml
+dev = "fleet-dev"
+maintainer = "pat"
+alerts_room = "alerts"
+
+[repo."owner/sprout"]
+lead = "sprout-lead"
+review = "author"
+
+[repo."owner/compost"]
+lead = "compost-lead"
+review = "author"
 ```
 
 **`config/launcher.toml`:**

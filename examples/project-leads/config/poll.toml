@@ -1,0 +1,11 @@
+dev = "fleet-dev"
+maintainer = "pat"
+alerts_room = "alerts"
+
+[repo."owner/sprout"]
+lead = "sprout-lead"
+review = "author"
+
+[repo."owner/compost"]
+lead = "compost-lead"
+review = "author"

@@ -29,8 +29,8 @@ use it. Most of them are still **planned**. Until a page exists, the facts are i
 | run the same work every week, when something new turns up, or once an event has happened | Jobs, triggers and watches | planned |
 | see what each agent uses, stay within my subscriptions, and keep working when one is used up | [Usage and limits](usage-and-limits.md) | ready |
 | hear about failures, and get one summary a day | [Alerts and the daily digest](alerts-and-the-daily-digest.md) | ready |
-| have agents told about failed checks and pull requests that need attention | GitHub poll | planned |
-| have agents told about their waiting and ready tasks, and see what every agent has open and what waits for me | Tasks and open work | planned |
+| have agents told about failed checks and pull requests that need attention | [GitHub poll](github-poll.md) | ready |
+| have agents told about their waiting and ready tasks, and see what every agent has open and what waits for me | [Tasks and open work](tasks-and-open-work.md) | ready |
 | find out whether everything works, and what happened when it did not | [Health, history and the watchdog](health-history-and-the-watchdog.md) | ready |
 | keep the disk and the memory free, and all repositories at the same standard | Housekeeping | planned |
 | install a new version and go back to the old one | Updating and rolling back | planned |
@@ -48,5 +48,5 @@ use it. Most of them are still **planned**. Until a page exists, the facts are i
 | Example | What it shows | State |
 | --- | --- | --- |
 | [First fleet](../../examples/first-fleet) | One agent and one level of spores, as built in [Getting started](getting-started.md) | ready |
-| [Project leads](../../examples/project-leads) | A lead for each repository and spores on three levels, as shown in [Spores and levels](spores-and-levels.md#example-project-leads) (GitHub poll planned) | ready |
+| [Project leads](../../examples/project-leads) | A lead for each repository, spores on three levels, and the [GitHub poll](github-poll.md), as shown in [Spores and levels](spores-and-levels.md#example-project-leads) | ready |
 | [Unattended](../../examples/unattended) | The clock as a service, with alerts, usage limits and the watchdog | ready |
