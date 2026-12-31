@@ -27,10 +27,12 @@ def test_a_replacement_that_takes_a_while_is_waited_for(
     old.unlink()
     until = time.monotonic() + 0.015
 
-    def open_during_the_rename(target: object, flags: int, *rest: int) -> int:
+    def open_during_the_rename(
+        target: object, flags: int, *rest: int, dir_fd: int | None = None
+    ) -> int:
         if target == path and time.monotonic() < until:
             return os.dup(unlinked)
-        return real_open(target, flags, *rest)  # type: ignore[arg-type]
+        return real_open(target, flags, *rest, dir_fd=dir_fd)  # type: ignore[arg-type]
 
     monkeypatch.setattr(os, "open", open_during_the_rename)
     try:

@@ -160,8 +160,9 @@ def test_a_record_replaced_while_it_is_opened_is_read_again(
             waits(tmp_path, "cedar")
         return found
 
-    monkeypatch.setattr("slimemold.runtime.files.os.open", replaced)
-    assert list(load(tmp_path).waiting) == ["cedar"]
+    with monkeypatch.context() as during_the_read:
+        during_the_read.setattr("slimemold.runtime.files.os.open", replaced)
+        assert list(load(tmp_path).waiting) == ["cedar"]
 
 
 def test_a_record_that_is_replaced_every_time_is_given_up(
@@ -176,9 +177,10 @@ def test_a_record_that_is_replaced_every_time_is_given_up(
         path.write_text("")
         return found
 
-    monkeypatch.setattr("slimemold.runtime.files.os.open", replaced)
-    with pytest.raises(ValueError, match="was replaced while it was read"):
-        load(tmp_path)
+    with monkeypatch.context() as during_the_read:
+        during_the_read.setattr("slimemold.runtime.files.os.open", replaced)
+        with pytest.raises(ValueError, match="was replaced while it was read"):
+            load(tmp_path)
 
 
 def test_a_sync_removes_a_record_with_nothing_in_it(config: Path) -> None:

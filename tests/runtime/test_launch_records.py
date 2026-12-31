@@ -358,8 +358,8 @@ def replaced_under(
 ) -> None:
     real, left = os.open, [times]
 
-    def open_then_replace(target: object, flags: int, *rest: int) -> int:
-        fd = real(target, flags, *rest)  # type: ignore[arg-type]
+    def open_then_replace(target: object, flags: int, *rest: int, dir_fd: int | None = None) -> int:
+        fd = real(target, flags, *rest, dir_fd=dir_fd)  # type: ignore[arg-type]
         if target == path and left[0]:
             left[0] -= 1
             replace_file(path, json.dumps(document) + "\n")
