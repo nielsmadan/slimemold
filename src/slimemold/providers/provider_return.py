@@ -53,7 +53,7 @@ class Returned:
     after: Record
 
 
-def sides(agent: Agent, settings: Settings) -> Sides:
+def sides(agent: Agent, settings: Settings, *, config_path: Path | None = None) -> Sides:
     starts = (
         agent.keepalive
         or agent.wake is not None
@@ -63,15 +63,22 @@ def sides(agent: Agent, settings: Settings) -> Sides:
         agent.name,
         agent.strength,
         tuple(
-            Side(engine.provider, render_agent(agent, settings, engine)) for engine in agent.engines
+            Side(engine.provider, render_agent(agent, settings, engine, config_path=config_path))
+            for engine in agent.engines
         ),
-        render_agent(agent, settings, None),
+        render_agent(agent, settings, None, config_path=config_path),
         starts,
     )
 
 
-def keep(directory: Path, settings: Settings, agents: Sequence[Agent]) -> None:
-    found = [asdict(sides(agent, settings)) for agent in agents]
+def keep(
+    directory: Path,
+    settings: Settings,
+    agents: Sequence[Agent],
+    *,
+    config_path: Path | None = None,
+) -> None:
+    found = [asdict(sides(agent, settings, config_path=config_path)) for agent in agents]
     text = json.dumps({"version": VERSION, "agents": found}) + "\n"
     replace_file(directory / NAME, text, durable=True)
 

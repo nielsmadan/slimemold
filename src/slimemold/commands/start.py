@@ -8,6 +8,7 @@ import subprocess
 import sys
 import time
 from collections.abc import Callable, Mapping
+from contextlib import ExitStack
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -28,12 +29,27 @@ from slimemold.config.sync import (
     slimemold_program,
 )
 from slimemold.fleet_cycle import restart_record
-from slimemold.providers import pace, pace_config, pace_notices, provider_record, provider_started
+from slimemold.providers import (
+    pace,
+    pace_config,
+    pace_move,
+    pace_notices,
+    provider_out,
+    provider_record,
+    provider_started,
+)
+from slimemold.runtime import start_record
 from slimemold.runtime.bindings import configured_runtime_path
-from slimemold.runtime.layout import Agent, load_agents
+from slimemold.runtime.layout import Agent, Engine, load_agents
 from slimemold.runtime.leftover_sessions import Generation
 from slimemold.runtime.self_exit import processes
-from slimemold.runtime.start_record import StartRecord, StartSource, format_utc
+from slimemold.runtime.start_record import (
+    StartBusyError,
+    StartRecord,
+    StartSource,
+    format_utc,
+    is_active,
+)
 from slimemold.scheduler.clock_io import Snapshot, child_environment, snapshot
 from slimemold.scheduler.journal import Journal
 from slimemold.scheduler.tick import unfinished_restart
@@ -44,6 +60,7 @@ from slimemold.sessions.permanent_start import (
     DROP_CALLER_VARS,
     WAKE_REPLY_RESERVE_SECONDS,
     BellhopReply,
+    Budget,
     Deps,
     OwnedHandle,
     PolicyDecision,
@@ -61,6 +78,7 @@ from slimemold.sessions.permanent_start import (
     is_complete_table,
     parse_wake_request,
     safe_message,
+    settle_existing,
     socket_name,
     start_permanent,
 )
@@ -325,6 +343,28 @@ def _resolve_paths(
     return cfg, paths, False
 
 
+def _effective_engine(config_dir: Path, agents: list[Agent], agent: Agent) -> Engine:
+    try:
+        record = provider_record.load(config_dir)
+    except (OSError, ValueError, RecursionError):
+        return agent.own
+    try:
+        saved_pace = pace_move.load(config_dir)
+    except (OSError, ValueError, RecursionError):
+        saved_pace = pace_move.State()
+    active = record.active(int(time.time()))
+    if (
+        (moved_to := record.moved.get(agent.name)) is not None
+        and moved_to not in active
+        and (moved_engine := agent.on(moved_to)) is not None
+    ):
+        return moved_engine
+    nightly = saved_pace.for_seats(provider_out.seats(agents))
+    chosen = provider_out.choices(agents, record, active, nightly)
+    selected = chosen.get(agent.name)
+    return selected if isinstance(selected, Engine) else agent.own
+
+
 def _load_target(
     agent_name: str,
     config_path: Path,
@@ -348,7 +388,8 @@ def _load_target(
     agent = next((item for item in agents if item.name == agent_name), None)
     if agent is None:
         raise LookupError(f"unknown agent: {agent_name}")
-    harness = agent.harness
+    engine = _effective_engine(config_path.parent, agents, agent)
+    harness = engine.harness
     if harness not in ("claude", "codex", "pi", "antigravity"):
         raise ValueError(f"unsupported harness: {harness}")
     harness_home = settings.homes.get(harness)
@@ -378,8 +419,8 @@ def _load_target(
     target = StartTarget(
         agent=agent.name,
         harness=harness,  # type: ignore[arg-type]
-        model=agent.model,
-        effort=agent.effort,
+        model=engine.model,
+        effort=engine.effort,
         cwd=cwd,
         prompt_path=prompt_path(settings, agent),
         launch_prefix=prefix,
@@ -818,6 +859,109 @@ def _read_wake_request(agent: str) -> tuple[WakeRequest | None, str | None, Star
             "failed", reason="invalid_request", message=safe_message(str(exc) or type(exc).__name__)
         )
         return None, request_id, reply
+
+
+SWITCH_OFF_BUDGET_SECONDS = 30.0
+
+
+def _active_switch_off_blocker(  # noqa: PLR0913
+    agent_name: str,
+    record_file: Path,
+    existing: StartRecord,
+    config_path: Path,
+    paths: _common.ClockPaths,
+    *,
+    is_service: bool,
+) -> str | None:
+    try:
+        target, settings, _agent, resolved = _load_target(
+            agent_name, config_path, paths, is_service=is_service
+        )
+    except LookupError:
+        return (
+            f"agent {agent_name} disappeared while checking active start record {record_file}; "
+            "run sync again"
+        )
+    except (OSError, ValueError, RecursionError) as exc:
+        return (
+            f"cannot load configuration to settle {agent_name} ({exc}); "
+            "fix the configuration before switching managed_start off"
+        )
+    try:
+        deps = _make_deps(settings, resolved, paths, target)
+        budget = Budget(
+            deps.clock() + SWITCH_OFF_BUDGET_SECONDS,
+            deps.wall() + SWITCH_OFF_BUDGET_SECONDS,
+            deps.clock,
+            deps.wall,
+        )
+        updated, reply = settle_existing(target, existing, deps, budget, wake=False)
+    except (OSError, ValueError, RecursionError) as exc:
+        return f"could not settle {agent_name} ({exc}); check {record_file} and run sync again"
+    if updated is not None and not is_active(updated):
+        return None
+    if (
+        existing.state == "requested"
+        and existing.sandboxed_request
+        and (reply is None or reply.reason != "request_expired")
+    ):
+        message = (
+            f"a queued sandboxed start request for {agent_name} is waiting for the clock "
+            f"({record_file}); wait for it to finish or expire, then run sync again"
+        )
+    elif reply is not None and reply.reason in (
+        "terminal_stop_unverified",
+        "binding_unclear",
+        "bellhop_unavailable",
+        "process_table_unavailable",
+    ):
+        detail = reply.message or reply.reason
+        message = (
+            f"could not settle {agent_name} ({reply.reason}: {detail}); "
+            f"check {record_file} before switching managed_start off"
+        )
+    else:
+        message = f"a start of {agent_name} is still running; run sync again in a few minutes"
+    return message
+
+
+def switch_off_blocker(
+    agent_name: str, config_path: Path, lock_stack: ExitStack | None = None
+) -> str | None:
+    try:
+        resolved_config, paths, is_service = _resolve_paths(config_path)
+    except (OSError, ValueError, RecursionError) as exc:
+        return (
+            f"cannot resolve start record for {agent_name} ({exc}); "
+            "fix the configuration before switching managed_start off"
+        )
+    record_file = start_record.record_path(paths.state_dir, agent_name)
+    holder = ExitStack() if lock_stack is None else lock_stack
+    try:
+        holder.enter_context(start_record.start_lock(paths.state_dir, agent_name, wait=0.0))
+    except StartBusyError:
+        return f"a start of {agent_name} is still running; run sync again in a few minutes"
+    except (OSError, ValueError) as exc:
+        return (
+            f"cannot lock start directory for {agent_name} ({exc}); "
+            "check permissions before switching managed_start off"
+        )
+    try:
+        try:
+            existing = start_record.load(paths.state_dir, agent_name)
+        except (OSError, ValueError, RecursionError) as exc:
+            return (
+                f"start record {record_file} is unreadable ({exc}); inspect it and move it aside "
+                "only after confirming no agent session is running"
+            )
+        if existing is None or not is_active(existing):
+            return None
+        return _active_switch_off_blocker(
+            agent_name, record_file, existing, resolved_config, paths, is_service=is_service
+        )
+    finally:
+        if lock_stack is None:
+            holder.close()
 
 
 def run_start(args: argparse.Namespace) -> int:

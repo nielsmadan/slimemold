@@ -49,6 +49,7 @@ class Agent:
     strength: str | None = None
     others: tuple[Engine, ...] = ()
     restart_only_idle: bool = False
+    managed_start: bool = False
 
     @property
     def own(self) -> Engine:
@@ -175,6 +176,7 @@ def parse_agent(name: str, manifest: str, layers: list[tuple[Path, str]]) -> Age
         "wake",
         "wake_days",
         "strength",
+        "managed_start",
     }:
         raise ValueError(f"unknown agent keys: {', '.join(sorted(unknown))}")
     own = parse_engine(data)
@@ -192,6 +194,9 @@ def parse_agent(name: str, manifest: str, layers: list[tuple[Path, str]]) -> Age
     wake_days = weekdays(data, "wake_days")
     if wake_days and wake is None:
         raise ValueError("wake_days: needs wake for the time of day")
+    managed_start = data.get("managed_start", False)
+    if managed_start is not True and managed_start is not False:
+        raise ValueError("managed_start: expected a boolean")
     cwd = required_string(data, "cwd") if "cwd" in data else None
     prompt = "\n\n".join(f"# {path.as_posix()}\n\n{body.rstrip()}" for path, body in layers)
     return Agent(
@@ -207,6 +212,7 @@ def parse_agent(name: str, manifest: str, layers: list[tuple[Path, str]]) -> Age
         wake_days=wake_days,
         strength=required_string(data, "strength") if "strength" in data else None,
         restart_only_idle=restart_only_idle,
+        managed_start=managed_start,
     )
 
 

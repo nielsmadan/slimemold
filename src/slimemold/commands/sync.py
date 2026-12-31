@@ -4,6 +4,7 @@ import time
 from collections.abc import Sequence
 from pathlib import Path
 
+from slimemold.commands import start as _start
 from slimemold.commands.rules import skipped_rules, synchronize_rules
 from slimemold.config import recipient_list, service_policy
 from slimemold.config.sync import GONE_DIR, load_settings
@@ -57,7 +58,9 @@ def run_sync(args: argparse.Namespace) -> int:
             raise ValueError("--overwrite-rules requires --rules-commit")
         notice = skipped_rules(settings, args.config)
         spore_levels.validate(settings, service_policy.account_home())
-        synced = provider_out.sync_available(args.config, time.time)
+        synced = provider_out.sync_available(
+            args.config, time.time, settle_managed=_start.switch_off_blocker
+        )
     except (ValueError, OSError) as exc:
         print(f"slimemold sync: {exc}", file=sys.stderr)
         return 1

@@ -164,7 +164,7 @@ def executable_program(program: Path) -> Path:
     return program
 
 
-def installed_program(program: Path) -> bool:
+def installed_program(program: Path, *, require_start: bool = False) -> bool:
     try:
         target = program.resolve(strict=True)
     except OSError:
@@ -180,17 +180,24 @@ def installed_program(program: Path) -> bool:
             installed_in(runtime, launcher)
             # Releases up to 0.6.2 have launch.py but not the command the entries call.
             and launcher.with_name("commands").joinpath("launch.py").is_file()
+            and (not require_start or launcher.with_name("commands").joinpath("start.py").is_file())
             for launcher in packaged
         )
     )
 
 
-def slimemold_program(configured: Path | None) -> Path:
+def slimemold_program(configured: Path | None, *, require_start: bool = False) -> Path:
+    needed = "the `launch` and `start` commands" if require_start else "the `launch` command"
+    rollback = (
+        " (or set managed_start = false and sync with the newer build first)"
+        if require_start
+        else ""
+    )
     if configured is not None:
-        if not installed_program(executable_program(configured)):
+        if not installed_program(executable_program(configured), require_start=require_start):
             raise ValueError(
-                f"program: {configured} is not the slimemold of an installed Slime Mold with the "
-                "`launch` command; set program to one, or remove the setting"
+                f"program: {configured} is not the slimemold of an installed Slime Mold with "
+                f"{needed}; set program to one, or remove the setting{rollback}"
             )
         return configured
     called = Path(sys.argv[0]).absolute()
@@ -202,11 +209,11 @@ def slimemold_program(configured: Path | None) -> Path:
     )
     for candidate in candidates:
         # The path keeps its links, so an entry follows the next deploy.
-        if installed_program(candidate):
+        if installed_program(candidate, require_start=require_start):
             return candidate
     raise ValueError(
-        "cannot locate an installed slimemold with the `launch` command (a checkout's .venv "
-        "cannot start agents); run sync with one or set program to it in the sync config"
+        f"cannot locate an installed slimemold with {needed} (a checkout's .venv "
+        f"cannot start agents); run sync with one or set program to it in the sync config{rollback}"
     )
 
 
@@ -245,13 +252,36 @@ def launch_lines(agent: Agent, settings: Settings, engine: Engine) -> list[str]:
     ]
 
 
-def render_agent(agent: Agent, settings: Settings, engine: Engine | None) -> str:
+def has_wake_command(entry: str) -> bool:
+    parsed = tomllib.loads(entry)
+    agents = parsed.get("agents")
+    if not isinstance(agents, dict) or len(agents) != 1:
+        return False
+    table = next(iter(agents.values()))
+    return isinstance(table, dict) and "wake_command" in table
+
+
+def wake_command_line(agent: Agent, settings: Settings, config_path: Path) -> str:
+    program = slimemold_program(settings.program, require_start=True)
+    argv = [str(program), "start", "--config", str(config_path.absolute()), "--wake", agent.name]
+    return f"wake_command = {json.dumps(argv, ensure_ascii=False)}"
+
+
+def render_agent(
+    agent: Agent, settings: Settings, engine: Engine | None, *, config_path: Path | None = None
+) -> str:
+    wake_lines: list[str] = []
+    if agent.managed_start:
+        if config_path is None:
+            raise ValueError(f"{agent.name}: managed_start requires the sync config path")
+        wake_lines = [wake_command_line(agent, settings, config_path)]
     return "\n".join(
         [
             f"[agents.{agent.name}]",
             f"harness = {quoted((engine or agent.own).harness)}",
             f"cwd = {quoted(agent.cwd or settings.default_cwd)}",
             *([] if engine is None else launch_lines(agent, settings, engine)),
+            *wake_lines,
             # Bellhop reaches a live session through these homes, whichever engine started it.
             f"env = {{ {home_variables(agent, settings)} }}",
         ]
@@ -259,7 +289,9 @@ def render_agent(agent: Agent, settings: Settings, engine: Engine | None) -> str
 
 
 def with_reason(entry: str, reason: str | None) -> str:
-    return entry if reason is None else f"{entry}\nunavailable = {quoted(reason)}"
+    if reason is None or has_wake_command(entry):
+        return entry
+    return f"{entry}\nunavailable = {quoted(reason)}"
 
 
 def managed_span(lines: Sequence[str]) -> tuple[int, int] | None:
@@ -392,7 +424,9 @@ def gone_prompt_moves(
         try:
             _, _, operand = launch_operands(entry.get("command"))
         except ValueError:
-            continue
+            if not isinstance(entry.get("wake_command"), list):
+                continue
+            operand = str(settings.prompt_dir / f"{name}.md")
         path = Path(operand)
         if path.name != f"{name}.md" or path.is_symlink():
             continue
@@ -448,12 +482,14 @@ class Rendering:
         return tuple(moved), tuple(stayed)
 
 
-def render(
+def render(  # noqa: PLR0913
     settings: Settings,
     agents: Sequence[Agent],
     engine: Callable[[Agent], Engine | None],
     reasons: Mapping[str, str],
     now: float,
+    *,
+    config_path: Path | None = None,
 ) -> Rendering:
     path = settings.bellhop_config
     outputs = [("bellhop config", path)]
@@ -469,7 +505,10 @@ def render(
         raise ValueError(f"expected a regular bellhop config: {path}")
     existing = path.read_bytes().decode("utf-8") if path.exists() else ""
     entries = [
-        with_reason(render_agent(a, settings, engine(a)), reasons.get(a.name)) for a in agents
+        with_reason(
+            render_agent(a, settings, engine(a), config_path=config_path), reasons.get(a.name)
+        )
+        for a in agents
     ]
     merged = merge_config(existing, entries)
     schedule = settings.schedule_file

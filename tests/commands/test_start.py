@@ -6,6 +6,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from contextlib import ExitStack
 from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
@@ -19,9 +20,11 @@ from slimemold.config import recipient_list, service_policy
 from slimemold.config.sync import Settings as SyncSettings
 from slimemold.fleet_cycle import restart_record
 from slimemold.providers import pace, pace_config, pace_notices, provider_record, provider_started
+from slimemold.runtime import start_record
+from slimemold.runtime.layout import Engine, load_agents
 from slimemold.runtime.leftover_sessions import Generation
 from slimemold.runtime.self_exit import Process
-from slimemold.runtime.start_record import StartRecord, StartSource
+from slimemold.runtime.start_record import StartBusyError, StartRecord, StartSource
 from slimemold.scheduler.clock_io import Snapshot
 from slimemold.sessions.permanent_start import (
     Budget,
@@ -1048,3 +1051,215 @@ def test_emit_expired_started_exits_75_and_stop_owned_keeps_socket_on_error(
     with pytest.raises(OSError, match="still alive"):
         handle.stop()
     assert sock.exists()
+
+
+def test_effective_engine_uses_provider_fallback(tmp_path: Path) -> None:
+    cfg_path, _paths = _write_config_tree(tmp_path)
+    save_dir = cfg_path.parent
+    agents_dir = tmp_path / "config" / "slimemold" / "agents"
+    (agents_dir / "strengths.toml").write_text(
+        '[std.anthropic]\nharness = "claude"\nmodel = "sonnet"\neffort = "low"\n'
+        '[std.openai]\nharness = "codex"\nmodel = "gpt-5"\neffort = "high"\n',
+        encoding="utf-8",
+    )
+    (agents_dir / "demo/agent.toml").write_text(
+        'harness = "claude"\nmodel = "sonnet"\neffort = "low"\nstrength = "std"\n',
+        encoding="utf-8",
+    )
+    agents = load_agents(agents_dir)
+    now = int(time.time())
+    provider_record.save(
+        save_dir,
+        provider_record.Record(
+            {"anthropic": provider_record.Outage(now + 3600, now, "clock")},
+            {"demo": "openai"},
+            {},
+        ),
+    )
+    assert cmd._effective_engine(save_dir, agents, agents[0]) == Engine("codex", "gpt-5", "high")
+
+    # Corrupt pace-move.json must not discard a valid provider-out fallback move.
+    (save_dir / "pace-move.json").write_text("{corrupt", encoding="utf-8")
+    assert cmd._effective_engine(save_dir, agents, agents[0]) == Engine("codex", "gpt-5", "high")
+
+
+def test_switch_off_blocker_reports_record_and_settle_states(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg_path, paths = _write_config_tree(tmp_path)
+    now = int(time.time())
+    monkeypatch.setattr(cmd, "_resolve_paths", lambda _arg: (cfg_path, paths, False))
+    assert cmd.switch_off_blocker("demo", cfg_path) is None
+
+    bad_path = start_record.record_path(paths.state_dir, "demo")
+    bad_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    bad_path.write_text("not json", encoding="utf-8")
+    bad_path.chmod(0o600)
+    unreadable_msg = cmd.switch_off_blocker("demo", cfg_path)
+    assert unreadable_msg is not None and str(bad_path) in unreadable_msg
+
+    start_record.save(
+        paths.state_dir,
+        StartRecord(
+            agent="demo",
+            attempt_id="att-live",
+            state="live",
+            source="clock",
+            harness="claude",
+            created_at=now - 60,
+            deadline=now + 60,
+            updated_at=now - 50,
+            session_id="sess-live",
+        ),
+    )
+    assert cmd.switch_off_blocker("demo", cfg_path) is None
+
+    # Active record on defined agent exercises settle_existing and reports clear reasons.
+    bad_path.unlink(missing_ok=True)
+    start_record.save(
+        paths.state_dir,
+        StartRecord(
+            agent="demo",
+            attempt_id="att-act",
+            state="opening",
+            source="clock",
+            harness="claude",
+            created_at=now,
+            deadline=now + 120,
+            updated_at=now,
+            starter=Generation(999999, now),
+        ),
+    )
+    monkeypatch.setattr(
+        cmd,
+        "settle_existing",
+        lambda *_a, **_kw: (None, StartReply("deferred", reason="start_in_progress", message="x")),
+    )
+    active_msg = cmd.switch_off_blocker("demo", cfg_path)
+    assert active_msg is not None and "still running" in active_msg
+
+    monkeypatch.setattr(
+        cmd,
+        "settle_existing",
+        lambda *_a, **_kw: (
+            None,
+            StartReply("deferred", reason="terminal_stop_unverified", message="still alive"),
+        ),
+    )
+    unstopped_msg = cmd.switch_off_blocker("demo", cfg_path)
+    assert unstopped_msg is not None and "terminal_stop_unverified" in unstopped_msg
+
+    # Corrupt launcher.toml on an active record blames configuration, not the record file.
+    (cfg_path.parent / "launcher.toml").write_text("bad = [", encoding="utf-8")
+    cfg_blocker = cmd.switch_off_blocker("demo", cfg_path)
+    assert cfg_blocker is not None and "cannot load configuration" in cfg_blocker
+    (cfg_path.parent / "launcher.toml").write_text('pass = ["FLEET_ALLOWED"]\n', encoding="utf-8")
+
+    # Disappearing agent on active record must refuse rather than returning None.
+    monkeypatch.setattr(
+        cmd, "_load_target", lambda *_a, **_kw: (_ for _ in ()).throw(LookupError("gone"))
+    )
+    gone_msg = cmd.switch_off_blocker("demo", cfg_path)
+    assert gone_msg is not None and "disappeared" in gone_msg
+
+    with start_record.start_lock(paths.state_dir, "locked", wait=0.0):
+        busy_msg = cmd.switch_off_blocker("locked", cfg_path)
+        assert busy_msg is not None and "still running" in busy_msg
+
+    monkeypatch.setattr(
+        cmd, "_resolve_paths", lambda _arg: (_ for _ in ()).throw(ValueError("bad service cfg"))
+    )
+    cfg_err = cmd.switch_off_blocker("demo", cfg_path)
+    assert cfg_err is not None and "bad service cfg" in cfg_err
+
+
+def test_switch_off_blocker_settles_sandbox_request_and_holds_lock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg_path, paths = _write_config_tree(tmp_path)
+    now = int(time.time())
+    monkeypatch.setattr(cmd, "_resolve_paths", lambda _arg: (cfg_path, paths, False))
+
+    start_record.save(
+        paths.state_dir,
+        StartRecord(
+            agent="demo",
+            attempt_id="att-sb-open",
+            state="requested",
+            source="wake",
+            harness="claude",
+            created_at=now,
+            deadline=now + 600,
+            updated_at=now,
+            for_wake=True,
+            sandboxed_request=True,
+        ),
+    )
+    sb_msg = cmd.switch_off_blocker("demo", cfg_path)
+    assert sb_msg is not None and "queued sandboxed start request" in sb_msg
+
+    start_record.save(
+        paths.state_dir,
+        StartRecord(
+            agent="demo",
+            attempt_id="att-sb-old",
+            state="requested",
+            source="wake",
+            harness="claude",
+            created_at=now - 700,
+            deadline=now - 60,
+            updated_at=now - 700,
+            for_wake=True,
+            sandboxed_request=True,
+        ),
+    )
+    with ExitStack() as stack:
+        assert cmd.switch_off_blocker("demo", cfg_path, stack) is None
+        with (
+            pytest.raises(StartBusyError),
+            start_record.start_lock(paths.state_dir, "demo", wait=0.0),
+        ):
+            pytest.fail("lock_stack must keep demo start_lock held")
+    with start_record.start_lock(paths.state_dir, "demo", wait=0.0):
+        pass
+    settled = start_record.load(paths.state_dir, "demo")
+    assert settled is not None and settled.state == "failed"
+
+
+def test_waiting_agent_defers_instead_of_starting_out_provider(tmp_path: Path) -> None:
+    cfg_path, paths = _write_config_tree(tmp_path)
+    save_dir = cfg_path.parent
+    now = int(time.time())
+    provider_record.save(
+        save_dir,
+        provider_record.Record(
+            {"anthropic": provider_record.Outage(now + 3600, now, "clock")},
+            {},
+            {"demo": ["anthropic"]},
+        ),
+    )
+    hold = cmd._provider_hold(save_dir, "demo", now)
+    assert hold is not None and hold.reason == "provider_out" and hold.retry_at == now + 3600
+    assert cmd._load_target("demo", cfg_path, paths, is_service=False)[0].harness == "claude"
+
+    # Moved agent whose outage expired before put_back still uses its moved engine.
+    agents_dir = cfg_path.parent / "agents"
+    (agents_dir / "strengths.toml").write_text(
+        '[std.anthropic]\nharness = "claude"\nmodel = "sonnet"\neffort = "low"\n'
+        '[std.openai]\nharness = "codex"\nmodel = "gpt-5"\neffort = "high"\n',
+        encoding="utf-8",
+    )
+    (agents_dir / "demo/agent.toml").write_text(
+        'harness = "claude"\nmodel = "sonnet"\neffort = "low"\nstrength = "std"\n',
+        encoding="utf-8",
+    )
+    provider_record.save(
+        save_dir,
+        provider_record.Record(
+            {"anthropic": provider_record.Outage(now - 10, now - 3600, "clock")},
+            {"demo": "openai"},
+            {},
+        ),
+    )
+    agents = load_agents(agents_dir)
+    assert cmd._effective_engine(save_dir, agents, agents[0]) == Engine("codex", "gpt-5", "high")

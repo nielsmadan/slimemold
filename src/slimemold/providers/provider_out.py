@@ -1,11 +1,18 @@
 import hashlib
 import json
 from collections.abc import Callable, Collection, Mapping, Sequence
+from contextlib import ExitStack
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 
-from slimemold.config.sync import Settings, load_settings, render, slimemold_program
-from slimemold.providers import pace_move
+from slimemold.config.sync import (
+    Settings,
+    load_settings,
+    managed_agents,
+    render,
+    slimemold_program,
+)
+from slimemold.providers import bellhop_wake, pace_move
 from slimemold.providers.bellhop_reason import reasons
 from slimemold.providers.placement import Seat, place
 from slimemold.providers.provider_record import Outage, Record, load, lock, outages, save, spoken
@@ -151,11 +158,15 @@ def moved_on(config: Path, settings: Settings, agents: Sequence[Agent]) -> str |
     return None
 
 
-def with_program(directory: Path, settings: Settings, *, deliberate: bool) -> Settings:
+def with_program(
+    directory: Path, settings: Settings, *, deliberate: bool, require_start: bool = False
+) -> Settings:
     if settings.wrapper_dir is not None:
         return settings
     if deliberate:
-        return replace(settings, program=slimemold_program(settings.program))
+        return replace(
+            settings, program=slimemold_program(settings.program, require_start=require_start)
+        )
     if settings.program is not None:
         return settings
     # The clock runs by a versioned path, which must not get into the entries.
@@ -170,6 +181,90 @@ class Source:
     config: Path
     clock: Callable[[], float]
     account_home: Path | None = None
+    check_wake_ability: Callable[[], tuple[str, str]] | None = None
+    settle_managed: Callable[[str, Path, ExitStack], str | None] | None = None
+
+
+NEEDED_BELLHOP = (
+    "a Bellhop build with wake_command, bellhop start, and bellhop codex-start "
+    "(its version string alone does not identify it)"
+)
+
+
+def _check_managed_switches(
+    source: Source, settings: Settings, agents: Sequence[Agent], lock_stack: ExitStack
+) -> None:
+    wants_managed = any(agent.managed_start for agent in agents)
+    if wants_managed and settings.wrapper_dir is not None:
+        raise ValueError(
+            "managed_start requires launcher_file without wrapper_dir; "
+            "remove wrapper_dir or set managed_start = false"
+        )
+    path = settings.bellhop_config
+    if path.is_symlink() or (path.exists() and not path.is_file()):
+        raise ValueError(f"expected a regular bellhop config: {path}")
+    existing = path.read_bytes().decode("utf-8") if path.exists() else ""
+    had_managed = {
+        name
+        for name, entry in managed_agents(existing).items()
+        if isinstance(entry, dict) and "wake_command" in entry
+    }
+    switching_on = [a.name for a in agents if a.managed_start and a.name not in had_managed]
+    switching_off = sorted(a.name for a in agents if not a.managed_start and a.name in had_managed)
+    if switching_on:
+        slimemold_program(settings.program, require_start=True)
+        checker = source.check_wake_ability or bellhop_wake.check_ability
+        ability, detail = checker()
+        if ability != "supported":
+            needed = f"; install {NEEDED_BELLHOP}" if ability == "unsupported" else ""
+            raise ValueError(
+                f"cannot enable managed_start for {', '.join(switching_on)} "
+                f"({ability}): {detail}{needed}"
+            )
+    for name in switching_off:
+        if source.settle_managed is None:
+            raise ValueError(f"cannot switch off managed_start for {name} without settling starts")
+        if blocker := source.settle_managed(name, source.config, lock_stack):
+            raise ValueError(blocker)
+
+
+def _write_rendered(  # noqa: PLR0913
+    source: Source,
+    settings: Settings,
+    agents: Sequence[Agent],
+    *,
+    chosen: Mapping[str, Choice],
+    after: Record,
+    before: Record,
+) -> tuple[tuple[Path, ...], tuple[Path, ...]]:
+    def engine(agent: Agent) -> Engine | None:
+        side = chosen[agent.name]
+        return side if isinstance(side, Engine) else None
+
+    managed_names = {agent.name for agent in agents if agent.managed_start}
+    reason_record = replace(
+        after,
+        waiting={k: v for k, v in after.waiting.items() if k not in managed_names},
+    )
+    places = {name: getattr(side, "provider", None) for name, side in chosen.items()}
+    rendering = render(
+        settings,
+        agents,
+        engine,
+        reasons(reason_record),
+        source.clock(),
+        config_path=source.config,
+    )
+    if before != after:
+        # Until the entries are written, an agent on either list may be without a command.
+        both = {**after.waiting, **before.waiting}
+        moved = {**before.moved, **after.moved}
+        save(
+            source.config.absolute().parent,
+            Record(after.out, moved, both, after.returned, unfinished=True),
+        )
+    with changing(source.config.absolute().parent, places, source.clock):
+        return rendering.write()
 
 
 def rendered_with(
@@ -177,7 +272,7 @@ def rendered_with(
 ) -> Synced:
     config = source.config
     directory = config.absolute().parent
-    with lock(directory):
+    with lock(directory), ExitStack() as switch_locks:
         settings = load_settings(config, account_home=source.account_home)
         before = load(directory)
         out = change(before, source.clock())
@@ -185,7 +280,14 @@ def rendered_with(
         found = digest(config, settings, agents)
         if not deliberate:
             unchanged(directory, found)
-        settings = with_program(directory, settings, deliberate=deliberate)
+        if deliberate:
+            _check_managed_switches(source, settings, agents, switch_locks)
+        settings = with_program(
+            directory,
+            settings,
+            deliberate=deliberate,
+            require_start=any(agent.managed_start for agent in agents),
+        )
         saved = pace_move.load(directory)
         nightly = saved.for_seats(seats(agents))
         warning = None
@@ -198,26 +300,15 @@ def rendered_with(
         chosen = choices(agents, before, out, nightly)
         after = rendered(agents, chosen, out, nightly)
         after = replace(after, returned=returned(agents, before, after, starts=not deliberate))
-
-        def engine(agent: Agent) -> Engine | None:
-            side = chosen[agent.name]
-            return side if isinstance(side, Engine) else None
-
-        places = {name: getattr(side, "provider", None) for name, side in chosen.items()}
-        rendering = render(settings, agents, engine, reasons(after), source.clock())
         if hold is not None:
             provider, reset = hold
             saved = replace(saved, held={**saved.held, provider: reset})
             nightly = replace(nightly, held=saved.held)
             pace_move.save(directory, saved)
-        if before != after:
-            # Until the entries are written, an agent on either list may be without a command.
-            both = {**after.waiting, **before.waiting}
-            moved = {**before.moved, **after.moved}
-            save(directory, Record(after.out, moved, both, after.returned, unfinished=True))
-        with changing(directory, places, source.clock):
-            moved_prompts, stayed_prompts = rendering.write()
-        keep(directory, settings, agents)
+        moved_prompts, stayed_prompts = _write_rendered(
+            source, settings, agents, chosen=chosen, after=after, before=before
+        )
+        keep(directory, settings, agents, config_path=config)
         if deliberate:
             if settings.program is not None:
                 replace_file(directory / PROGRAM, f"{settings.program}\n")
@@ -236,8 +327,23 @@ def rowless(agents_dir: Path, agents: Sequence[Agent]) -> list[str]:
     return [agent.name for agent in agents if agent.strength is None]
 
 
-def sync_available(config: Path, clock: Callable[[], float]) -> Synced:
-    return rendered_with(Source(config, clock), Record.active, deliberate=True)
+def sync_available(
+    config: Path,
+    clock: Callable[[], float],
+    *,
+    check_wake_ability: Callable[[], tuple[str, str]] | None = None,
+    settle_managed: Callable[[str, Path, ExitStack], str | None] | None = None,
+) -> Synced:
+    return rendered_with(
+        Source(
+            config,
+            clock,
+            check_wake_ability=check_wake_ability,
+            settle_managed=settle_managed,
+        ),
+        Record.active,
+        deliberate=True,
+    )
 
 
 def take_out(source: Source, provider: str, until: int, by: str) -> Synced:
