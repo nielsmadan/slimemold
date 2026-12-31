@@ -569,7 +569,6 @@ def test_load_quiet_days_wraps_deep_nesting(tmp_path: Path) -> None:
     [
         pytest.param("[]", id="root-list"),
         pytest.param('{"version": 1}', id="missing-repos"),
-        pytest.param(json.dumps({"version": 2, "repos": {}}), id="wrong-version"),
         pytest.param(json.dumps({"version": True, "repos": {}}), id="bool-version"),
         pytest.param(
             json.dumps({"version": 1, "repos": {"O/Read": {"12": GOOD}}}),
@@ -604,6 +603,7 @@ def test_decode_rejects_invalid_values(text: str) -> None:
 @pytest.mark.parametrize(
     "data",
     [
+        pytest.param({"version": 2, "repos": {}}, id="wrong-version"),
         pytest.param({"version": 1, "repos": []}, id="repos-list"),
         pytest.param({"version": 1, "repos": {"o/read": []}}, id="pulls-list"),
         pytest.param(
@@ -611,7 +611,7 @@ def test_decode_rejects_invalid_values(text: str) -> None:
         ),
     ],
 )
-def test_load_wraps_non_value_decode_errors(tmp_path: Path, data: object) -> None:
+def test_load_wraps_decode_errors(tmp_path: Path, data: object) -> None:
     path = tmp_path / stale_pulls.NAME
     path.write_text(json.dumps(data))
     said = f"{path}: unreadable parked pull requests"
