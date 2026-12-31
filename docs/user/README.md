@@ -13,13 +13,13 @@ use it. Most of them are still **planned**. Until a page exists, the facts are i
 | Page | What it covers | State |
 | --- | --- | --- |
 | [Getting started](getting-started.md) | From nothing to a first agent and a first spore on your Mac, and how to remove what you set up | ready |
-| How it fits together | What happens between a definition file and a running agent, and which tool does which part | planned |
+| [How it fits together](how-it-fits-together.md) | What happens between a definition file and a running agent, and which tool does which part | ready |
 
 ## Guides
 
 | I want to… | Page | State |
 | --- | --- | --- |
-| describe an agent, give it instructions, a model and a memory, and change them later | Agents | planned |
+| describe an agent, give it instructions, a model and a memory, and change them later | [Agents](agents.md) | ready |
 | give agents the keys and tokens they need, and only those | Secrets | planned |
 | start, watch, talk to, restart and stop an agent from the terminal, or talk to a copy while it works on | Day-to-day operation | planned |
 | stop everything, keep it stopped, and start it again | Pausing and stopping | planned |
