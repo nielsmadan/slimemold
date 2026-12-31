@@ -7,12 +7,11 @@ import signal
 import subprocess
 import sys
 import time
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from threading import Thread
-from typing import NoReturn
 
 from slimemold.adapters.claude.claude_spawn import export_relay
 from slimemold.adapters.codex.codex_exit import server_gone, teardown_complete
@@ -40,8 +39,10 @@ from slimemold.scheduler.journal import Journal
 from slimemold.scheduler.tick import unfinished_restart
 from slimemold.sessions import attach_start
 from slimemold.sessions.permanent_start import (
-    CLOCK_SKEW_SECONDS,
+    ACTIVE_POLL_RETRY_SECONDS,
+    CLEANUP_AND_REPLY_RESERVE_SECONDS,
     DROP_CALLER_VARS,
+    WAKE_REPLY_RESERVE_SECONDS,
     BellhopReply,
     Deps,
     OwnedHandle,
@@ -57,6 +58,7 @@ from slimemold.sessions.permanent_start import (
     capped_retry,
     default_sandbox_check,
     finish_attempt,
+    is_complete_table,
     parse_wake_request,
     safe_message,
     socket_name,
@@ -65,6 +67,7 @@ from slimemold.sessions.permanent_start import (
 from slimemold.sessions.private_terminal import (
     CHILD_EXIT_SECONDS,
     PrivateTerminalSpawner,
+    TerminalCleanupError,
     binary,
     socket_id,
     stop_bootstrap,
@@ -112,9 +115,21 @@ def add_start(commands: argparse._SubParsersAction[argparse.ArgumentParser]) -> 
 
 
 def _emit(reply: StartReply, *, wake: bool, as_json: bool, request_id: str | None = None) -> int:
+    now = int(time.time())
+    if reply.outcome == "started" and (reply.deadline is None or reply.deadline <= now):
+        reply = StartReply(
+            "deferred",
+            retry_at=capped_retry(None, now, ACTIVE_POLL_RETRY_SECONDS),
+            reason="start_in_progress",
+            message="start deadline passed before reply",
+            attempt_id=reply.attempt_id,
+        )
     if wake or as_json:
         print(
-            json.dumps(reply.to_json(request_id=request_id, wake=wake), separators=(",", ":")),
+            json.dumps(
+                reply.to_json(request_id=request_id, wake=wake, now=now),
+                separators=(",", ":"),
+            ),
             flush=True,
         )
     elif reply.outcome == "started":
@@ -211,7 +226,7 @@ class _CliBellhop:
                 agent,
                 dict(agents.payload),
                 dict(sessions.payload),
-                lambda sid: server_gone(self._env, agent, sid),
+                lambda sid: server_gone(self._env, agent, sid, deadline=deadline),
             )
         except (ValueError, KeyError, RuntimeError) as exc:
             return str(exc) or type(exc).__name__
@@ -465,7 +480,12 @@ def _view_hold(scope: _PolicyScope, query: PolicyInput) -> PolicyHold | None:
     if query.for_slot is None:
         if query.budget.remaining() <= 0:
             return PolicyHold("policy_unavailable", "call deadline expired")
-        if unfinished_restart(journal, _Teardown(scope.paths.env), query.target.agent, query.view):
+        if unfinished_restart(
+            journal,
+            _Teardown(scope.paths.env, query.budget.monotonic_deadline),
+            query.target.agent,
+            query.view,
+        ):
             return PolicyHold("restart_window", "previous restart teardown not confirmed")
     return None
 
@@ -499,19 +519,21 @@ def _check_policy(scope: _PolicyScope, query: PolicyInput) -> PolicyDecision:
 
 
 class _Teardown:
-    def __init__(self, env: Mapping[str, str]) -> None:
+    def __init__(self, env: Mapping[str, str], deadline: float) -> None:
         self._env = env
+        self._deadline = deadline
 
     def gone(self, generation: object) -> bool:
-        return teardown_complete(self._env, generation)  # type: ignore[arg-type]
+        return teardown_complete(self._env, generation, deadline=self._deadline)  # type: ignore[arg-type]
 
 
-def _open_terminal(
+def _open_terminal(  # noqa: PLR0913, PLR0917
     target: StartTarget,
     record: StartRecord,
     argv: tuple[str, ...],
     sock: Path,
     timeout: float,
+    on_server: Callable[[Generation], None],
 ) -> OwnedHandle:
     del record
     deadline = time.monotonic() + timeout
@@ -537,51 +559,43 @@ def _open_terminal(
             probe_timeout=deadline - time.monotonic(),
         )
         full_argv = argv
-    owned = spawner.open_terminal(full_argv, sock, target.agent, deadline)
+    server_gens: list[Generation] = []
+
+    def handle_server(server_pid: int, _source: tuple[int, int]) -> None:
+        try:
+            gen = origin_terminal.identity(server_pid).generation()
+        except (OSError, ValueError) as exc:
+            raise TransientOpenError(
+                "process_table_unavailable", str(exc) or type(exc).__name__, stopped=True
+            ) from exc
+        server_gens.append(gen)
+        on_server(gen)
+
+    cleanup_deadline = deadline + CLEANUP_AND_REPLY_RESERVE_SECONDS - WAKE_REPLY_RESERVE_SECONDS
+    try:
+        owned = spawner.open_terminal(
+            full_argv,
+            sock,
+            target.agent,
+            deadline,
+            on_server=handle_server,
+            cleanup_deadline=cleanup_deadline,
+        )
+    except TerminalCleanupError as exc:
+        raise TransientOpenError(
+            "terminal_stop_unverified", str(exc) or type(exc).__name__, stopped=False
+        ) from exc
+    if not server_gens:
+        raise OSError("private tmux server generation was not recorded")
+    server_gen = server_gens[0]
 
     def stop_owned() -> None:
-        try:
-            stop_bootstrap(owned.root)
-        finally:
-            if socket_id(sock) == owned.source:
-                sock.unlink(missing_ok=True)
+        stop_bootstrap(owned.root)
+        if socket_id(sock) == owned.source:
+            sock.unlink(missing_ok=True)
 
-    def abort_owned(reason: str, message: str) -> NoReturn:
-        try:
-            stop_owned()
-        except (OSError, subprocess.SubprocessError) as stop_exc:
-            raise TransientOpenError(
-                "terminal_stop_unverified",
-                f"{message}; stop failed: {stop_exc}",
-                stopped=False,
-            ) from stop_exc
-        raise TransientOpenError(reason, message)
-
-    left = deadline - time.monotonic()
-    if left <= 0:
-        abort_owned("lock_busy", "call deadline expired after opening private terminal")
-    try:
-        table = processes(timeout=left)
-    except (OSError, ValueError, subprocess.SubprocessError) as exc:
-        abort_owned("process_table_unavailable", str(exc) or type(exc).__name__)
-    except BaseException:
-        stop_owned()
-        raise
-    server_proc = table.get(owned.root.pid)
-    if server_proc is None:
-        try:
-            stop_owned()
-        except (OSError, subprocess.SubprocessError) as stop_exc:
-            raise TransientOpenError(
-                "terminal_stop_unverified",
-                f"private tmux server exited and stop failed: {stop_exc}",
-                stopped=False,
-            ) from stop_exc
-        raise OSError("private tmux server exited before its generation could be recorded")
     Thread(target=owned.root.wait, daemon=True).start()
-    return OwnedHandle(
-        owned.root.pid, int(server_proc.start.timestamp()), owned.pane_pid, sock, stop=stop_owned
-    )
+    return OwnedHandle(owned.root.pid, server_gen.started_at, owned.pane_pid, sock, stop=stop_owned)
 
 
 def _finisher_command(
@@ -684,42 +698,37 @@ def _confirm_pid_stopped(pid: int, expected_gen: Generation, deadline: float) ->
 def _resolve_stop_target(
     target: StartTarget, record: StartRecord, sock: Path, source: tuple[int, int], deadline: float
 ) -> tuple[int, int] | StopResult:
+    if record.tmux_server is None:
+        return "unverified"
     left = deadline - time.monotonic()
     try:
         table = processes(timeout=left) if left > 0 else None
     except (OSError, ValueError, subprocess.SubprocessError):
         table = None
-    if table is None or socket_id(sock) != source:
+    if table is None or not is_complete_table(table) or socket_id(sock) != source:
         return "unverified"
-    if record.tmux_server is not None and not record.tmux_server.live(table):
+    if not record.tmux_server.live(table):
         return "gone"
     found = _query_socket_pid(target, sock, deadline)
-    if socket_id(sock) != source:
-        found = "unverified"
-    if not isinstance(found, int):
-        return "unverified" if record.tmux_server is not None else found
-    if record.tmux_server is not None:
-        return (
-            (record.tmux_server.pid, record.tmux_server.started_at)
-            if found == record.tmux_server.pid
-            else "unverified"
-        )
-    proc = table.get(found)
-    if proc is None or int(proc.start.timestamp()) < record.created_at - CLOCK_SKEW_SECONDS:
+    if socket_id(sock) != source or not isinstance(found, int) or found != record.tmux_server.pid:
         return "unverified"
-    return found, int(proc.start.timestamp())
+    return record.tmux_server.pid, record.tmux_server.started_at
 
 
 def _missing_socket_status(record: StartRecord, sock: Path, deadline: float) -> StopResult:
+    del sock
     if record.tmux_server is None:
-        return "unverified" if os.path.lexists(sock) else "gone"
+        return "unverified"
     left = deadline - time.monotonic()
     if left <= 0:
         return "unverified"
     try:
-        return "gone" if not record.tmux_server.live(processes(timeout=left)) else "unverified"
+        table = processes(timeout=left)
     except (OSError, ValueError, subprocess.SubprocessError):
         return "unverified"
+    if not is_complete_table(table):
+        return "unverified"
+    return "gone" if not record.tmux_server.live(table) else "unverified"
 
 
 def _send_sigterm(
@@ -742,6 +751,8 @@ def _send_sigterm(
 def _stop_terminal(target: StartTarget, record: StartRecord, timeout: float) -> StopResult:
     if record.socket is None:
         return "gone" if record.tmux_server is None else "unverified"
+    if record.tmux_server is None:
+        return "unverified"
     sock = Path(record.socket)
     expected = target.runtime_dir.resolve() / socket_name(
         record.harness, record.agent, record.attempt_id

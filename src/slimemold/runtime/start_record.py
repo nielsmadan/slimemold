@@ -277,7 +277,7 @@ def transition_record(  # noqa: PLR0913
         socket=existing.socket if socket is None else socket,
         tmux_server=existing.tmux_server if tmux_server is None else tmux_server,
         starter=next_starter,
-        reason=existing.reason if reason is None else reason,
+        reason=None if state == "live" else (existing.reason if reason is None else reason),
         message=existing.message if message is None else message,
         sandboxed_request=next_sandboxed,
     )

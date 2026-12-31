@@ -82,13 +82,71 @@ def tmux_client(executable: str, cwd: Path, env: Mapping[str, str]) -> TerminalC
     return run
 
 
-def stop_bootstrap(root: subprocess.Popen[bytes]) -> None:
+class TerminalCleanupError(RuntimeError):
+    pass
+
+
+def stop_bootstrap(root: subprocess.Popen[bytes], *, deadline: float | None = None) -> None:
+    def phase_timeout(divisor: float = 1.0) -> float:
+        if deadline is None:
+            return CHILD_EXIT_SECONDS
+        return max(0.05, min(CHILD_EXIT_SECONDS, (deadline - time.monotonic()) / divisor))
+
     root.terminate()
     try:
-        root.wait(timeout=CHILD_EXIT_SECONDS)
+        root.wait(timeout=phase_timeout(2.0))
     except subprocess.TimeoutExpired:
         root.kill()
-        root.wait(timeout=CHILD_EXIT_SECONDS)
+        root.wait(timeout=phase_timeout(1.0))
+
+
+def _cleanup_failed_open(  # noqa: PLR0913
+    root: subprocess.Popen[bytes],
+    sock: Path,
+    source: tuple[int, int] | None,
+    script: Path | None,
+    exc: BaseException,
+    *,
+    cleanup_deadline: float | None = None,
+) -> None:
+    try:
+        stop_bootstrap(root, deadline=cleanup_deadline)
+    except (OSError, subprocess.SubprocessError) as stop_exc:
+        raise TerminalCleanupError(f"{exc}; stop_bootstrap failed: {stop_exc}") from stop_exc
+    finally:
+        if script is not None:
+            script.unlink(missing_ok=True)
+    if source is not None and socket_id(sock) == source:
+        sock.unlink(missing_ok=True)
+
+
+def _pane_command(script: Path, name: str, close: str) -> tuple[str, ...]:
+    return (
+        "set-option",
+        "-g",
+        "default-shell",
+        "/bin/sh",
+        ";",
+        "set-hook",
+        "-g",
+        "session-closed",
+        close,
+        ";",
+        "new-session",
+        "-d",
+        "-E",
+        "-P",
+        "-F",
+        "#{session_id}|#{pane_id}|#{pane_pid}",
+        "-s",
+        name,
+        "-x",
+        "100",
+        "-y",
+        "30",
+        "--",
+        "exec " + shlex.join(("/bin/sh", str(script))),
+    )
 
 
 class PrivateTerminalSpawner:
@@ -181,16 +239,37 @@ class PrivateTerminalSpawner:
             time.sleep(0.025)
         raise OSError(f"private {self._label} terminal server did not start")
 
-    def open_terminal(
-        self, argv: tuple[str, ...], sock: Path, name: str, deadline: float | None = None
+    def open_terminal(  # noqa: PLR0913
+        self,
+        argv: tuple[str, ...],
+        sock: Path,
+        name: str,
+        deadline: float | None = None,
+        *,
+        on_server: Callable[[int, tuple[int, int]], None] | None = None,
+        cleanup_deadline: float | None = None,
     ) -> OwnedTerminal:
-        return self._owned_terminal(argv, sock, name, deadline)
+        return self._open_owned(
+            argv, sock, name, deadline, on_server=on_server, cleanup_deadline=cleanup_deadline
+        )
 
     def _terminal(self, argv: tuple[str, ...], sock: Path, name: str) -> subprocess.Popen[bytes]:
         return self._owned_terminal(argv, sock, name).root
 
     def _owned_terminal(
         self, argv: tuple[str, ...], sock: Path, name: str, deadline: float | None = None
+    ) -> OwnedTerminal:
+        return self._open_owned(argv, sock, name, deadline)
+
+    def _open_owned(  # noqa: PLR0913
+        self,
+        argv: tuple[str, ...],
+        sock: Path,
+        name: str,
+        deadline: float | None = None,
+        *,
+        on_server: Callable[[int, tuple[int, int]], None] | None = None,
+        cleanup_deadline: float | None = None,
     ) -> OwnedTerminal:
         if os.path.lexists(sock):
             raise FileExistsError("private terminal socket already exists")
@@ -202,6 +281,8 @@ class PrivateTerminalSpawner:
         source = script = None
         try:
             source = self._wait_for_server(root, sock, deadline)
+            if on_server is not None:
+                on_server(root.pid, source)
             close = (
                 f'run-shell "/usr/bin/find #{{q:socket_path}} -type s -inum {source[1]} '
                 '-exec /bin/rm -f -- {} + 2>/dev/null" ; set-option -s exit-empty on'
@@ -213,32 +294,7 @@ class PrivateTerminalSpawner:
                 script = Path(file.name)
                 file.write(f"/bin/rm -f -- {shlex.quote(file.name)} || exit 1\n")
                 file.write(f"exec {shlex.join(argv)}\n")
-            command = (
-                "set-option",
-                "-g",
-                "default-shell",
-                "/bin/sh",
-                ";",
-                "set-hook",
-                "-g",
-                "session-closed",
-                close,
-                ";",
-                "new-session",
-                "-d",
-                "-E",
-                "-P",
-                "-F",
-                "#{session_id}|#{pane_id}|#{pane_pid}",
-                "-s",
-                name,
-                "-x",
-                "100",
-                "-y",
-                "30",
-                "--",
-                "exec " + shlex.join(("/bin/sh", str(script))),
-            )
+            command = _pane_command(script, name, close)
             if socket_id(sock) != source:
                 raise ValueError("private tmux socket changed before terminal setup")
             started = self._client(sock, command, deadline)
@@ -253,13 +309,7 @@ class PrivateTerminalSpawner:
                 time.sleep(0.025)
             if script.exists():
                 raise OSError(f"the private {self._label} terminal did not start its command")
-        except BaseException:
-            try:
-                stop_bootstrap(root)
-            finally:
-                if script is not None:
-                    script.unlink(missing_ok=True)
-            if source is not None and socket_id(sock) == source:
-                sock.unlink(missing_ok=True)
+        except BaseException as exc:
+            _cleanup_failed_open(root, sock, source, script, exc, cleanup_deadline=cleanup_deadline)
             raise
         return OwnedTerminal(root, source, pane[1], pane[2], int(pane[3]))

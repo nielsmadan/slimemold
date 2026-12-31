@@ -5,7 +5,7 @@ import socket
 import stat
 import tempfile
 import threading
-from collections.abc import Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -15,7 +15,7 @@ import pytest
 from slimemold.runtime import start_record
 from slimemold.runtime.leftover_sessions import Generation
 from slimemold.runtime.self_exit import Process
-from slimemold.runtime.start_record import StartHarness, StartRecord, format_utc
+from slimemold.runtime.start_record import StartHarness, StartRecord, format_utc, parse_utc
 from slimemold.scheduler.clock_io import Snapshot
 from slimemold.sessions import permanent_start as ps
 from slimemold.sessions.permanent_start import (
@@ -213,10 +213,16 @@ def _deps(  # noqa: PLR0913
     )
 
     def open_terminal(
-        _target: StartTarget, _rec: StartRecord, argv: tuple[str, ...], sock: Path, _timeout: float
+        _target: StartTarget,
+        _rec: StartRecord,
+        argv: tuple[str, ...],
+        sock: Path,
+        _timeout: float,
+        on_server: Callable[[Generation], None],
     ) -> OwnedHandle:
         if opened_argv is not None:
             opened_argv.append(argv)
+        on_server(Generation(200, 1_700_000_000))
         return OwnedHandle(
             server_pid=200, server_started_at=1_700_000_000, pane_pid=210, socket=sock
         )
@@ -368,8 +374,14 @@ def test_message_and_clock_at_same_moment_share_one_start(tmp_path: Path) -> Non
     release = threading.Event()
 
     def slow_open(
-        _t: StartTarget, _r: StartRecord, _argv: tuple[str, ...], sock: Path, _to: float
+        _t: StartTarget,
+        _r: StartRecord,
+        _argv: tuple[str, ...],
+        sock: Path,
+        _to: float,
+        on_server: Callable[[Generation], None],
     ) -> OwnedHandle:
+        on_server(Generation(200, 1_700_000_000))
         entered.set()
         release.wait(timeout=2.0)
         return OwnedHandle(200, 1_700_000_000, 210, sock)
@@ -599,8 +611,18 @@ def test_point_c_save_failure_after_open_stops_owned_terminal(
     stopped: list[str] = []
 
     def open_with_stop(
-        _t: StartTarget, _r: StartRecord, _argv: tuple[str, ...], sock: Path, _to: float
+        _t: StartTarget,
+        _r: StartRecord,
+        _argv: tuple[str, ...],
+        sock: Path,
+        _to: float,
+        on_server: Callable[[Generation], None],
     ) -> OwnedHandle:
+        try:
+            on_server(Generation(200, 1_700_000_000))
+        except BaseException:
+            stopped.append("stopped")
+            raise
         return OwnedHandle(200, 1_700_000_000, 210, sock, stop=lambda: stopped.append("stopped"))
 
     real_save = start_record.save
@@ -615,8 +637,10 @@ def test_point_c_save_failure_after_open_stops_owned_terminal(
     reply = start_permanent(
         target, deps, wake_request=WakeRequest("demo", "wk", int(clock.wall()) + 30)
     )
-    assert reply.outcome == "deferred" and reply.reason == "storage_unavailable"
+    assert reply.outcome == "deferred" and reply.reason == "spawn_unavailable"
     assert stopped == ["stopped"]
+    saved = start_record.load(target.state_dir, "demo")
+    assert saved is not None and saved.state == "failed" and saved.tmux_server is None
 
 
 def test_point_d_passing_faults_defer_instead_of_failing_wake(tmp_path: Path) -> None:
@@ -1059,8 +1083,23 @@ def test_own_stop_error_and_transient_open_error_and_save_failure_preserve_defer
         raise OSError("cannot kill child")
 
     def open_with_broken_stop(
-        _t: StartTarget, _r: StartRecord, _argv: tuple[str, ...], sock: Path, _to: float
+        _t: StartTarget,
+        _r: StartRecord,
+        _argv: tuple[str, ...],
+        sock: Path,
+        _to: float,
+        on_server: Callable[[Generation], None],
     ) -> OwnedHandle:
+        try:
+            on_server(Generation(200, now))
+        except BaseException as exc:
+            try:
+                broken_stop()
+            except OSError as stop_exc:
+                raise TransientOpenError(
+                    "terminal_stop_unverified", str(stop_exc), stopped=False
+                ) from exc
+            raise
         return OwnedHandle(200, now, 210, sock, stop=broken_stop)
 
     real_save = start_record.save
@@ -1081,7 +1120,12 @@ def test_own_stop_error_and_transient_open_error_and_save_failure_preserve_defer
     start_record.record_path(target.state_dir, "demo").unlink()
 
     def raise_ps_error(
-        _t: StartTarget, _r: StartRecord, _argv: tuple[str, ...], _sock: Path, _to: float
+        _t: StartTarget,
+        _r: StartRecord,
+        _argv: tuple[str, ...],
+        _sock: Path,
+        _to: float,
+        _on_server: Callable[[Generation], None],
     ) -> OwnedHandle:
         raise TransientOpenError("process_table_unavailable", "ps failed", stopped=True)
 
@@ -1100,7 +1144,12 @@ def test_own_stop_error_and_transient_open_error_and_save_failure_preserve_defer
 
     # Exhausted budget after abort_owned still avoids _stop_before_fail (never terminal_stop_unverified).
     def raise_late_budget(
-        _t: StartTarget, _r: StartRecord, _argv: tuple[str, ...], _sock: Path, _to: float
+        _t: StartTarget,
+        _r: StartRecord,
+        _argv: tuple[str, ...],
+        _sock: Path,
+        _to: float,
+        _on_server: Callable[[Generation], None],
     ) -> OwnedHandle:
         clock.mono += 60.0
         raise TransientOpenError("lock_busy", "deadline expired after open", stopped=True)
@@ -1114,10 +1163,29 @@ def test_own_stop_error_and_transient_open_error_and_save_failure_preserve_defer
     r_late = start_permanent(target, deps_late, source="clock")
     assert r_late.outcome == "deferred" and r_late.reason == "lock_busy"
     assert not stops_redundant
-    start_record.record_path(target.state_dir, "demo").unlink()
+
+
+def test_unstopped_transient_open_error_and_live_race_preserve_reply(tmp_path: Path) -> None:
+    target = _target(tmp_path)
+    clock = Clock()
+
+    def raise_ps_error(
+        _t: StartTarget,
+        _r: StartRecord,
+        _argv: tuple[str, ...],
+        _sock: Path,
+        _to: float,
+        _on_server: Callable[[Generation], None],
+    ) -> OwnedHandle:
+        raise TransientOpenError("process_table_unavailable", "ps failed", stopped=True)
 
     def raise_unstopped(
-        _t: StartTarget, _r: StartRecord, _argv: tuple[str, ...], _sock: Path, _to: float
+        _t: StartTarget,
+        _r: StartRecord,
+        _argv: tuple[str, ...],
+        _sock: Path,
+        _to: float,
+        _on_server: Callable[[Generation], None],
     ) -> OwnedHandle:
         raise TransientOpenError("terminal_stop_unverified", "stop failed", stopped=False)
 
@@ -1295,3 +1363,702 @@ def test_binding_unclear_defers_and_keeps_sandbox_request(tmp_path: Path) -> Non
     assert fulfilled.outcome == "deferred" and fulfilled.reason == "binding_unclear"
     still = start_record.load(target.state_dir, "demo")
     assert still is not None and still.state == "requested" and still.attempt_id == "sb-unclear"
+
+
+@pytest.mark.parametrize(
+    ("step", "bellhop_state", "table_mode", "expected_outcome", "expected_stops", "max_sessions"),
+    [
+        ("none", "none", "alive_all", "started", 0, 1),
+        ("pre_before_announce_dead_starter", "unknown", "no_starter", "started", 0, 1),
+        ("pre_after_announce_dead_starter", "starting", "no_starter", "started", 0, 1),
+        ("announced_before_on_server_dead_starter", "starting", "no_starter", "started", 0, 1),
+        ("opening_no_tmux_server_legacy", "starting", "no_starter", "deferred", 0, 0),
+        ("opening_legacy_bellhop_failed", "failed", "no_starter", "deferred", 0, 0),
+        ("opening_with_server_alive_no_finisher", "starting", "server_only", "deferred", 0, 0),
+        ("opening_with_server_gone_alive_starter", "starting", "starter_only", "started", 1, 1),
+        ("opening_with_server_past_deadline_alive", "starting", "expired_server", "started", 1, 1),
+        ("opening_after_bellhop_failed_expired", "failed", "expired_server", "started", 1, 1),
+        ("opening_with_server_incomplete_ps", "starting", "empty_table", "deferred", 0, 0),
+        ("opening_after_complete_live", "live", "starter_only", "already_running", 0, 0),
+        ("opening_after_complete_live_expired", "live", "expired_server", "already_running", 0, 0),
+        ("opening_after_complete_live_empty_ps", "live", "empty_table", "deferred", 0, 0),
+        (
+            "opening_after_complete_alive_before_deadline",
+            "live",
+            "server_only",
+            "deferred",
+            0,
+            0,
+        ),
+        ("live_saved", "live", "server_only", "already_running", 0, 0),
+        ("sandbox_req_open", "none", "alive_all", "deferred", 0, 0),
+        ("sandbox_req_expired", "none", "alive_all", "started", 0, 1),
+    ],
+)
+def test_crash_between_every_two_saves_matrix(  # noqa: PLR0913, PLR0917
+    tmp_path: Path,
+    step: str,
+    bellhop_state: str,
+    table_mode: str,
+    expected_outcome: str,
+    expected_stops: int,
+    max_sessions: int,
+) -> None:
+    target = _target(tmp_path)
+    clock = Clock()
+    now = int(clock.wall())
+    sock = str(target.runtime_dir / "claude-demo-old-att.tmux")
+    created = now - 200 if table_mode == "expired_server" else now - 10
+    deadline = now - 80 if table_mode == "expired_server" else now + 110
+    records: dict[str, StartRecord] = {
+        "pre_before_announce_dead_starter": StartRecord(
+            agent="demo",
+            attempt_id="old-att",
+            state="requested",
+            source="wake",
+            harness="claude",
+            created_at=created,
+            deadline=deadline,
+            updated_at=created,
+            starter=Generation(888, created),
+        ),
+        "pre_after_announce_dead_starter": StartRecord(
+            agent="demo",
+            attempt_id="old-att",
+            state="requested",
+            source="wake",
+            harness="claude",
+            created_at=created,
+            deadline=deadline,
+            updated_at=created,
+            starter=Generation(888, created),
+        ),
+        "announced_before_on_server_dead_starter": StartRecord(
+            agent="demo",
+            attempt_id="old-att",
+            state="announced",
+            source="wake",
+            harness="claude",
+            created_at=created,
+            deadline=deadline,
+            updated_at=created,
+            session_id="old-sess",
+            starter=Generation(888, created),
+        ),
+        "opening_no_tmux_server_legacy": StartRecord(
+            agent="demo",
+            attempt_id="old-att",
+            state="opening",
+            source="wake",
+            harness="claude",
+            created_at=created,
+            deadline=deadline,
+            updated_at=created,
+            session_id="old-sess",
+            socket=sock,
+            tmux_server=None,
+            starter=Generation(888, created),
+        ),
+        "opening_with_server_alive_no_finisher": StartRecord(
+            agent="demo",
+            attempt_id="old-att",
+            state="opening",
+            source="wake",
+            harness="claude",
+            created_at=created,
+            deadline=deadline,
+            updated_at=created,
+            session_id="old-sess",
+            socket=sock,
+            tmux_server=Generation(200, created),
+            starter=None,
+        ),
+        "opening_with_server_gone_alive_starter": StartRecord(
+            agent="demo",
+            attempt_id="old-att",
+            state="opening",
+            source="wake",
+            harness="claude",
+            created_at=created,
+            deadline=deadline,
+            updated_at=created,
+            session_id="old-sess",
+            socket=sock,
+            tmux_server=Generation(200, created),
+            starter=Generation(100, now),
+        ),
+        "opening_with_server_past_deadline_alive": StartRecord(
+            agent="demo",
+            attempt_id="old-att",
+            state="opening",
+            source="wake",
+            harness="claude",
+            created_at=created,
+            deadline=deadline,
+            updated_at=created,
+            session_id="old-sess",
+            socket=sock,
+            tmux_server=Generation(200, created),
+            starter=Generation(888, created),
+        ),
+        "opening_with_server_incomplete_ps": StartRecord(
+            agent="demo",
+            attempt_id="old-att",
+            state="opening",
+            source="wake",
+            harness="claude",
+            created_at=created,
+            deadline=deadline,
+            updated_at=created,
+            session_id="old-sess",
+            socket=sock,
+            tmux_server=Generation(200, created),
+            starter=None,
+        ),
+        "opening_legacy_bellhop_failed": StartRecord(
+            agent="demo",
+            attempt_id="old-att",
+            state="opening",
+            source="wake",
+            harness="claude",
+            created_at=created,
+            deadline=deadline,
+            updated_at=created,
+            session_id="old-sess",
+            socket=sock,
+            tmux_server=None,
+            starter=Generation(888, created),
+        ),
+        "opening_after_bellhop_failed_expired": StartRecord(
+            agent="demo",
+            attempt_id="old-att",
+            state="opening",
+            source="wake",
+            harness="claude",
+            created_at=created,
+            deadline=deadline,
+            updated_at=created,
+            session_id="old-sess",
+            socket=sock,
+            tmux_server=Generation(200, created),
+            starter=Generation(888, created),
+        ),
+        "opening_after_complete_live_expired": StartRecord(
+            agent="demo",
+            attempt_id="old-att",
+            state="opening",
+            source="wake",
+            harness="claude",
+            created_at=created,
+            deadline=deadline,
+            updated_at=created,
+            session_id="old-sess",
+            socket=sock,
+            tmux_server=Generation(200, created),
+            starter=Generation(888, created),
+        ),
+        "opening_after_complete_live_empty_ps": StartRecord(
+            agent="demo",
+            attempt_id="old-att",
+            state="opening",
+            source="wake",
+            harness="claude",
+            created_at=created,
+            deadline=deadline,
+            updated_at=created,
+            session_id="old-sess",
+            socket=sock,
+            tmux_server=Generation(200, created),
+            starter=Generation(888, created),
+        ),
+        "opening_after_complete_live": StartRecord(
+            agent="demo",
+            attempt_id="old-att",
+            state="opening",
+            source="wake",
+            harness="claude",
+            created_at=created,
+            deadline=deadline,
+            updated_at=created,
+            session_id="old-sess",
+            socket=sock,
+            tmux_server=Generation(200, created),
+            starter=Generation(888, created),
+        ),
+        "opening_after_complete_alive_before_deadline": StartRecord(
+            agent="demo",
+            attempt_id="old-att",
+            state="opening",
+            source="wake",
+            harness="claude",
+            created_at=created,
+            deadline=deadline,
+            updated_at=created,
+            session_id="old-sess",
+            socket=sock,
+            tmux_server=Generation(200, created),
+            starter=Generation(888, created),
+        ),
+        "live_saved": StartRecord(
+            agent="demo",
+            attempt_id="old-att",
+            state="live",
+            source="wake",
+            harness="claude",
+            created_at=created,
+            deadline=deadline,
+            updated_at=created,
+            session_id="old-sess",
+        ),
+        "sandbox_req_open": StartRecord(
+            agent="demo",
+            attempt_id="sb-open",
+            state="requested",
+            source="wake",
+            harness="claude",
+            created_at=now - 10,
+            deadline=now + 600,
+            updated_at=now - 10,
+            for_wake=True,
+            sandboxed_request=True,
+        ),
+        "sandbox_req_expired": StartRecord(
+            agent="demo",
+            attempt_id="sb-exp",
+            state="requested",
+            source="wake",
+            harness="claude",
+            created_at=now - 800,
+            deadline=now - 100,
+            updated_at=now - 800,
+            for_wake=True,
+            sandboxed_request=True,
+        ),
+    }
+    if step in records:
+        start_record.save(target.state_dir, records[step])
+    tables: dict[str, Mapping[int, Process]] = {
+        "alive_all": {1: _proc(1, now, parent=0), 100: _proc(100, now), 200: _proc(200, now)},
+        "no_starter": {1: _proc(1, now, parent=0), 100: _proc(100, now)},
+        "server_only": {1: _proc(1, now, parent=0), 100: _proc(100, now), 200: _proc(200, created)},
+        "starter_only": {1: _proc(1, now, parent=0), 100: _proc(100, now)},
+        "expired_server": {
+            1: _proc(1, now, parent=0),
+            100: _proc(100, now),
+            200: _proc(200, created),
+        },
+        "empty_table": {},
+    }
+    if bellhop_state == "live":
+        status_reply: BellhopReply | None = BellhopReply(
+            True,
+            {
+                "status": "ok",
+                "attempt": {"attempt_id": "old-att", "state": "live", "session_id": "old-sess"},
+            },
+        )
+        view_res = Snapshot("old-sess", frozenset({"old-sess"}))
+    elif bellhop_state == "failed":
+        status_reply = BellhopReply(
+            True,
+            {"status": "ok", "attempt": {"attempt_id": "old-att", "state": "failed"}},
+        )
+        view_res = Snapshot(None, frozenset())
+    elif bellhop_state == "starting":
+        status_reply = BellhopReply(
+            True, {"status": "ok", "attempt": {"attempt_id": "old-att", "state": "starting"}}
+        )
+        view_res = Snapshot(None, frozenset())
+    else:
+        status_reply = None
+        view_res = Snapshot(None, frozenset())
+    bh = FakeBellhop(view_result=view_res, status_reply=status_reply)
+    stops: list[StartRecord] = []
+    opened: list[tuple[str, ...]] = []
+    deps = _deps(
+        bh,
+        clock,
+        table=tables[table_mode],
+        stop_result="stopped" if table_mode == "expired_server" else "gone",
+        stops=stops,
+        opened_argv=opened,
+        attempt_id="new-att",
+    )
+    reply = start_permanent(target, deps, source="clock")
+    assert reply.outcome == expected_outcome
+    assert len(stops) == expected_stops
+    assert len(opened) == max_sessions
+    if bellhop_state in ("live", "failed") or expected_outcome == "deferred":
+        assert all(c[0] != "fail" for c in bh.calls)
+    if step in ("opening_after_complete_live", "opening_after_complete_live_expired"):
+        saved_after = start_record.load(target.state_dir, "demo")
+        assert saved_after is not None and saved_after.state == "live"
+
+
+def test_single_classification_table_for_codes_and_exceptions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    target = _target(tmp_path)
+    clock = Clock()
+    now = int(clock.wall())
+
+    for code in ("hls_unavailable", "no_route", "store_error", "future_unknown_code"):
+        bh = FakeBellhop(announce_reply=BellhopReply(False, {}, code, f"{code} detail"))
+        reply = start_permanent(target, _deps(bh, clock), source="clock")
+        assert reply.outcome == "deferred" and reply.reason == "bellhop_unavailable"
+
+    bh_perm = FakeBellhop(
+        announce_reply=BellhopReply(False, {}, "invalid_config", "bad agent config")
+    )
+    assert start_permanent(target, _deps(bh_perm, clock), source="clock").outcome == "failed"
+
+    # Terminal TimeoutError, FileExistsError (no stop), relay OSError, finisher TimeoutError.
+    def raise_exc(exc: BaseException) -> Callable[..., OwnedHandle]:
+        def inner(
+            _t: StartTarget,
+            _r: StartRecord,
+            _a: tuple[str, ...],
+            _s: Path,
+            _to: float,
+            _cb: Callable[[Generation], None],
+        ) -> OwnedHandle:
+            raise exc
+
+        return inner
+
+    stops: list[StartRecord] = []
+    r_to = start_permanent(
+        target,
+        Deps(
+            **{
+                **_deps(FakeBellhop(), clock, stops=stops).__dict__,
+                "open_terminal": raise_exc(TimeoutError("tmux timeout")),
+            }
+        ),
+        source="clock",
+    )
+    assert r_to.outcome == "deferred" and r_to.reason == "timeout"
+    assert not stops
+
+    r_exists = start_permanent(
+        target,
+        Deps(
+            **{
+                **_deps(FakeBellhop(), clock, stops=stops).__dict__,
+                "open_terminal": raise_exc(FileExistsError("socket already exists")),
+            }
+        ),
+        source="clock",
+    )
+    assert r_exists.outcome == "failed" and r_exists.reason == "spawn_failed"
+    assert not stops
+
+    relay_target = StartTarget(
+        **{
+            **target.__dict__,
+            "export_claude_relay": lambda _r, _e, _t: (_ for _ in ()).throw(
+                TimeoutError("relay timed out")
+            ),
+        }
+    )
+    assert start_permanent(relay_target, _deps(FakeBellhop(), clock), source="clock").outcome == (
+        "deferred"
+    )
+
+    finisher_stops: list[str] = []
+
+    def open_fin(
+        _t: StartTarget,
+        _r: StartRecord,
+        _a: tuple[str, ...],
+        sock: Path,
+        _to: float,
+        on_server: Callable[[Generation], None],
+    ) -> OwnedHandle:
+        on_server(Generation(200, now))
+        return OwnedHandle(200, now, 210, sock, stop=lambda: finisher_stops.append("stopped"))
+
+    def broken_finisher(*_a: object) -> Generation | None:
+        raise OSError("fork failed")
+
+    r_fin = start_permanent(
+        target,
+        Deps(
+            **{
+                **_deps(FakeBellhop(), clock).__dict__,
+                "open_terminal": open_fin,
+                "spawn_finisher": broken_finisher,
+            }
+        ),
+        source="clock",
+    )
+    assert r_fin.outcome == "deferred" and r_fin.reason == "spawn_unavailable"
+    assert finisher_stops == ["stopped"]
+
+    # Record load OSError defers; non-permanent complete error retries instead of killing.
+    def broken_load(_s: Path, _a: str) -> StartRecord | None:
+        raise OSError("storage glitch")
+
+    monkeypatch.setattr(start_record, "load", broken_load)
+    assert start_permanent(target, _deps(FakeBellhop(), clock), source="clock").outcome == (
+        "deferred"
+    )
+
+    ctx = ps._finish_ctx(target, _deps(FakeBellhop(), clock))
+    done, _ = ps._handle_complete_error(
+        ctx,
+        StartRecord(
+            agent="demo",
+            attempt_id="a1",
+            state="opening",
+            source="wake",
+            harness="claude",
+            created_at=now,
+            deadline=now + 120,
+            updated_at=now,
+        ),
+        BellhopReply(False, {}, "store_error", "sqlite busy"),
+    )
+    assert done is False
+
+
+def test_poll_finish_checks_bellhop_before_stop_and_ignores_incomplete_table(
+    tmp_path: Path,
+) -> None:
+    target = _target(tmp_path)
+    clock = Clock()
+    now = int(clock.wall())
+    rec = StartRecord(
+        agent="demo",
+        attempt_id="att-lost",
+        state="opening",
+        source="wake",
+        harness="claude",
+        created_at=now,
+        deadline=now + 10,
+        updated_at=now,
+        session_id="sess-lost",
+        socket=str(target.runtime_dir / "claude-demo-att-lost.tmux"),
+        tmux_server=Generation(200, now),
+        starter=Generation(300, now),
+    )
+    start_record.save(target.state_dir, rec)
+    bh_live = FakeBellhop(
+        status_reply=BellhopReply(
+            True,
+            {
+                "status": "ok",
+                "attempt": {"attempt_id": "att-lost", "state": "live", "session_id": "sess-lost"},
+            },
+        )
+    )
+    stops: list[StartRecord] = []
+    # Server missing in both complete tables -> asks Bellhop first -> mirrors live, stops nothing.
+    res = finish_attempt(
+        target,
+        "att-lost",
+        210,
+        200,
+        _deps(
+            bh_live, clock, table={1: _proc(1, now, parent=0), 100: _proc(100, now)}, stops=stops
+        ),
+    )
+    assert res.outcome == "already_running" and res.session_id == "sess-lost"
+    assert not stops
+
+    # Contradicting tables (first missing server, confirm shows server alive) -> never stops.
+    start_record.save(target.state_dir, rec)
+    full_table = {
+        1: _proc(1, now, parent=0),
+        100: _proc(100, now),
+        200: _proc(200, now),
+        210: _proc(210, now, parent=200),
+        211: _proc(211, now, parent=210),
+    }
+    tables = iter([{1: _proc(1, now, parent=0), 100: _proc(100, now)}, full_table])
+    bh_hls = FakeBellhop(complete_reply=BellhopReply(True, {"status": "ok"}))
+    deps_c = Deps(
+        **{
+            **_deps(
+                bh_hls,
+                clock,
+                hls={"sessions": [{"session": {"id": "sess-lost"}, "process": {"pid": 211}}]},
+                stops=stops,
+            ).__dict__,
+            "processes": lambda _to: next(tables, full_table),
+        }
+    )
+    res_c = finish_attempt(target, "att-lost", 210, 200, deps_c)
+    assert res_c.outcome == "already_running" and not stops
+
+
+def test_untrusted_stored_request_ignores_for_wake_and_attempt_id_bootstrap_cleanup(
+    tmp_path: Path,
+) -> None:
+    target = _target(tmp_path)
+    clock = Clock()
+    now = int(clock.wall())
+
+    # Forged for_wake=False still uses source="wake" + require_recipient=True, and never deletes victim.
+    start_record.save(
+        target.state_dir,
+        StartRecord(
+            agent="demo",
+            attempt_id="victim-att",
+            state="requested",
+            source="clock",
+            harness="claude",
+            created_at=now - 800,
+            deadline=now - 10,
+            updated_at=now - 800,
+            for_wake=False,
+            sandboxed_request=True,
+        ),
+    )
+    victim = start_record.starts_dir(target.state_dir) / "demo" / "victim-att" / "bootstrap.txt"
+    victim.parent.mkdir(parents=True)
+    victim.write_text("keep me", encoding="utf-8")
+    fulfill_requested(target, _deps(FakeBellhop(), clock))
+    assert victim.exists()
+
+    seen: list[PolicyInput] = []
+
+    def cap_policy(inp: PolicyInput) -> PolicyDecision:
+        seen.append(inp)
+        return None
+
+    start_record.save(
+        target.state_dir,
+        StartRecord(
+            agent="demo",
+            attempt_id="victim-att",
+            state="requested",
+            source="manual",
+            harness="claude",
+            created_at=now,
+            deadline=now + 600,
+            updated_at=now,
+            cause="forged-cause",
+            for_wake=False,
+            sandboxed_request=True,
+        ),
+    )
+    res = fulfill_requested(
+        target,
+        Deps(
+            **{**_deps(FakeBellhop(), clock, attempt_id="clock-new").__dict__, "policy": cap_policy}
+        ),
+    )
+    assert res is not None and res.outcome == "started" and res.attempt_id == "clock-new"
+    assert seen and seen[0].source == "wake" and seen[0].require_recipient is True
+    assert victim.exists()
+
+
+def test_time_rereads_to_json_guard_and_cleanup_reserve(tmp_path: Path) -> None:
+    target = _target(tmp_path)
+    clock = Clock()
+    now = int(clock.wall())
+
+    # StartReply.to_json never emits past deadline or retry_at when given now.
+    stale_started = ps.StartReply("started", attempt_id="a1", deadline=now)
+    payload_s = stale_started.to_json(request_id="wk", wake=True, now=now)
+    assert payload_s["outcome"] == "deferred" and payload_s["retry_at"] != format_utc(now)
+    stale_def = ps.StartReply("deferred", retry_at=now - 5, reason="busy", message="busy")
+    payload_d = stale_def.to_json(request_id="wk", wake=True, now=now)
+    assert parse_utc(str(payload_d["retry_at"])) > now
+
+    # Stored request with 1 s left and a 2 s view refuses request_expired instead of opening.
+    start_record.save(
+        target.state_dir,
+        StartRecord(
+            agent="demo",
+            attempt_id="sb-1s",
+            state="requested",
+            source="wake",
+            harness="claude",
+            created_at=now - 719,
+            deadline=now + 1,
+            updated_at=now - 719,
+            for_wake=True,
+            sandboxed_request=True,
+        ),
+    )
+    bh_slow = FakeBellhop()
+    orig_view = bh_slow.view
+
+    def slow_view(agent: str, timeout: float) -> Snapshot | str:
+        clock.now += 2.0
+        clock.mono += 2.0
+        return orig_view(agent, timeout)
+
+    bh_slow.view = slow_view  # type: ignore[method-assign]
+    opened: list[tuple[str, ...]] = []
+    exp = fulfill_requested(target, _deps(bh_slow, clock, opened_argv=opened))
+    assert exp is not None and exp.outcome == "failed" and exp.reason == "request_expired"
+    assert not opened
+
+    # View 10 s + ps 10 s leaves < 10 s (5 s open + 5 s reserve) -> deferred without opening.
+    clock2 = Clock()
+    bh_10 = FakeBellhop()
+
+    def view_10(agent: str, timeout: float) -> Snapshot | str:
+        clock2.now += 10.0
+        clock2.mono += 10.0
+        return Snapshot(None, frozenset())
+
+    def ps_10(_to: float) -> Mapping[int, Process]:
+        clock2.now += 10.0
+        clock2.mono += 10.0
+        return {1: _proc(1, int(clock2.wall()), parent=0), 100: _proc(100, int(clock2.wall()))}
+
+    bh_10.view = view_10  # type: ignore[method-assign]
+    opened2: list[tuple[str, ...]] = []
+    deps_budget = Deps(
+        **{
+            **_deps(bh_10, clock2, opened_argv=opened2).__dict__,
+            "processes": ps_10,
+        }
+    )
+    res_budget = start_permanent(
+        target, deps_budget, wake_request=WakeRequest("demo", "wk_b", int(clock2.wall()) + 30)
+    )
+    assert res_budget.outcome == "deferred" and res_budget.reason == "timeout"
+    assert not opened2
+
+    # settle_existing re-reads now after slow ps so started never carries a past deadline.
+    clock3 = Clock()
+    now3 = int(clock3.wall())
+    start_record.save(
+        target.state_dir,
+        StartRecord(
+            agent="demo",
+            attempt_id="att-exp-ps",
+            state="opening",
+            source="wake",
+            harness="claude",
+            created_at=now3,
+            deadline=now3 + 5,
+            updated_at=now3,
+            session_id="sess-e",
+            socket=str(target.runtime_dir / "claude-demo-att-exp-ps.tmux"),
+            tmux_server=Generation(200, now3),
+            starter=None,
+        ),
+    )
+
+    def slow_ps_past(_to: float) -> Mapping[int, Process]:
+        clock3.now += 6.0
+        clock3.mono += 6.0
+        return {1: _proc(1, now3, parent=0), 100: _proc(100, now3), 200: _proc(200, now3)}
+
+    bh_st = FakeBellhop(
+        status_reply=BellhopReply(
+            True, {"status": "ok", "attempt": {"attempt_id": "att-exp-ps", "state": "starting"}}
+        )
+    )
+    deps_st = Deps(
+        **{**_deps(bh_st, clock3, stop_result="stopped").__dict__, "processes": slow_ps_past}
+    )
+    res_st = start_permanent(target, deps_st, wake_request=WakeRequest("demo", "wk_s", now3 + 30))
+    assert res_st.outcome == "started" and res_st.attempt_id == "att-1"
+    assert ("fail", "demo", "att-exp-ps", "not_ready_timeout") in bh_st.calls
