@@ -9,10 +9,12 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
+from slimemold.config.sandbox_tools import TOOLS
 from slimemold.runtime.child_runs import RUN_LOG
 from slimemold.runtime.layout import valid_name
 
 CONFIG = ".config/slimemold/launcher.toml"
+NONO = "nono"
 WORKDIR = "{workdir}"
 SESSION_DIR = "{session_dir}"
 SANDBOX_PLACEHOLDERS = frozenset({WORKDIR, SESSION_DIR})
@@ -49,6 +51,8 @@ RESERVED = {
     *TERMINAL_VARIABLES,
     *CALLER_VARIABLES,
 }
+# Slime Mold sets these itself in a worker's sandbox.
+SANDBOX_RESERVED = frozenset({"TMUX_TMPDIR", "CLAUDE_CODE_SANDBOXED"})
 _PROTECTED = "of this user, root or the owner of this Slime Mold, writable only by its owner"
 SYSTEM_PATH = ("/usr/bin", "/bin", "/usr/sbin", "/sbin")
 
@@ -73,6 +77,10 @@ class HarnessProfile:
     env: Mapping[str, str]
     trusted_clone_roots: tuple[Path, ...] = ()
 
+    @property
+    def secrets(self) -> tuple[str, ...]:
+        return (*self.required_secrets, *self.optional_secrets)
+
 
 @dataclass(frozen=True)
 class AntigravityProfile:
@@ -83,12 +91,32 @@ class AntigravityProfile:
     permanent_settings: Table | None = None
 
 
+@dataclass(frozen=True, kw_only=True)
+class NonoSandbox:
+    program: Path
+    tools: tuple[str, ...]
+    write: tuple[Path, ...]
+    read_protected: tuple[Path, ...]
+    deny_read: tuple[Path, ...]
+    env: Mapping[str, str]
+
+
+@dataclass(frozen=True)
+class NonoWorker:
+    save_login: bool = False
+    secrets: tuple[str, ...] | None = None
+
+
+type WorkerSandbox = tuple[str, ...] | NonoWorker
+
+
 @dataclass(frozen=True)
 class SporeSandbox:
     root: Path
-    profiles: Mapping[str, tuple[str, ...]]
+    profiles: Mapping[str, WorkerSandbox]
     repositories: Mapping[str, str]
     has_repository_table: bool = True
+    nono: NonoSandbox | None = None
 
 
 @dataclass(frozen=True)
@@ -174,6 +202,7 @@ def parse_launcher_file(data: Table, home: Path, digest: str) -> LauncherFile:
         ),
     )
     _separate(file)
+    _require_listed_secrets(file)
     return file
 
 
@@ -184,12 +213,16 @@ def _separate(file: LauncherFile) -> None:
         *file.env,
         *(name for profile in file.harnesses.values() for name in profile.env),
     }
-    secrets = {
-        name
-        for profile in file.harnesses.values()
-        for name in (*profile.required_secrets, *profile.optional_secrets)
-    }
-    groups = (set(file.passed), fixed, secrets, {store_variable} if store_variable else set())
+    nono = file.spore_sandbox.nono if file.spore_sandbox else None
+    sandboxed = set(nono.env) if nono else set()
+    secrets = {name for profile in file.harnesses.values() for name in profile.secrets}
+    groups = (
+        set(file.passed),
+        fixed,
+        secrets,
+        {store_variable} if store_variable else set(),
+        sandboxed,
+    )
     injected = set(injector.env) if injector else set()
     repeated = {
         name
@@ -199,6 +232,17 @@ def _separate(file: LauncherFile) -> None:
     } | (injected & (groups[0] | secrets | groups[3]))
     if repeated:
         raise ValueError(f"variables with more than one source: {', '.join(sorted(repeated))}")
+
+
+def _require_listed_secrets(file: LauncherFile) -> None:
+    listed = {name for profile in file.harnesses.values() for name in profile.secrets}
+    for worker, sandbox in (file.spore_sandbox.profiles if file.spore_sandbox else {}).items():
+        named = (sandbox.secrets or ()) if isinstance(sandbox, NonoWorker) else ()
+        if unknown := [name for name in named if name not in listed]:
+            raise ValueError(
+                f"spore_sandbox.profiles.{worker}.secrets: "
+                f"no harness lists these secrets: {', '.join(unknown)}"
+            )
 
 
 def _known(table: Table, allowed: set[str], where: str) -> None:
@@ -230,39 +274,94 @@ def _path(value: object, key: str, home: Path) -> Path:
     return path
 
 
-def _strings(table: Table, key: str, default: tuple[str, ...] = ()) -> tuple[str, ...]:
+def _strings(
+    table: Table, key: str, default: tuple[str, ...] = (), where: str = ""
+) -> tuple[str, ...]:
     values = table.get(key, list(default))
     if isinstance(values, list):
-        return tuple(_text(value, key) for value in values)
-    raise ValueError(f"{key}: expected a list of strings")
+        return tuple(_text(value, f"{where}{key}") for value in values)
+    raise ValueError(f"{where}{key}: expected a list of strings")
 
 
 def _spore_sandbox(table: Table, home: Path) -> SporeSandbox:
-    _known(table, {"root", "profiles", "repositories"}, "spore_sandbox")
+    _known(table, {"root", "nono", "profiles", "repositories"}, "spore_sandbox")
     root = _path(table.get("root"), "spore_sandbox.root", home)
     profiles = _table(table, "profiles")
     repositories = _table(table, "repositories")
     if not all(valid_name(name) for name in (*profiles, *repositories)):
         raise ValueError("spore_sandbox: expected lowercase fleet profile and project names")
-    commands = {name: _strings(profiles, name) for name in profiles}
-    for name, command in commands.items():
-        if not command or not Path(command[0]).is_absolute() or WORKDIR not in command[1:]:
-            raise ValueError(
-                f"spore_sandbox.profiles.{name}: expected an absolute program and a {WORKDIR} word"
-            )
-        unknown = [
-            word
-            for word in command[1:]
-            if _PLACEHOLDER.fullmatch(word) and word not in SANDBOX_PLACEHOLDERS
-        ]
-        if unknown:
-            names = ", ".join(dict.fromkeys(unknown))
-            raise ValueError(f"spore_sandbox.profiles.{name}: unknown placeholder: {names}")
+    nono = _nono(_table(table, "nono"), home) if "nono" in table else None
+    workers = {name: _worker_sandbox(profiles, name) for name in profiles}
+    if nono is None and (named := [n for n, w in workers.items() if isinstance(w, NonoWorker)]):
+        raise ValueError(
+            f"spore_sandbox.profiles.{named[0]}: {NONO} needs a [spore_sandbox.nono] table"
+        )
     sources = {}
     for project, value in repositories.items():
         source = _text(value, f"spore_sandbox.repositories.{project}")
         sources[project] = str(expand_home(source, home)) if source.startswith("~/") else source
-    return SporeSandbox(root, commands, sources, has_repository_table="repositories" in table)
+    return SporeSandbox(
+        root, workers, sources, has_repository_table="repositories" in table, nono=nono
+    )
+
+
+def _worker_sandbox(profiles: Table, name: str) -> WorkerSandbox:
+    where = f"spore_sandbox.profiles.{name}"
+    match profiles[name]:
+        case str(kind):
+            table: Table = {"sandbox": kind}
+        case dict(table):
+            _known(table, {"sandbox", "save_login", "secrets"}, where)
+        case list():
+            return _sandbox_command(profiles, name, where)
+        case _:
+            table = {}
+    if table.get("sandbox") != NONO:
+        raise ValueError(f'{where}: expected the sandbox "{NONO}" or a list with a command')
+    return NonoWorker(
+        _flag(table, "save_login", f"{where}."),
+        _names(table, "secrets", f"{where}.") if "secrets" in table else None,
+    )
+
+
+def _sandbox_command(profiles: Table, name: str, where: str) -> tuple[str, ...]:
+    command = _strings(profiles, name)
+    if not command or not Path(command[0]).is_absolute() or WORKDIR not in command[1:]:
+        raise ValueError(f"{where}: expected an absolute program and a {WORKDIR} word")
+    unknown = [
+        word
+        for word in command[1:]
+        if _PLACEHOLDER.fullmatch(word) and word not in SANDBOX_PLACEHOLDERS
+    ]
+    if unknown:
+        raise ValueError(f"{where}: unknown placeholder: {', '.join(dict.fromkeys(unknown))}")
+    return command
+
+
+def _nono(table: Table, home: Path) -> NonoSandbox:
+    where = "spore_sandbox.nono"
+    _known(table, {"program", "tools", "write", "read_protected", "deny_read", "env"}, where)
+    tools = _strings(table, "tools", where=f"{where}.")
+    if unknown := [tool for tool in tools if tool not in TOOLS]:
+        raise ValueError(f"{where}.tools: unknown: {', '.join(unknown)}. Known: {', '.join(TOOLS)}")
+    write, read_protected, deny_read = (
+        tuple(
+            _path(value, f"{where}.{key}", home)
+            for value in _strings(table, key, where=f"{where}.")
+        )
+        for key in ("write", "read_protected", "deny_read")
+    )
+    env = _fixed(table, "env", home, f"{where}.")
+    if own := sorted(env.keys() & SANDBOX_RESERVED):
+        raise ValueError(f"{where}.env: set by Slime Mold: {', '.join(own)}")
+    return NonoSandbox(
+        program=_path(table.get("program"), f"{where}.program", home),
+        tools=tuple(dict.fromkeys(tools)),
+        write=write,
+        read_protected=read_protected,
+        deny_read=deny_read,
+        env=env,
+    )
 
 
 def _search(data: Table, key: str, default: tuple[str, ...], home: Path) -> tuple[Path, ...]:
@@ -280,24 +379,26 @@ def _variable(name: str, key: str) -> str:
     return name
 
 
-def _names(table: Table, key: str) -> tuple[str, ...]:
-    return tuple(_variable(name, key) for name in _strings(table, key))
+def _names(table: Table, key: str, where: str = "") -> tuple[str, ...]:
+    return tuple(_variable(name, f"{where}{key}") for name in _strings(table, key, where=where))
 
 
-def _fixed(table: Table, key: str, home: Path) -> dict[str, str]:
+def _fixed(table: Table, key: str, home: Path, where: str = "") -> dict[str, str]:
     fixed = {}
     for name, value in _table(table, key).items():
         if not isinstance(value, str) or "\0" in value:
-            raise ValueError(f"{key}.{name}: expected a string")
-        fixed[_variable(name, key)] = str(home / value[2:]) if value.startswith("~/") else value
+            raise ValueError(f"{where}{key}.{name}: expected a string")
+        fixed[_variable(name, f"{where}{key}")] = (
+            str(home / value[2:]) if value.startswith("~/") else value
+        )
     return fixed
 
 
-def _flag(table: Table, key: str) -> bool:
+def _flag(table: Table, key: str, where: str = "") -> bool:
     value = table.get(key, False)
     if isinstance(value, bool):
         return value
-    raise ValueError(f"{key}: expected true or false")
+    raise ValueError(f"{where}{key}: expected true or false")
 
 
 def parse_injector(table: Table, home: Path) -> Injector:

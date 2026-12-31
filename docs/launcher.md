@@ -183,19 +183,27 @@ back to a Slime Mold build that predates `trusted_clone_roots`, remove `trusted_
 The launcher's optional sandbox table selects worker profiles by the names in
 `spores/profiles.toml`. In the sync configuration, set `launcher_file` if you keep the launcher's
 file outside its default path. Dispatched workers on the selected profiles start through the
-managed launcher in Slime Mold's installed runtime. Other profiles and standing agents continue
-to use their usual wrappers.
+managed launcher in Slime Mold's installed runtime. Other profiles and standing agents start as they
+do without this table.
 
 ```toml
 [spore_sandbox]
 root = "~/example/worker-checkouts"
 
+[spore_sandbox.nono]
+program = "/opt/example/bin/nono"
+tools = ["npm", "browser"]
+
 [spore_sandbox.profiles]
-pi-small = ["/opt/example/bin/confine", "--workdir", "{workdir}", "--allow", "{session_dir}", "--"]
+claude-small = "nono"
+pi-other = ["/opt/example/bin/confine", "--workdir", "{workdir}", "--allow", "{session_dir}", "--"]
 
 [spore_sandbox.repositories]
 widgets = "https://git.example.test/team/widgets.git"
 ```
+
+A profile names either `"nono"`, [the sandbox that comes with Slime Mold](#the-sandbox-with-nono),
+or a list with [any other sandbox command](#another-sandbox-command).
 
 Create the checkout root with mode 0700, owned by the account dispatching workers, outside
 `/tmp` and `$TMPDIR`. The `--project` passed to `slimemold dispatch` selects the repository entry,
@@ -210,44 +218,7 @@ rule can lead to another repository.
 
 Before a start, Slime Mold clones that origin in full into `spore-<attempt>` under the checkout
 root. The worker starts at the origin's default HEAD and its role tells it to use the assigned
-clone. The sandbox command must start with an absolute program and contain a separate
-`{workdir}` word among the arguments after the program, which Slime Mold replaces with the
-absolute checkout path. An optional `{session_dir}` word is replaced with the worker's own
-per-checkout session directory inside the harness home configured in `launcher.toml`: under
-`projects/` for Claude Code and under `sessions/` for Pi. For Claude Code, Slime Mold refuses a
-checkout path longer than 200 characters (shorten `spore_sandbox.root`), because Claude Code
-shortens longer project directory names with a hash. Slime Mold creates that directory with
-mode `0700` before starting the sandbox (accepting an existing directory owned by the same user)
-and refuses a path containing a symlink anywhere in it, another owner, or an existing
-non-directory. `{session_dir}` is refused for harnesses that have no per-checkout session
-directory — Codex stores sessions by date, Antigravity stores them by conversation ID, and OpenCode
-stores them in one database — and
-never falls back to the parent sessions directory. Unknown placeholders of the form `{word}` in a
-sandbox command are refused when reading `launcher.toml`. Without `{session_dir}`, Slime Mold
-leaves the command and session folders untouched.
-
-When upgrading to `{session_dir}`, install the Slime Mold build that supports it before adding
-`{session_dir}` to `launcher.toml`. When rolling back to an older Slime Mold, remove
-`{session_dir}` from `launcher.toml` first: an older build does not expand it and passes the
-literal `{session_dir}` word to the sandbox program.
-
-When a sandbox makes Claude Code's settings read-only, a sandboxed Claude Code worker starting in
-a fresh clone stops at the folder trust prompt. An installation can pass `CLAUDE_CODE_SANDBOXED=1`
-in the sandbox command (for example through `/usr/bin/env CLAUDE_CODE_SANDBOXED=1` or the sandbox
-wrapper's environment flag) to avoid that prompt; note that `CLAUDE_CODE_SANDBOXED` is
-undocumented by Anthropic and may change without notice.
-
-Slime Mold appends the harness command after the listed arguments and
-executes the sandbox command after credential injection. The sandbox command must execute
-the harness in place.
-This keeps the process identity that startup, readiness and exit checks use. Both Codex legs run
-in the sandbox. Configure the policy to allow the harness, session tools and their child processes
-to use the installation's state, messaging sockets, temporary files, harness home and
-`/dev/null`. The policy also needs to permit process listing for worker commands that verify
-their own ancestry. Refuse connections to the dispatch terminal's tmux socket, other tmux
-servers outside the sandbox, and any socket through which an outside process can run commands
-on the worker's behalf. The launcher clears `TMUX` and `TMUX_PANE` and gives the worker a private
-`TMUX_TMPDIR` in the system temporary directory for its own server.
+clone.
 
 A clone or sandbox startup failure stops the launch. The `spore start` result reports the failure.
 After a verified exit, `spore close` and `spore retire` report the checkout as `removed` or
@@ -265,6 +236,269 @@ during a Git operation in progress.
 Repository-ignored files are disposable. Close also treats old branch reflog entries as
 disposable after acceptance. Retirement checks those entries for unpublished work. A checkout
 stays in place if exit, its contents or the required history on the origin cannot be verified.
+
+The sandbox starts after credential injection and becomes the harness in place. That keeps the
+process identity that startup, readiness and exit checks use. The launcher clears `TMUX` and
+`TMUX_PANE` and gives each worker a private `TMUX_TMPDIR` in the system's temporary directory for a
+tmux server of its own.
+
+With nono, or with `{session_dir}` in a list, a worker gets its own session directory inside the
+harness home instead of the folder that holds everyone's: under `projects/` for Claude Code and under `sessions/` for Pi. Slime Mold
+creates it with mode `0700` (accepting an existing directory owned by the same user) and refuses a
+path containing a symlink anywhere in it, another owner, or an existing non-directory. For Claude
+Code it refuses a checkout path longer than 200 characters (shorten `spore_sandbox.root`), because
+Claude Code shortens longer project directory names with a hash. Codex stores sessions by date,
+Antigravity by conversation ID, and OpenCode in one database, so these three have no per-checkout
+session directory and are refused.
+
+### The sandbox with nono
+
+Slime Mold writes a profile for [nono](https://nono.sh) for each worker, for Claude Code and Pi on
+macOS. It was tried with nono 0.84.0.
+
+1. Install nono and name the program itself as `program`. A version manager's shim is refused,
+   because it would run before the sandbox and could read files in the clone. With mise,
+   `mise which nono` prints the right path.
+2. Give the launcher file a `[claude]` or `[pi]` table for each harness your workers use, with the
+   same `home` as under `[homes]` in the sync configuration.
+3. Name the `tools` your workers use.
+4. Name `"nono"` for each worker profile that shall run in it. A profile that is not named here
+   starts without a sandbox.
+5. Set up the sign-in, as described below. Name under `deny_read` where the key of your secrets
+   store lies, and the saved logins of your other tools: workers can read them otherwise.
+6. Run `slimemold sync`. It checks the file, that each profile you named for nono exists in
+   `spores/profiles.toml`, and that nono can confine its harness. Programs and folders are checked at
+   each start, before the clone, and a refusal names the reason.
+
+```toml
+[spore_sandbox.nono]
+program = "/opt/example/bin/nono"
+tools = ["cargo", "npm", "browser"]
+write = ["~/example/notes"]
+read_protected = ["~/.npmrc"]
+deny_read = ["~/Library/Application Support/sops", "~/.config/sops", "~/example/keys"]
+
+[spore_sandbox.nono.env]
+EXAMPLE_SANDBOX = "1"
+
+[spore_sandbox.profiles]
+claude-small = "nono"
+pi-small = { sandbox = "nono", secrets = ["GH_TOKEN"], save_login = true }
+
+[pi]
+home = "~/.pi/agent"
+optional_secrets = ["GH_TOKEN", "EXAMPLE_KEY"]
+```
+
+**`tools`** opens the folders in which a tool keeps downloads and its own state:
+
+| Name | Folders |
+|---|---|
+| `cargo` | `registry`, `git` and `advisory-dbs` in `~/.cargo` |
+| `npm` | `~/.npm`, `~/Library/Caches/node-gyp` |
+| `pnpm` | `store` and `package-manager-store` in `~/Library/pnpm`, `~/Library/Caches/pnpm` |
+| `swift` | `~/Library/Caches/org.swift.swiftpm` |
+| `mise` | `~/.local/state/mise`, `~/Library/Caches/mise` |
+| `gh` | `~/.local/state/gh`, `~/.cache/gh` |
+| `uv` | `~/.cache/uv` |
+| `browser` | none: see below |
+| `caches` | all of `~/.cache` and `~/Library/Caches`, for tools without a name here |
+
+Where a tool lets a variable move its folder, such as `CARGO_HOME`, `npm_config_cache`, `PNPM_HOME`,
+`UV_CACHE_DIR`, `MISE_CACHE_DIR` or the XDG ones, Slime Mold follows it if the worker gets that
+variable. Set it under `[env]` or `[spore_sandbox.nono.env]`: apart from the XDG ones, a dispatched
+worker does not inherit it from the session that dispatches it, even if `pass` names it. A folder that does not exist yet is
+created at the start, since the tool could not create it from inside.
+
+macOS starts no sandbox inside another, so two tools have to leave their own off:
+
+- `browser` is for [agent-browser](https://github.com/vercel-labs/agent-browser) with the Chrome it
+  installs. Slime Mold opens what headless Chrome needs from macOS, sets
+  `AGENT_BROWSER_ARGS=--no-sandbox`, and gives each worker a folder of its own under `/tmp` as
+  `AGENT_BROWSER_SOCKET_DIR`. To change either, set it under
+  `[spore_sandbox.nono.env]`; the socket folder must not lie in one named `agent-browser`.
+  `~/.agent-browser` stays read-only, so install the browser outside. The worker's role tells it to
+  name a path for each file it saves.
+- With `swift`, the worker's role tells it to pass `--disable-sandbox` to `swift build`,
+  `swift package`, `swift run` and `swift test`. SwiftPM's settings stay read-only.
+
+The other keys:
+
+- `write`: existing folders of your own that these workers may write to besides.
+- `read_protected`: files that nono protects by default and these workers may read. One that does not
+  exist is left out. One that workers could replace is refused. The shell's startup files are
+  protected, because they often hold secrets. Commands run without them, and `PATH` comes from the
+  launcher.
+- `deny_read`: files and folders that these workers can neither read nor write, nor connect to a
+  socket there. Links that lead there do not help a worker, and it cannot make a hard link to such a
+  file. Only a hard link that exists already stays open. A path that does not exist yet is closed
+  too, in case it comes later. A worker cannot list a closed folder, but can see whether a name it
+  knows exists, and its size. The injector's `store` and `forbidden_stores` are always closed. Where
+  the store's key lies depends on your tool, so name that yourself. A path that a worker needs is
+  refused, such as one that holds its clone, its sessions, a folder it may write to, or a program
+  folder.
+- `env`: fixed values for these workers. Never a secret, since they stand in the arguments of the
+  start.
+- `secrets`: which of the harness's `required_secrets` and `optional_secrets` the workers of this
+  profile get. **Name them, and only those the work needs:** without this key a worker gets all of
+  them. `[]` gives none. The list has to include each required one, and `slimemold sync` refuses a
+  name that the harness does not list. The launcher removes the others before it becomes nono. Of
+  what else the injector sets, only variables under `pass` and those that start with `LC_` get
+  through. This keeps them out of the worker's environment, not out of its reach: see the known
+  limits.
+- `save_login`: the worker may write Pi's `auth.json`, so that a refreshed login is saved. A
+  subscription login needs that once it expires; an API key does not. Off by default, and refused for Claude Code, which has no single file for it. **Give it only to workers
+  you trust like an agent outside the sandbox:** Pi runs a key in that file that starts with `!` as a
+  command, so a worker can place one that your next Pi session outside runs.
+
+**Sign-in.** Pi reads its `auth.json`. nono closes the macOS keychain, where Claude Code and Git
+usually keep their logins, and the SSH keys. So give Claude Code the token that `claude setup-token`
+prints, and Git a token through `gh`. A dispatched worker gets secrets only from the
+[injector](launcher.example.toml), not from the session that dispatches it:
+
+```toml
+[injector]
+command = ["/bin/sh", "/opt/example/bin/with-secrets"]
+
+[claude]
+home = "~/.claude"
+required_secrets = ["CLAUDE_CODE_OAUTH_TOKEN"]
+optional_secrets = ["GH_TOKEN"]
+
+[spore_sandbox.nono.env]
+GIT_CONFIG_GLOBAL = "~/example/worker-gitconfig"
+GH_CONFIG_DIR = "~/example/worker-gh"
+```
+
+`with-secrets` sets the variables, for example from a password manager, and ends with `exec "$@"`.
+`GH_CONFIG_DIR` is a folder without a login, which need not exist: once `deny_read` closes the folder
+of your own login (`~/.config/gh`), `gh` stops with an error if it still looks there, even with a token.
+The Git configuration for workers takes over your own and names `gh` for HTTPS. An origin with an SSH
+address can be cloned, but the worker cannot push to it.
+
+```ini
+[include]
+	path = ~/.gitconfig
+[credential "https://github.com"]
+	helper = !gh auth git-credential
+```
+
+**What a worker may do:**
+
+- It reads everything except what nono protects (`nono profile groups deny_credentials`
+  lists the credentials), what `deny_read` and the injector's stores name, and the folders of
+  Docker, Colima, Lima, OrbStack, Rancher Desktop and Podman. It uses the network.
+- It clones whole folders only within the places it may write to. Elsewhere most tools copy file by file.
+- It writes in its clone, its own session directory, temporary files, and the folders under `tools`
+  and `write`.
+- It also writes in the state that commands inside it need: `slimemold`, `bellhop` and
+  `hooklinesinker` under `XDG_STATE_HOME`, `callboard` under `XDG_DATA_HOME`, each if it exists, and
+  Bellhop's runtime folder.
+- Claude Code also writes `<pid>.json` and `<pid>.<hash>.key` in `sessions/` of its home, and sets that
+  folder's mode. By these files others find a running session: without them Bellhop cannot deliver a
+  message to it. A link, a folder or another name is refused there, because Claude Code outside would
+  write through a link. For the same reason the worker cannot remove these files when it ends. The next
+  Claude Code that starts outside clears them. `sessions/` itself must not be a link. What a worker could
+  do to other sessions there stands under the known limits.
+- Pi also takes its lock files. The rest of the harness home stays read-only, so what a harness wants
+  to remember there is lost: Claude Code's prompt history and answers to one-time questions, Pi's
+  list of models. Answer such questions once outside. So that a new clone
+  does not stop at Claude Code's folder trust prompt, Slime Mold sets `CLAUDE_CODE_SANDBOXED=1`,
+  which Anthropic does not document and may change.
+- It cannot connect to the default tmux servers, Bellhop's tmux sockets, the
+  sockets of agent-browser in its default folders, or those of the container engines above. What it did through them would happen outside.
+
+**What keeps the next worker's profile intact.** Each start has to open the folders you named. So no
+worker can move or remove a granted folder or one above it, or put a link in its place. A folder
+under `write` or `tools`, `TMPDIR` and Bellhop's runtime folder are refused if a link leads to them,
+except for the system's own, such as `/tmp`. These folders and the state folders are also refused if
+one:
+
+- contains or lies in the checkout root, a harness home, the settings of Slime Mold, Bellhop or nono,
+  nono's state, the agent definitions, the wrapper folder, or Slime Mold's runtime and its Python;
+- contains the launcher file, the nono program, the injector, the secrets store, or a folder from
+  `path_first` or `path_last`.
+
+For `write` and `tools` this also holds for a container engine's folder, `~/.agent-browser`, the
+folders of the tmux and Bellhop sockets and `/var/run`, and for a folder that contains the harness
+program or a folder on the `PATH` of the start. Slime Mold cannot know every program you run
+outside. Do not list a folder that holds one.
+
+The profile never lies on disk. The launcher writes it into a pipe right before it becomes nono,
+which reads it from there. A pipe has no name, so another worker cannot open or change it.
+
+**Known limits:**
+
+- **Workers share Slime Mold's state, and the dispatch store is part of it.** A worker could change
+  the brief or the profile of a task that has not started, and a changed profile can mean a start
+  without a sandbox. This sandbox holds back mistakes and ordinary misbehaviour. It does not contain
+  a worker that sets out to attack the installation.
+- Workers also share the temporary folders and the folders under `tools`, and can change each other's
+  files there. **Your own sessions outside use the same caches, so code that a worker changed there can
+  run outside:** packages of every tool, what `npx` keeps in `~/.npm`, and the pnpm versions in
+  `package-manager-store`. mise keeps the list of trusted configurations in its state. Name only the
+  tools your workers need.
+- A browser that agent-browser runs outside can still be controlled through Chrome's debugging port:
+  Chrome writes its number into the shared temporary folder, and workers can connect to the ports of
+  this machine. If `XDG_RUNTIME_DIR` points into a folder that workers can write to, they can also
+  rename agent-browser's folder there and reach its socket.
+- A worker could create or change session files in Claude Code's `sessions/` for any process number, not
+  only its own. Messages to another session could then go to the wrong one or nowhere. Through the
+  folder's mode it could also shut other sessions out for a while.
+- `/bin/ps` runs outside the sandbox, because commands inside read the process list and macOS does
+  not start it in a sandbox. It can show the environment of other processes of the same user, and with
+  it secrets that `secrets` withholds from this worker.
+- A worker can read and run the injector. The store is closed to it, but an injector that takes its
+  secrets from elsewhere, such as a file of its own or a running password manager, can still give it
+  all of them. Name such files under `deny_read`, and the folder of the store's key. SOPS with
+  age looks in `~/Library/Application Support/sops`, or in `sops` under `XDG_CONFIG_HOME` if that is
+  set.
+- A file under `deny_read` stays open through a hard link that already exists elsewhere.
+- A Codex daemon's socket under `/tmp` stays reachable, and the daemon can run turns outside.
+- A tmux server whose socket lies elsewhere (`tmux -S`, `TMUX_TMPDIR`), such as another worker's own,
+  stays reachable too.
+- A container engine whose folder you moved (`COLIMA_HOME`, `LIMA_HOME`) is known only by the names of
+  its sockets. Its keys stay readable.
+
+**Rollback.** An older Slime Mold refuses a launcher file with these entries. Before you switch to one,
+in this order:
+
+1. Give each profile that names `"nono"` a list with [another sandbox command](#another-sandbox-command).
+   **Do not just delete its entry: a profile without one starts without a sandbox, in the older version
+   and in this one.** If you have no other sandbox command, first stop dispatching to that profile and
+   let its waiting tasks and jobs finish, then delete the entry. `secrets`, `deny_read` and the other
+   settings for nono do not apply to a list command: its workers get all secrets of their harness.
+2. Remove `[spore_sandbox.nono]` and `[spore_sandbox.nono.env]`.
+3. Switch to the older version.
+
+### Another sandbox command
+
+A sandbox command must start with an absolute program and contain a separate
+`{workdir}` word among the arguments after the program, which Slime Mold replaces with the
+absolute checkout path. An optional `{session_dir}` word is replaced with the worker's own
+per-checkout session directory, described above. It is refused for harnesses that have none, and
+never falls back to the parent sessions directory. Unknown placeholders of the form `{word}` in a
+sandbox command are refused when reading `launcher.toml`. Without `{session_dir}`, Slime Mold
+leaves the command and session folders untouched.
+
+When upgrading to `{session_dir}`, install the Slime Mold build that supports it before adding
+`{session_dir}` to `launcher.toml`. When rolling back to an older Slime Mold, remove
+`{session_dir}` from `launcher.toml` first: an older build does not expand it and passes the
+literal `{session_dir}` word to the sandbox program.
+
+When a sandbox makes Claude Code's settings read-only, a sandboxed Claude Code worker starting in
+a fresh clone stops at the folder trust prompt. An installation can pass `CLAUDE_CODE_SANDBOXED=1`
+in the sandbox command (for example through `/usr/bin/env CLAUDE_CODE_SANDBOXED=1` or the sandbox
+wrapper's environment flag) to avoid that prompt; note that `CLAUDE_CODE_SANDBOXED` is
+undocumented by Anthropic and may change without notice.
+
+Slime Mold appends the harness command after the listed arguments. The sandbox command must execute
+the harness in place. Both Codex legs run in the sandbox. Configure the policy to allow the harness, session tools and their child processes
+to use the installation's state, messaging sockets, temporary files, harness home and
+`/dev/null`. The policy also needs to permit process listing for worker commands that verify
+their own ancestry. Refuse connections to the dispatch terminal's tmux socket, other tmux
+servers outside the sandbox, and any socket through which an outside process can run commands
+on the worker's behalf.
 
 ## Use the launcher core from an installation wrapper
 

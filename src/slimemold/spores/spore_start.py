@@ -7,7 +7,7 @@ import subprocess
 import sys
 import time
 import tomllib
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from sys import platform as host_platform
@@ -21,6 +21,7 @@ from slimemold.config import service_policy
 from slimemold.config.sync import Settings, load_settings
 from slimemold.providers import provider_out, provider_record
 from slimemold.providers.provider_record import Outage
+from slimemold.runtime.bindings import configured_runtime_path
 from slimemold.runtime.files import replace_file
 from slimemold.runtime.layout import (
     HOME_KEYS,
@@ -43,19 +44,6 @@ from slimemold.spores.origin_observer import OriginObserver, OriginProgram
 PRIVATE_MODE = 0o700
 UNIX_PATH_BYTES = 104
 PROFILES = Path("spores/profiles.toml")
-
-
-def configured_runtime_path(config: Path, env: Mapping[str, str]) -> Path:
-    value = env.get("BELLHOP_RUNTIME_DIR")
-    if not value:
-        try:
-            configured = tomllib.loads(config.read_text(encoding="utf-8"))
-        except FileNotFoundError:
-            configured = {}
-        value = configured.get("runtime_dir", f"/tmp/bellhop-{os.getuid()}")  # noqa: S108
-    if not isinstance(value, str) or not Path(value).is_absolute():
-        raise ValueError("expected an absolute Bellhop runtime directory")
-    return Path(value)
 
 
 def runtime_directory(config: Path, env: Mapping[str, str]) -> Path:
@@ -181,12 +169,13 @@ def configured_wrapper(wrapper_dir: Path, harness: str) -> Path:
     return wrapper
 
 
-def prepare_role(
+def prepare_role(  # noqa: PLR0913
     directory: Path,
     root: Path,
     name: str,
     checkout: Path | None = None,
     *,
+    notes: Iterable[str] = (),
     role_file: Path = Path("spores/AGENTS.md"),
 ) -> Path:
     layers = with_approval(root, (Path("AGENTS.md"), role_file))
@@ -197,6 +186,7 @@ def prepare_role(
             "Use this clone for your task branch and all repository work. "
             "This checkout fulfills the worktree setup requirement for this task."
         )
+    prompt += "".join(f"\n\n{note}" for note in notes)
     # Concurrent preparations may read different revisions of the role.
     revision = hashlib.sha256(prompt.encode("utf-8")).hexdigest()
     role = directory / "spores" / revision / f"{name}.md"
@@ -346,12 +336,29 @@ def launcher_for(  # noqa: PLR0913
         if project is not None and selected.trains_on_requests and project.kind == "open_source"
         else None
     )
+    runtime = runtime_directory(bellhop_config, env)
+    launch_env = {
+        **child_environment(env),
+        "PATH": with_wrappers(settings, env.get("PATH", os.defpath)),
+        "BELLHOP_RUNTIME_DIR": str(runtime),
+    }
     worker = spore_sandbox.prepare_worker(
-        directory, path, file, request, attempt, env, origin, harness=harness
+        directory,
+        path,
+        file,
+        request,
+        attempt,
+        env,
+        origin,
+        harness=harness,
+        launch_env=launch_env,
+        guarded={
+            "the agent definitions": settings.agents_dir,
+            **({"the wrapper folder": settings.wrapper_dir} if settings.wrapper_dir else {}),
+        },
     )
     if worker is None and spawner is not None and settings.wrapper_dir is not None:
         configured_wrapper(settings.wrapper_dir, harness)
-    runtime = runtime_directory(bellhop_config, env)
     endpoint = runtime / socket_name
     if len(os.fsencode(endpoint)) >= UNIX_PATH_BYTES:
         raise ValueError(
@@ -359,11 +366,6 @@ def launcher_for(  # noqa: PLR0913
         )
     if harness != "codex" and os.path.lexists(endpoint):
         raise ValueError(f"dispatch {harness.capitalize()} terminal socket already exists")
-    launch_env = {
-        **child_environment(env),
-        "PATH": with_wrappers(settings, env.get("PATH", os.defpath)),
-        "BELLHOP_RUNTIME_DIR": str(runtime),
-    }
     observer = None
     spawn: Callable[[tuple[str, ...]], subprocess.Popen[bytes]]
     if spawner is None:
@@ -379,6 +381,7 @@ def launcher_for(  # noqa: PLR0913
         root,
         name,
         worker.checkout.path if worker is not None else None,
+        notes=worker.notes if worker is not None else (),
         role_file=Path("jobs/AGENTS.md") if is_job else Path("spores/AGENTS.md"),
     )
     relay = export_relay(role, launch_env) if harness == "claude" else None

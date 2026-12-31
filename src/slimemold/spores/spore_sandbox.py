@@ -6,24 +6,31 @@ from collections.abc import Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
+from types import MappingProxyType
 from typing import Never
 
 from slimemold.config.launcher_file import (
     CONFIG,
     SESSION_DIR,
     WORKDIR,
+    HarnessProfile,
     LauncherFile,
+    NonoWorker,
     SporeSandbox,
+    WorkerSandbox,
     read_launcher_file,
 )
+from slimemold.config.sandbox_tools import tool_notes
 from slimemold.config.service_policy import account_home
 from slimemold.runtime.launch_records import clock_directory
 from slimemold.runtime.leftover_sessions import Generation
 from slimemold.runtime.self_exit import processes
 from slimemold.runtime.session_dirs import claude_project_folder, pi_project_folder
-from slimemold.spores import attempt_origin, spore_checkout, spore_diagnostics
+from slimemold.spores import attempt_origin, nono_sandbox, spore_checkout, spore_diagnostics
 from slimemold.spores.attempt_readiness import saved_exchange
 from slimemold.spores.dispatch import NAME, Request, checked_id, table_exists, transaction
+from slimemold.spores.nono_profile import HARNESSES, Folders
+from slimemold.spores.nono_sandbox import Caller
 
 ATTEMPT = "SLIMEMOLD_SPORE_SANDBOX_ATTEMPT"
 WRAPPERS = "attempt_sandbox_wrappers"
@@ -36,7 +43,8 @@ CREATE TABLE IF NOT EXISTS attempt_sandbox_wrappers (
 """
 REFUSAL = (
     "sandboxed launch exited or could not be verified before the harness started. "
-    "Check the sandbox command and its policy. The command must exec the harness in place"
+    "Check [spore_sandbox] in the launcher file: for nono its program and version, for another "
+    "sandbox its command and policy. That command must exec the harness in place"
 )
 SESSION_DIR_MODE = 0o700
 CLAUDE_MAX_PROJECT_NAME = 200
@@ -48,10 +56,20 @@ SESSION_DIR_REFUSALS = {
 
 
 @dataclass(frozen=True)
+class Confinement:
+    prefix: tuple[str, ...] = ()
+    withheld: frozenset[str] = frozenset()
+
+    def visible(self, env: Mapping[str, str]) -> dict[str, str]:
+        return {name: value for name, value in env.items() if name not in self.withheld}
+
+
+@dataclass(frozen=True)
 class Worker:
     config: Path
     attempt: str
     checkout: spore_checkout.Checkout
+    notes: tuple[str, ...] = ()
 
     def launcher(self, python: str, harness: str) -> tuple[str, ...]:
         return (
@@ -67,8 +85,7 @@ class Worker:
         )
 
 
-def executable(command: tuple[str, ...]) -> None:
-    program = Path(command[0])
+def executable(program: Path) -> None:
     if not program.is_file() or not os.access(program, os.X_OK):
         raise ValueError(f"sandbox program is missing or not executable: {program}")
 
@@ -84,23 +101,49 @@ def session_dir_parts(harness: str, checkout: Path) -> tuple[str, str]:
         return "projects", encoded
     if harness == "pi":
         return "sessions", pi_project_folder(checkout)
-    reason = SESSION_DIR_REFUSALS.get(harness, f"{harness} has no per-checkout session directory")
-    raise ValueError(f"{SESSION_DIR} is not supported for {harness} ({reason})")
+    raise ValueError(f"{SESSION_DIR} is not supported for {harness} ({_no_session_dir(harness)})")
 
 
-def require_session_dir_config(
-    profile: str, command: Sequence[str], harness: str, root: Path
+def _no_session_dir(harness: str) -> str:
+    return SESSION_DIR_REFUSALS.get(harness, f"{harness} has no per-checkout session directory")
+
+
+def require_supported_worker(
+    profile: str, selected: WorkerSandbox, harness: str, root: Path
 ) -> None:
-    if SESSION_DIR not in command:
+    where = f"spore_sandbox.profiles.{profile}"
+    if isinstance(selected, NonoWorker):
+        if (needs := HARNESSES.get(harness)) is None:
+            raise ValueError(
+                f"{where}: the nono sandbox is not supported for {harness} "
+                f"({_no_session_dir(harness)})"
+            )
+        if selected.save_login and needs.login is None:
+            raise ValueError(f"{where}: save_login is not supported for {harness}")
+    elif SESSION_DIR not in selected:
         return
     try:
         resolved = root.resolve()
-    except OSError:
-        resolved = root
+    except OSError as error:
+        raise ValueError(f"cannot resolve spore_sandbox.root {root}: {error}") from None
     try:
         session_dir_parts(harness, resolved / f"spore-{'0' * 32}")
     except ValueError as error:
-        raise ValueError(f"spore_sandbox.profiles.{profile}: {error}") from None
+        raise ValueError(f"{where}: {error}") from None
+
+
+def withheld_secrets(
+    file: LauncherFile, profile: str, selected: WorkerSandbox, harness: str
+) -> frozenset[str]:
+    if not isinstance(selected, NonoWorker) or selected.secrets is None:
+        return frozenset()
+    where = f"spore_sandbox.profiles.{profile}.secrets"
+    entry = _harness_entry(file, harness)
+    if unknown := [name for name in selected.secrets if name not in entry.secrets]:
+        raise ValueError(f"{where}: not listed under [{harness}]: {', '.join(unknown)}")
+    if missing := [name for name in entry.required_secrets if name not in selected.secrets]:
+        raise ValueError(f"{where}: [{harness}] requires {', '.join(missing)}")
+    return frozenset(entry.secrets) - set(selected.secrets)
 
 
 def prepare_session_dir(home: Path, harness: str, checkout: Path, *, create: bool = True) -> Path:
@@ -168,6 +211,8 @@ def prepare_worker(  # noqa: PLR0913, PLR0917
     checked_origin: str | None,
     *,
     harness: str,
+    launch_env: Mapping[str, str] | None = None,
+    guarded: Mapping[str, Path] = MappingProxyType({}),
 ) -> Worker | None:
     sandbox = file.spore_sandbox if file is not None else None
     repository = repository_for(sandbox, request.project, request.profile)
@@ -177,9 +222,20 @@ def prepare_worker(  # noqa: PLR0913, PLR0917
                 if spore_checkout.recorded(db, attempt) is not None:
                     raise ValueError("the launcher file no longer selects this worker's sandbox")
         return None
-    command = sandbox.profiles[request.profile]
-    executable(command)
-    require_session_dir_config(request.profile, command, harness, sandbox.root)
+    selected = sandbox.profiles[request.profile]
+    notes: tuple[str, ...] = ()
+    if isinstance(selected, NonoWorker):
+        caller = Caller(
+            launcher_file=path,
+            account=account_home(env),
+            env=env if launch_env is None else launch_env,
+            guarded=guarded,
+        )
+        _nono_folders(file, caller, request.profile, selected, harness)
+        notes = tool_notes(nono_sandbox.settings(file).tools)
+    else:
+        executable(Path(selected[0]))
+        require_supported_worker(request.profile, selected, harness, sandbox.root)
     checkout = spore_checkout.prepare(
         directory,
         attempt,
@@ -189,7 +245,40 @@ def prepare_worker(  # noqa: PLR0913, PLR0917
         env,
         checked_origin=checked_origin,
     )
-    return Worker(path, attempt, checkout)
+    return Worker(path, attempt, checkout, notes)
+
+
+def _nono_folders(
+    file: LauncherFile, caller: Caller, profile: str, selected: NonoWorker, harness: str
+) -> Folders:
+    if (sandbox := file.spore_sandbox) is None:
+        raise ValueError("the launcher file has no [spore_sandbox] table")
+    program = nono_sandbox.settings(file).program
+    executable(program)
+    nono_sandbox.require_program(program)
+    require_supported_worker(profile, selected, harness, sandbox.root)
+    home = _harness_home(file, harness)
+    withheld_secrets(file, profile, selected, harness)
+    if selected.save_login:
+        nono_sandbox.require_plain_login(home, harness)
+    nono_sandbox.prepare_registry(home, harness, create=False)
+    folders = nono_sandbox.checked_folders(file, caller, harness)
+    if selected.save_login:
+        nono_sandbox.require_open_login(home, harness, folders.denied)
+    return folders
+
+
+def check_launch(  # noqa: PLR0913
+    file: LauncherFile,
+    state: Path,
+    args: Sequence[str],
+    attempt: str | None,
+    *,
+    harness: str,
+    caller: Caller,
+) -> None:
+    if attempt is not None:
+        _launch(file, state, args, attempt, harness=harness, caller=caller, create=False)
 
 
 def prefix(  # noqa: PLR0913
@@ -199,10 +288,63 @@ def prefix(  # noqa: PLR0913
     attempt: str | None,
     *,
     harness: str,
-    create: bool = True,
-) -> tuple[str, ...]:
+    caller: Caller,
+) -> Confinement:
     if attempt is None:
-        return ()
+        return Confinement()
+    launch, withheld = _launch(
+        file, state, args, attempt, harness=harness, caller=caller, create=True
+    )
+    command = launch if isinstance(launch, tuple) else nono_sandbox.open_command(launch)
+    return Confinement(command, withheld)
+
+
+def _launch(  # noqa: PLR0913
+    file: LauncherFile,
+    state: Path,
+    args: Sequence[str],
+    attempt: str,
+    *,
+    harness: str,
+    caller: Caller,
+    create: bool,
+) -> tuple[tuple[str, ...] | nono_sandbox.Start, frozenset[str]]:
+    profile, checkout = _assigned(file, state, args, attempt)
+    if (sandbox := file.spore_sandbox) is None or (
+        selected := sandbox.profiles.get(profile)
+    ) is None:
+        raise ValueError("the sandbox launch is outside its assigned checkout or profile")
+    if isinstance(selected, NonoWorker):
+        if checkout.parent != sandbox.root.resolve():
+            raise ValueError("the sandbox launch is outside the configured checkout root")
+        folders = _nono_folders(file, caller, profile, selected, harness)
+        home = _harness_home(file, harness)
+        session = prepare_session_dir(home, harness, checkout, create=create)
+        if create:
+            nono_sandbox.prepare_registry(home, harness, create=True)
+            nono_sandbox.make_tool_folders(folders)
+        start = nono_sandbox.start(
+            file,
+            selected,
+            harness,
+            folders,
+            home=home,
+            checkout=checkout,
+            session=session,
+            caller=caller,
+        )
+        return start, withheld_secrets(file, profile, selected, harness)
+    executable(Path(selected[0]))
+    replaced = {WORKDIR: str(checkout)}
+    if SESSION_DIR in selected:
+        home = _harness_home(file, harness)
+        replaced[SESSION_DIR] = str(prepare_session_dir(home, harness, checkout, create=create))
+    return tuple(replaced.get(word, word) for word in selected), frozenset()
+
+
+def _assigned(
+    file: LauncherFile, state: Path, args: Sequence[str], attempt: str
+) -> tuple[str, Path]:
     checked_id(attempt, "sandbox attempt ID")
     directory = clock_directory(state)
     match args:
@@ -218,34 +360,28 @@ def prefix(  # noqa: PLR0913
             "SELECT profile FROM requests JOIN attempts USING(receipt) WHERE attempt_id=?",
             (attempt,),
         ).fetchone()
-    sandbox = file.spore_sandbox
     if (
-        sandbox is None
+        file.spore_sandbox is None
         or checkout is None
         or row is None
         or checkout.launcher_digest != file.digest
     ):
         raise ValueError("the sandbox launch no longer matches the recorded checkout")
-    profile_name = row[0]
-    command = sandbox.profiles.get(profile_name)
-    if command is None or Path.cwd() != checkout.path:
+    if row[0] not in file.spore_sandbox.profiles or Path.cwd() != checkout.path:
         raise ValueError("the sandbox launch is outside its assigned checkout or profile")
     spore_checkout.verify(checkout)
-    executable(command)
-    session: Path | None = None
-    if SESSION_DIR in command:
-        harness_profile = file.harnesses.get(harness)
-        if harness_profile is None:
-            raise ValueError(f"the launcher file has no [{harness}] table")
-        session = prepare_session_dir(harness_profile.home, harness, checkout.path, create=create)
-    return tuple(
-        str(checkout.path)
-        if word == WORKDIR
-        else str(session)
-        if word == SESSION_DIR and session is not None
-        else word
-        for word in command
-    )
+    return row[0], checkout.path
+
+
+def _harness_home(file: LauncherFile, harness: str) -> Path:
+    return _harness_entry(file, harness).home
+
+
+def _harness_entry(file: LauncherFile, harness: str) -> HarnessProfile:
+    try:
+        return file.harnesses[harness]
+    except KeyError:
+        raise ValueError(f"the launcher file has no [{harness}] table") from None
 
 
 def wrapper_generations(db: sqlite3.Connection, attempt: str) -> tuple[Generation, ...]:

@@ -215,7 +215,7 @@ def _socket_candidate(
 ) -> tuple[Path, tuple[int, int]] | None:
     name, harness, _ = launch.key
     bellhop_config = _bellhop_config(base_config, env, config_dir=config_dir)
-    runtime_path = spore_start.configured_runtime_path(bellhop_config, env)
+    runtime_path = bindings.configured_runtime_path(bellhop_config, env)
     if not os.path.lexists(runtime_path):
         return None
     runtime = spore_start.runtime_directory(bellhop_config, env)

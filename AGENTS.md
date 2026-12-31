@@ -70,7 +70,8 @@ installed wheel build. `scripts/migrate_layout.py` converts open branches using
   (`launch_operands`, for both the wrapper and the `slimemold launch` form); `service_policy.py` reads
   `/etc/slimemold/clock.toml` and the pause marker; `clock_install.py` discovers the installed
   LaunchAgent; `clock_service.py` parses `clock-service.toml`, renders/writes LaunchAgent plists,
-  and checks for conflicting loaded jobs; `launcher_file.py` reads the launcher TOML file; `rule_source.py` and
+  and checks for conflicting loaded jobs; `launcher_file.py` reads the launcher TOML file; `sandbox_tools.py`
+  holds the folders and rules each sandbox tool name stands for; `rule_source.py` and
   `rule_store.py` back rule sync (`commands/rules.py`). `recipient_list.py` is the only reader of
   who the clock may message: an installed `recipients.toml`, else the sync config's key; a damaged
   file raises and never falls back. A service run is bounded by `ceiling()`: the administrator's
@@ -140,6 +141,9 @@ installed wheel build. `scripts/migrate_layout.py` converts open branches using
   `origin_control.py` — the only code that types into a worker's private terminal;
   `attempt_origin_shutdown.py` is `spore close` and `spore retire` for a configured attempt, and
   `attempt_origin_idle.py` decides whether the worker is idle; [docs](docs/origin-handoff.md)).
+  `spore_sandbox.py` starts a worker in its sandbox. `nono_profile.py` decides, without I/O, what a
+  worker in nono may do; `nono_sandbox.py` finds and checks its folders and hands the profile over in
+  a pipe, never as a file, because a worker running at the same time could change a file.
 - `reviews/`: `poll.py` holds the GitHub poll's config and rules; `github.py` fetches the snapshot;
   `claims.py` records PR ownership; `poll_memory.py` carries findings across runs (`poll.json`);
   `pull_list.py` builds `pulls.json`; `stale_pulls.py` holds stale-PR rules and parking
@@ -210,7 +214,8 @@ installed wheel build. `scripts/migrate_layout.py` converts open branches using
   `test_release.py`, `test_tool_isolation.py`). `tests/adapters/pi/pi-adapter.test.mjs` and
   `tests/adapters/pi/pi-join.test.mjs` run from `tests/adapters/test_lifecycle_recovery.py` and are
   skipped without Node 22.18+. `tests/install/test_cli_and_units.py` requires the `openssl` CLI on
-  `PATH` for its private TLS verification fixture. `tests/fixtures/pty_driver.py` runs code on a pseudo-terminal and
+  `PATH` for its private TLS verification fixture. `tests/spores/test_nono_sandbox.py` starts workers
+  in a real nono and skips that test without one, so run it on a Mac with nono after a change there. `tests/fixtures/pty_driver.py` runs code on a pseudo-terminal and
   reads the screen through a small emulator that fails on any text written past the last column.
 
 ## Conventions and gotchas

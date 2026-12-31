@@ -10,6 +10,7 @@ import pytest
 
 from slimemold import cli
 from slimemold.commands import common as cli_common
+from slimemold.config.sync import load_settings
 from slimemold.providers import pace, pace_config, provider_record
 from slimemold.providers.pace import Standing
 from slimemold.providers.provider_record import Outage
@@ -581,6 +582,92 @@ def test_sync_refuses_session_dir_for_unsupported_harnesses(
     )
     assert cli.main(["sync", "--config", str(config)]) == 1
     assert reason in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    ("worker", "reason"),
+    [
+        ('oak = "nono"', "the nono sandbox is not supported for codex (Codex stores sessions"),
+        (
+            'spruce = { sandbox = "nono", save_login = true }',
+            "save_login is not supported for claude",
+        ),
+        ('sprcue = "nono"', "spore_sandbox.profiles.sprcue: "),
+    ],
+)
+def test_sync_refuses_what_nono_cannot_confine(
+    fleet: Path, capsys: pytest.CaptureFixture[str], worker: str, reason: str
+) -> None:
+    config = fleet / "config/slimemold/config.toml"
+    config.write_text('launcher_file = "launcher.toml"\n' + config.read_text())
+    config.with_name("launcher.toml").write_text(
+        '[spore_sandbox]\nroot = "/checkouts"\n'
+        '[spore_sandbox.nono]\nprogram = "/opt/example/bin/nono"\n'
+        f"[spore_sandbox.profiles]\n{worker}\n"
+    )
+    assert cli.main(["sync", "--config", str(config)]) == 1
+    assert reason in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    ("secrets", "code", "message"),
+    [
+        (["TOKEN", "SEARCH"], 0, ""),
+        (["TOKEN", "OTHER"], 1, "spruce.secrets: not listed under [claude]: OTHER"),
+        (["SEARCH"], 1, "spruce.secrets: [claude] requires TOKEN"),
+    ],
+    ids=["fits", "of another harness", "without a required one"],
+)
+def test_sync_checks_the_secrets_of_a_worker_against_its_harness(
+    fleet: Path, capsys: pytest.CaptureFixture[str], secrets: list[str], code: int, message: str
+) -> None:
+    config = fleet / "config/slimemold/config.toml"
+    config.write_text('launcher_file = "launcher.toml"\n' + config.read_text())
+    config.with_name("launcher.toml").write_text(
+        '[claude]\nhome = "/claude"\n'
+        'required_secrets = ["TOKEN"]\noptional_secrets = ["SEARCH"]\n'
+        '[pi]\nhome = "/pi"\noptional_secrets = ["OTHER"]\n'
+        '[spore_sandbox]\nroot = "/checkouts"\n'
+        '[spore_sandbox.nono]\nprogram = "/opt/example/bin/nono"\n'
+        f'[spore_sandbox.profiles]\nspruce = {{ sandbox = "nono", secrets = {secrets} }}\n'
+    )
+    assert cli.main(["sync", "--config", str(config)]) == code
+    assert message in capsys.readouterr().err
+
+
+def test_sync_asks_for_the_profiles_that_nono_confines(
+    fleet: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    config = fleet / "config/slimemold/config.toml"
+    config.write_text('launcher_file = "launcher.toml"\n' + config.read_text())
+    config.with_name("launcher.toml").write_text(
+        '[spore_sandbox]\nroot = "/checkouts"\n'
+        '[spore_sandbox.nono]\nprogram = "/opt/example/bin/nono"\n'
+        '[spore_sandbox.profiles]\nspruce = "nono"\n'
+    )
+    settings = load_settings(config, account_home=fleet)
+    (settings.agents_dir / "spores/profiles.toml").unlink()
+    with pytest.raises(ValueError, match="nono needs the profiles in"):
+        spore_levels.validate(settings, fleet)
+
+
+@pytest.mark.parametrize(
+    ("root", "code", "message"),
+    [("/checkouts", 0, ""), ("/" + "/".join(["segment"] * 22), 1, "spore_sandbox.root")],
+    ids=["fits", "too long for claude"],
+)
+def test_sync_checks_the_checkout_root_for_nono(
+    fleet: Path, capsys: pytest.CaptureFixture[str], root: str, code: int, message: str
+) -> None:
+    config = fleet / "config/slimemold/config.toml"
+    config.write_text('launcher_file = "launcher.toml"\n' + config.read_text())
+    config.with_name("launcher.toml").write_text(
+        f'[spore_sandbox]\nroot = "{root}"\n'
+        '[spore_sandbox.nono]\nprogram = "/opt/example/bin/nono"\n'
+        '[spore_sandbox.profiles]\nspruce = "nono"\ncedar = "nono"\n'
+    )
+    assert cli.main(["sync", "--config", str(config)]) == code
+    assert message in capsys.readouterr().err
 
 
 def test_sync_accepts_session_dir_for_claude_and_pi_and_refuses_long_claude_root(

@@ -230,6 +230,16 @@ def test_a_worker_without_wrappers_starts_through_the_packaged_launcher(
     assert started == [("/usr/bin:/bin", (*module, "--config", str(launcher_file), harness))]
 
 
+def test_a_sandboxed_workers_role_carries_the_notes_on_its_tools(tmp_path: Path) -> None:
+    (tmp_path / "spores").mkdir()
+    for name in ("AGENTS.md", "spores/AGENTS.md"):
+        (tmp_path / name).write_text("Role.\n")
+    role = spore_start.prepare_role(
+        tmp_path / "state", tmp_path, "spore-1", tmp_path / "clone", notes=("Leave it off.",)
+    )
+    assert role.read_text().endswith("requirement for this task.\n\nLeave it off.\n")
+
+
 def test_first_start_creates_the_configured_private_runtime(tmp_path: Path) -> None:
     config = tmp_path / "config.toml"
     runtime = tmp_path / "run"
