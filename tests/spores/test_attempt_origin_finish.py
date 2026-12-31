@@ -223,7 +223,10 @@ def test_mismatched_lead_result_does_not_finish(origin: FinishedOrigin) -> None:
     result = origin.step()
     assert (result.state, result.detail) == (
         "failed",
-        "report does not match the task's completion evidence",
+        (
+            "report does not match the task's completion evidence: "
+            "distinct: accepted '3', reported '2'"
+        ),
     )
     assert origin.receipt() is None
 

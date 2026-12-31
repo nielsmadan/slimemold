@@ -10,12 +10,54 @@ from pathlib import Path
 from uuid import uuid4
 
 from slimemold.reviews.claims import parse
+from slimemold.runtime.events import printable
 from slimemold.runtime.self_exit import ancestors, processes
 from slimemold.spores import job_links
 from slimemold.spores.attempt_members import PinnedLaunch, stored
 from slimemold.spores.attempt_readiness import Call, verify_caller_session, verify_process_caller
 from slimemold.spores.dispatch import checked_id, table_exists, transaction
 from slimemold.spores.retirement_record import require_not_retired
+
+TEXT_CHARS = 500
+MISMATCH = "report does not match the task's completion evidence"
+
+
+def _shown(value: object) -> str:
+    return "nothing" if value is None else f"'{printable(value)[:TEXT_CHARS]}'"
+
+
+def _named(text: object) -> str:
+    return printable(text)[:TEXT_CHARS]
+
+
+def mismatch_text(
+    accepted_outcome: str,
+    reported_outcome: str,
+    accepted: Mapping[str, str | None],
+    reported: Mapping[str, str | None],
+) -> str:
+    parts: list[str] = []
+    if accepted_outcome != reported_outcome:
+        parts.append(
+            f"outcome: accepted {_shown(accepted_outcome)}, reported {_shown(reported_outcome)}"
+        )
+    parts.extend(
+        f"{_named(key)}: accepted {_shown(value)}, reported nothing"
+        for key, value in accepted.items()
+        if key not in reported
+    )
+    parts.extend(
+        f"{_named(key)}: accepted nothing, reported {_shown(value)}"
+        for key, value in reported.items()
+        if key not in accepted
+    )
+    parts.extend(
+        f"{_named(key)}: accepted {_shown(value)}, reported {_shown(reported[key])}"
+        for key, value in accepted.items()
+        if key in reported and reported[key] != value
+    )
+    return MISMATCH if not parts else f"{MISMATCH}: {'; '.join(parts)}"
+
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS attempt_finishes (
@@ -84,7 +126,7 @@ def verify_evidence(task: Task, report: FinishReport, observed: Completion | Non
     if isinstance(evidence, (PullRequests, Diagnosis)) and evidence.required != expected.keys():
         raise ValueError("incomplete observations for the task's required evidence")
     if not expected or report.outcome != outcome or report.evidence != expected:
-        raise ValueError("report does not match the task's completion evidence")
+        raise ValueError(mismatch_text(outcome, report.outcome, expected, report.evidence))
 
 
 def encode_report(report: FinishReport) -> str:
