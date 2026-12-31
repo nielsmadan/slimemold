@@ -79,7 +79,11 @@ expected_inputs = json.loads((root / 'expected-inputs').read_text())
 assert os.environ['CLAUDE_CONFIG_DIR'] == str(root / 'homes/claude')
 assert os.environ['CODEX_HOME'] == str(root / 'homes/codex')
 assert os.environ['PI_CODING_AGENT_DIR'] == str(root / 'homes/pi/agent')
-assert os.environ['OPENCODE_CONFIG_DIR'] == str(root / 'homes/opencode')
+opencode_home = root / 'homes/opencode'
+paired = {'OPENCODE_CONFIG_DIR': str(opencode_home), 'OPENCODE_DB': str(opencode_home / 'opencode.db')}
+assert {key: os.environ[key] for key in paired if key in os.environ} == (
+    paired if name == 'opencode' else {}
+)
 assert os.environ['GIT_CONFIG_GLOBAL'] == str(root / 'gitconfig')
 ui = name == 'codex' and '--remote' in args
 for key in ('FIXTURE_PROVIDER_TOKEN', 'FIXTURE_GIT_TOKEN'):
