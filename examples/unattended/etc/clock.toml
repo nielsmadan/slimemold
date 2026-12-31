@@ -1,0 +1,2 @@
+clock_recipients = ["gardener"]
+pause_marker = "/var/db/watchdog/paused"

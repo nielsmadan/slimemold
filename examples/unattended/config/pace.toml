@@ -1,0 +1,4 @@
+[subscriptions.anthropic]
+provider = "claude"
+account = "account-1"
+weekly = "weekly"
