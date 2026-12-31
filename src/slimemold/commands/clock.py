@@ -8,12 +8,12 @@ from collections.abc import Callable, Mapping
 from functools import partial
 from pathlib import Path
 
+from slimemold.commands import cleanup_cli, usage_cli
 from slimemold.commands import clock_jobs as _clock_jobs
 from slimemold.commands import common as _common
 from slimemold.commands import cycle as _cycle
 from slimemold.commands import poll as _poll
 from slimemold.commands import providers as _providers
-from slimemold.commands import usage_cli
 from slimemold.config import recipient_list, service_policy
 from slimemold.config.sync import Settings as SyncSettings
 from slimemold.config.sync import load_settings
@@ -295,6 +295,13 @@ def service_usage(paths: _common.ClockPaths) -> None:
         _common.to_stderr(json.dumps(_common.error_event("pace", exc)))
 
 
+def service_cleanup(paths: _common.ClockPaths) -> None:
+    try:
+        cleanup_cli.start_due(paths, os.environ, _common.datetime.now().astimezone())
+    except (OSError, ValueError) as exc:
+        _common.to_stderr(json.dumps(_common.error_event("cleanup", exc)))
+
+
 def _recover_job_watchers(
     paths: _common.ClockPaths, config: Path | None, *, as_clock: bool
 ) -> None:
@@ -383,12 +390,21 @@ def run_clock(args: argparse.Namespace) -> int:
         and policy_error is None
     ):
         service_usage(paths)
+    # The poll is the one clock job that is given the GitHub token.
+    if (
+        args.as_clock
+        and args.command == "poll"
+        and not run.failure
+        and install_error is None
+        and policy_error is None
+    ):
+        service_cleanup(paths)
     if args.as_clock and args.command == "nudge" and not run.failure and install_error is None:
         now = int(time.time())
         before = now - _common.RETENTION
         _clock_jobs.reconcile_antigravity_ends(paths, args.config, now)
         _clock_jobs.reconcile_attached_sessions(paths, now)
-        _clock_jobs.prune_records(paths.state_dir, store, before)
+        _clock_jobs.prune_records(paths.state_dir, store, before, now)
         _clock_jobs.send_alerts(paths, store, faults)
         if policy_error is None:
             _clock_jobs.send_digest(paths, _common.datetime.now())

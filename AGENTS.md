@@ -59,7 +59,7 @@ installed wheel build. `scripts/migrate_layout.py` converts open branches using
   Command handlers live in `commands/` (`common.py`, `sync.py`, `clock.py`, `clock_jobs.py`,
   `clock_service.py`, `clock_exec.py`, `cycle.py`, `restart.py`, `providers.py`, `sessions.py`,
   `spores.py`, `jobs.py`, `poll.py`, `poll_rounds.py`, `work.py`, `diagnostics.py`, `pace_cli.py`,
-  `resource_cli.py`, `launch.py`, `rules.py`, `self_install.py`, `usage_cli.py`, `standards_cli.py`, `watches.py`).
+  `cleanup_cli.py`, `resource_cli.py`, `launch.py`, `rules.py`, `self_install.py`, `usage_cli.py`, `standards_cli.py`, `watches.py`).
 - `runtime/`: zero-dependency runtime, storage and process primitives (`_build.py`, `bindings.py`,
   `bounded_run.py`, `callboard_routes.py`, `child_runs.py`, `events.py`, `files.py`, `launch_records.py`,
   `launch_stages.py`, `layout.py`, `leftover_sessions.py`, `log_rotate.py`, `process_group.py`,
@@ -168,7 +168,12 @@ installed wheel build. `scripts/migrate_layout.py` converts open branches using
   JSON contract); `standards_config.py`, `standards_runner.py`, `standards_store.py` and
   `commands/standards_cli.py` implement `slimemold standards` (`standards.toml` rule, bounded check
   runner, atomic `standards.json` store with separate check and store locks, and read-only table /
-  `--json` projection).
+  `--json` projection); `cleanup_*.py` and `commands/cleanup_cli.py` implement `slimemold cleanup`
+  (`cleanup.toml` rule; `cleanup_run.py` decides and deletes, `cleanup_use.py` finds what is in use,
+  `cleanup_git.py` and `cleanup_github.py` judge a worktree, `cleanup_artifacts.py` recognizes build
+  output, `cleanup_tree.py` measures and removes, `cleanup_store.py` keeps the records). It fails
+  closed: a check that cannot be made keeps the folder. Git reads there use no optional locks and a
+  throwaway index. Never run `git worktree prune`.
 - `jobs/`: scheduled (`cron`) and command-triggered (`[trigger]`) autonomous agent jobs over
   `dispatch.sqlite3` (`job_*` additive tables; `spores/job_links.py` keeps `spores/` acyclic):
   `definitions.py` loads `jobs/AGENTS.md` and `jobs/<name>/{job.toml,brief.md}` (excluding

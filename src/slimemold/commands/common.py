@@ -220,6 +220,18 @@ def receipt(reply: Mapping[str, object]) -> str | None:
         return None
 
 
+def spawn_detached(argv: Sequence[str], env: Mapping[str, str]) -> subprocess.Popen[bytes]:
+    return subprocess.Popen(
+        list(argv),
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        env=dict(env),
+        start_new_session=True,
+        close_fds=True,
+    )
+
+
 def report_pause(
     command: str, store: Path, decision: service_policy.StartDecision, *, apply: bool
 ) -> None:

@@ -8,6 +8,14 @@ from collections.abc import Callable, Sequence
 from functools import partial
 from pathlib import Path
 
+from slimemold.commands import (
+    cleanup_cli,
+    models_cli,
+    pace_cli,
+    resource_cli,
+    standards_cli,
+    usage_cli,
+)
 from slimemold.commands import clock as _clock
 from slimemold.commands import clock_service as _clock_service
 from slimemold.commands import common as _common
@@ -15,7 +23,6 @@ from slimemold.commands import cycle as _cycle
 from slimemold.commands import diagnostics as _diagnostics
 from slimemold.commands import jobs as _jobs
 from slimemold.commands import launch as _launch
-from slimemold.commands import models_cli, pace_cli, resource_cli, standards_cli, usage_cli
 from slimemold.commands import poll as _poll
 from slimemold.commands import providers as _providers
 from slimemold.commands import restart as _restart
@@ -73,7 +80,7 @@ def build_parser() -> argparse.ArgumentParser:
     _spores.add_dispatch(commands)
     _jobs.add_jobs(commands)
     _watches.add_watches(commands)
-    for module in (usage_cli, terminal, cycle, restart, fork_start):
+    for module in (usage_cli, cleanup_cli, terminal, cycle, restart, fork_start):
         module.add_parsers(commands)
     resource_cli.add_parsers(commands, config_home)
     models_cli.add_parsers(commands, config_home)
@@ -174,6 +181,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         "watch": lambda: _watches.run_watch_command(args),
         "resources": lambda: resource_cli.run(args),
         "usage": lambda: usage_cli.run(args),
+        "cleanup": lambda: cleanup_cli.run(args),
         "fork": lambda: fork_start.run(args, os.environ, sys.stdin.buffer),
         "sessions": lambda: terminal.run_sessions(args),
         "attach": lambda: terminal.run_attach(
