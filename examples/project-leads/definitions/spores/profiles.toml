@@ -1,0 +1,14 @@
+[claude-low]
+harness = "claude"
+model = "haiku"
+effort = "low"
+
+[claude-mid]
+harness = "claude"
+model = "sonnet"
+effort = "medium"
+
+[claude-high]
+harness = "claude"
+model = "opus"
+effort = "high"
