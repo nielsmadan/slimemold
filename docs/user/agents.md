@@ -69,7 +69,7 @@ and press Enter, then wait for `bellhop agents` to show `failed`.
 With the clock policy and recipient list configured, `slimemold restart NAME --apply` (run from your
 terminal outside any bound agent session) does both steps at once. See
 [Day-to-day operation](day-to-day-operation.md#6-restart-one-agent) and
-[Restarting an agent now](../reference.md#restarting-an-agent-now).
+[Commands](commands.md#restart).
 
 ## 1. Change the instructions
 
@@ -292,8 +292,21 @@ Two configuration files connect your definitions to this machine. For one agent,
 `slimemold sync` replaces each agent's prompt file in `prompt_dir`, the block between
 `# BEGIN slimemold managed agents` and `# END slimemold managed agents` in `bellhop_config`, and
 `schedule_file` if set. It leaves the rest of `bellhop_config` alone and starts nothing. It refuses
-symlinks in its output paths, colliding output paths, and (when `wrapper_dir` is not set) any
-`slimemold` that cannot launch agents (such as a checkout's `.venv`).
+symlinks in its output paths, colliding output paths (including paths matching after Unicode NFD
+normalization and case folding; different mounts or macOS firmlinks may not be recognized as
+aliases), and (when `wrapper_dir` is not set) any `slimemold` that cannot launch agents (such as a
+checkout's `.venv`, a wrapper script, or an older release lacking `launch`; symlinks in the chosen
+path stay so deploys move through them).
+
+For a permanent Antigravity agent, the launcher writes `.gemini/config/agents/<name>.md` with
+`tools: [read_file, edit_file, write_file, run_command, search_web, schedule, send_message, manage_task, generate_image, define_subagent, invoke_subagent, manage_subagents]`
+(an unknown tool name such as `swarm` hangs startup).
+
+When installing clock rules with `--rules-commit`, `sync` prints one status line per file
+(`installed, new`, `installed`, `unchanged`, `kept (absent from commit)`, or
+`forgotten (removed by hand, absent from commit)`). See
+[How `rules/` and `.slimemold-rules/` work](configuration-files.md#how-rules-and-slimemold-rules-work)
+for generation switching and `accept_merges.revision`.
 
 When Bellhop starts the agent, it runs `slimemold launch`. If a start fails, the exit code tells you
 where it stopped: `75` means starts are paused, `69` means the policy, installed runtime or launcher
@@ -308,7 +321,7 @@ See the [launcher example](../launcher.example.toml) for every key of `launcher.
 - [How it fits together](how-it-fits-together.md): which tool handles definitions, starts, state
   and messages.
 - [Secrets](secrets.md): give agents the keys and tokens they need, and only those.
-- [All guides](README.md): schedules, spores, sandboxes and the rest of the planned pages.
-- [Sync agent definitions](../reference.md#sync-agent-definitions) and
-  [The launcher](../reference.md#the-launcher): complete key lists and rules.
+- [All guides](README.md): schedules, spores, sandboxes and the rest of the user guides.
+- [Commands](commands.md#sync) and [Configuration files](configuration-files.md): complete key
+  lists, rule sync rules and options.
 - [Getting started](getting-started.md#10-take-everything-away): remove everything from `~/first-fleet`.

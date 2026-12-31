@@ -6,8 +6,9 @@ This file is the canonical coding-agent guidance for slimemold.
 
 Slime Mold runs a fleet of coding agents on one Mac: the `slimemold` Python CLI (sync of agent
 definitions into bellhop launch entries, the scheduler clock, nudge, health and self-check) and a
-Rust deploy watchdog with a kill switch in `watchdog/`. `docs/reference.md` is the user-facing
-contract and `README.md` the short introduction for newcomers;
+Rust deploy watchdog with a kill switch in `watchdog/`. [Commands](docs/user/commands.md) and
+[Configuration files](docs/user/configuration-files.md) are the user-facing contract and `README.md`
+the short introduction for newcomers;
 the [documentation map](docs/overview.md) links the rest.
 
 A feature is done when a new installation can use it with working defaults and its own choices.

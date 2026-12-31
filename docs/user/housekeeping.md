@@ -465,8 +465,8 @@ you use it for anything else.
 
 ## In full
 
-Complete reference facts from [`docs/reference.md`](../reference.md) and the implementation. For
-every other planned page, see [All guides](README.md).
+Complete reference facts from the implementation. For all guides and reference pages, see
+[All guides](README.md).
 
 ### Cleanup in full
 
@@ -539,11 +539,15 @@ kept folders across finished runs. A missing `cleanup.toml` prints `unconfigured
 `cleanup run` exits `1` on errors (including unreadable config); `cleanup report` accepts `--days`
 from `1` to `90`.
 
+**Records and space note:** `allocated_bytes` counts the blocks each file occupies. Files that
+share blocks with a copy elsewhere free less than that, so compare `disk_before` with `disk_after`.
+
 **Rollback note:** older builds ignore `cleanup.toml` and `cleanup/`, but refuse a definitions
 commit or manifest containing `rules/cleanup.toml`. See
 [Updating and rolling back](updating-and-rolling-back.md#4-before-going-back-over-several-versions).
 
-See [Cleanup](../reference.md#cleanup) in the reference.
+See [Commands](commands.md#cleanup) and
+[Configuration files](configuration-files.md#cleanuptoml).
 
 ### Machine resources and disk space in full
 
@@ -592,19 +596,33 @@ runs `/usr/bin/top -l 1 -o mem -n 10 -stats pid,command,mem,cmprs` (4-second tim
 
 **Readings and stop authority:** samples live in `<state_dir>/resources/readings.sqlite3` (20-second
 deadline on `sample`; overlapping calls print `{"status": "busy"}` with `--json` and are silent
-otherwise). An applied service nudge wakes `monitor` for findings and missing readings. Stopping an
+otherwise). A listed local PID that has already exited (`ESRCH`) at lookup does not make the local
+inventory partial (`local_inventory_partial`); other lookup errors, sampling timeouts, and PIDs now
+belonging to another user still do. A `live` or `finish_requested` dispatch attempt whose recorded
+process lifetimes are all gone is settled for the ownership reading (no owner and no
+`dispatch_live_unverified`), while partial survival remains an issue. If `/usr/bin/top` fails or
+times out during a memory-pressure reading, the reading is still stored and
+`memory_processes_unavailable` is added to `issues`. A pending result with `case_busy` on `adopt`,
+`defer`, or `follow` gives a retry time; retry then to persist the operation. An applied service
+nudge wakes `monitor` for findings and missing readings. Stopping an
 eligible exclusive workload of an ended session requires a root-owned, root-only-writable
 `/etc/slimemold/resource-cleanup.toml` naming the same `monitor`, 20 continuous minutes over
 threshold (including 10 minutes of verified absence), and `--disposition exclusive --evidence REF`
 (`run:<32 lowercase hex>` or `dispatch:<32 lowercase hex>`).
+
+**Disk probe errors:** a failed `statvfs` or macOS important-available probe adds `disk_unavailable`
+to `issues` (each of the two figures has 2 seconds to answer). An invalid `resources.toml` adds
+`disk_policy_unavailable` and skips the disk figures while keeping the rest of the reading. In
+`slimemold resources disk --json`, `valid` is `false` and `reason` is `disk_unavailable` or
+`disk_policy_unavailable`.
 
 **Rollback note:** older builds still read `readings.sqlite3` (new fields are additive), but refuse
 a `resources.toml` containing `[disk]`. Unload any separate 60-second `resources sample` job before
 reverting to a build without `resources sample`. See
 [Updating and rolling back](updating-and-rolling-back.md#4-before-going-back-over-several-versions).
 
-See [Machine resources](../reference.md#machine-resources) and
-[Disk space](../reference.md#disk-space) in the reference.
+See [Commands](commands.md#resources) and
+[Configuration files](configuration-files.md#resourcestoml).
 
 ### Project standards in full
 
@@ -641,4 +659,5 @@ project.
 definitions commit or manifest containing `rules/standards.toml`. See
 [Updating and rolling back](updating-and-rolling-back.md#4-before-going-back-over-several-versions).
 
-See [Project standards](../reference.md#project-standards) in the reference.
+See [Commands](commands.md#standards) and
+[Configuration files](configuration-files.md#standardstoml).

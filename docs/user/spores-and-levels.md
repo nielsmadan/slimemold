@@ -579,9 +579,6 @@ Before running `slimemold sync` with this example, create the repository folders
 - **Antigravity workers:** configured Antigravity diagnosis and code tasks use the same `dispatch`
   and `spore start` commands, but do not run `spore answer` or `spore claim` from inside the
   worker. See [origin-handoff.md](../origin-handoff.md).
-- For Python and fixture APIs (`advance_startup`, `begin_attempt`, `pin_launch`, `CodexSpawner`,
-  `check_readiness`, `finish_attempt`, `verify_exit`), see
-  [Spore task requests in `docs/reference.md`](../reference.md#spore-task-requests).
 
 ### Pull request claims
 
@@ -624,10 +621,11 @@ Before running `slimemold sync` with this example, create the repository folders
   running subagents, background tasks, scheduled wakeups or idle wait).
 - **Claude close timing and `clock-nudge`:** the Claude host waits for a `Stop` event confirming no
   background tasks or scheduled wakeups remain, followed by `idle_prompt` (usually about 60 seconds
-  later). If a finished Claude close stays `requested` across clock runs for ten minutes,
-  `clock-nudge` sends one session-only Bellhop message (`--from slimemold-clock`) asking it to do
-  nothing and end its turn so a fresh `Stop` and `idle_prompt` arrive (up to three attempts after
-  definite rejections).
+  later; intervening activity, including `SessionEnd`, invalidates earlier `Stop` evidence). If a
+  finished Claude close stays `requested` across clock runs for ten minutes
+  (`attempt_close_nudges.first_seen_at`, key `close-<finish_receipt>`), `clock-nudge` sends one
+  session-only Bellhop message (`--from slimemold-clock`) asking it to do nothing and end its turn
+  so a fresh `Stop` and `idle_prompt` arrive (up to three attempts after definite rejections).
 - **Pi close:** the Pi adapter polls while idle and refuses in-process switches and forks for
   dispatched sessions so they cannot overlap receipt closure.
 - **Antigravity close:** `spore close` and `spore retire` send `Ctrl-D` twice into the idle
@@ -639,9 +637,10 @@ Before running `slimemold sync` with this example, create the repository folders
   checks whether all pinned processes are gone and runs the same checkout verification and removal.
   Dropped workers, failed starts and running workers keep their folders. If a check refuses (for
   example unpushed commits or uncommitted changes), it logs `spore-checkout-cleanup` with
-  `status: "retained"` once per attempt (after three tries for transient origin-clone errors or
-  full-budget timeouts). Cleanup runs under a single-sweep lock and a 30-second budget per tick. A
-  manual `spore close` can still remove the folder once the cause is fixed.
+  `status: "retained"` once per attempt (recorded in `attempt_checkout_cleanups`, after three tries
+  for transient origin-clone errors or full-budget timeouts). Cleanup runs under a single-sweep lock
+  and a 30-second budget per tick. A manual `spore close` can still remove the folder once the cause
+  is fixed.
 
 ### Retiring and failed-start retirement
 
@@ -653,7 +652,8 @@ Before running `slimemold sync` with this example, create the repository folders
   was saved (so the exit is not attributed to the request).
 - **Failed-start retirement:** Pi and Claude assign native session UUIDs before startup, so the
   adapters can retire a failed start even if it never joined Callboard. For a failed Codex start,
-  retirement can only verify exit once all pinned generations are gone (`queued: false`).
+  retirement can only verify exit once all pinned generations are gone (`queued: false`). The
+  inventory preserves `readiness: failed` and reports `failed_start_retirement`.
 - **Host version requirement:** the running Codex/Claude host or Pi adapter must support retirement
   at launch. An older session leaves `retire` at `requested`.
 - **Shared-repo `claims.json` recovery:** if a claim committed to `dispatch.sqlite3` before being
@@ -779,7 +779,6 @@ Each entry has `project`, `task`, `receipt`, `attempt`, `session`, `caller`
 - [Sandboxes and private projects](sandboxes-and-private-projects.md): confine dispatched workers
   with `nono` and restrict which projects a model may see.
 - [Secrets](secrets.md): inject credentials and narrow which secrets a `nono` worker receives.
-- [All guides](README.md): the rest of the planned and ready pages.
-- [Spore task requests](../reference.md#spore-task-requests) and
-  [Model benchmarks](../reference.md#model-benchmarks): contributor and fixture APIs alongside full
-  reference facts.
+- [All guides](README.md): the complete list of user guides.
+- [Commands](commands.md#spore), [Commands](commands.md#models) and
+  [Configuration files](configuration-files.md#sporesprofilestoml): complete lookup entries.

@@ -1,7 +1,8 @@
 # How the launcher works
 
-`slimemold launch` is the launcher an installation should use. The reference describes
-[its file, wrappers and exits](reference.md#the-launcher). The command replaces itself with
+`slimemold launch` is the launcher an installation should use. See
+[Commands](user/commands.md#launch) and
+[Configuration files](user/configuration-files.md#launchertoml) for its options, keys and exits. The command replaces itself with
 `python -I -m slimemold.launch`, run by its own interpreter, so that neither `PYTHONPATH` nor
 the working directory changes what the launcher imports; a caller that is isolated already goes on
 directly. Unsandboxed workers start that module without the command in between. The
@@ -68,8 +69,8 @@ Codex, whose command line takes none.
 
 The stages pass the arguments on unread, and `plan_launch` in `sessions/launcher.py` alone turns them into
 a command, an identity and join hints. Besides the form that Bellhop uses, which starts a new
-session, there are three forms for a [forked session](reference.md#fork-a-session) and three matching
-`--side` forms for a [side session](reference.md#opening-a-fresh-side-session-of-an-agent) (the same
+session, there are three forms for a [forked session](user/day-to-day-operation.md#4-talk-to-a-copy-while-the-original-works-on) and three matching
+`--side` forms for a [side session](user/day-to-day-operation.md#5-open-a-fresh-session-beside-an-agent) (the same
 options without `--resume` / `resume` / `--session`, without `--system-prompt-snapshot off` on
 Claude, with `--name NAME` on Claude and Pi, no `--provider` on Codex, and
 `SLIMEMOLD_SIDE_SESSION=1` in the pane environment so `slimemold exit` refuses), each with no
@@ -501,6 +502,35 @@ to use the installation's state, messaging sockets, temporary files, harness hom
 their own ancestry. Refuse connections to the dispatch terminal's tmux socket, other tmux
 servers outside the sandbox, and any socket through which an outside process can run commands
 on the worker's behalf.
+
+## Optional wrappers
+
+Optional wrappers are `fleet-claude`, `fleet-codex`, `fleet-pi`, `fleet-antigravity` and
+`fleet-opencode` inside the sync config's `wrapper_dir`. Put `--config FILE` before the harness
+name to use another file.
+
+```sh
+#!/bin/sh
+exec /path/to/slimemold/current/bin/python -I -m slimemold.launch claude "$@"
+```
+
+`fleet-antigravity` must be a Python file because the dispatcher runs it with `bootstrap_python`;
+name that same file as `launcher_source` in the [Antigravity settings](origin-handoff.md):
+
+```python
+#!/usr/bin/env python3
+import os, sys
+
+command = ("/path/to/slimemold/current/bin/python", "-I", "-m", "slimemold.launch", "antigravity")
+os.execv(command[0], (*command, *sys.argv[1:]))
+```
+
+If `current` leads nowhere, the shell wrapper itself exits `126` or `127` before the launcher runs,
+and no hold is recorded. A hold from before the launcher file is read, or caused by the file itself,
+is always recorded in the default `~/.local/state/slimemold/launch-holds.log`.
+
+See [Upgrade and rollback](#upgrade-and-rollback) for moving between legacy wrappers and
+`slimemold launch`.
 
 ## Use the launcher core from an installation wrapper
 

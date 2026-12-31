@@ -11,7 +11,7 @@ and which tool owns each part. It leaves no files on your machine and runs no co
 
 - to have read or followed [Getting started](getting-started.md) first, so names like `gardener`,
   `agent.toml` and `bellhop` are familiar. If you only want to look up a command or a key, go to the
-  [reference](../reference.md) instead.
+  [Commands](commands.md) and [Configuration files](configuration-files.md) instead.
 
 ## The short path
 
@@ -68,7 +68,7 @@ While the agent runs (inside tmux)
 5. **`slimemold launch` checks and prepares the start.** It checks whether starts are allowed,
    builds a clean environment, adds the keys you configured, and replaces itself with the agent
    program. See [How the launcher works](../launcher.md) for the full sequence and
-   [The launcher](../reference.md#the-launcher) for exit codes.
+   [Commands](commands.md#launch) for exit codes.
 6. **The agent program runs inside tmux.** It loads the merged prompt file, uses the chosen model
    and effort, and keeps its own settings and login in the home folder named for it.
 7. **While it runs, three tools connect it to the rest.** Hooklinesinker receives hooks from the
@@ -136,13 +136,13 @@ Everything specific to you lives outside it:
 
 Secrets (injectors and required secrets for agent programs), schedules (the clock as a service,
 wakes, restarts and nudges), spores (short-lived workers on chosen models) and sandboxes (confining
-what a spore can read and write) have planned pages listed in [All guides](README.md).
+what a spore can read and write) have guides listed in [All guides](README.md).
 
 ## Where to go next
 
 - [Agents](agents.md): describe an agent, change its instructions, model and memory.
-- [All guides](README.md): the full list of planned and ready pages.
+- [All guides](README.md): the full list of user guides.
 - [How the launcher works](../launcher.md): the three stages of `slimemold launch`, sandboxes and
   custom wrappers.
-- [Reference](../reference.md): every command and file in detail.
+- [Commands](commands.md) and [Configuration files](configuration-files.md): every command and file.
 - [Documentation map](../overview.md): every other document in this repository.

@@ -425,4 +425,4 @@ pi-other = ["/opt/example/bin/confine", "--workdir", "{workdir}", "--allow", "{s
 - [Secrets](secrets.md): injectors, `required_secrets`, `optional_secrets` and safe checks.
 - [How the launcher works](../launcher.md#sandbox-dispatched-workers): full launcher specification
   and [launcher example](../launcher.example.toml).
-- [All guides](README.md): the remaining planned and ready pages.
+- [All guides](README.md): the full list of user guides.

@@ -55,8 +55,7 @@ Never combine `--prefix` with `--versions-dir` or `--bin-dir`.
 > - invoking a pinned standalone `src/slimemold/install/` folder or
 >   `previous/bin/slimemold self rollback --` after corrupting `current`;
 > - rolling back a live clock service, rule files (`sync --rules-commit`), `provider back`,
->   `cycle start`, or draining an active `job` (described from `docs/reference.md`, `docs/install.md`
->   and source code).
+>   `cycle start`, or draining an active `job` (described from `docs/install.md` and source code).
 
 ## 1. Which version do I run, and what is new?
 
@@ -249,9 +248,8 @@ rm -rf /path/to/trial-prefix
 
 ## In full
 
-Complete reference facts from [`docs/install.md`](../install.md),
-[`docs/reference.md`](../reference.md) and `src/slimemold/install/`. For every other planned page,
-see [All guides](README.md).
+Complete reference facts from [`docs/install.md`](../install.md) and `src/slimemold/install/`. For
+all guides and reference pages, see [All guides](README.md).
 
 ### Prefix layout
 
@@ -359,12 +357,48 @@ and `policy start-check` returns `unavailable`), and a build that does not accep
    build until it reports `forgotten`.
 4. Verify with `slimemold tick --as-clock`, then deploy the older build.
 
-When rolling back past `recipients.toml`, `digest.toml`, `tasks.toml` and `work.toml` together:
-pause the clock, restore `clock_recipients` in both policy and `config.toml`, remove all installed
-ones in **one** commit under `rules/`, keep the `.hand` copies and delete the links, run pinned sync
-once until every file reports `forgotten`, restore the hand-written files (editing `digest.toml.hand`
-first), deploy, and resume (see
-[Rolling back past an installed `recipients.toml`](../reference.md#rolling-back-past-an-installed-recipientstoml)).
+When rolling back past `recipients.toml`, `digest.toml`, `tasks.toml` and `work.toml` together on
+the build that installed them:
+
+1. Pause the clock (or stop the service that runs `nudge`) and let any running nudge finish. If
+   `/etc/slimemold/clock.toml` has no `clock_recipients`, have the administrator put it back now.
+2. Copy the whole `clock_recipients` entry of `recipients.toml` into `config.toml` (above its first
+   `[table]` header).
+3. In **one** commit in the definitions repository, remove `rules/recipients.toml`,
+   `rules/digest.toml`, `rules/tasks.toml` and `rules/work.toml` (those that are installed), and
+   change nothing else under `rules/`.
+4. Beside the sync config, keep regular copies and remove the links: `cp <file> <file>.hand && rm <file>`
+   for each of `digest.toml`, `tasks.toml` and `work.toml` (copying `[tasks]` from `digest.toml`
+   into `digest-tasks.toml`), and `rm recipients.toml`.
+5. Run `slimemold sync --rules-commit FULL_COMMIT_ID` once until every removed file reports
+   `forgotten`.
+6. Remove `[tasks]` (and `rate_limit_sessions` if predated) from `digest.toml.hand` and
+   `surplus_command` from `digest-tasks.toml` if predated, then move `digest.toml.hand`,
+   `tasks.toml.hand` and `work.toml.hand` back into place.
+7. Deploy the older build, resume the clock, and run `slimemold tick --as-clock` to confirm it finds
+   its list.
+
+### Rolling back past installed `tasks.toml`, `work.toml` or link-unfollowing rule files
+
+An older build that does not accept `rules/tasks.toml`, `rules/work.toml`, `rules/waiting.toml`,
+`rules/leftover-alerts.toml`, `rules/leftover-coverage-alerts.toml` or `rules/worker-idle.toml`
+refuses a commit holding them (`refused rules entry`) and a manifest listing them
+(`unknown managed files in manifest`), and cannot read their installed links (`O_NOFOLLOW` / `ELOOP`
+on `work.settings`, `waiting.names`, `leftover_alerts.enabled` and `poll_idle.settings`;
+`reviewed_merges.load_label` already follows links). Before rolling back on the build that installed
+them:
+
+1. Commit the removal of those files from `rules/` and change nothing else under `rules/`.
+2. Beside the sync config, keep a regular copy and remove each link:
+   `cp <file> <file>.hand && rm <file>`.
+3. Run `slimemold sync --rules-commit FULL_COMMIT_ID` until each reports
+   `<file>: forgotten (removed by hand, absent from commit)`.
+4. Run `mv <file>.hand <file>` for each file, then deploy the older build.
+
+If the older build is already running, `cp <file> <file>.hand && mv -f <file>.hand <file>` restores
+reads immediately for `tasks.toml`, `work.toml` and the four `O_NOFOLLOW` readers (`waiting.toml`,
+`leftover-alerts.toml`, `leftover-coverage-alerts.toml`, `worker-idle.toml`); roll forward to
+install rules again.
 
 ### Rolling back past `jobs/`
 
@@ -381,14 +415,22 @@ Do **not** reuse the same job name with `at_once` removed on a build that knows 
 `at_once`: it picks the latest result without checking which item it belonged to, so one project's
 result can go to the default project.
 
+`after_job` adds no SQLite tables or columns (`dispatch.sqlite3` stays unchanged). Per-item runs
+add `item_key` and `project` columns on `job_runs` and widen `job_error_alerts.kind`'s `CHECK` to
+include `item` alongside `definition` and `trigger`; older builds keep reading and writing every
+table, their kinds being a subset. If `leftover-alerts` is enabled when rolling back to a build from
+before jobs, it may flag a finished-unclosed job session after 6 hours because the watcher is no
+longer present to clean up or record its exit.
+
 ### Non-rule rollback checks
 
 In addition to the rule files above, check these config keys and state files before rolling back
 past the version that added them:
 
-- **`slimemold launch` and `program` (after `0.6.2`):** older builds need `wrapper_dir` and
-  `fleet-<harness>` wrappers and refuse `program` — restore them and run `slimemold sync` first.
-  Keep a runtime on disk while a session started from it still runs.
+- **`slimemold launch`, `launcher_file`, `[fork]`, and `program` (after `0.6.2`):** older builds
+  need `wrapper_dir` and `fleet-<harness>` wrappers and refuse `launcher_file`, `[fork]`, and
+  `program` — remove them, restore wrappers, and run `slimemold sync` first. Keep a runtime on disk
+  while a session started from it still runs.
 - **Antigravity (`0.6.2`):** older builds refuse `harness = "antigravity"` and `homes.antigravity`.
 - **`APPROVAL.md` (`0.6.2`):** older builds omit it silently from rendered prompts; check prompts
   after rolling back.
@@ -423,4 +465,5 @@ past the version that added them:
 - **Saved digest in two messages:** let it go out before rolling back so the older build does not
   drop the report.
 
-See the individual sections in [`docs/reference.md`](../reference.md) for full details.
+See [Commands](commands.md#self) and [Configuration files](configuration-files.md) for full lookup
+entries.

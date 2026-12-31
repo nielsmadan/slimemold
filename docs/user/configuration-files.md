@@ -92,10 +92,22 @@ Only these 23 filenames are accepted in `rules/`:
 
 Any other filename (including `config.toml`, `digest-tasks.toml`, `launcher.toml` and
 `watches.toml`), a symlink or a directory refuses the whole install. Installing refuses to
-overwrite a differing unmanaged file or a managed file whose bytes changed by hand unless you pass
-`--overwrite-rules`. Rule files that run commands (`attached-idle.toml`, `cleanup.toml`,
-`digest.toml`, `pace.toml`, `ready-tasks.toml`, `standards.toml`, `tasks.toml`, `usage.toml`,
-`work.toml`) are installed whole, commands included.
+overwrite a differing unmanaged file (`<file>: unmanaged file differs`) or a managed file whose
+bytes changed by hand (`<file>: installed bytes differ from manifest`) unless you pass
+`--overwrite-rules`; a removed managed file still in the commit fails with
+`managed file was removed by hand`. A file routing to an agent missing from the recipient list or
+administrator allowlist refuses the whole install with
+`<file>: <agent> missing from clock_recipients` (adding ` in recipients.toml` when that file is the
+list) or `<file>: <agent> missing from administrator allowlist`.
+
+Each generation switch replaces `.slimemold-rules/current`, so `poll.toml` resolves to a new file
+identity (device, inode, and change time). `slimemold spore claim` and `slimemold spore accept
+--merged` compare `accept_merges.revision` before saving; a claim or acceptance spanning a switch
+fails once with `the poll configuration changed …` without writing and succeeds when retried.
+
+Rule files that run commands (`attached-idle.toml`, `cleanup.toml`, `digest.toml`, `pace.toml`,
+`ready-tasks.toml`, `standards.toml`, `tasks.toml`, `usage.toml`, `work.toml`) are installed whole,
+commands included.
 
 ## Core and service files
 
@@ -122,6 +134,10 @@ overwrite a differing unmanaged file or a managed file whose bytes changed by ha
 | `[nudge]` | no | Keys: `members`, `idle_minutes`, `max_backoff_minutes`. See [Schedules and the clock](schedules-and-the-clock.md#nudge-keys-and-nudge-event-statuses). |
 | `[antigravity_spore]` | no | Native Antigravity worker paths: required `home`, `bootstrap_python`, `native_entry`; optional `python_image` (default `bootstrap_python`), `native_image` (default `native_entry`), `launcher_source`. |
 | `[fork]` | no | Fork helper paths: optional `ringleader`, `verified`. |
+
+An older build from before `launcher_file` or `[fork]` refuses the whole `config.toml` if either is
+present; add them only after deploying a build that supports them, and remove both before rolling
+back.
 
 ### `launcher.toml`
 

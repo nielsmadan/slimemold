@@ -873,7 +873,7 @@ def test_the_wrappers_in_the_reference_start_their_harness(
 ) -> None:
     site = Installation(tmp_path, runtime)
     blocks = re.findall(
-        rf"```{language}\n(.*?)```", (ROOT / "docs/reference.md").read_text(), re.DOTALL
+        rf"```{language}\n(.*?)```", (ROOT / "docs/launcher.md").read_text(), re.DOTALL
     )
     [text] = [block for block in blocks if "slimemold.launch" in block]
     link = tmp_path / "current"
@@ -1459,7 +1459,7 @@ example = "https://git.example.test/team/widgets.git"
 
 
 def _reference_exit_hooks(site: Installation) -> dict[str, object]:
-    reference = (Path(__file__).resolve().parents[2] / "docs/reference.md").read_text(
+    reference = (Path(__file__).resolve().parents[2] / "docs/user/agent-programs.md").read_text(
         encoding="utf-8"
     )
     marker = '  ```json\n  "slimemold-exit": {'

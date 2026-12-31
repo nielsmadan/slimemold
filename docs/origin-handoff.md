@@ -32,7 +32,7 @@ Antigravity's `--settings` option for that worker so its tools run under the out
 [Sandbox dispatched workers](launcher.md#sandbox-dispatched-workers)
 
 From the dispatching lead's bound session, use `--profile` as below when the fleet has no
-`spores/levels.toml`. For [dispatch by level](reference.md#spore-task-requests) use `--level`
+`spores/levels.toml`. For [dispatch by level](user/commands.md#dispatch) use `--level`
 and give the level a single entry `google = "native-diagnosis"` for this profile.
 
 ```sh

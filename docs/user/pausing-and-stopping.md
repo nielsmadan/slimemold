@@ -176,7 +176,8 @@ both) to push, save memory, mark itself away and exit, and waits up to 600 secon
 (`--wait SECONDS` changes that). Unmanaged sessions are never asked or ended.
 
 If a shutdown was interrupted or timed out, running `slimemold cycle shutdown` again continues the
-same shutdown for 12 hours.
+same shutdown for 12 hours. A finished shutdown rolls the previous record into `cycle.previous.json`
+when it is older than 12 hours.
 
 ### If a session does not exit in time
 
@@ -187,7 +188,18 @@ refused), and you can pass only one of them:
 - **`slimemold cycle shutdown --force`:** closes panes of sessions that had their notice seen in
   their transcript for at least 60 seconds during this run.
 - **`slimemold cycle shutdown --force-unseen`:** same, but also ends sessions whose notice was never
-  found in their transcript (for a shutdown nobody watches).
+  found in their transcript (for a shutdown nobody watches; records the wait time as `shown_for`).
+
+With either flag, `cycle shutdown` polls `bellhop status` every 5 seconds (which starts Bellhop's
+drainer for any queued message). Before closing a pane it guards `kill-pane` with `if-shell` on
+`pane_pid`, then watches for hanging processes for 15 seconds. Output prints unsaved work (or
+`none found`), unreadable places (`unread_places`), and one verdict per session:
+`ended by force: its tmux pane was closed and every process noted in it is gone`, `ended by itself`,
+`ended: every process noted in its pane is gone, though tmux did not confirm closing its pane`, or
+`not ended:` (with the reason and next step). Sessions still running after an unforced shutdown
+report `asked, still running`. Forced ends are recorded in `cycle.forced.json` (previous copy in
+`cycle.forced.previous.json`, max 1 MiB) and alerted as
+`slimemold-forced-<shutdown>-<session>-<history row>`; an interrupted end becomes `not observed`.
 
 > [!CAUTION]
 > Closing a pane cannot be undone. The running turn, unsaved memory state, in-flight git operation
@@ -196,7 +208,9 @@ refused), and you can pass only one of them:
 
 Exit codes for `cycle shutdown`: `0` every recorded session has ended (or none was bound), `1`
 failure reading config/policy/records, `2` refused (nothing sent), `3` not finished (check the lines
-printed), `130` interrupted (`cycle.json` is saved; rerun to continue).
+printed), `130` interrupted (`cycle.json` is saved; rerun to continue). Dead bindings whose process
+exited appear under `Bindings whose process has ended` (`unmatched_live_binding` in `cycle status`).
+During `slimemold restart`, an agent the clock restarted while waiting reports `already restarted`.
 
 If you used `sudo slimemold-fleet stop` and left the clock loaded, you do not need to run
 `cycle shutdown` by hand for agents on the recipient list: the clock runs the equivalent of
@@ -225,10 +239,13 @@ slimemold cycle start
 ```
 
 It reads `cycle.json` (and `cycle.waiting.json` if an earlier start left agents waiting for their
-provider) and starts the recorded agents that are plainly not running. Run it **alone**: send no
-messages to those agents until it prints its last line, and avoid the window from 5 minutes before
+provider) and starts the recorded agents that are plainly not running (printing `starting`, then
+`start requested`, `start failed` with Bellhop's reason, or `no clear reply`). Run it **alone**: send
+no messages to those agents until it prints its last line, and avoid the window from 5 minutes before
 to 45 minutes after a scheduled `launch` or `restart`, because two concurrent starters can open a
-duplicate session.
+duplicate session. Afterwards, remember `slimemold sessions` shows one row per agent and plain
+`tmux ls` only the default server: check duplicates on the binding's socket with
+`tmux -S SOCKET list-panes -a` (keeping the bound pane).
 
 Exit codes for `cycle start`: `0` all in scope are running (`cycle.json` becomes `cycle.done.json`),
 `1` missing record or read failure, `2` refused (for example, still paused), `3` not finished, `130`
@@ -265,11 +282,17 @@ starting or live.
 
 ### After `slimemold-fleet stop` (automatic start)
 
-When a shutdown was served from a pause marker request, the clock saved `cycle.requested.json`. Once
-you remove the marker with `sudo slimemold-fleet start`, the next applied service tick starts the
-recorded agents that are plainly not running, without waiting for them, and reports `back` once all
-are running, or `overdue` after 300 seconds. Running `slimemold cycle start` by hand removes
-`cycle.requested.json` and takes over; deleting that file calls off the automatic start.
+When a shutdown was served from a pause marker request, the clock saved `cycle.requested.json` and
+logged a `cycle-request` event (`ended`, `unfinished`, `busy-lock`, `refused`, `ignored`, or
+`error`). If the request could not be noted in `cycle.requested.json`, the result includes
+`start: "not noted: ..."`. Once you remove the marker with `sudo slimemold-fleet start`, the next
+applied service tick starts the recorded agents that are plainly not running, without waiting for
+them, and logs `cycle-start` (`requested`, `back`, `overdue`, `refused`, `failed`, `ignored`, or
+`busy-lock` (a manual `cycle` command running concurrently is refused with `another cycle command
+is running`); if a failed/refused note cannot be deleted, `reason` begins with `its note stays`). A
+room alert that cannot be sent logs `cycle-start-report` on stderr. Running `slimemold cycle start`
+by hand removes `cycle.requested.json` and takes over; deleting that file calls off the automatic
+start.
 
 ## Where to go next
 
@@ -277,12 +300,9 @@ are running, or `overdue` after 300 seconds. Running `slimemold cycle start` by 
   restart individual agents.
 - [Schedules and the clock](schedules-and-the-clock.md): `wake`, `restart`, the recipient list,
   nudges, and running the clock as a service.
-- [All guides](README.md): health, alerts and the rest of the planned pages.
-- [Service pause](../reference.md#service-pause),
-  [Bringing the fleet down](../reference.md#bringing-the-fleet-down),
-  [A shutdown on request](../reference.md#a-shutdown-on-request) and
-  [Starting the fleet again](../reference.md#starting-the-fleet-again): complete rules, records and
-  alerts.
+- [All guides](README.md): health, alerts and the rest of the user guides.
+- [Commands](commands.md#cycle) and [Configuration files](configuration-files.md#pause-marker):
+  options, exit codes and marker fields.
 - [`slimemold-fleet` and the kill switch](../../watchdog/README.md#stop-and-start-the-fleet):
   installation, config and exit codes.
 - [Health contract](../health-contract.md#pause-marker): marker JSON format and rules.

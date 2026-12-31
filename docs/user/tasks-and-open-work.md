@@ -445,7 +445,7 @@ JSON contract: `{"schema_version": 1, "tasks": [...]}` where each row requires n
 string `key` and string `title`. Duplicate `uid` or one malformed row makes the entire list
 unreadable. Optional `state`, `project`, `updated` (RFC 3339 with offset), `fields`, `tags` and
 `waits` treat `null` as omitted. Before rolling back to an older build, remove any key that build
-does not know (see [Task source](../reference.md#task-source)).
+does not know (see [Updating and rolling back](updating-and-rolling-back.md#non-rule-rollback-checks)).
 
 ### What waits for the maintainer
 
@@ -485,9 +485,18 @@ maintainer_names = ["Pat", "the maintainer"]
 
 All `waiting` subcommands accept `--as-clock`, `--config FILE` and `--state-dir DIR`. Snoozes end
 automatically when `until` passes, `since` or `reason` changes, or the item leaves the list (on
-complete reads only). `waiting-snoozes.json` is capped at 1 MiB. See
-[What waits for the maintainer](../reference.md#what-waits-for-the-maintainer) for sample launchd
-and systemd unit files for standalone `waiting serve`.
+complete reads only; operations share `waiting.lock` with the poll). `waiting-snoozes.json` is capped at 1 MiB. For a standalone `waiting serve` service under systemd:
+
+```ini
+[Service]
+ExecStart=/usr/local/bin/slimemold waiting serve --as-clock -- /usr/local/bin/with-github-tokens /usr/local/bin/slimemold waiting collect --as-clock
+Restart=always
+RestartSec=1s
+KillMode=mixed
+
+[Install]
+WantedBy=default.target
+```
 
 ### Pushes
 
@@ -551,6 +560,17 @@ slimemold waiting answer P-13 --error < feedback.txt
   Finish pending writes and remove `confirm_tag`, `asked_by_field`, `detail_field`, `answer_command`
   and `answer_fallback` before rolling back.
 
+  Five separate replies (confirm, error with message pending, error with no recipient, refused
+  repeat, failed writer):
+
+  ```jsonl
+  {"event": "waiting-answer", "status": "answered", "key": "P-1", "id": "1678773bdd49422ca21a0ec623b5ccfe", "outcome": "confirm", "at": 1798436039}
+  {"event": "waiting-answer", "status": "answered", "key": "P-4", "id": "7ad116f39b7d45139697847121105c0a", "outcome": "error", "notification": "pending", "at": 1798436042}
+  {"event": "waiting-answer", "status": "answered", "key": "P-5", "id": "6b3e415cc6134c6aace0b5b34c7ee2c2", "outcome": "error", "notification": "no-recipient", "at": 1798436042}
+  {"event": "waiting-answer", "status": "refused", "key": "P-3", "reason": "unknown-key", "at": 1798436042}
+  {"event": "waiting-answer", "status": "error", "key": "P-3", "error": "answer-command-failed", "id": "25b77fb65d1f48b3a76f6b5c7e718c83", "at": 1798436041}
+  ```
+
 ### Waiting tasks (`tasks.toml`) in full
 
 All five keys are required (`48 KiB` file cap, no extras): `list_command`, `area_field`,
@@ -562,7 +582,7 @@ All five keys are required (`48 KiB` file cap, no extras): `list_command`, `area
 - Runs at most once every 10 minutes after GitHub/update/idle rounds (5 s timeout, 1 MiB stdout,
   closed stdin, stderr discarded, `PATH`/`HOME`/`LANG` only).
 - Batches up to 15 tasks per recipient (60 KiB message budget). Retries up to 3 failures before
-  logging `gave-up`.
+  logging `gave-up` (`delivery attempts exhausted`).
 - Ledger: `poll-tasks.json` (16 MiB cap; stores UID digests only, never titles/bodies/areas).
   Forgets settled UIDs that leave the list; moving an area to a new recipient re-announces once.
 - To move into `rules/tasks.toml`, verify all recipients are in `recipients.toml` and clock policy,
@@ -591,7 +611,8 @@ stop = ["max"]
 - Confirmed running owners (matched Bellhop + local HooklineSinker session/process) receive one
   `bellhop send --session-only` notice per linked task that newly becomes free. First read with no
   `poll-ready-tasks-free.json` baselines already-free linked tasks without replaying them.
-- Batches up to 15 keys, 3 failure retries. Ledgers: `poll-ready-tasks.json` and
+- Batches up to 15 keys, 3 failure retries; a failed command or invalid list logs `ready-task-error`
+  and forgets no tasks. Ledgers: `poll-ready-tasks.json` and
   `poll-ready-tasks-free.json` under `ready-tasks.lock` (8 MiB cap each). Remove `[pace]` before
   rolling back to a build without ready-task pacing.
 
@@ -612,8 +633,8 @@ even if `poll --config` points elsewhere.
   stale pull requests (165 characters for heading and PRs, 135 for task lines and overflow count
   when both exist).
 - Removing the rule turns it off and leaves the ledger in place. See
-  [Stalled tasks](../reference.md#stalled-tasks) and
-  [Poll rollback](../reference.md#poll-rollback) for downgrade steps.
+  [Updating and rolling back](updating-and-rolling-back.md#4-before-going-back-over-several-versions)
+  for downgrade steps.
 
 ## Where to go next
 
@@ -625,5 +646,6 @@ even if `poll --config` points elsewhere.
 - [Usage and limits](usage-and-limits.md): subscription pacing figures used by `[pace]` and `work --json`.
 - [Alerts and the daily digest](alerts-and-the-daily-digest.md): alerts and daily digest summaries.
 - [Health, history and the watchdog](health-history-and-the-watchdog.md): read logs and run history.
-- [All guides](README.md): planned and ready guides.
-- [Open work](../reference.md#open-work): complete reference source.
+- [All guides](README.md): the complete list of user guides.
+- [Commands](commands.md#work), [Commands](commands.md#waiting) and
+  [Configuration files](configuration-files.md#worktoml): complete lookup entries.

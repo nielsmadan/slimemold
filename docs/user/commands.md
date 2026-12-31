@@ -4,7 +4,8 @@
 > Slime Mold is pre-alpha. Commands, files and formats change without notice.
 
 This page lists every `slimemold` command with its options, output (top-level `--json` fields) and
-exit codes, plus who runs it. For what a command does in context, follow the guide link in its
+exit codes, plus who runs it. For nested JSON field types, null rules and event shapes, see
+[JSON output](json-output.md). For what a command does in context, follow the guide link in its
 section. For configuration files, see [Configuration files](configuration-files.md).
 
 Global options on `slimemold` itself: `-h`/`--help`, `--version`. Most commands accept `-h`/`--help`.
@@ -86,6 +87,7 @@ Summarize saved cleanup run records.
   `deleted`, `growing`, `latest`, `problems` (errors: `event`, `status`, `error`). Text prints a
   summary of runs, deleted items, growing paths and problems.
 - **Exit codes:** `0` ok, `1` error.
+- **JSON schema:** [JSON output](json-output.md#cleanup).
 
 ### `cleanup run`
 
@@ -105,6 +107,7 @@ List or delete eligible folders according to `cleanup.toml`.
   when paused, prints a JSON pause event even without `--json`.
 - **Exit codes:** `0` ok, `unconfigured`, `busy`, or paused under `--as-clock`; `1` errors in run,
   policy unavailable, invalid flags, or config error.
+- **JSON schema:** [JSON output](json-output.md#cleanup).
 
 ## `clock`
 
@@ -192,6 +195,7 @@ Show pause state, bound/ended/unmanaged sessions, leftovers and unsaved worktree
   `unmanaged_sessions`, `leftovers`, `worktrees`, `problems`, `unchecked`, `open`. Text prints a
   readable report; problems go to stderr.
 - **Exit codes:** `0` ok, `1` config/store error, `2` refused, `130` interrupted.
+- **JSON schema:** [JSON output](json-output.md#cycle).
 
 ## `dispatch`
 
@@ -239,7 +243,9 @@ Start a forked session from a version-1 JSON receipt read on stdin (max 1 MiB).
   (required outside tmux), `--config`.
 - **Output:** always prints one JSON object (no `--json` flag): `version`, `status` (`"started"`,
   `"already_running"`, or `"refused"`), plus `operation_id`, `session_id`, `tmux_socket`,
-  `tmux_session`, `tmux_pane` on success or `error` on refusal.
+  `tmux_session`, `tmux_pane` on success or `error` on refusal. Start records live in
+  `~/.local/state/slimemold/clock/fork-starts/` regardless of `XDG_STATE_HOME` or `HOME`.
+- **JSON schema:** [JSON output](json-output.md#fork-start).
 - **Exit codes:** `0` started/already running, `1` refused/error, `2` invalid options, `69` policy
   unavailable, `75` starts paused.
 
@@ -356,6 +362,7 @@ Show configured spore profiles joined with benchmark scores, or refresh those sc
   status, table, source and cost note.
 - **Exit codes:** `0` ok (including `"off"` and `"unread"`), `1` config/profile load error.
 - **Guide:** [Spores and levels](spores-and-levels.md#4-compare-models-with-benchmark-figures).
+- **JSON schema:** [JSON output](json-output.md#models---json).
 
 ### `models refresh`
 
@@ -562,6 +569,7 @@ Print the GitHub poll's stored pull request list (`pulls.json`).
   `repos`.
 - **Exit codes:** `0` ok, `1` missing/unreadable config or `pulls.json`, or invalid flags.
 - **Guide:** [GitHub poll](github-poll.md#pull-request-list).
+- **JSON schema:** [JSON output](json-output.md#pulls---json).
 
 ## `resources`
 
@@ -580,7 +588,8 @@ Claim ownership of a resource finding from the calling bound session.
   `owner`, `sampled_at`, `cpu_seconds`, `cpu_min`, `cpu_max`, `last_cpu`, `status`, `reason`,
   `next_check_at`, `disposition`, `evidence`, `end_evidence`, `recorded_run`, `absent_at`,
   `owned_lifetime`, `adoption`, `audit` and optional timing/UID fields), or on unavailable/busy/full
-  states `id`, `status`, `reason` (plus optional `next_check_at`, `adoption`).
+  states `id`, `status`, `reason` (plus optional `next_check_at`, `adoption`). On `case_busy`, retry
+  at the returned time.
 - **Exit codes:** `0` ok, `1` refused/error, `2` missing argument.
 
 ### `resources defer`
@@ -590,7 +599,7 @@ Postpone follow-up on a resource finding until a future Unix timestamp.
 - **Who runs it:** the `monitor` agent's bound session only (while starts are allowed).
 - **Call:** `slimemold resources defer FINDING --until TS [--json]`
 - **Options:** `--until` (required future Unix seconds), `--json` (compact JSON).
-- **Output:** always JSON: `finding`, `due_at`.
+- **Output:** always JSON: `finding`, `due_at`. On `case_busy`, retry at the returned time.
 - **Exit codes:** `0` ok, `1` refused/error, `2` missing arguments.
 
 ### `resources disk`
@@ -775,6 +784,7 @@ List live agent sessions (or recorded sessions from launch records and dispatche
 - **Exit codes:** `0` ok (even with `problems`), `1` load error or invalid state home, `2` bad
   `--recorded` combination.
 - **Guide:** [Day-to-day operation](day-to-day-operation.md#1-see-who-runs-and-what-each-is-doing).
+- **JSON schema:** [JSON output](json-output.md#sessions).
 
 ## `spore`
 
@@ -782,6 +792,7 @@ Start, verify, claim, finish, accept, drop, close, retire and list dispatched wo
 subcommands always print one JSON object (only `list` exposes `--json`).
 
 - **Guide:** [Spores and levels](spores-and-levels.md).
+- **JSON schema:** [JSON output](json-output.md#spore-list---json).
 
 ### `spore accept`
 
@@ -1055,7 +1066,8 @@ Queue a refresh request in `waiting-requests/` and wait up to 28 s for `waiting 
 - **Call:** `slimemold waiting refresh [--as-clock] [--config FILE] [--state-dir DIR]`
 - **Options:** `--as-clock`, `--config`, `--state-dir`.
 - **Output:** always JSONL: `event` (`"waiting-refresh"`), `status` (`"refreshed"`, `"pending"`,
-  `"refused"`, `"error"`), plus `refreshed_at`/`complete`/`problems`, `reason`, or `error`.
+  `"refused"`, `"error"`), plus `refreshed_at`/`complete`/`problems`, `reason` (`"not-picked-up"`,
+  `"still-running"` on `pending`; `"not-configured"` on `refused` when the poll is off), or `error`.
 - **Exit codes:** `0` refreshed, `1` pending, refused or error, `2` invalid arguments.
 
 ### `waiting serve`
@@ -1077,7 +1089,8 @@ Temporarily hide one waiting item until an RFC 3339 timestamp (max 7 days ahead)
 - **Call:** `slimemold waiting snooze KEY --until TIMESTAMP [--as-clock] [--config FILE] [--state-dir DIR]`
 - **Options:** `--until` (required RFC 3339), `--as-clock`, `--config`, `--state-dir`.
 - **Output:** always JSONL: `event` (`"waiting-snooze"`), `status` (`"snoozed"`, `"refused"`,
-  `"error"`), `key`, plus `until`/`snoozed_at`, `reason`, or `error`.
+  `"error"`), `key`, plus `until`/`snoozed_at`, `reason` (`"unknown-key"`, `"until-past"`,
+  `"until-too-far"`, `"list-unavailable"`), or `error`.
 - **Exit codes:** `0` snoozed, `1` refused or error, `2` invalid arguments or empty key.
 
 ### `waiting unsnooze`
@@ -1156,3 +1169,4 @@ waiting for the maintainer.
 - **Exit codes:** `0` ok (even if individual sources are unreadable or unconfigured), `1` config
   or flag error.
 - **Guide:** [Tasks and open work](tasks-and-open-work.md).
+- **JSON schema:** [JSON output](json-output.md#work---json).

@@ -220,7 +220,9 @@ two commands work from your terminal outside any agent session:
   [Pausing and stopping](pausing-and-stopping.md#4-check-what-is-open-and-end-what-runs).
 
 For moving an existing `clock_recipients` key into `rules/recipients.toml` and rolling back past
-it, see [The recipient list](../reference.md#the-recipient-list).
+it, see [Configuration files](configuration-files.md#recipientstoml). A policy with neither
+`clock_recipients` nor `pause_marker` is refused. A pinned `sync --rules-commit` warns when an
+agent on the recipient list is defined in that commit but has no entry in Bellhop's config.
 
 ## 3. Starts for unread messages, and the nudge for a quiet team
 
@@ -242,9 +244,9 @@ Messages can wake a stopped agent in two ways:
   slot in its window or a pending restart with a recorded old session. It sends one
   `bellhop send --wake` pointer (`callboard read <id>`, never the original text) and records the
   message IDs in `dm-recovery.json` in the clock state directory for 24 hours so a failed start
-  cannot cause a retry. See [Unreached direct messages](../reference.md#unreached-direct-messages)
-  for limits and rollback; how a person is alerted about them belongs to the planned Alerts and the
-  daily digest page ([All guides](README.md)).
+  cannot cause a retry. See
+  [Alerts and the daily digest](alerts-and-the-daily-digest.md#unreached-direct-messages-in-full)
+  for limits and rollback, and how a person is alerted about them.
 
 ### Nudge a quiet team
 
@@ -415,8 +417,8 @@ slimemold clock plist: wrote /Users/you/first-fleet/org.example.slimemold-clock.
 
 The warning on standard error is expected because your preview files belong to you. Notice
 `ProcessType` is set to `Interactive` (without it, `launchd` throttles CPU and disk I/O for the
-clock and every command it runs), and `ExitTimeOut` is `drain_limit_secs + 30` (`330`, since
-`drain_limit_secs` defaults to `300`).
+clock and every command it runs, which can cause `list timeout` in run history on a busy machine),
+and `ExitTimeOut` is `drain_limit_secs + 30` (`330`, since `drain_limit_secs` defaults to `300`).
 
 The label must end in `.slimemold-clock` or `.slimemold-tick`. Slime Mold scans
 `~/Library/LaunchAgents` and `/Library/LaunchAgents` for those endings; keeping more than one
@@ -644,8 +646,7 @@ emits `status: "busy"` (exit `0`) or `status: "overdue"` (exit `1`).
 ### `clock-service.toml` keys and defaults
 
 [`docs/clock-service.example.toml`](../clock-service.example.toml) is the complete list of keys;
-this summary stays here until the planned Configuration files page ([All guides](README.md)) is
-ready. Default path under `--as-clock` is `/etc/slimemold/clock-service.toml` (max 64 KiB, regular file
+this summary stays here alongside [Configuration files](configuration-files.md#clock-servicetoml). Default path under `--as-clock` is `/etc/slimemold/clock-service.toml` (max 64 KiB, regular file
 with one hard link, owned by `root` or the protected installation owner). Unknown keys are refused.
 
 | Key / Table | Default | Notes |
@@ -668,16 +669,21 @@ with one hard link, owned by `root` or the protected installation owner). Unknow
 Every `[jobs.*]` table also accepts `required_secrets` and `optional_secrets` (requiring
 `[injector]`).
 
+**Scheduler records and edge cases:** `old-harness/` in the clock state directory records each
+replaced session's harness for cross-harness restart teardown checks. A pending restart record whose
+action changes or duplicates reports an error; Codex without a process generation reports
+`deferred: previous restart teardown not confirmed`. During an autumn DST repeated hour, the first
+occurrence claims the local slot key. See [Configuration files](configuration-files.md#clock-servicetoml)
+for the complete `clock-service.toml` key rules.
+
 ## Where to go next
 
 - [Agents](agents.md), [Secrets](secrets.md), [Day-to-day operation](day-to-day-operation.md), and
   [Pausing and stopping](pausing-and-stopping.md): agent definitions, `[injector]` secrets,
   restarting, and shutting down the fleet.
-- [All guides](README.md): planned pages including Alerts and the daily digest and Configuration
-  files.
+- [All guides](README.md): Alerts and the daily digest, Configuration files and the rest of the user guides.
 - [Clock service guide](../clock-service.md) and
   [example clock-service config](../clock-service.example.toml): switching from legacy
   LaunchAgents, per-job secret isolation, upgrades, and rollbacks.
-- [Scheduler](../reference.md#scheduler), [Nudge](../reference.md#nudge),
-  [Unreached direct messages](../reference.md#unreached-direct-messages), and
-  [The recipient list](../reference.md#the-recipient-list) in the reference.
+- [Commands](commands.md#tick) and [Configuration files](configuration-files.md): options, exit codes
+  and complete file rules.
