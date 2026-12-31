@@ -27,7 +27,7 @@ use it. Most of them are still **planned**. Until a page exists, the facts are i
 | hand out single tasks to short-lived workers, and choose and compare the models they run on | Spores and levels | planned |
 | limit what a spore can read and write, and which projects a model may see | Sandboxes and private projects | planned |
 | run the same work every week, when something new turns up, or once an event has happened | Jobs, triggers and watches | planned |
-| see what each agent uses, stay within my subscriptions, and keep working when one is used up | Usage and limits | planned |
+| see what each agent uses, stay within my subscriptions, and keep working when one is used up | [Usage and limits](usage-and-limits.md) | ready |
 | hear about failures, and get one summary a day | Alerts and the daily digest | planned |
 | have agents told about failed checks and pull requests that need attention | GitHub poll | planned |
 | have agents told about their waiting and ready tasks, and see what every agent has open and what waits for me | Tasks and open work | planned |
