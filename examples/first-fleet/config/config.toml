@@ -1,0 +1,9 @@
+agents_dir = "~/first-fleet/definitions"
+prompt_dir = "~/first-fleet/prompts"
+launcher_file = "~/.config/slimemold/launcher.toml"
+bellhop_config = "~/.config/bellhop/config.toml"
+schedule_file = "~/first-fleet/jobs.schedule"
+default_cwd = "~/first-fleet/work"
+
+[homes]
+claude = "~/first-fleet/claude"

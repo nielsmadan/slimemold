@@ -1,0 +1,4 @@
+[claude-low]
+harness = "claude"
+model = "haiku"
+effort = "low"
