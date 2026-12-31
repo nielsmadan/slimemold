@@ -36,6 +36,8 @@ class Synced:
     after: Record
     nightly: pace_move.State = field(default_factory=pace_move.State)
     warning: str | None = None
+    moved_prompts: tuple[Path, ...] = ()
+    stayed_prompts: tuple[Path, ...] = ()
 
 
 def providers(agent: Agent) -> tuple[str, ...]:
@@ -202,7 +204,7 @@ def rendered_with(
             return side if isinstance(side, Engine) else None
 
         places = {name: getattr(side, "provider", None) for name, side in chosen.items()}
-        rendering = render(settings, agents, engine, reasons(after))
+        rendering = render(settings, agents, engine, reasons(after), source.clock())
         if hold is not None:
             provider, reset = hold
             saved = replace(saved, held={**saved.held, provider: reset})
@@ -214,7 +216,7 @@ def rendered_with(
             moved = {**before.moved, **after.moved}
             save(directory, Record(after.out, moved, both, after.returned, unfinished=True))
         with changing(directory, places, source.clock):
-            rendering.write()
+            moved_prompts, stayed_prompts = rendering.write()
         keep(directory, settings, agents)
         if deliberate:
             if settings.program is not None:
@@ -225,7 +227,7 @@ def rendered_with(
         finished = replace(nightly, unfinished=False)
         if finished != saved:
             pace_move.save(directory, finished)
-        return Synced(agents, before, after, finished, warning)
+        return Synced(agents, before, after, finished, warning, moved_prompts, stayed_prompts)
 
 
 def rowless(agents_dir: Path, agents: Sequence[Agent]) -> list[str]:

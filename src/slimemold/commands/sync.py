@@ -6,8 +6,8 @@ from pathlib import Path
 
 from slimemold.commands.rules import skipped_rules, synchronize_rules
 from slimemold.config import recipient_list, service_policy
+from slimemold.config.sync import GONE_DIR, load_settings
 from slimemold.config.sync import Settings as SyncSettings
-from slimemold.config.sync import load_settings
 from slimemold.diagnostics import (
     alert_copies,
 )
@@ -27,9 +27,10 @@ def add_sync(
         description=(
             "Replace the agents' start entries, their prompt files and the schedule (if one is "
             "configured) at once: the command writes the installed configuration, not a report "
-            "of it. There is no preview; the files change as soon as it runs. With "
-            "--rules-commit, install only rules from that commit and leave the start entries, "
-            "prompt files and schedule alone."
+            "of it. Removing an agent's definition takes away its start entry, and the prompt "
+            "file sync wrote for it moves aside. There is no preview; the files change as soon "
+            "as it runs. With --rules-commit, install only rules from that commit and leave the "
+            "start entries, prompt files and schedule alone."
         ),
     )
     sync.add_argument("--config", type=Path, default=config_home / "slimemold" / "config.toml")
@@ -66,6 +67,12 @@ def run_sync(args: argparse.Namespace) -> int:
         print(synced.warning)
     names = [agent.name for agent in synced.agents]
     print(f"Synced {len(names)} agents: {', '.join(names)}")
+    if synced.moved_prompts:
+        joined = ", ".join(str(path) for path in synced.moved_prompts)
+        folder = settings.prompt_dir / GONE_DIR
+        print(f"Moved prompt files of gone agents to {folder}: {joined}")
+    for path in synced.stayed_prompts:
+        print(f"Could not move the prompt file of a gone agent: {path}")
     for line in provider_plan.sync_lines(
         synced.agents, synced.before, synced.after, synced.nightly
     ):

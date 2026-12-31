@@ -1,4 +1,5 @@
 import json
+import os
 import time
 import tomllib
 from pathlib import Path
@@ -9,11 +10,16 @@ from slimemold.cli import main
 from slimemold.config.service_policy import ClockPolicy
 from slimemold.config.sync import (
     BEGIN,
+    END,
+    GONE_DIR,
     check_output_collisions,
+    gone_folder_name,
+    gone_prompt_moves,
     installed_program,
     launch_operands,
     load_settings,
     merge_config,
+    render,
 )
 from slimemold.providers import provider_out
 from slimemold.runtime.layout import load_agents, parse_agent
@@ -46,7 +52,9 @@ pi = "harness/pi"
     return path
 
 
-def test_sync_materializes_prompts_and_launch_commands(config: Path) -> None:
+def test_sync_materializes_prompts_and_launch_commands(
+    config: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
     base = config.parent
     root = base / "agents"
     save(root / "AGENTS.md", "First")
@@ -89,10 +97,243 @@ def test_sync_materializes_prompts_and_launch_commands(config: Path) -> None:
     (root / "scout/agent.toml").unlink()
     save(path, rendered + "[extra]\nvalue = 2\n")
     assert main(args) == 0
+    assert (
+        f"Moved prompt files of gone agents to {prompts / 'gone'}: {prompts / 'scout.md'}"
+        in capsys.readouterr().out
+    )
     synced = tomllib.loads(path.read_text())
     assert set(synced["agents"]) == {"author", "reviewer", "handmade"}
     assert synced["extra"] == {"value": 2}
-    assert (prompts / "scout.md").read_text() == "# AGENTS.md\n\nFirst\n"
+    assert not (prompts / "scout.md").exists()
+    assert (prompts / "author.md").read_text() == "# AGENTS.md\n\nFirst\n"
+    moved = list((prompts / GONE_DIR).iterdir())
+    assert len(moved) == 1
+    assert moved[0].name.startswith("scout-")
+    assert (moved[0] / "scout.md").read_text() == "# AGENTS.md\n\nFirst\n"
+
+
+def test_sync_never_moves_its_own_outputs(tmp_path: Path) -> None:
+    base = tmp_path
+    save(
+        base / "config.toml",
+        """agents_dir = "agents"
+prompt_dir = "prompts"
+wrapper_dir = "wrap"
+bellhop_config = "prompts/gone.md"
+default_cwd = "work"
+
+[homes]
+pi = "harness/pi"
+""",
+    )
+    save(base / "agents/keep/agent.toml", MANIFEST)
+    config = base / "config.toml"
+    assert main(["sync", "--config", str(config)]) == 0
+    bellhop = base / "prompts" / "gone.md"
+    stale = (
+        "[agents.gone]\n"
+        'harness = "pi"\n'
+        f'cwd = "{base / "work"}"\n'
+        f'command = ["{base / "wrap/fleet-pi"}", "provider/model", "low", "{bellhop}"]\n'
+        f'env = {{ PI_CODING_AGENT_DIR = "{base / "harness/pi"}" }}\n'
+    )
+    bellhop.write_text(bellhop.read_text().replace(END, stale + END))
+    assert main(["sync", "--config", str(config)]) == 0
+    assert bellhop.is_file()
+    assert set(tomllib.loads(bellhop.read_text())["agents"]) == {"keep"}
+    assert not (base / "prompts" / GONE_DIR).exists()
+
+
+def test_sync_moves_only_files_the_replaced_entries_named(config: Path) -> None:
+    base = config.parent
+    root = base / "agents"
+    save(root / "gone/agent.toml", MANIFEST)
+    save(root / "stay/agent.toml", MANIFEST)
+    save(base / "bellhop.toml", '[agents.handmade]\nharness = "pi"\n')
+    args = ["sync", "--config", str(config)]
+    assert main(args) == 0
+    prompts = base / "prompt files"
+    stray = prompts / "notes.md"
+    stray.write_text("kept")
+    handmade = prompts / "handmade.md"
+    handmade.write_text("kept")
+    nested = prompts / "jobs"
+    nested.mkdir()
+    old = nested / "gone.md"
+    old.write_text("kept")
+    (prompts / "gone.md").write_text("hand made")
+    (root / "gone/agent.toml").unlink()
+    assert main(args) == 0
+    assert not (prompts / "gone.md").exists()
+    assert stray.read_text() == "kept"
+    assert handmade.read_text() == "kept"
+    assert old.read_text() == "kept"
+    assert (prompts / "stay.md").exists()
+    moved = list((prompts / GONE_DIR).iterdir())
+    assert [(path / "gone.md").read_text() for path in moved] == ["hand made"]
+
+
+def test_sync_leaves_a_symlinked_prompt_of_a_gone_agent(config: Path) -> None:
+    base = config.parent
+    root = base / "agents"
+    save(root / "gone/agent.toml", MANIFEST)
+    assert main(["sync", "--config", str(config)]) == 0
+    prompts = base / "prompt files"
+    target = base / "target.md"
+    target.write_text("kept")
+    (prompts / "gone.md").unlink()
+    (prompts / "gone.md").symlink_to(target)
+    (root / "gone/agent.toml").unlink()
+    assert main(["sync", "--config", str(config)]) == 0
+    assert (prompts / "gone.md").is_symlink()
+    assert target.read_text() == "kept"
+    assert not (prompts / GONE_DIR).exists()
+
+
+def test_gone_prompt_moves_names_files_and_touches_nothing(config: Path) -> None:
+    base = config.parent
+    root = base / "agents"
+    save(root / "gone/agent.toml", MANIFEST)
+    save(root / "stay/agent.toml", MANIFEST)
+    assert main(["sync", "--config", str(config)]) == 0
+    bellhop = (base / "bellhop.toml").read_text()
+    stray = base / "prompt files" / "notes.md"
+    stray.write_text("kept")
+    (root / "gone/agent.toml").unlink()
+    gone = base / "prompt files" / "gone.md"
+    before = gone.read_text()
+    now = 1_767_000_000.0
+    assert gone_prompt_moves(load_settings(config), bellhop, load_agents(root), now) == (
+        (gone, base / "prompt files" / GONE_DIR / gone_folder_name("gone", now) / "gone.md"),
+    )
+    assert gone.read_text() == before
+    assert stray.read_text() == "kept"
+    assert not (base / "prompt files" / GONE_DIR).exists()
+
+
+def test_sync_leaves_the_prompt_when_the_moved_name_is_taken(config: Path) -> None:
+    base = config.parent
+    root = base / "agents"
+    save(root / "gone/agent.toml", MANIFEST)
+    assert main(["sync", "--config", str(config)]) == 0
+    (root / "gone/agent.toml").unlink()
+    settings = load_settings(config)
+    rendering = render(settings, load_agents(root), lambda _agent: None, {}, 0.0)
+    assert len(rendering.prompt_moves) == 1
+    target = rendering.prompt_moves[0][1]
+    target.parent.mkdir(mode=0o700, parents=True)
+    target.write_text("taken")
+    assert rendering.write() == ((), (base / "prompt files" / "gone.md",))
+    assert (base / "prompt files" / "gone.md").is_file()
+    assert target.read_text() == "taken"
+
+
+def test_sync_goes_on_with_the_other_moves_when_one_fails(
+    config: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    base = config.parent
+    root = base / "agents"
+    save(root / "g1/agent.toml", MANIFEST)
+    save(root / "g2/agent.toml", MANIFEST)
+    assert main(["sync", "--config", str(config)]) == 0
+    (root / "g1/agent.toml").unlink()
+    (root / "g2/agent.toml").unlink()
+    rendering = render(load_settings(config), load_agents(root), lambda _agent: None, {}, 0.0)
+    assert len(rendering.prompt_moves) == 2
+    real_rename = os.rename
+
+    def fail_g1(old: os.PathLike[str], new: os.PathLike[str]) -> None:
+        if Path(new).name == "g1.md":
+            raise OSError(13, "Permission denied")
+        real_rename(old, new)
+
+    monkeypatch.setattr(os, "rename", fail_g1)
+    moved, stayed = rendering.write()
+    prompts = base / "prompt files"
+    assert stayed == (prompts / "g1.md",)
+    assert moved == (prompts / "g2.md",)
+    assert (prompts / "g1.md").is_file()
+    assert not (prompts / "g2.md").exists()
+    assert list((prompts / GONE_DIR).rglob("*.md")) == [rendering.prompt_moves[1][1]]
+
+
+def test_sync_moves_the_version_saved_just_before_the_move(
+    config: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    base = config.parent
+    root = base / "agents"
+    save(root / "gone/agent.toml", MANIFEST)
+    assert main(["sync", "--config", str(config)]) == 0
+    (root / "gone/agent.toml").unlink()
+    real_rename = os.rename
+
+    def save_first(old: os.PathLike[str], new: os.PathLike[str]) -> None:
+        draft = base / "draft.md"
+        draft.write_text("latest")
+        draft.replace(old)
+        real_rename(old, new)
+
+    monkeypatch.setattr(os, "rename", save_first)
+    assert main(["sync", "--config", str(config)]) == 0
+    kept = list((base / "prompt files" / GONE_DIR).rglob("*.md"))
+    assert [path.read_text() for path in kept] == ["latest"]
+
+
+def test_sync_moves_a_prompt_behind_a_linked_folder(config: Path) -> None:
+    base = config.parent
+    root = base / "agents"
+    real = base / "real prompts"
+    real.mkdir()
+    (base / "prompt files").symlink_to(real, target_is_directory=True)
+    save(root / "gone/agent.toml", MANIFEST)
+    assert main(["sync", "--config", str(config)]) == 0
+    assert (real / "gone.md").is_file()
+    (root / "gone/agent.toml").unlink()
+    assert main(["sync", "--config", str(config)]) == 0
+    assert [path.name for path in real.rglob("*.md")] == ["gone.md"]
+    assert not (real / "gone.md").exists()
+
+
+def test_sync_says_which_prompt_stayed(
+    config: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    base = config.parent
+    root = base / "agents"
+    save(root / "gone/agent.toml", MANIFEST)
+    assert main(["sync", "--config", str(config)]) == 0
+    (root / "gone/agent.toml").unlink()
+
+    def fail(old: os.PathLike[str], new: os.PathLike[str]) -> None:
+        raise OSError(13, "Permission denied")
+
+    monkeypatch.setattr(os, "rename", fail)
+    assert main(["sync", "--config", str(config)]) == 0
+    out = capsys.readouterr().out
+    assert (
+        f"Could not move the prompt file of a gone agent: {base / 'prompt files' / 'gone.md'}"
+        in out
+    )
+    assert (base / "prompt files" / "gone.md").is_file()
+    assert list((base / "prompt files" / GONE_DIR).iterdir()) == []
+
+
+def test_sync_goes_on_when_gone_is_a_plain_file(
+    config: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    base = config.parent
+    root = base / "agents"
+    save(root / "gone/agent.toml", MANIFEST)
+    assert main(["sync", "--config", str(config)]) == 0
+    (root / "gone/agent.toml").unlink()
+    (base / "prompt files" / GONE_DIR).write_text("in the way")
+    assert main(["sync", "--config", str(config)]) == 0
+    out = capsys.readouterr().out
+    assert (
+        f"Could not move the prompt file of a gone agent: {base / 'prompt files' / 'gone.md'}"
+        in out
+    )
+    assert (base / "prompt files" / "gone.md").is_file()
+    assert (base / "prompt files" / GONE_DIR).read_text() == "in the way"
 
 
 @pytest.mark.parametrize(
