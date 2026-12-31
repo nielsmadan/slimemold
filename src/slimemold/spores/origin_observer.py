@@ -42,6 +42,7 @@ ARGC = struct.Struct("=i")
 INJECTED_ARGC = 21
 POLL = 0.025
 PANE_RECHECK_SECONDS = 0.25
+STAGE_PROCESS_SECONDS = 10.0
 
 if sys.platform == "darwin":
     type ProcessQueue = select.kqueue
@@ -427,7 +428,7 @@ class OriginObserver(PrivateTerminalSpawner):
         if not (remaining := budget.remaining()):
             return None
         try:
-            table = processes(timeout=min(1, remaining))
+            table = processes(timeout=min(STAGE_PROCESS_SECONDS, remaining))
         except subprocess.SubprocessError:
             return None
         candidates = [

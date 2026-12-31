@@ -130,7 +130,7 @@ class Sides:
         for sock in list(self.sockets.iterdir()):
             with suppress(subprocess.SubprocessError):
                 self.tmux("kill-server", socket=sock)
-                deadline = time.monotonic() + 5
+                deadline = time.monotonic() + 15
                 while self.tmux("list-sessions", socket=sock) and time.monotonic() < deadline:
                     time.sleep(0.02)
 
@@ -648,7 +648,7 @@ def _seed_callboard_collision_fixture(
 ) -> tuple[str, str, str, terminal.Run]:
     keeper_pane = sides.tmux("list-panes", "-t", "keeper", "-F", "#{pane_id}").strip()
     keeper_pid = int(sides.tmux("list-panes", "-t", "keeper", "-F", "#{pane_pid}").strip())
-    keeper_started = processes()[keeper_pid].start.isoformat()
+    keeper_started = processes(timeout=10)[keeper_pid].start.isoformat()
     sides.write_bindings(
         (AGENT, "live", f"-S {sides.socket} keeper:{keeper_pane}"),
         pid=keeper_pid,
@@ -667,7 +667,7 @@ def _seed_callboard_collision_fixture(
     decoy_pid = int(
         sides.tmux("list-panes", "-t", "decoy", "-F", "#{pane_pid}", socket=other_sock).strip()
     )
-    decoy_started = processes()[decoy_pid].start.isoformat()
+    decoy_started = processes(timeout=10)[decoy_pid].start.isoformat()
 
     spoof_json = json.loads((sides.side_dir() / f"{second_name}.json").read_text())
     (sides.side_dir() / f"{AGENT}.json").write_text(json.dumps(spoof_json))
@@ -693,7 +693,7 @@ def _seed_callboard_collision_fixture(
     )
 
     pane1_id = sides.tmux("list-panes", "-t", first_name, "-F", "#{pane_id}").strip()
-    own_started = processes()[os.getpid()].start.isoformat()
+    own_started = processes(timeout=10)[os.getpid()].start.isoformat()
     hls_json = envelope(
         record(
             "claude",
@@ -842,7 +842,7 @@ def test_exit_leaves_other_session_and_only_attach_side_cleans_up(
     pane1_id = sides.tmux("list-panes", "-t", first_name, "-F", "#{pane_id}").strip()
 
     sides.tmux("kill-pane", "-t", pane1_id)
-    deadline = time.monotonic() + 5
+    deadline = time.monotonic() + 15
     while first_name in sides.sessions() and time.monotonic() < deadline:
         time.sleep(0.05)
     assert sides.sessions() == [second_name]
@@ -1110,7 +1110,7 @@ def test_damaged_and_foreign_files_in_side_dir_report_problem_without_hiding_ses
 ) -> None:
     keeper_pane = sides.tmux("list-panes", "-t", "keeper", "-F", "#{pane_id}").strip()
     keeper_pid = int(sides.tmux("list-panes", "-t", "keeper", "-F", "#{pane_pid}").strip())
-    keeper_started = processes()[keeper_pid].start.isoformat()
+    keeper_started = processes(timeout=10)[keeper_pid].start.isoformat()
     sides.write_bindings(
         (AGENT, "live", f"-S {sides.socket} keeper:{keeper_pane}"),
         pid=keeper_pid,
@@ -1406,7 +1406,7 @@ def test_side_counter_never_reuses_ended_number_and_handles_missing_or_damaged(
 
     # Missing counter starts after highest visible number in tmux and records
     (sides.side_dir() / fork_start.COUNTERS_FILE).unlink()
-    sides.tmux("new-session", "-d", "-s", "lead-a-go-7-manual", "sleep", "60")
+    sides.tmux("new-session", "-d", "-s", "lead-a-go-7-manual", "sleep", "600")
     third = sides.open_claude(AGENT, topic="beta")
     assert third.place[1].lstrip("=") == "lead-a-go-8-beta"
 
@@ -1474,7 +1474,7 @@ def test_old_side_session_name_remains_attachable(
         server.file,
         server.identity,
         mark,
-        PaneStart(str(sides.claude_home), str(sides.cwd), ("/bin/sleep", "60"), ()),
+        PaneStart(str(sides.claude_home), str(sides.cwd), ("/bin/sleep", "600"), ()),
     )
     notice_path.write_text("old notice", encoding="utf-8")
     meta_path.write_text(
@@ -1493,7 +1493,7 @@ def test_old_side_session_name_remains_attachable(
     meta_path.chmod(0o600)
     fork_start.write_json_record(directory, record_path.name, rec.fields())
     server.ask(
-        *("new-session", "-d", "-s", old_name, "sleep", "60"),
+        *("new-session", "-d", "-s", old_name, "sleep", "600"),
         *(
             ";",
             "set-option",

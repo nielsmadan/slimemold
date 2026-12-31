@@ -77,6 +77,7 @@ AGENT_CAP = 24
 LOCK_SECONDS = 30.0
 TMUX_SECONDS = 15.0
 START_SECONDS = 30.0
+PROCESS_SECONDS = 10.0
 SETTLE_SECONDS = 3.0
 POLL = 0.2
 # Claude runs an unknown level at its default and says nothing.
@@ -998,8 +999,10 @@ def failed_start(kind: str = "fork") -> Refused:
     return Refused("start_failed", message)
 
 
-def harness_processes(root: int, name: str) -> dict[tuple[int, datetime], timedelta]:
-    table = processes()
+def harness_processes(
+    root: int, name: str, *, timeout: float = PROCESS_SECONDS
+) -> dict[tuple[int, datetime], timedelta]:
+    table = processes(timeout=timeout)
     now = datetime.now(UTC)
     return {
         (pid, process.start): now - process.start
@@ -1048,7 +1051,8 @@ def await_harness(
     deadline = since + START_SECONDS
     seen: Collection[tuple[int, datetime]] = ()
     while True:
-        found = harness_processes(pane.root, check.spec.process_name)
+        wait = min(PROCESS_SECONDS, max(3.0, deadline - time.monotonic()))
+        found = harness_processes(pane.root, check.spec.process_name, timeout=wait)
         if check.ready is not None:
             pid = _ready_pid(check.ready)
             found = {item: age for item, age in found.items() if item[0] == pid}
