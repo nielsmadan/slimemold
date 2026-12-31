@@ -32,8 +32,8 @@ use it. Most of them are still **planned**. Until a page exists, the facts are i
 | have agents told about failed checks and pull requests that need attention | [GitHub poll](github-poll.md) | ready |
 | have agents told about their waiting and ready tasks, and see what every agent has open and what waits for me | [Tasks and open work](tasks-and-open-work.md) | ready |
 | find out whether everything works, and what happened when it did not | [Health, history and the watchdog](health-history-and-the-watchdog.md) | ready |
-| keep the disk and the memory free, and all repositories at the same standard | Housekeeping | planned |
-| install a new version and go back to the old one | Updating and rolling back | planned |
+| keep the disk and the memory free, and all repositories at the same standard | [Housekeeping](housekeeping.md) | ready |
+| install a new version and go back to the old one | [Updating and rolling back](updating-and-rolling-back.md) | ready |
 
 ## Reference
 
