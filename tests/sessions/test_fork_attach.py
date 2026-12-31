@@ -1,5 +1,6 @@
 import json
 import os
+import select
 import shlex
 import signal
 import sqlite3
@@ -1777,14 +1778,11 @@ def test_exclusion_check_timeout_stops_grandchild_after_parent_exits(
     assert yard.starts == []
 
 
-def _cleanup_spawned(spawned: list[subprocess.Popen[bytes]], *, group: bool = True) -> None:
+def _cleanup_spawned(spawned: list[subprocess.Popen[bytes]]) -> None:
     for proc in spawned:
         if proc.returncode is None:
             with suppress(ProcessLookupError, PermissionError):
-                if group:
-                    os.killpg(proc.pid, signal.SIGKILL)
-                else:
-                    proc.kill()
+                os.killpg(proc.pid, signal.SIGKILL)
             with suppress(ChildProcessError, subprocess.TimeoutExpired):
                 proc.wait(timeout=5.0)
         for stream in (proc.stdout, proc.stderr, proc.stdin):
@@ -2046,7 +2044,7 @@ def test_ringleader_ask_status_kills_child_when_interrupted_before_popen_returns
         assert_gone([spawned[0].pid])
         assert signal.getsignal(ending) == before
     finally:
-        _cleanup_spawned(spawned, group=False)
+        _cleanup_spawned(spawned)
 
 
 @pytest.mark.parametrize("action", ["fork-checkpoint", "fork-checkpoint-discard"])
@@ -2099,7 +2097,7 @@ def test_ringleader_ask_status_kills_child_when_interrupted_between_popen_return
         assert_gone([spawned[0].pid])
         assert signal.getsignal(ending) == before
     finally:
-        _cleanup_spawned(spawned, group=False)
+        _cleanup_spawned(spawned)
 
 
 def test_ringleader_ask_status_kills_child_on_timeout(
@@ -2126,7 +2124,75 @@ def test_ringleader_ask_status_kills_child_on_timeout(
         assert spawned[0].returncode == -signal.SIGKILL.value
         assert_gone([spawned[0].pid])
     finally:
-        _cleanup_spawned(spawned, group=False)
+        _cleanup_spawned(spawned)
+
+
+def _grandchild_rl_script() -> str:
+    grandchild_code = "import os, sys; print(os.getpid(), flush=True); sys.stdin.read(1)"
+    return (
+        "import subprocess, sys\n"
+        f"gc = subprocess.Popen([sys.executable, '-I', '-c', {grandchild_code!r}], "
+        "stdin=subprocess.PIPE, stdout=subprocess.PIPE)\n"
+        "assert gc.stdout is not None\n"
+        "print(gc.stdout.readline().decode().strip(), flush=True)\n"
+        "gc.wait()\n"
+    )
+
+
+def _read_pid_from_stdout(proc: subprocess.Popen[bytes]) -> int:
+    assert proc.stdout is not None
+    readable, _, _ = select.select([proc.stdout], [], [], 10.0)
+    assert readable, "stand-in child did not report its grandchild PID"
+    return int(proc.stdout.readline().decode().strip())
+
+
+@pytest.mark.parametrize("send_signal", [True, False], ids=["interrupt", "timeout"])
+def test_ringleader_ask_status_kills_grandchild_group(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, send_signal: bool
+) -> None:
+    before = signal.getsignal(signal.SIGTERM)
+    program = _write_fake_rl(tmp_path, _grandchild_rl_script())
+    spawned: list[subprocess.Popen[bytes]] = []
+    grandchild_pids: list[int] = []
+    real_popen = subprocess.Popen
+    real_communicate = subprocess.Popen.communicate
+
+    def capture_popen(*args: object, **kwargs: object) -> subprocess.Popen[bytes]:
+        proc: subprocess.Popen[bytes] = real_popen(*args, **kwargs)  # type: ignore[call-overload]
+        if _is_spawn_target(args, program) and not spawned:
+            spawned.append(proc)
+        return proc
+
+    def wait_for_grandchild_then_act(
+        self: subprocess.Popen[bytes], input: bytes | None = None, timeout: float | None = None
+    ) -> tuple[bytes, bytes]:
+        if spawned and self is spawned[0]:
+            grandchild_pids.append(_read_pid_from_stdout(self))
+            if send_signal:
+                os.kill(os.getpid(), signal.SIGTERM)
+        return real_communicate(self, input=input, timeout=timeout)
+
+    rl = fork_attach.Ringleader(program, tmp_path, tmp_path, {"PATH": os.defpath})
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(subprocess, "Popen", capture_popen)
+            patch.setattr(real_popen, "communicate", wait_for_grandchild_then_act)
+            if send_signal:
+                with pytest.raises(fork_attach.Interrupted), fork_attach.interruptible():
+                    rl.ask_status("fork-checkpoint", "op-123", timeout=15.0)
+            else:
+                with pytest.raises(subprocess.TimeoutExpired):
+                    rl.ask_status("fork-checkpoint", "op-123", timeout=0.3)
+        assert len(spawned) == 1
+        assert len(grandchild_pids) == 1
+        assert spawned[0].returncode == -signal.SIGKILL.value
+        assert_gone([spawned[0].pid, grandchild_pids[0]])
+        assert signal.getsignal(signal.SIGTERM) == before
+    finally:
+        _cleanup_spawned(spawned)
+        for pid in grandchild_pids:
+            with suppress(ProcessLookupError, PermissionError):
+                os.kill(pid, signal.SIGKILL)
 
 
 def test_ringleader_ask_status_delivers_deferred_signal_when_child_exits_quickly(
@@ -2155,7 +2221,7 @@ def test_ringleader_ask_status_delivers_deferred_signal_when_child_exits_quickly
         assert_gone([spawned[0].pid])
         assert signal.getsignal(signal.SIGTERM) == before
     finally:
-        _cleanup_spawned(spawned, group=False)
+        _cleanup_spawned(spawned)
 
 
 def test_ringleader_ask_status_popen_failure_preserves_error_and_replays_noted_signal(
@@ -2225,7 +2291,7 @@ def test_interrupted_fork_checkpoint_start_kills_child_and_discards(
         assert signal.getsignal(signal.SIGTERM) == before
         assert orchard.starts == []
     finally:
-        _cleanup_spawned(spawned, group=False)
+        _cleanup_spawned(spawned)
 
 
 def test_stop_process_group_kills_grandchild_even_when_direct_child_already_exited(

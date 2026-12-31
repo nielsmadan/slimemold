@@ -740,7 +740,14 @@ def stop_process_group(process: subprocess.Popen[bytes]) -> None:
 
 
 def _kill_and_wait(process: subprocess.Popen[bytes]) -> None:
-    process.kill()
+    if process.returncode is not None:
+        return
+    try:
+        os.killpg(process.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    except PermissionError:
+        process.kill()
     process.wait()
 
 
@@ -750,43 +757,43 @@ def _run_deferring_interrupts(
     timeout: float,
     env: Mapping[str, str],
     stop: Callable[[subprocess.Popen[bytes]], None],
-    start_new_session: bool = False,
 ) -> subprocess.CompletedProcess[bytes]:
     def note(signum: int, frame: FrameType | None) -> None:
         noted.append((signum, frame))
 
-    noted: list[tuple[int, FrameType | None]] = []
-    process: subprocess.Popen[bytes] | None = None
-    try:
-        deferred = [name for name in ENDINGS if signal.getsignal(name) is interrupt]
-        for name in deferred:
-            signal.signal(name, note)
+    with _exclusive_reaping():
+        noted: list[tuple[int, FrameType | None]] = []
+        process: subprocess.Popen[bytes] | None = None
         try:
-            process = subprocess.Popen(
-                argv,
-                env=env,
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                start_new_session=start_new_session,
-            )
-        finally:
+            deferred = [name for name in ENDINGS if signal.getsignal(name) is interrupt]
             for name in deferred:
-                signal.signal(name, interrupt)
-            if noted:
-                interrupt(*noted[0])
-        stdout, stderr = process.communicate(timeout=timeout)
-    except BaseException:
-        if process is not None:
-            stop(process)
-        raise
-    finally:
-        if process is not None:
-            for stream in (process.stdout, process.stderr, process.stdin):
-                if stream is not None:
-                    with suppress(OSError):
-                        stream.close()
-    return subprocess.CompletedProcess(argv, process.returncode, stdout, stderr)
+                signal.signal(name, note)
+            try:
+                process = subprocess.Popen(
+                    argv,
+                    env=env,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    start_new_session=True,
+                )
+            finally:
+                for name in deferred:
+                    signal.signal(name, interrupt)
+                if noted:
+                    interrupt(*noted[0])
+            stdout, stderr = process.communicate(timeout=timeout)
+        except BaseException:
+            if process is not None:
+                stop(process)
+            raise
+        finally:
+            if process is not None:
+                for stream in (process.stdout, process.stderr, process.stdin):
+                    if stream is not None:
+                        with suppress(OSError):
+                            stream.close()
+        return subprocess.CompletedProcess(argv, process.returncode, stdout, stderr)
 
 
 @dataclass(frozen=True)
@@ -828,14 +835,12 @@ class Ringleader:
         timeout: float,
         env: Mapping[str, str] | None = None,
     ) -> subprocess.CompletedProcess[bytes]:
-        with _exclusive_reaping():
-            return _run_deferring_interrupts(
-                argv,
-                timeout=timeout,
-                env=self.env if env is None else env,
-                stop=stop_process_group,
-                start_new_session=True,
-            )
+        return _run_deferring_interrupts(
+            argv,
+            timeout=timeout,
+            env=self.env if env is None else env,
+            stop=stop_process_group,
+        )
 
     def verify_args(self, agent: str) -> tuple[str, ...]:
         return ("doctor", "--verify-conversion", agent, "--verified", str(self.verified))
