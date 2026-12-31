@@ -31,16 +31,18 @@ just check-dist       # build, then install each archive in a fresh venv and smo
 just release          # cut a release with curtains (--dry-run previews)
 ```
 
-The pre-push hook runs `just check-static` and `just coverage` through `curtains run`, so pushing
-needs `curtains` on `PATH` and lets `just release` skip checks the push already passed;
-`just check-watchdog` runs unwrapped after them. Inside an outer OS sandbox where `host_capability`
-tests cannot run, verify with `just check-static`, `just test-sandbox`, and `just check-watchdog`,
-do not push, and hand over the branch and full commit SHA for an unsandboxed push after reviewing
-the full diff. Direct `uv run --locked pytest tests/<file>.py -q`
-runs stay sequential without xdist startup cost; `SLIMEMOLD_TEST_WORKERS=0` (or `just workers=0 test`
-/ `just workers=0 coverage`) also disables parallelism. CI runs `check-python` on Ubuntu, the watchdog on
-macOS only when `watchdog/` or `ci.yml` changed, and `check-dist` on macOS for pushes to `main`,
-the OS of the release workflow's verify job. That job runs the workflow checkout's recipes
+The pre-push hook runs `just check-static` through `curtains run`, the tests with the real nono
+(GitHub's machines have none) and `just check-watchdog`. Pushing needs `curtains` on `PATH`;
+`just release` can then skip the static check. The full suite runs in CI on every pull request, on
+Ubuntu and macOS; run `just coverage` yourself only when a change needs it earlier. Inside an outer
+OS sandbox where `host_capability` tests cannot run, verify with `just check-static`,
+`just test-sandbox`, and `just check-watchdog`, do not push, and hand over the branch and full
+commit SHA for an unsandboxed push after reviewing the full diff.
+Direct `uv run --locked pytest tests/<file>.py -q` runs stay sequential without xdist startup cost;
+`SLIMEMOLD_TEST_WORKERS=0` (or `just workers=0 test` / `just workers=0 coverage`) also disables
+parallelism. CI runs `check-python` on Ubuntu and macOS, the watchdog on macOS only when
+`watchdog/` or `ci.yml` changed, and `check-dist` on macOS for pushes to `main`, the OS of the
+release workflow's verify job. That job runs the workflow checkout's recipes
 against the tagged `release-source` tree (`just --justfile ../Justfile --working-directory .`).
 `scripts/release.py` is the stdlib-only helper the release policy (`scripts/release.json`) and
 workflow call, covered by `tests/test_release.py`.
