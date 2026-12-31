@@ -617,7 +617,8 @@ def _preview_silent(
             for k in poll_silent.agent_entries(paths.state_dir, ledger):
                 samples[k] = poll_silent.Sample("unknown")
         now = time.time()
-        current = poll_silent.with_prompts(poll_silent.reconcile(ledger, samples), samples)
+        cutoff = now - threshold * 60
+        current = poll_silent.with_waits(poll_silent.reconcile(ledger, samples), samples, cutoff)
         full = poll_silent.full_subscriptions(config.parent, paths.state_dir, now)
 
         def emit(kind: str, task: str, aid: str, since: int, **extra: object) -> None:
@@ -634,7 +635,6 @@ def _preview_silent(
             }
             STDOUT.write(stamp(ev, now))
 
-        cutoff = now - threshold * 60
         worker_due = poll_silent.wakes_due(
             current, workers, samples, cutoff, full, per_subscription=True
         )
@@ -1101,7 +1101,8 @@ def _wake_due(
         if fresh_w is None or fresh_sample is None:
             continue
         samples[w.attempt] = fresh_sample
-        queue.advance(poll_silent.with_prompts(queue.ledger, {w.attempt: fresh_sample}))
+        cutoff = time.time() - found[1] * 60
+        queue.advance(poll_silent.with_waits(queue.ledger, {w.attempt: fresh_sample}, cutoff))
         hold = _common.held(delivery, fresh_w.lead if fresh_w.permanent else None)
         if hold == "paused":
             posting.note("paused", waiting=len(posting.pending))
@@ -1156,8 +1157,11 @@ def _post_silent_leads(
             samples.pop(key, None)
         else:
             samples[key] = fresh_sample
-        reconciled = poll_silent.with_prompts(poll_silent.reconcile(queue.ledger, samples), samples)
-        current, still_due = poll_silent.leads_due(reconciled, fresh_workers, samples, time.time())
+        now = time.time()
+        reconciled = poll_silent.with_waits(
+            poll_silent.reconcile(queue.ledger, samples), samples, now - found[1] * 60
+        )
+        current, still_due = poll_silent.leads_due(reconciled, fresh_workers, samples, now)
         queue.advance(current)
         posting.pending = queue.ledger.pending
         if notice not in still_due or posting.out_of_time():
@@ -1196,18 +1200,19 @@ def send_silent(
         for k in poll_silent.agent_entries(paths.state_dir, queue.ledger):
             samples[k] = poll_silent.Sample("unknown")
     now = time.time()
-    queue.advance(poll_silent.with_prompts(poll_silent.reconcile(queue.ledger, samples), samples))
+    cutoff = now - found[1] * 60
+    queue.advance(
+        poll_silent.with_waits(poll_silent.reconcile(queue.ledger, samples), samples, cutoff)
+    )
     posting.pending = queue.ledger.pending
     full = poll_silent.full_subscriptions(config.parent, paths.state_dir, now)
     woken_subs: set[str] = set()
-    worker_due = poll_silent.wakes_due(queue.ledger, workers, samples, now - found[1] * 60, full)
+    worker_due = poll_silent.wakes_due(queue.ledger, workers, samples, cutoff, full)
     if _wake_due(config, found, queue, posting, (worker_due, woken_subs, samples)):
         return
     if _post_silent_leads(switch, found, queue, posting, (workers, samples)):
         return
-    agent_due = poll_silent.wakes_due(
-        queue.ledger, agents, samples, now - found[1] * 60, full | woken_subs
-    )
+    agent_due = poll_silent.wakes_due(queue.ledger, agents, samples, cutoff, full | woken_subs)
     _wake_due(config, found, queue, posting, (agent_due, woken_subs, samples))
     if poll_idle.thresholds(switch) != found:
         return
