@@ -852,9 +852,10 @@ def _view_guard_before_stop(
 ) -> tuple[StartRecord | None, StartReply | None] | None:
     view_state, view_live, defer_reason, view_detail = _observe_view(ctx)
     now = ctx.now()
+    effective = effective_deadline(record, ctx.target.tick_interval_secs, now)
     action = decide_settlement(
         record,
-        now,
+        effective,
         now,
         terminal="alive",
         starter="gone",
@@ -866,6 +867,12 @@ def _view_guard_before_stop(
     if action == "defer_unknown":
         return None, _defer_unavailable(
             now, defer_reason or "bellhop_unavailable", view_detail or "live view unavailable"
+        )
+    if action == "keep_active":
+        return None, _deferred(
+            capped_retry(effective, now, ACTIVE_POLL_RETRY_SECONDS),
+            "start_in_progress",
+            f"start attempt {record.attempt_id} has not reached its deadline",
         )
     return None
 
@@ -1745,7 +1752,7 @@ def _handle_complete_error(
     if reply.error_code == "attempt_settled":
         return _handle_attempt_settled(ctx, record)
     if reply.error_code == "attempt_expired":
-        return True, _failed(
+        return False, _failed(
             "not_ready_timeout", reply.error_message or "attempt passed its deadline"
         )
     if not classify_bellhop_code(reply.error_code):
@@ -1849,7 +1856,7 @@ def _poll_attempt_once(  # noqa: PLR0913
     table: Mapping[int, Process],
     deps: Deps,
     deadline: float,
-) -> tuple[StartReply | None, tuple[str, str] | None, bool]:
+) -> tuple[StartReply | None, tuple[str, str] | None]:
     session_id = expected_session
     error: tuple[str, str] | None = None
     with suppress(OSError, ValueError, RuntimeError, subprocess.SubprocessError):
@@ -1859,7 +1866,7 @@ def _poll_attempt_once(  # noqa: PLR0913
             )
             if lookup_reply is not None:
                 if lookup_reply.outcome == "already_running" or lookup_reply.reason == "superseded":
-                    return lookup_reply, None, False
+                    return lookup_reply, None
                 error = (
                     lookup_reply.reason or "crashed",
                     lookup_reply.message or "attempt failed",
@@ -1870,14 +1877,13 @@ def _poll_attempt_once(  # noqa: PLR0913
             )
             if reply is not None:
                 if done and (reply.outcome != "failed" or reply.reason == "superseded"):
-                    return reply, None, False
+                    return reply, None
                 if reply.outcome == "failed":
                     return (
                         None,
                         (reply.reason or "complete_failed", reply.message or "complete_failed"),
-                        done,
                     )
-    return None, error, False
+    return None, error
 
 
 def _poll_finish(
@@ -1899,7 +1905,7 @@ def _poll_finish(
             exited = _poll_exited_terminal(target, record, deps, deadline)
             if exited is not None:
                 return exited
-        done_reply, step_error, expired_early = _poll_attempt_once(
+        done_reply, step_error = _poll_attempt_once(
             target,
             record,
             expected_session=expected_session,
@@ -1916,8 +1922,6 @@ def _poll_finish(
             or step_error[0] != "not_ready_timeout"
         ):
             last_error = step_error
-        if expired_early:
-            break
         deps.sleep(min(POLL_SECONDS, max(0.0, deadline - deps.wall())))
     ctx = _finish_ctx(target, deps)
     if (already := _check_before_stop(ctx, record, last_error=last_error)) is not None:

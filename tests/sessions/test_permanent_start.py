@@ -6,7 +6,7 @@ import stat
 import tempfile
 import threading
 from collections.abc import Callable, Iterator, Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -2393,6 +2393,7 @@ def test_mismatch_survives_deadline_status_failed_and_attempt_expired(
     bh = FakeBellhop(status_reply=status_reply)
     bh.complete = lambda *_a: complete_seq()  # type: ignore[method-assign]
     stops: list[StartRecord] = []
+    stop_times: list[float] = []
     deps = _deps(
         bh,
         clock,
@@ -2400,7 +2401,48 @@ def test_mismatch_survives_deadline_status_failed_and_attempt_expired(
         stop_result="stopped",
         stops=stops,
     )
+    base_stop = deps.stop_terminal
+
+    def timed_stop(tgt: StartTarget, rec: StartRecord, timeout: float) -> StopResult:
+        stop_times.append(clock.wall())
+        return base_stop(tgt, rec, timeout)
+
+    deps = replace(deps, stop_terminal=timed_stop)
     res = finish_attempt(target, "att-mm-end", 210, 200, deps)
     assert res.outcome == "failed" and res.reason == "wrong_session"
     assert ("view", "demo") in bh.calls
     assert [r.attempt_id for r in stops] == ["att-mm-end"]
+    assert len(stop_times) == 1 and stop_times[0] >= now + 10
+    if end_case == "attempt_expired":
+        assert complete_calls[0] >= 2
+
+
+def test_view_guard_refuses_stop_before_deadline(tmp_path: Path) -> None:
+    target = _target(tmp_path)
+    clock = Clock()
+    now = int(clock.wall())
+    record = StartRecord(
+        agent="demo",
+        attempt_id="att-vg-early",
+        state="opening",
+        source="wake",
+        harness="claude",
+        created_at=now,
+        deadline=now + 60,
+        updated_at=now,
+        session_id="sess-vg-early",
+        socket=str(target.runtime_dir / "claude-demo-att-vg-early.tmux"),
+        tmux_server=Generation(200, now),
+        starter=Generation(300, now),
+    )
+    bh = FakeBellhop(view_result=Snapshot(None, frozenset()))
+    stops: list[StartRecord] = []
+    deps = _deps(bh, clock, stop_result="stopped", stops=stops)
+    ctx = ps._finish_ctx(target, deps)
+    guarded = ps._view_guard_before_stop(ctx, record, bellhop="failed", lock_save=True)
+    assert guarded is not None
+    saved, reply = guarded
+    assert saved is None
+    assert reply is not None
+    assert reply.outcome == "deferred" and reply.reason == "start_in_progress"
+    assert not stops
