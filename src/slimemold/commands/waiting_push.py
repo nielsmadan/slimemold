@@ -1,6 +1,7 @@
 import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import replace
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -57,27 +58,35 @@ def on_github(
     return frozenset(found)
 
 
+def task_view(part: waiting.Part, read: waiting.TaskRead, *, kept: bool) -> waiting_pushed.Tasks:
+    if read.found is None or kept:
+        rows = [(i.key, i.title, i.owner) for i in part.items if i.kind == waiting.TASK]
+    else:
+        rows = [
+            (row.safe_key, row.task.title, row.owner)
+            for row in read.found.identified.values()
+            if row.task.for_maintainer and row.safe_key is not None
+        ]
+    told = {
+        key: waiting_pushed.Told(title, waiting_pushed.recipient(owner, read.fallback))
+        for key, title, owner in rows
+    }
+    return waiting_pushed.Tasks(told, current=read.found is not None and not kept)
+
+
 def remember(
     state: Path,
     sink: Sink,
     records: waiting_pushes.Records,
     seen: waiting_pushed.Seen,
-    tasks: tuple[waiting.Part, waiting.TaskRead],
+    tasks: waiting_pushed.Tasks,
 ) -> set[waiting_pushed.Ident]:
-    part, read = tasks
-    told = {
-        item.key: waiting_pushed.Told(
-            item.title, waiting_pushed.recipient(item.owner, read.fallback)
-        )
-        for item in part.items
-        if item.kind == waiting.TASK
-    }
     now = time.time()
     try:
         before = waiting_pushed.load(state)
-        after = waiting_pushed.advanced(before, records, seen, told, now)
-        if read.found is not None:
-            after = waiting_pushed.pruned(after, read.for_maintainer(), now)
+        after = waiting_pushed.advanced(before, records, seen, tasks, now)
+        if tasks.current:
+            after = waiting_pushed.pruned(after, tasks.told, now)
         if after != before:
             waiting_pushed.save(state, after)
     except (OSError, ValueError) as exc:
@@ -100,7 +109,7 @@ def settle(  # noqa: PLR0913
     state: Path,
     sink: Sink,
     records: waiting_pushes.Records,
-    tasks: tuple[waiting.Part, waiting.TaskRead],
+    tasks: waiting_pushed.Tasks,
     *,
     defaults: Mapping[str, str],
     pulls: Mapping[str, pull_list.Entry],
@@ -111,12 +120,22 @@ def settle(  # noqa: PLR0913
     return waiting_pushes.settled(records, defaults, pulled, done)
 
 
-def update(state: Path, name: waiting_pushed.Ident, **changes: Any) -> None:
+def settle_message(state: Path, name: waiting_pushed.Ident) -> None:
     with lock(state / waiting.LOCK, wait=waiting.LOCK_WAIT):
         ledger = waiting_pushed.load(state)
         if name not in ledger:
             raise ValueError("the record of the push is missing")
-        waiting_pushed.save(state, {**ledger, name: replace(ledger[name], **changes)})
+        waiting_pushed.save(state, {**ledger, name: replace(ledger[name], notify=False)})
+
+
+def keep_sender(state: Path, entry: waiting_pushed.Pushed, sender: str | None) -> None:
+    with lock(state / waiting.LOCK, wait=waiting.LOCK_WAIT):
+        ledger = waiting_pushed.load(state)
+        # A collection may have changed or cancelled the message since it was picked for sending.
+        if sender is not None and ledger.get(entry.ident) != entry:
+            raise ValueError("the message changed before it was sent")
+        kept = replace(ledger[entry.ident], sender=sender)
+        waiting_pushed.save(state, {**ledger, entry.ident: kept})
 
 
 def deliver(config: Path, paths: common.ClockPaths, entry: waiting_pushed.Pushed) -> str:
@@ -125,10 +144,10 @@ def deliver(config: Path, paths: common.ClockPaths, entry: waiting_pushed.Pushed
         paths,
         True,
         waiting_message.Message(entry.id, entry.to, entry.body, entry.sender),
-        lambda sender: update(paths.state_dir, entry.ident, sender=sender),
+        partial(keep_sender, paths.state_dir, entry),
     )
     if result == "sent":
-        update(paths.state_dir, entry.ident, notify=False)
+        settle_message(paths.state_dir, entry.ident)
     return result
 
 

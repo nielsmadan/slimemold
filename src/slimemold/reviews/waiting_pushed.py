@@ -56,6 +56,12 @@ class Told:
 
 
 @dataclass(frozen=True)
+class Tasks:
+    told: Mapping[str, Told]
+    current: bool
+
+
+@dataclass(frozen=True)
 class Seen:
     on_github: Collection[tuple[str, str, str]] = ()
     pulled: Collection[tuple[str, str]] = ()
@@ -69,14 +75,30 @@ def recipient(owner: str | None, fallback: str | None) -> str | None:
     return owner if owner is not None and valid_name(owner) else fallback
 
 
+def followed(entry: Pushed, records: Records, told: Mapping[str, Told]) -> Pushed:
+    if not entry.notify or entry.sender is not None:
+        return entry
+    task, record = told.get(entry.key), records.get(entry.key)
+    dropped = (
+        record is not None
+        and record.read
+        and entry.ident not in {ident(entry.key, push) for push in record.pushes}
+    )
+    if task is None or dropped:
+        return replace(entry, notify=False)
+    return replace(entry, title=task.title, to=task.to)
+
+
 def advanced(
     ledger: Ledger,
     records: Records,
     seen: Seen,
-    tasks: Mapping[str, Told],
+    tasks: Tasks,
     now: float,
 ) -> dict[Ident, Pushed]:
     # Once the first try to send has begun, the message may exist, so it is always finished.
+    if tasks.current:
+        ledger = {name: followed(entry, records, tasks.told) for name, entry in ledger.items()}
     kept = {
         name: replace(entry, notify=False)
         if entry.notify and entry.sender is None and (name[1], name[3]) in seen.pulled
@@ -89,7 +111,7 @@ def advanced(
             if name in kept:
                 continue
             listed = push.pulled or (name[1], name[3]) in seen.pulled
-            task = tasks.get(key)
+            task = tasks.told.get(key)
             if listed:
                 task = Told("", None)
             elif task is None or not record.read or name[1:] not in seen.on_github:
@@ -103,7 +125,7 @@ def advanced(
                 task.title,
                 task.to,
                 now,
-                task.to is not None,
+                not listed,
             )
     return kept
 
@@ -141,7 +163,6 @@ def decode(row: object) -> Pushed:
         or type(entry.seen_at) not in (int, float)
         or not math.isfinite(entry.seen_at)
         or type(entry.notify) is not bool
-        or (entry.notify and entry.to is None)
         or (entry.sender is not None and not valid_name(entry.sender))
     ):
         raise ValueError

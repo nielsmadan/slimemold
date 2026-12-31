@@ -31,7 +31,7 @@ COMMAND = re.compile(
     r"(?P<commit>[0-9a-f]{40}):refs/heads/"
     r"(?P<branch>[A-Za-z0-9_][A-Za-z0-9._-]*(?:/[A-Za-z0-9_][A-Za-z0-9._-]*)*)"
 )
-LIKE_PUSH = re.compile(r"\bgit\b.*\bpush\b|refs/heads/", re.IGNORECASE)
+GIT, PUSH = (re.compile(rf"\b{word}\b", re.IGNORECASE) for word in ("git", "push"))
 ORIGIN = re.compile(
     r"(?:git@github\.com:|ssh://git@github\.com/|https://(?:[^/@\s]+@)?github\.com/)"
     r"([^/\s]+/[^/\s]+?)(?:\.git)?/?"
@@ -129,11 +129,36 @@ def parse(text: str) -> tuple[Push, ...]:
     return tuple(dict.fromkeys(push for push in found if push is not None))[:MAX_PUSHES]
 
 
+def like_push(line: str) -> bool:
+    git = GIT.search(line)
+    return "refs/heads/" in line.lower() or (
+        git is not None and PUSH.search(line, git.end()) is not None
+    )
+
+
+def continued(lines: Sequence[str]) -> list[list[str]]:
+    groups: list[list[str]] = []
+    more = False
+    for line in lines:
+        bare = line.rstrip(" \t\r")
+        part = bare.removesuffix("\\")
+        if more:
+            groups[-1].append(part)
+        elif part != bare:
+            groups.append([part])
+        more = part != bare
+    return groups
+
+
 def understood(text: str) -> bool:
-    lines = text.replace("\\\n", " ").split("\n")
+    lines = text.split("\n")
     found = [(parse_line(line), line) for line in lines]
-    return len({push for push, _ in found if push is not None}) <= MAX_PUSHES and not any(
-        push is None and LIKE_PUSH.search(line) for push, line in found
+    # A shell joins continued lines, which the parser reads one by one and so never accepts.
+    joined = (space.join(parts) for parts in continued(lines) for space in ("", " "))
+    return (
+        len({push for push, _ in found if push is not None}) <= MAX_PUSHES
+        and not any(push is None and like_push(line) for push, line in found)
+        and not any(map(like_push, joined))
     )
 
 

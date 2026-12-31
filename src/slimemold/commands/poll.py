@@ -1319,7 +1319,7 @@ def collect_waiting(
             paths.state_dir,
             sink,
             before.pushes if keep_tasks or pushes is None else pushes,
-            (tasks, task_read),
+            waiting_push.task_view(tasks, task_read, kept=keep_tasks),
             defaults=defaults,
             pulls=pulls,
             on_github=on_github,

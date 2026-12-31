@@ -18,16 +18,17 @@ from slimemold.cli import main
 from slimemold.commands import common, poll_rounds, waiting_push
 from slimemold.commands.poll import bounded_send
 from slimemold.config import service_policy
-from slimemold.reviews import github, waiting, waiting_pushed, waiting_pushes
+from slimemold.reviews import github, waiting, waiting_pushed, waiting_pushes, work
 from slimemold.reviews.github import Unreachable
-from slimemold.reviews.waiting_pushed import Pushed, Seen, Told
+from slimemold.reviews.waiting_pushed import Pushed, Seen, Tasks, Told
 from slimemold.runtime.events import Sink
 from slimemold.scheduler.clock_io import ServiceError, Services
 
 OTHER = "f" * 40
+SECOND = LINE.replace("fix/ci", "second")
 BRANCH = ("o/project", "fix/ci")
 SEEN = Seen({(*BRANCH, COMMIT)})
-TASKS = {"P-1": Told("Task 1", "lead")}
+TASKS = Tasks({"P-1": Told("Task 1", "lead")}, current=True)
 PUSH = replace(waiting_pushes.parse(LINE)[0], default="main")
 RECORDS = {"P-1": waiting_pushes.Record(NOW, NOW, True, (PUSH,), True)}
 IDENT = waiting_pushed.ident("P-1", PUSH)
@@ -145,6 +146,10 @@ def test_a_task_is_finished_only_when_every_push_is_known_and_done(
         (f"{LINE}\n$ git push origin main", False),
         (f"{LINE}\ngit -C ~/clones/project \\\n  push origin main", False),
         (f"{LINE}\n{COMMIT}:refs/heads/x", False),
+        (f"{LINE}\n{SECOND.replace(' push', chr(92) + chr(10) + 'push')}", False),
+        (f"{LINE}\ngit -C ~/clones/project pu\\\nsh origin main", False),
+        (f"{LINE}\ngit -C ~/clones/project \\\r\npush origin main", False),
+        (f"A note \\\nover two lines.\n{LINE}", True),
         ("\n".join(LINE.replace("fix/ci", f"b{n}") for n in range(20)), True),
         ("\n".join(LINE.replace("fix/ci", f"b{n}") for n in range(21)), False),
     ],
@@ -153,6 +158,16 @@ def test_a_text_counts_as_understood_only_without_a_push_that_was_not_parsed(
     text: str, *, whole: bool
 ) -> None:
     assert waiting_pushes.understood(text) is whole
+
+
+@pytest.mark.parametrize("piece", ["word ", "git ", "\\", "git \\\n", "push git"])
+def test_a_text_of_the_greatest_size_is_judged_quickly(piece: str) -> None:
+    text = piece * (waiting_pushes.TEXT_LIMIT // len(piece))
+    began = time.process_time()
+
+    waiting_pushes.understood(text)
+
+    assert time.process_time() - began < 2
 
 
 def answered(reply: object) -> dict[tuple[str, str], str]:
@@ -259,7 +274,7 @@ def test_the_question_has_a_small_time_limit_of_its_own(
 
 @pytest.mark.parametrize(
     "changes",
-    [{"id": "x"}, {"branch": "a b"}, {"to": None}, {"seen_at": "now"}, {"notify": 1}, {"more": 1}],
+    [{"id": "x"}, {"branch": "a b"}, {"to": "A b"}, {"seen_at": "now"}, {"notify": 1}, {"more": 1}],
 )
 def test_a_damaged_record_is_refused(tmp_path: Path, changes: dict[str, object]) -> None:
     waiting_pushed.save(tmp_path, first())
@@ -301,9 +316,11 @@ class Clock:
             raise ServiceError("no reply")
         return {"message": {"id": "cb_123456789abc"}}
 
-    def ask(self, text: str = LINE, *tags: str, **settings: Any) -> None:
+    def ask(
+        self, text: str = LINE, *tags: str, who: str = "lead", at: int = NOW, **settings: Any
+    ) -> None:
         self.texts.write(text)
-        row = {**task(1, tags=("for-keeper", *tags), who="lead"), "updated": utc(NOW)}
+        row = {**task(1, tags=("for-keeper", *tags), who=who), "updated": utc(at)}
         self.waits.fleet.tasks(row, text_command=self.texts.command, **settings)
 
     def pushed(self, commit: str = COMMIT) -> None:
@@ -493,8 +510,7 @@ def test_only_a_task_that_asks_for_nothing_else_leaves_with_its_push(
 def test_a_task_with_an_open_push_keeps_its_item(
     clock: Clock, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    second = LINE.replace("fix/ci", "second")
-    clock.ask(f"{LINE}\n{second}", "push-only", push_tag="push-only")
+    clock.ask(f"{LINE}\n{SECOND}", "push-only", push_tag="push-only")
     clock.pushed()
 
     clock.poll()
@@ -516,3 +532,121 @@ def test_a_round_drops_an_old_record_whose_task_no_longer_asks(clock: Clock) -> 
     clock.poll(NOW + 91 * DAY)
 
     assert clock.ledger == {}
+
+
+def test_a_message_not_yet_tried_goes_to_the_new_owner(clock: Clock) -> None:
+    clock.ask()
+    clock.pushed()
+    clock.collect()
+
+    clock.ask(who="birch", at=NOW + 1)
+    clock.poll(NOW + 300)
+
+    assert [to for to, _ in clock.messages] == ["birch"]
+
+
+@pytest.mark.parametrize("change", ["other commit", "gone"])
+def test_a_message_not_yet_tried_is_dropped_when_its_push_is_no_longer_asked_for(
+    clock: Clock, change: str
+) -> None:
+    clock.ask()
+    clock.pushed()
+    clock.collect()
+
+    if change == "gone":
+        clock.waits.fleet.tasks(text_command=clock.texts.command)
+    else:
+        clock.ask(LINE.replace(COMMIT, OTHER), at=NOW + 1)
+    clock.poll(NOW + 300)
+    clock.poll(NOW + 600)
+
+    assert (clock.ledger[IDENT].notify, clock.messages) == (False, [])
+
+
+@pytest.mark.parametrize("problem", ["tasks", "text", "hidden"])
+def test_a_message_not_yet_tried_outlives_what_does_not_change_the_task(
+    clock: Clock, problem: str
+) -> None:
+    clock.ask(LINE, "push-only", push_tag="push-only")
+    clock.pushed()
+    clock.collect()
+
+    if problem == "tasks":
+        clock.waits.fleet.tasks(command=["false"], text_command=clock.texts.command)
+    elif problem == "text":
+        clock.ask(LINE, at=NOW + 1)
+        (clock.texts.root / "P-1").unlink()
+    clock.poll(NOW + 300)
+
+    assert [to for to, _ in clock.messages] == ["lead"]
+
+
+def test_a_message_held_back_follows_the_task_until_it_is_tried(clock: Clock) -> None:
+    clock.ask(who="other")
+    clock.pushed()
+    clock.poll()
+    assert (clock.ledger[IDENT].notify, clock.messages) == (True, [])
+
+    clock.ask(who="birch", at=NOW + 1)
+    clock.poll(NOW + 300)
+
+    assert [to for to, _ in clock.messages] == ["birch"]
+
+
+def test_a_message_once_tried_is_finished_as_it_was(clock: Clock) -> None:
+    clock.ask()
+    clock.pushed()
+    clock.fail = "lost"
+    clock.poll()
+
+    clock.ask(LINE.replace(COMMIT, OTHER), who="birch", at=NOW + 1)
+    clock.poll(NOW + 300)
+
+    assert ([to for to, _ in clock.messages], clock.attempts) == (["lead"], 1)
+    assert clock.ledger[IDENT].notify is False
+
+
+def test_a_refused_message_follows_the_task_again() -> None:
+    before = first(sender="clock")[IDENT]
+    told = {"P-1": Told("Task 1", "birch")}
+
+    assert waiting_pushed.followed(before, RECORDS, told) == before
+    assert waiting_pushed.followed(replace(before, sender=None), RECORDS, told).to == "birch"
+
+
+def test_a_message_changed_since_it_was_picked_is_not_sent(clock: Clock) -> None:
+    clock.ask()
+    clock.pushed()
+    clock.collect()
+    picked = clock.ledger[IDENT]
+    state = clock.waits.fleet.state
+    waiting_pushed.save(state, {IDENT: replace(picked, notify=False)})
+
+    with pytest.raises(ValueError, match="changed"):
+        waiting_push.keep_sender(state, picked, "clock")
+
+    assert clock.ledger[IDENT].sender is None
+
+
+def test_a_message_without_a_recipient_waits_for_an_owner(clock: Clock) -> None:
+    clock.ask(who="Not a name")
+    clock.pushed()
+    clock.poll()
+    assert (clock.ledger[IDENT].to, clock.messages) == (None, [])
+
+    clock.ask(who="birch", at=NOW + 1)
+    clock.poll(NOW + 300)
+
+    assert [to for to, _ in clock.messages] == ["birch"]
+
+
+@pytest.mark.parametrize(("kept", "notify"), [(True, True), (False, False)])
+def test_only_the_newest_reading_of_the_tasks_can_cancel_a_message(
+    *, kept: bool, notify: bool
+) -> None:
+    read = waiting.TaskRead(NOW, work.Tasks((), 0, {}))
+    tasks = waiting_push.task_view(waiting.Part(), read, kept=kept)
+
+    after = waiting_pushed.advanced(first(), {}, Seen(), tasks, NOW)
+
+    assert after[IDENT].notify is notify
