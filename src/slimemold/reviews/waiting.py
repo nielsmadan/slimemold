@@ -43,6 +43,7 @@ REFRESH_POLL = 0.05
 STALE_REQUEST_SECONDS = 120.0
 VERSION = 1
 SNOOZE_VERSION = 1
+EARLIER_REASON = 200
 LIMIT = 4 * 1024 * 1024
 SNOOZE_LIMIT = 1024 * 1024
 STALE_AFTER = 4 * INTERVAL
@@ -681,6 +682,18 @@ def tasks_complete(stored: Stored) -> bool:
     return stored.tasks.read_at is not None and not stored.tasks.problems
 
 
+def same_reason(snoozed: str | None, reason: str | None) -> bool:
+    if snoozed == reason:
+        return True
+    # Earlier builds stored the reason cut to this length.
+    return (
+        snoozed is not None
+        and reason is not None
+        and len(snoozed) == EARLIER_REASON
+        and pull_list.plain(reason, EARLIER_REASON) == snoozed
+    )
+
+
 def end_reason(snooze: Snooze, stored: Stored, by_key: Mapping[str, Item], now: int) -> str | None:
     until = work.timestamp(snooze.until)
     if until is None or now >= until:
@@ -691,7 +704,7 @@ def end_reason(snooze: Snooze, stored: Stored, by_key: Mapping[str, Item], now: 
     item = by_key.get(canonical_key(snooze.kind, snooze.key))
     if item is None:
         return "left"
-    if item.since != snooze.since or item.reason != snooze.reason:
+    if item.since != snooze.since or not same_reason(snooze.reason, item.reason):
         return "changed"
     return None
 

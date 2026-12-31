@@ -51,8 +51,7 @@ MAX_ROWS = 5_000
 MAX_WAITS = 20
 UNOWNED_SHOWN = 50
 TITLE = 140
-HOLD = 200
-DETAIL = 1000
+REASON = 1000
 LINK = 500
 DAY = 86400
 OK, UNCONFIGURED, UNREADABLE = "ok", "unconfigured", "unreadable"
@@ -361,7 +360,7 @@ def parsed(row: object, config: Settings, now: int) -> tuple[str, Parsed]:
     )
     task_phase = phase(word, state, config)
     held = fields.get(config.hold_field) if config.hold_field else None
-    hold = text(held, HOLD)
+    hold = text(held, REASON)
     owner = fields.get(config.owner_field) if config.owner_field else None
     task = Task(
         plain(key, TITLE),
@@ -382,7 +381,8 @@ def parsed(row: object, config: Settings, now: int) -> tuple[str, Parsed]:
     asker = (
         fields.get(config.asked_by_field) if needs == "confirm" and config.asked_by_field else None
     )
-    detail = fields.get(config.detail_field) if needs == "confirm" and config.detail_field else None
+    separate = config.detail_field if config.detail_field != config.hold_field else None
+    detail = fields.get(separate) if needs == "confirm" and separate else None
     return uid, Parsed(
         owner if isinstance(owner, str) else None,
         task,
@@ -393,7 +393,7 @@ def parsed(row: object, config: Settings, now: int) -> tuple[str, Parsed]:
         needs,
         only_pushes(tags, config),
         asker if isinstance(asker, str) and valid_name(asker) else None,
-        text(detail, DETAIL),
+        text(detail, REASON),
     )
 
 

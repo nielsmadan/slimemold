@@ -328,7 +328,7 @@ def test_without_names_nothing_waits_on_a_hold_reason(
 def test_a_name_past_the_shown_part_of_a_hold_reason_counts(
     waits: Waits, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    waits.fleet.tasks(task(2, state="blocked", why=f"{'after the rest ' * 20}ask Ada"))
+    waits.fleet.tasks(task(2, state="blocked", why=f"{'after the rest ' * 80}ask Ada"))
 
     waits.poll()
 
