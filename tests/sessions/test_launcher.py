@@ -480,6 +480,26 @@ def test_rejects_pi_message_prefix(tmp_path: Path, check: object, message: str) 
         )
 
 
+def test_codex_ui_accepts_separator_before_prompt(tmp_path: Path, check: object) -> None:
+    prompt = prompt_file(tmp_path)
+    uri = f"unix://{tmp_path}/codex-tester-2f7ca337.sock"
+    ui = launcher.prepare_launch(
+        "codex",
+        ("model", "high", str(prompt), "--remote", uri, "--", MESSAGE),
+        home=tmp_path,
+        runtime_dir=tmp_path,
+    )
+    assert ui.role == "codex-ui"
+    assert ui.argv[4:] == ("--dangerously-bypass-hook-trust", "--remote", uri, "--", MESSAGE)
+    with pytest.raises(ValueError, match="expected a local Codex server or remote UI command"):
+        launcher.prepare_launch(
+            "codex",
+            ("model", "high", str(prompt), "--remote", uri, "--", "   "),
+            home=tmp_path,
+            runtime_dir=tmp_path,
+        )
+
+
 def test_rejects_codex_ui_option_like_message(tmp_path: Path, check: object) -> None:
     with pytest.raises(ValueError, match="expected a local Codex server or remote UI command"):
         launcher.prepare_launch(

@@ -600,6 +600,7 @@ def test_server_launch_keeps_original_codex_args_and_scopes_tool_to_channel(tmp_
     assert built[:3] == ["codex", "-c", "model=example"] and built[-3:] == args[-3:]
     assert "mcp_servers.slimemold.env.SLIMEMOLD_CODEX_CHANNEL=" + json.dumps(str(channel)) in built
     assert host.endpoint(["--remote", args[-1], "hello"]) == ("terminal", path)
+    assert host.endpoint(["--remote", args[-1], "--", "hello"]) == ("terminal", path)
     assert host.endpoint(["-c", "model=example", "--remote", args[-1], "hello"]) == (
         "terminal",
         path,

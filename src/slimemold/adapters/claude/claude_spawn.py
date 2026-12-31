@@ -15,7 +15,9 @@ def terminal_socket_name(name: str) -> str:
     return f"claude-{name}.tmux"
 
 
-def export_relay(role: Path, env: Mapping[str, str]) -> Path:
+def export_relay(role: Path, env: Mapping[str, str], *, timeout: float = 10.0) -> Path:
+    if timeout <= 0:
+        raise TimeoutError("Claude MCP export deadline expired")
     scoped = child_environment(env)
     with tempfile.TemporaryDirectory(prefix="claude-mcp-", dir=role.parent) as temp:
         relay = Path(temp) / "bellhop-mcp.json"
@@ -25,7 +27,7 @@ def export_relay(role: Path, env: Mapping[str, str]) -> Path:
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
-            timeout=10,
+            timeout=timeout,
             check=False,
         )
         if result.returncode or relay.is_symlink() or not relay.is_file():

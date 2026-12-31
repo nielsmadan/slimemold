@@ -17,6 +17,22 @@ from slimemold.scheduler.clock_io import child_environment
 NO_SERVER = (b"no server running on ", b"error connecting to ")
 START_SECONDS = 5.0
 CHILD_EXIT_SECONDS = 2.0
+PROTECTED_ENV_VARS = frozenset(
+    {
+        "HOME",
+        "PATH",
+        "TERM",
+        "TMUX",
+        "TMUX_PANE",
+        "XDG_CONFIG_HOME",
+        "XDG_DATA_HOME",
+        "XDG_STATE_HOME",
+        "XDG_CACHE_HOME",
+        "BELLHOP_RUNTIME_DIR",
+        "BELLHOP_HOOKLINESINKER",
+        *HOME_KEYS.values(),
+    }
+)
 
 
 @dataclass(frozen=True)
@@ -85,6 +101,8 @@ class PrivateTerminalSpawner:
         *,
         executable: str | None = None,
         managed: tuple[str, ...] | None = None,
+        passed: Mapping[str, str] | None = None,
+        probe_timeout: float = START_SECONDS,
     ) -> None:
         self._label = harness.capitalize()
         state = state_home(env)
@@ -100,11 +118,17 @@ class PrivateTerminalSpawner:
             raise ValueError(f"expected an absolute {self._label} working directory")
         self._cwd = cwd.resolve()
         self._env = {**child_environment(env), "XDG_STATE_HOME": str(state)}
+        if passed is not None:
+            for key, value in passed.items():
+                if key not in PROTECTED_ENV_VARS:
+                    self._env[key] = value
         if (home_key := HOME_KEYS.get(harness)) is not None and home_key in env:
             self._env[home_key] = env[home_key]
         name = f"fleet-{harness}" if executable is None else executable
         self._launcher = managed or (binary(name, self._env),)
         self._tmux = binary("tmux", self._env)
+        if probe_timeout <= 0:
+            raise TimeoutError(f"private {self._label} terminal capability check timed out")
         try:
             probe = subprocess.run(
                 (self._tmux, "-N", "-V"),
@@ -113,7 +137,7 @@ class PrivateTerminalSpawner:
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
-                timeout=START_SECONDS,
+                timeout=probe_timeout,
                 check=False,
             )
         except subprocess.TimeoutExpired:
@@ -156,6 +180,11 @@ class PrivateTerminalSpawner:
                     raise OSError(f"private tmux ownership query exited {query.returncode}")
             time.sleep(0.025)
         raise OSError(f"private {self._label} terminal server did not start")
+
+    def open_terminal(
+        self, argv: tuple[str, ...], sock: Path, name: str, deadline: float | None = None
+    ) -> OwnedTerminal:
+        return self._owned_terminal(argv, sock, name, deadline)
 
     def _terminal(self, argv: tuple[str, ...], sock: Path, name: str) -> subprocess.Popen[bytes]:
         return self._owned_terminal(argv, sock, name).root

@@ -29,6 +29,7 @@ from slimemold.commands import restart as _restart
 from slimemold.commands import self_install as _self_install
 from slimemold.commands import sessions as _sessions
 from slimemold.commands import spores as _spores
+from slimemold.commands import start as _start
 from slimemold.commands import sync as _sync
 from slimemold.commands import watches as _watches
 from slimemold.commands import work as _work
@@ -52,6 +53,7 @@ def build_parser() -> argparse.ArgumentParser:
     _sync.add_sync(commands, config_home)
     _self_install.add_self(commands)
     _launch.add_launch(commands)
+    _start.add_start(commands)
     _clock_service.add_clock(commands)
     clock = commands.add_parser("tick", help="preview due slots or dispatch one scheduler tick")
     source = clock.add_mutually_exclusive_group()
@@ -158,6 +160,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     queries: dict[str, Callable[[], int]] = {
         "clock": lambda: _clock_service.run_clock_cli(args),
         "sync": partial(_sync.run_sync, args),
+        "start": partial(_start.run_start, args),
         "health": partial(_diagnostics.run_health, args),
         "log": partial(_diagnostics.run_query, args),
         "status": partial(_diagnostics.run_query, args),
