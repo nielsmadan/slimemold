@@ -8,6 +8,7 @@ import subprocess
 import sys
 import time
 from collections.abc import Callable, Mapping
+from contextlib import ExitStack
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -22,18 +23,34 @@ from slimemold.config.sync import (
     Settings as SyncSettings,
 )
 from slimemold.config.sync import (
+    check_managed_bellhop_config,
+    launch_operands,
     launch_prefix,
     load_settings,
+    managed_agents,
     prompt_path,
     slimemold_program,
 )
 from slimemold.fleet_cycle import restart_record
-from slimemold.providers import pace, pace_config, pace_notices, provider_record, provider_started
+from slimemold.providers import (
+    pace,
+    pace_config,
+    pace_notices,
+    provider_record,
+    provider_started,
+)
+from slimemold.runtime import start_record
 from slimemold.runtime.bindings import configured_runtime_path
 from slimemold.runtime.layout import Agent, load_agents
 from slimemold.runtime.leftover_sessions import Generation
 from slimemold.runtime.self_exit import processes
-from slimemold.runtime.start_record import StartRecord, StartSource, format_utc
+from slimemold.runtime.start_record import (
+    StartBusyError,
+    StartRecord,
+    StartSource,
+    format_utc,
+    is_active,
+)
 from slimemold.scheduler.clock_io import Snapshot, child_environment, snapshot
 from slimemold.scheduler.journal import Journal
 from slimemold.scheduler.tick import unfinished_restart
@@ -44,6 +61,7 @@ from slimemold.sessions.permanent_start import (
     DROP_CALLER_VARS,
     WAKE_REPLY_RESERVE_SECONDS,
     BellhopReply,
+    Budget,
     Deps,
     OwnedHandle,
     PolicyDecision,
@@ -61,6 +79,7 @@ from slimemold.sessions.permanent_start import (
     is_complete_table,
     parse_wake_request,
     safe_message,
+    settle_existing,
     socket_name,
     start_permanent,
 )
@@ -325,31 +344,150 @@ def _resolve_paths(
     return cfg, paths, False
 
 
-def _load_target(
+_HARNESSES = frozenset({"claude", "codex", "pi", "antigravity"})
+_SYNC_COMMAND_LENGTH = 8
+_SYNC_PREFIX_LENGTH = 5
+
+
+@dataclass(frozen=True)
+class _EntryLaunch:
+    harness: str
+    model: str
+    effort: str
+    prompt_path: Path
+    cwd: Path
+    launch_prefix: tuple[str, ...]
+
+
+def _defer_sync(agent_name: str, message: str, *, reason: str = "config_out_of_sync") -> StartReply:
+    return StartReply(
+        "deferred",
+        retry_at=capped_retry(None, int(time.time()), 60),
+        reason=reason,
+        message=f"{agent_name}: {message}; run slimemold sync",
+    )
+
+
+def _parse_entry_launch(
+    entry: dict[str, object],
+    settings: SyncSettings,
+    agent_name: str,
+    account_home: Path,
+) -> _EntryLaunch | StartReply:
+    harness = entry.get("harness")
+    command = entry["command"]
+    if not isinstance(harness, str) or harness not in _HARNESSES:
+        return _defer_sync(agent_name, f"invalid harness in {settings.bellhop_config}")
+    if not (
+        isinstance(command, list)
+        and len(command) == _SYNC_COMMAND_LENGTH
+        and all(isinstance(x, str) for x in command)
+        and command[1:3] == ["launch", "--config"]
+        and command[4] == harness
+    ):
+        return _defer_sync(
+            agent_name, f"command in {settings.bellhop_config} was not written by sync"
+        )
+    try:
+        model, effort, prompt = launch_operands(command)
+    except ValueError as exc:
+        return _defer_sync(agent_name, f"unrecognized command in {settings.bellhop_config} ({exc})")
+    raw_cwd = entry.get("cwd")
+    if not isinstance(raw_cwd, str) or not raw_cwd:
+        return _defer_sync(agent_name, f"missing cwd in {settings.bellhop_config}")
+    cwd = service_policy.expand_account_home(raw_cwd, account_home)
+    if not cwd.is_absolute():
+        return _defer_sync(agent_name, f"cwd in {settings.bellhop_config} is not absolute")
+    return _EntryLaunch(
+        harness, model, effort, Path(prompt), cwd, tuple(command[:_SYNC_PREFIX_LENGTH])
+    )
+
+
+def _read_bellhop_entry(
+    settings: SyncSettings,
+    config_path: Path,
+    agent_name: str,
+    account_home: Path,
+    *,
+    wake: bool,
+) -> _EntryLaunch | StartReply:
+    try:
+        if settings.bellhop_config.is_symlink():
+            raise ValueError("bellhop_config is a symlink")
+        raw = settings.bellhop_config.read_bytes().decode("utf-8")
+        entries = managed_agents(raw)
+    except (OSError, ValueError) as exc:
+        return _defer_sync(agent_name, f"cannot read {settings.bellhop_config} ({exc})")
+    entry = entries.get(agent_name)
+    if not isinstance(entry, dict):
+        return _defer_sync(agent_name, f"entry missing from {settings.bellhop_config}")
+    if wake:
+        wake_cmd = entry.get("wake_command")
+        if not (
+            isinstance(wake_cmd, list) and wake_cmd and all(isinstance(x, str) for x in wake_cmd)
+        ):
+            return _defer_sync(agent_name, f"no wake_command in {settings.bellhop_config}")
+    if "command" not in entry:
+        now = int(time.time())
+        hold = _provider_hold(config_path.parent, agent_name, now)
+        if hold is not None:
+            return StartReply(
+                "deferred",
+                retry_at=capped_retry(hold.retry_at, now),
+                reason=hold.reason,
+                message=hold.message,
+            )
+        return _defer_sync(
+            agent_name,
+            f"no command in {settings.bellhop_config} (waiting for provider)",
+            reason="provider_out",
+        )
+    return _parse_entry_launch(entry, settings, agent_name, account_home)
+
+
+def _load_target(  # noqa: PLR0913
     agent_name: str,
     config_path: Path,
     paths: _common.ClockPaths,
     *,
     is_service: bool,
-) -> tuple[StartTarget, SyncSettings, Agent, Path]:
+    wake: bool = False,
+    for_new_start: bool = True,
+    harness_override: str | None = None,
+) -> tuple[StartTarget, SyncSettings, Agent, Path] | StartReply:
     settings = load_settings(config_path, account_home=paths.home)
-    bellhop_expected = paths.config_home / "bellhop/config.toml"
-    if not is_service and bellhop_expected.resolve() != settings.bellhop_config.resolve():
-        raise ValueError(
-            "bellhop_config does not match the current XDG_CONFIG_HOME bellhop instance"
-        )
-    if (
-        is_service
-        and (paths.config_home / "bellhop/config.toml").resolve()
-        != settings.bellhop_config.resolve()
-    ):
-        raise ValueError("bellhop_config does not match the service bellhop instance")
+    check_managed_bellhop_config(
+        config_path,
+        settings.bellhop_config,
+        config_home=paths.config_home,
+        is_service=is_service,
+    )
     agents = load_agents(settings.agents_dir)
     agent = next((item for item in agents if item.name == agent_name), None)
     if agent is None:
         raise LookupError(f"unknown agent: {agent_name}")
-    harness = agent.harness
-    if harness not in ("claude", "codex", "pi", "antigravity"):
+    if not for_new_start or harness_override is not None:
+        harness = harness_override or agent.harness
+        model = agent.model
+        effort = agent.effort
+        prompt = prompt_path(settings, agent)
+        cwd = (
+            service_policy.expand_account_home(agent.cwd, paths.home)
+            if agent.cwd
+            else settings.default_cwd
+        )
+        prefix = tuple(launch_prefix(settings, harness))
+    else:
+        resolved = _read_bellhop_entry(settings, config_path, agent_name, paths.home, wake=wake)
+        if isinstance(resolved, StartReply):
+            return resolved
+        harness = resolved.harness
+        model = resolved.model
+        effort = resolved.effort
+        prompt = resolved.prompt_path
+        cwd = resolved.cwd
+        prefix = resolved.launch_prefix
+    if harness not in _HARNESSES:
         raise ValueError(f"unsupported harness: {harness}")
     harness_home = settings.homes.get(harness)
     if harness_home is None:
@@ -373,15 +511,13 @@ def _load_target(
         runtime_dir,
         path=merged_path,
     )
-    cwd = Path(agent.cwd) if agent.cwd else settings.default_cwd
-    prefix = tuple(launch_prefix(settings, harness))
     target = StartTarget(
         agent=agent.name,
         harness=harness,  # type: ignore[arg-type]
-        model=agent.model,
-        effort=agent.effort,
+        model=model,
+        effort=effort,
         cwd=cwd,
-        prompt_path=prompt_path(settings, agent),
+        prompt_path=prompt,
         launch_prefix=prefix,
         runtime_dir=runtime_dir,
         state_dir=paths.state_dir,
@@ -770,7 +906,12 @@ def _stop_terminal(target: StartTarget, record: StartRecord, timeout: float) -> 
 
 
 def _make_deps(
-    settings: SyncSettings, config_path: Path, paths: _common.ClockPaths, target: StartTarget
+    settings: SyncSettings,
+    config_path: Path,
+    paths: _common.ClockPaths,
+    target: StartTarget,
+    *,
+    recheck_target: Callable[[], StartTarget | StartReply] | None = None,
 ) -> Deps:
     scope = _PolicyScope(config_path, paths, settings)
     return Deps(
@@ -784,7 +925,21 @@ def _make_deps(
             scope, tgt, rec, handle, timeout
         ),
         stop_terminal=_stop_terminal,
+        recheck_target=recheck_target,
     )
+
+
+def _make_recheck(
+    agent: str, config_path: Path, paths: _common.ClockPaths, *, is_service: bool, wake: bool
+) -> Callable[[], StartTarget | StartReply]:
+    def recheck() -> StartTarget | StartReply:
+        try:
+            loaded = _load_target(agent, config_path, paths, is_service=is_service, wake=wake)
+        except (LookupError, OSError, ValueError) as exc:
+            return _defer_sync(agent, f"entry changed ({exc})")
+        return loaded if isinstance(loaded, StartReply) else loaded[0]
+
+    return recheck
 
 
 def _read_wake_request(agent: str) -> tuple[WakeRequest | None, str | None, StartReply | None]:
@@ -820,6 +975,135 @@ def _read_wake_request(agent: str) -> tuple[WakeRequest | None, str | None, Star
         return None, request_id, reply
 
 
+SWITCH_OFF_BUDGET_SECONDS = 30.0
+
+
+def _active_switch_off_blocker(  # noqa: PLR0913
+    agent_name: str,
+    record_file: Path,
+    existing: StartRecord,
+    config_path: Path,
+    paths: _common.ClockPaths,
+    *,
+    is_service: bool,
+) -> str | None:
+    try:
+        loaded = _load_target(
+            agent_name, config_path, paths, is_service=is_service, harness_override=existing.harness
+        )
+        if isinstance(loaded, StartReply):
+            return f"cannot load configuration to settle {agent_name} ({loaded.message})"
+        target, settings, _agent, resolved = loaded
+    except LookupError:
+        return (
+            f"agent {agent_name} disappeared while checking active start record {record_file}; "
+            "run sync again"
+        )
+    except (OSError, ValueError, RecursionError) as exc:
+        return (
+            f"cannot load configuration to settle {agent_name} ({exc}); "
+            "fix the configuration before switching managed_start off"
+        )
+    try:
+        deps = _make_deps(settings, resolved, paths, target)
+        budget = Budget(
+            deps.clock() + SWITCH_OFF_BUDGET_SECONDS,
+            deps.wall() + SWITCH_OFF_BUDGET_SECONDS,
+            deps.clock,
+            deps.wall,
+        )
+        updated, reply = settle_existing(target, existing, deps, budget, wake=False)
+    except (OSError, ValueError, RecursionError) as exc:
+        return f"could not settle {agent_name} ({exc}); check {record_file} and run sync again"
+    if updated is not None and not is_active(updated):
+        return None
+    if (
+        existing.state == "requested"
+        and existing.sandboxed_request
+        and (reply is None or reply.reason != "request_expired")
+    ):
+        message = (
+            f"a queued sandboxed start request for {agent_name} is waiting for the clock "
+            f"({record_file}); wait for it to finish or expire, then run sync again"
+        )
+    elif reply is not None and reply.reason in (
+        "terminal_stop_unverified",
+        "binding_unclear",
+        "bellhop_unavailable",
+        "process_table_unavailable",
+    ):
+        detail = reply.message or reply.reason
+        message = (
+            f"could not settle {agent_name} ({reply.reason}: {detail}); "
+            f"check {record_file} before switching managed_start off"
+        )
+    else:
+        message = f"a start of {agent_name} is still running; run sync again in a few minutes"
+    return message
+
+
+def switch_off_blocker(
+    agent_name: str, config_path: Path, lock_stack: ExitStack | None = None
+) -> str | None:
+    try:
+        resolved_config, paths, is_service = _resolve_paths(config_path)
+    except (OSError, ValueError, RecursionError) as exc:
+        return (
+            f"cannot resolve start record for {agent_name} ({exc}); "
+            "fix the configuration before switching managed_start off"
+        )
+    record_file = start_record.record_path(paths.state_dir, agent_name)
+    holder = ExitStack() if lock_stack is None else lock_stack
+    try:
+        holder.enter_context(start_record.start_lock(paths.state_dir, agent_name, wait=0.0))
+    except StartBusyError:
+        return f"a start of {agent_name} is still running; run sync again in a few minutes"
+    except (OSError, ValueError) as exc:
+        return (
+            f"cannot lock start directory for {agent_name} ({exc}); "
+            "check permissions before switching managed_start off"
+        )
+    try:
+        try:
+            existing = start_record.load(paths.state_dir, agent_name)
+        except (OSError, ValueError, RecursionError) as exc:
+            return (
+                f"start record {record_file} is unreadable ({exc}); inspect it and move it aside "
+                "only after confirming no agent session is running"
+            )
+        if existing is None or not is_active(existing):
+            return None
+        return _active_switch_off_blocker(
+            agent_name, record_file, existing, resolved_config, paths, is_service=is_service
+        )
+    finally:
+        if lock_stack is None:
+            holder.close()
+
+
+def _load_for_run(
+    args: argparse.Namespace,
+    config_path: Path,
+    paths: _common.ClockPaths,
+    *,
+    is_service: bool,
+) -> tuple[StartTarget, SyncSettings, Agent, Path] | StartReply:
+    if args.finish is not None:
+        try:
+            existing_rec = start_record.load(paths.state_dir, args.agent)
+        except (OSError, ValueError, RecursionError):
+            existing_rec = None
+        return _load_target(
+            args.agent,
+            config_path,
+            paths,
+            is_service=is_service,
+            for_new_start=False,
+            harness_override=existing_rec.harness if existing_rec is not None else None,
+        )
+    return _load_target(args.agent, config_path, paths, is_service=is_service, wake=args.wake)
+
+
 def run_start(args: argparse.Namespace) -> int:
     request_id: str | None = None
     wake_request = None
@@ -830,9 +1114,10 @@ def run_start(args: argparse.Namespace) -> int:
     try:
         try:
             config_path, paths, is_service = _resolve_paths(args.config)
-            target, settings, _agent, config_path = _load_target(
-                args.agent, config_path, paths, is_service=is_service
-            )
+            loaded = _load_for_run(args, config_path, paths, is_service=is_service)
+            if isinstance(loaded, StartReply):
+                return _emit(loaded, wake=args.wake, as_json=args.json, request_id=request_id)
+            target, settings, _agent, config_path = loaded
         except (FileNotFoundError, IsADirectoryError, NotADirectoryError) as exc:
             reply = StartReply(
                 "failed",
@@ -840,7 +1125,14 @@ def run_start(args: argparse.Namespace) -> int:
                 message=safe_message(str(exc) or type(exc).__name__),
             )
             return _emit(reply, wake=args.wake, as_json=args.json, request_id=request_id)
-        deps = _make_deps(settings, config_path, paths, target)
+        recheck = (
+            None
+            if args.finish is not None
+            else _make_recheck(
+                args.agent, config_path, paths, is_service=is_service, wake=args.wake
+            )
+        )
+        deps = _make_deps(settings, config_path, paths, target, recheck_target=recheck)
         if args.finish is not None:
             if args.pane_pid is None or args.server_pid is None:
                 return _emit(

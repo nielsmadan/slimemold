@@ -2,11 +2,14 @@ import json
 import os
 import time
 import tomllib
+from collections.abc import Iterator
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 
 import pytest
 
 from slimemold.cli import main
+from slimemold.config import sync as sync_mod
 from slimemold.config.service_policy import ClockPolicy
 from slimemold.config.sync import (
     BEGIN,
@@ -21,7 +24,8 @@ from slimemold.config.sync import (
     merge_config,
     render,
 )
-from slimemold.providers import provider_out
+from slimemold.providers import provider_out, provider_record, provider_return
+from slimemold.runtime.files import replace_file as real_replace_file
 from slimemold.runtime.layout import load_agents, parse_agent
 from slimemold.runtime.store import NAME, read
 
@@ -1208,3 +1212,410 @@ def test_a_config_needs_a_launcher_file_or_wrappers(config: Path) -> None:
 )
 def test_operands_are_read_from_a_launch_command(prefix: list[str]) -> None:
     assert launch_operands([*prefix, "m", "high", "/p.md"]) == ("m", "high", "/p.md")
+
+
+def _program_with_start(base: Path, *, include_start: bool = True) -> Path:
+    program = stable_program(base)
+    if include_start:
+        commands = program.resolve().parents[1] / "lib/python3.13/site-packages/slimemold/commands"
+        save(commands / "start.py", "")
+    return program
+
+
+@pytest.fixture
+def managed_config(tmp_path: Path) -> Path:
+    path = tmp_path / "config/slimemold/config.toml"
+    save(
+        path,
+        """agents_dir = "agents"
+prompt_dir = "prompt files"
+wrapper_dir = "wrap"
+bellhop_config = "../bellhop/config.toml"
+default_cwd = "work"
+[homes]
+claude = "harness/claude"
+codex = "harness/codex"
+pi = "harness/pi"
+""",
+    )
+    return path
+
+
+def test_parse_agent_managed_start_validation() -> None:
+    assert parse_agent("a", MANIFEST, []).managed_start is False
+    assert parse_agent("a", MANIFEST + "managed_start = true\n", []).managed_start is True
+    assert parse_agent("a", MANIFEST + "managed_start = false\n", []).managed_start is False
+    with pytest.raises(ValueError, match="managed_start: expected a boolean"):
+        parse_agent("a", MANIFEST + 'managed_start = "yes"\n', [])
+
+
+def test_sync_unconfigured_writes_identical_output_and_never_probes_bellhop(
+    config: Path,
+) -> None:
+    base = config.parent
+    save(base / "agents/demo/agent.toml", MANIFEST)
+    without_wrappers(config, 'program = "stable/slimemold"\n')
+    _program_with_start(base, include_start=False)
+    probed: list[str] = []
+    settled: list[str] = []
+
+    def fail_probe() -> tuple[str, str]:
+        probed.append("probe")
+        return "unsupported", "no"
+
+    def fail_settle(name: str, _cfg: Path, _stack: object) -> str | None:
+        settled.append(name)
+        return "should not run"
+
+    provider_out.sync_available(
+        config,
+        time.time,
+        check_wake_ability=fail_probe,
+        settle_managed=fail_settle,
+    )
+    rendered_text = (base / "bellhop.toml").read_text(encoding="utf-8")
+    settings = load_settings(config)
+    agents = load_agents(settings.agents_dir)
+    expected = render(settings, agents, lambda a: a.own, {}, time.time())
+    assert expected.bellhop is None
+    assert "wake_command" not in rendered_text
+    assert probed == [] and settled == []
+    assert main(["sync", "--config", str(config)]) == 0
+    assert (base / "bellhop.toml").read_text(encoding="utf-8") == rendered_text
+
+
+def test_sync_refuses_managed_start_with_wrapper_dir(config: Path) -> None:
+    base = config.parent
+    save(base / "agents/demo/agent.toml", MANIFEST + "managed_start = true\n")
+    bellhop = base / "bellhop.toml"
+    save(bellhop, "# unchanged\n")
+    with pytest.raises(ValueError, match="requires launcher_file"):
+        provider_out.sync_available(
+            config,
+            time.time,
+            check_wake_ability=lambda: pytest.fail("must not probe"),
+        )
+    assert bellhop.read_text(encoding="utf-8") == "# unchanged\n"
+
+
+def test_sync_refuses_managed_start_with_mismatched_bellhop_config(config: Path) -> None:
+    base = config.parent
+    save(base / "agents/demo/agent.toml", MANIFEST + "managed_start = true\n")
+    without_wrappers(config, 'program = "stable/slimemold"\n')
+    _program_with_start(base)
+    bellhop = base / "bellhop.toml"
+    save(bellhop, "# unchanged\n")
+    with pytest.raises(ValueError, match="bellhop_config does not match"):
+        provider_out.sync_available(
+            config,
+            time.time,
+            check_wake_ability=lambda: pytest.fail("must not probe before bellhop_config check"),
+        )
+    assert bellhop.read_text(encoding="utf-8") == "# unchanged\n"
+
+
+@pytest.mark.parametrize("ability", ["unsupported", "unknown"])
+def test_sync_refuses_switching_on_when_bellhop_lacks_ability(
+    managed_config: Path, ability: str
+) -> None:
+    base = managed_config.parent
+    save(base / "agents/demo/agent.toml", MANIFEST + "managed_start = true\n")
+    without_wrappers(managed_config, 'program = "stable/slimemold"\n')
+    _program_with_start(base)
+    bellhop = base.parent / "bellhop/config.toml"
+    save(bellhop, "# unchanged\n")
+
+    match = "version string alone does not identify it" if ability == "unsupported" else "unknown"
+    with pytest.raises(ValueError, match=match):
+        provider_out.sync_available(
+            managed_config,
+            time.time,
+            check_wake_ability=lambda: (ability, "detail"),
+        )
+    assert bellhop.read_text(encoding="utf-8") == "# unchanged\n"
+
+
+def test_sync_refuses_switching_on_when_program_lacks_start_command(managed_config: Path) -> None:
+    base = managed_config.parent
+    save(base / "agents/demo/agent.toml", MANIFEST + "managed_start = true\n")
+    without_wrappers(managed_config, 'program = "stable/slimemold"\n')
+    _program_with_start(base, include_start=False)
+    bellhop = base.parent / "bellhop/config.toml"
+    save(bellhop, "# unchanged\n")
+
+    with pytest.raises(ValueError, match="start"):
+        provider_out.sync_available(
+            managed_config,
+            time.time,
+            check_wake_ability=lambda: pytest.fail("must not probe before checking program"),
+        )
+    assert bellhop.read_text(encoding="utf-8") == "# unchanged\n"
+
+
+def test_sync_managed_start_keeps_codex_commands_stable_link_and_omits_unavailable(
+    managed_config: Path,
+) -> None:
+    base = managed_config.parent
+    bellhop = base.parent / "bellhop/config.toml"
+    save(
+        base / "agents/coder/agent.toml",
+        'harness = "codex"\nmodel = "gpt-5"\neffort = "high"\nmanaged_start = true\n',
+    )
+    without_wrappers(managed_config, 'program = "stable/slimemold"\n')
+    program = _program_with_start(base)
+    probes: list[str] = []
+
+    def probe() -> tuple[str, str]:
+        probes.append("probe")
+        return "supported", "ok"
+
+    provider_out.sync_available(
+        managed_config,
+        time.time,
+        check_wake_ability=probe,
+        settle_managed=lambda _name, _cfg, _stack: pytest.fail("switching on must not settle"),
+    )
+    assert probes == ["probe"]
+    entry = tomllib.loads(bellhop.read_text(encoding="utf-8"))["agents"]["coder"]
+    assert entry["wake_command"] == [
+        str(program),
+        "start",
+        "--config",
+        str(managed_config.absolute()),
+        "--wake",
+        "coder",
+    ]
+    assert "versions/1" not in entry["wake_command"][0]
+    assert "command" in entry and "server_command" in entry and "unavailable" not in entry
+    engines = json.loads((base / "provider-out.engines.json").read_text(encoding="utf-8"))
+    assert engines["coder"][-1][1] == "openai"
+
+    # Re-sync while already managed does not probe Bellhop again.
+    provider_out.sync_available(managed_config, time.time, check_wake_ability=probe)
+    assert probes == ["probe"]
+
+    # Provider outage omits command/server_command AND omits unavailable while keeping wake_command.
+    until = int(time.time()) + 3600
+    provider_out.take_out(provider_out.Source(managed_config, time.time), "openai", until, "clock")
+    held_entry = tomllib.loads(bellhop.read_text(encoding="utf-8"))["agents"]["coder"]
+    assert held_entry["wake_command"] == entry["wake_command"]
+    assert "command" not in held_entry and "server_command" not in held_entry
+    assert "unavailable" not in held_entry
+
+    # provider_return.put_back restores command/server_command, keeps wake_command, no unavailable.
+    expired = int(time.time()) - 10
+    provider_record.save(
+        base,
+        provider_record.Record(
+            {"openai": provider_record.Outage(expired, expired - 60, "clock")},
+            {},
+            {"coder": ["openai"]},
+        ),
+    )
+    provider_return.put_back(base, bellhop, time.time, lambda _n: {})
+    back_entry = tomllib.loads(bellhop.read_text(encoding="utf-8"))["agents"]["coder"]
+    assert back_entry["wake_command"] == entry["wake_command"]
+    assert "command" in back_entry and "server_command" in back_entry
+    assert "unavailable" not in back_entry
+
+    # Switching off refuses when unsettled and succeeds without probing Bellhop once settled.
+    save(
+        base / "agents/coder/agent.toml",
+        'harness = "codex"\nmodel = "gpt-5"\neffort = "high"\nmanaged_start = false\n',
+    )
+    before_off = bellhop.read_text(encoding="utf-8")
+    with pytest.raises(ValueError, match="still running"):
+        provider_out.sync_available(
+            managed_config,
+            time.time,
+            check_wake_ability=probe,
+            settle_managed=lambda name, _cfg, _stack: f"a start of {name} is still running",
+        )
+    assert bellhop.read_text(encoding="utf-8") == before_off
+    assert probes == ["probe"]
+
+    provider_out.sync_available(
+        managed_config,
+        time.time,
+        check_wake_ability=probe,
+        settle_managed=lambda _name, _cfg, _stack: None,
+    )
+    assert probes == ["probe"]
+    assert (
+        "wake_command" not in tomllib.loads(bellhop.read_text(encoding="utf-8"))["agents"]["coder"]
+    )
+
+
+def test_sync_holds_lock_across_write_and_is_atomic_across_agents(
+    managed_config: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    base = managed_config.parent
+    bellhop = base.parent / "bellhop/config.toml"
+    save(base / "agents/alpha/agent.toml", MANIFEST + "managed_start = true\n")
+    save(base / "agents/beta/agent.toml", MANIFEST + "managed_start = true\n")
+    without_wrappers(managed_config, 'program = "stable/slimemold"\n')
+    _program_with_start(base)
+    provider_out.sync_available(
+        managed_config, time.time, check_wake_ability=lambda: ("supported", "ok")
+    )
+
+    # Switching off refuses whole sync if second agent is blocked; first stays unchanged.
+    save(base / "agents/alpha/agent.toml", MANIFEST + "managed_start = false\n")
+    save(base / "agents/beta/agent.toml", MANIFEST + "managed_start = false\n")
+    before = bellhop.read_text(encoding="utf-8")
+    monkeypatch.setattr(
+        "slimemold.commands.start.switch_off_blocker",
+        lambda name, _cfg, _stack=None: (
+            f"a start of {name} is still running" if name == "beta" else None
+        ),
+    )
+    assert main(["sync", "--config", str(managed_config)]) == 1
+    assert "beta" in capsys.readouterr().err
+    assert bellhop.read_text(encoding="utf-8") == before
+
+    # Lock entered on switch-off stays held while bellhop.toml is replaced.
+    events: list[str] = []
+
+    @contextmanager
+    def tracked_lock(name: str) -> Iterator[None]:
+        events.append(f"lock:{name}")
+        try:
+            yield
+        finally:
+            events.append(f"unlock:{name}")
+
+    def tracked_sync_replace(path: Path, text: str, **kw: bool) -> None:
+        if path.resolve() == bellhop.resolve():
+            events.append("write:bellhop")
+        real_replace_file(path, text, **kw)
+
+    monkeypatch.setattr(sync_mod, "replace_file", tracked_sync_replace)
+
+    def acquire(name: str, _cfg: Path, stack: ExitStack) -> str | None:
+        stack.enter_context(tracked_lock(name))
+        return None
+
+    provider_out.sync_available(managed_config, time.time, settle_managed=acquire)
+    assert events.index("lock:alpha") < events.index("lock:beta")
+    assert events.index("lock:alpha") < events.index("write:bellhop") < events.index("unlock:alpha")
+    assert events.index("lock:beta") < events.index("write:bellhop") < events.index("unlock:beta")
+
+
+def test_sync_handles_missing_and_crlf_bellhop_and_wrapper_added_later(
+    managed_config: Path,
+) -> None:
+    base = managed_config.parent
+    save(base / "agents/demo/agent.toml", MANIFEST + "managed_start = true\n")
+    without_wrappers(managed_config, 'program = "stable/slimemold"\n')
+    _program_with_start(base)
+    bellhop = base.parent / "bellhop/config.toml"
+    assert not bellhop.exists()
+    provider_out.sync_available(
+        managed_config, time.time, check_wake_ability=lambda: ("supported", "ok")
+    )
+    # CRLF + comment outside managed block still works and does not re-probe.
+    bellhop.write_bytes(b"# comment\r\n" + bellhop.read_text().replace("\n", "\r\n").encode())
+    provider_out.sync_available(
+        managed_config,
+        time.time,
+        check_wake_ability=lambda: pytest.fail("already on must not probe"),
+    )
+    # Adding wrapper_dir while already on refuses cleanly.
+    save(managed_config, 'wrapper_dir = "wrap"\n' + managed_config.read_text())
+    with pytest.raises(ValueError, match="requires launcher_file"):
+        provider_out.sync_available(managed_config, time.time)
+
+
+def test_gone_prompt_moves_handles_removed_wake_command_entry(config: Path) -> None:
+    base = config.parent
+    without_wrappers(config, 'program = "stable/slimemold"\n')
+    program = _program_with_start(base)
+    save(
+        base / "bellhop.toml",
+        f"{BEGIN}\n"
+        "[agents.demo]\n"
+        'harness = "pi"\n'
+        f'cwd = "{base / "work"}"\n'
+        f'wake_command = ["{program}", "start", "--config", "{config}", "--wake", "demo"]\n'
+        f'env = {{ PI_CODING_AGENT_DIR = "{base / "harness/pi"}" }}\n'
+        f"{END}\n",
+    )
+    prompt = base / "prompt files/demo.md"
+    save(prompt, "generated\n")
+    moves = gone_prompt_moves(
+        load_settings(config), (base / "bellhop.toml").read_text(), [], time.time()
+    )
+    assert len(moves) == 1 and moves[0][0] == prompt
+
+
+def test_sync_removed_agent_with_wake_command_moves_prompt_without_probing_or_settling(
+    config: Path,
+) -> None:
+    base = config.parent
+    save(base / "agents/kept/agent.toml", MANIFEST)
+    without_wrappers(config, 'program = "stable/slimemold"\n')
+    program = _program_with_start(base)
+    save(
+        base / "bellhop.toml",
+        f"{BEGIN}\n"
+        "[agents.old]\n"
+        'harness = "pi"\n'
+        f'cwd = "{base / "work"}"\n'
+        f'wake_command = ["{program}", "start", "--config", "{config}", "--wake", "old"]\n'
+        f'env = {{ PI_CODING_AGENT_DIR = "{base / "harness/pi"}" }}\n'
+        f"{END}\n",
+    )
+    prompt = base / "prompt files/old.md"
+    save(prompt, "generated\n")
+
+    synced = provider_out.sync_available(
+        config,
+        time.time,
+        check_wake_ability=lambda: pytest.fail("removed agent must not probe"),
+        settle_managed=lambda _name, _cfg, _stack: pytest.fail("removed agent must not settle"),
+    )
+    assert "old" not in tomllib.loads((base / "bellhop.toml").read_text())["agents"]
+    assert not prompt.exists()
+    assert synced.moved_prompts == (prompt,)
+    moved = list((base / "prompt files" / GONE_DIR).glob("old-*/old.md"))
+    assert len(moved) == 1
+
+
+def test_downgraded_program_refuses_sync_and_take_out_with_rollback_hint(
+    managed_config: Path,
+) -> None:
+    base = managed_config.parent
+    bellhop = base.parent / "bellhop/config.toml"
+    save(
+        base / "agents/coder/agent.toml",
+        'harness = "codex"\nmodel = "gpt-5"\neffort = "high"\nmanaged_start = true\n',
+    )
+    without_wrappers(managed_config, 'program = "stable/slimemold"\n')
+    program = _program_with_start(base)
+    provider_out.sync_available(
+        managed_config, time.time, check_wake_ability=lambda: ("supported", "ok")
+    )
+    before_bellhop = bellhop.read_text(encoding="utf-8")
+    record_file = base / "provider-out.json"
+    before_record = record_file.read_text(encoding="utf-8") if record_file.exists() else None
+
+    start_py = (
+        program.resolve().parents[1] / "lib/python3.13/site-packages/slimemold/commands/start.py"
+    )
+    start_py.unlink()
+
+    hint = "set managed_start = false and sync with the newer build first"
+    with pytest.raises(ValueError, match=hint):
+        provider_out.sync_available(managed_config, time.time)
+    assert bellhop.read_text(encoding="utf-8") == before_bellhop
+
+    with pytest.raises(ValueError, match=hint):
+        provider_out.take_out(
+            provider_out.Source(managed_config, time.time),
+            "openai",
+            int(time.time()) + 3600,
+            "clock",
+        )
+    assert bellhop.read_text(encoding="utf-8") == before_bellhop
+    after_record = record_file.read_text(encoding="utf-8") if record_file.exists() else None
+    assert after_record == before_record
