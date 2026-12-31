@@ -229,8 +229,7 @@ slimemold pr claim https://github.com/owner/garden/pull/16
 Slime Mold identifies the caller from its live Bellhop binding and writes the claim to `claims.json`
 in the clock state directory. A claim routes findings; it approves nothing. In a repository with a
 `lead`, a dispatched worker runs `slimemold pr claim <url>` (or `slimemold spore claim <url>`) to
-link the pull request to its attempt; see [Spores and levels](spores-and-levels.md) and
-[Claiming pull requests](../reference.md#claiming-pull-requests).
+link the pull request to its attempt; see [Spores and levels](spores-and-levels.md).
 
 ## 4. Reminders and making it quieter
 
@@ -311,14 +310,11 @@ State files under `~/.local/state/slimemold/clock/` (`poll.json`, `poll-cancelle
 ### Related pages and sections not repeated here
 
 - Idle workers and silent workers (`worker-idle`, `worker-silent`) are covered in
-  [Spores and levels](spores-and-levels.md#2-when-a-spore-stalls-stays-quiet-or-has-to-be-dropped)
-  (and in full in [Idle workers](../reference.md#idle-workers) and
-  [Silent workers](../reference.md#silent-workers)).
+  [Spores and levels](spores-and-levels.md#2-when-a-spore-stalls-stays-quiet-or-has-to-be-dropped).
 - Waiting tasks, ready tasks and stalled tasks (`task-pickup`, `ready-task`, `stalled-task`) are on
   [Tasks and open work](tasks-and-open-work.md).
 - Daily digest layout is in
-  [Alerts and the daily digest](alerts-and-the-daily-digest.md#3-get-one-summary-a-day) (and in
-  full in [Daily digest](../reference.md#daily-digest)).
+  [Alerts and the daily digest](alerts-and-the-daily-digest.md#3-get-one-summary-a-day).
 - Clock service setup and `recipients.toml` are in
   [Schedules and the clock](schedules-and-the-clock.md) and [Clock service](../clock-service.md).
 
@@ -358,7 +354,10 @@ Per-repository keys under `[repo."owner/name"]`:
 | `ignored_workflows` | no | `[]` | Distinct workflow normalized names or workflow file paths to leave out |
 
 Two repositories may not share the same short name under different owners (`alert keys would collide`).
-Unknown keys refuse the entire `poll.toml`.
+Unknown keys refuse the entire `poll.toml`. In a `steward` repository, `requested = "after"`
+(default) asks an agent review before notifying `maintainer`, while `requested = "alone"` asks no
+agent and notifies `maintainer` once checks pass. Under `review = "author"`, it behaves like
+`requested = "alone"` for `maintainer`, so remove any `requested` line from that repository.
 
 ### Every finding `kind`
 
@@ -501,11 +500,13 @@ same block (before the first blank line) must also begin with literal `Yes` or `
 
 First complete poll per repo baselines current merges. The poll does not verify review history.
 Missing descriptions count as unreadable. If the heavier query fails, the poll falls back to the
-simpler query if time remains (pull list query -> reviewed-merges query -> ordinary query). State
-lives in `reviewed-merges.json`; failures emit `reviewed-merges-error`. Removing the file disables
-collection and drops the list on the next poll. See
-[Reviewed merge summaries](../reference.md#reviewed-merge-summaries) for digest interaction and
-same-second merge limits.
+simpler query if time remains (pull list query -> reviewed-merges query -> ordinary query; an
+unreachable GitHub skips straight to the ordinary one). If two PRs in one repository merge in the
+same second and the second is first seen in a later poll, the ordinary merge notice and this list
+both miss that second PR. State lives in `reviewed-merges.json`; failures emit
+`reviewed-merges-error`. Removing the file disables collection and drops the list on the next poll.
+See [Alerts and the daily digest](alerts-and-the-daily-digest.md#3-get-one-summary-a-day) for the
+digest layout.
 
 ### Pull request list
 
@@ -537,7 +538,9 @@ missing/unreadable:
 - `complete` is `false` on failed/timed-out/cut reads or missing listing fields (retaining the last
   good read).
 - Query fallback keeps findings working if GitHub refuses the heavier query (`listing-unread`,
-  `pulls-error`). Control characters in text are replaced with spaces.
+  `pulls-error`). By GitHub's rate-limit formula the pull-list query costs 235 requests' worth
+  instead of 204 (still 2 points per repository), and 3,321 nodes instead of 3,141. Control
+  characters in text are replaced with spaces.
 
 `waiting_for` matches the first case that holds:
 
@@ -573,8 +576,22 @@ poll's last read of that repository, and **stale** when quiet, unparked and not 
   the recipient list; skips PRs on incomplete reads or with `unknown` checks. Retried on 2 more runs
   before failing on the 3rd. Tracked in `poll-stale.json` under `stale.lock` (1 MiB cap; unreadable
   fails with `stale-nudge-error`).
-- **Digest and rollback:** see [In the digest](../reference.md#in-the-digest) and
-  [Going back](../reference.md#going-back).
+- **Digest:** while `stale-pulls.toml` exists, the digest has one part for stale and parked pull
+  requests (300 characters total, taking 150 from the plan and 150 from what comes next; lines cut
+  at 80 characters). This one is at its limit:
+
+  ```text
+  Open without progress:
+  gadgets#12: 9 days, alder
+  widgets#3: 6 days, no agent, read 30h ago
+  gadgets#15: 4 days, alder
+  gadgets#9: 14 days, birch, parked: waits for the upstream release that fixes th…
+  and 3 more parked
+  ```
+
+- **Rollback:** older builds ignore `stale-pulls.toml`, `parked.json`, `poll-stale.json` and
+  `stale.lock`, but refuse a definitions commit or manifest containing `rules/stale-pulls.toml`
+  (see [Updating and rolling back](updating-and-rolling-back.md#4-before-going-back-over-several-versions)).
 
 ### Dependency updates
 
@@ -611,7 +628,8 @@ notify = true
 - **Query size:** 50 most recently updated open PRs, 20 review requests and 20 latest reviews per
   PR. Overflow prints `incomplete` (`more_open` or `unread`, omitting findings for `unread` PRs).
 - **Check suites and cancelled checks:** a `STARTUP_FAILURE` suite on `push` or `pull_request` (not
-  tag pushes) counts as failed checks even with no check runs. A commit whose only unsuccessful
+  tag pushes, and not other triggers such as `pull_request_target`) counts as failed checks even
+  with no check runs. A commit whose only unsuccessful
   checks are cancelled counts as running while a workflow runs and on the first poll after; a
   second poll still seeing it reports failed.
 - **Withheld checks:** if GitHub returns `statusCheckRollup: null` with a `FORBIDDEN` error on that
@@ -645,15 +663,37 @@ the lead/claimant instead). All must hold in the same run:
 - exactly one open (neither dropped nor finished) claiming attempt, dispatched by the repo `lead`
   or the claiming owner, verified ready;
 - all pinned launch processes still alive with matching start times and parents;
-- unique Callboard handle route matching `hooklinesinker sessions`, no colliding Bellhop agent, and
+- unique Callboard handle route matching `hooklinesinker sessions`, no colliding agent in
+  `bellhop agents --read-only`, and
   `bellhop sessions --read-only --session <id>` shows it reachable and unbound on its own transport;
 - dispatch store and Callboard route unchanged; not paused; within the worker share (1/4 of the 60 s
   send budget, 5 s per command).
 
-Ledger and keys live in `poll-workers.json`. See
-[A spore's own pull request](../reference.md#a-spores-own-pull-request) for the full Bellhop status
-table, `worker-to-lead` / `worker-deferred` reasons, and limits (both may hear, not handed back if
-worker exits after delivery, withdrawn message may still land).
+Ledger and keys live in `poll-workers.json` (an entry goes when its finding leaves the queue, and
+the file goes with the last entry).
+
+| Bellhop says | The finding |
+| --- | --- |
+| `sent` or `confirmed`, to that exact session and under that key | delivered (`sent` row with `worker` handle and `key` for `slimemold trace`) |
+| `sent` with detail `outcome unknown` | goes to the lead |
+| `pending` or `sending` | waits without counting (`worker-waiting`); later runs poll `bellhop status <id>` and never resend |
+| `failed` or other state, mismatched target/key, or conflicting key warning | goes to the lead |
+| usage error (such as Bellhop without `--session-only`) | goes to the lead |
+| other error with nothing stored, or no answer | counts as a doubt |
+
+- **Immediate lead fallback (`worker-to-lead`):** another lead dispatched the holder, Claude or
+  Antigravity runtime, dropped/finished attempt, exited pinned process, missing claim or another
+  attempt holding the PR while Bellhop holds the message, or Bellhop no longer knows a held message.
+- **Deferred doubts (`worker-deferred`):** any other doubt (including unreadable dispatch store or
+  failed check) waits for the next run; the third doubt sends to the lead as `worker-to-lead`.
+- **Ledger errors:** an unreadable `poll-workers.json` starts empty (`worker-ledger-unread`, so a
+  finding may be offered once more or sent again under a new key). If the key cannot be saved, the
+  finding goes to the lead unsent; an unwritable file at the end fails the run as
+  `worker-ledger-unwritten`.
+- **Limits:** both the lead and the worker may hear if the lead is told while Bellhop still holds
+  the message or the holder exits around the push; a finding delivered to a worker that later ends
+  without acting is not handed back to the lead; a finding withdrawn while Bellhop held its message
+  can still reach the worker.
 
 ## Where to go next
 
@@ -668,5 +708,4 @@ worker exits after delivery, withdrawn message may still land).
 - [Alerts and the daily digest](alerts-and-the-daily-digest.md): alerts and daily digest summaries.
 - [Health, history and the watchdog](health-history-and-the-watchdog.md): read logs and trace
   triggers.
-- [All guides](README.md): planned and ready guides.
-- [GitHub poll](../reference.md#github-poll): complete reference source.
+- [All guides](README.md): the complete list of user guides.

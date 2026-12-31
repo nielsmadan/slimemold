@@ -99,7 +99,7 @@ What to do when a check fails:
   `/etc/slimemold/clock.toml`, `recipients.toml`, or `/etc/slimemold/clock-service.toml`). If it
   reports `recipients.toml: missing, and the administrator's policy has no list`, either add
   `clock_recipients = ["gardener"]` to `/etc/slimemold/clock.toml` (as in section 3) or install
-  `rules/recipients.toml` (see [`docs/reference.md#the-recipient-list`](../reference.md#the-recipient-list)).
+  `rules/recipients.toml` (see [Configuration files](configuration-files.md#recipientstoml)).
 - `store_opens`: check permissions on `~/.local/state/slimemold/clock/history.sqlite3` (must be a
   regular rollback-journal SQLite file, not a symlink or WAL database). Before any run history exists,
   it reports `no run history yet; it can be created`; afterwards it reports `run history is readable
@@ -405,7 +405,7 @@ history.
 
 ## In full
 
-Complete reference facts from `docs/reference.md`, `docs/health-contract.md` and `watchdog/`.
+Complete reference facts from the implementation, `docs/health-contract.md` and `watchdog/`.
 
 ### Run history in full
 
@@ -442,7 +442,7 @@ Table `events`:
 - **Schema:** `PRAGMA user_version = 1`. Unknown schema or unreadable store leaves the file intact,
   logs a `store` error on stderr, and exits `1`.
 
-See [`docs/reference.md#run-history`](../reference.md#run-history).
+See [Commands](commands.md#health).
 
 ### Querying `log`, `status` and `trace` in full
 
@@ -465,8 +465,7 @@ if the store or cursor cannot be read.
   affected `links` list to `null` with a warning; a sent nudge with no recorded Callboard receipt
   also returns `callboard_message_ids: null` with a warning.
 
-See [`docs/reference.md#querying-the-log`](../reference.md#querying-the-log) and
-[`docs/reference.md#status-and-trigger-traces`](../reference.md#status-and-trigger-traces).
+See [Commands](commands.md#log), [Commands](commands.md#status) and [Commands](commands.md#trace).
 
 ### Health and self-check documents in full
 

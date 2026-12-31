@@ -154,7 +154,8 @@ Type to narrow by name, move with `Up`/`Down` (or `Ctrl-P`/`Ctrl-N`), press `Ent
 
 When standard output is not a terminal, or `TERM` is `dumb` or unset (standard input must still be a
 terminal), `slimemold attach` prints a numbered menu that also includes spores and other unmanaged
-sessions. Type the number and press `Enter`.
+sessions (adding a `CONVERSATION` column when attach choices collide). Type the number and press
+`Enter`.
 
 ### If the agent is not running
 
@@ -175,8 +176,9 @@ starts are paused or cannot be checked, when another `attach` start, `cycle` com
 holds the lock, when the agent waits for its provider, when a clock launch or restart for an agent
 on the recipient list is in its window (5 minutes before to 6 minutes after, or up to 36 minutes
 after for an issued restart), when an earlier or interrupted `slimemold restart` of it is
-unfinished, or when Bellhop's binding is unclear. The start fails with exit 3, times out with exit 4
-(check `slimemold sessions`, it may still come up), and exits 130 on `Ctrl-C`.
+unfinished, or when Bellhop's binding is unclear. If Bellhop had already started the session,
+`attach-start` logs `found-running` with `found_cause`. The start fails with exit 3, times out with
+exit 4 (check `slimemold sessions`, it may still come up), and exits 130 on `Ctrl-C`.
 
 ### Other names `attach` accepts
 
@@ -184,7 +186,7 @@ unfinished, or when Bellhop's binding is unclear. The start fails with exit 3, t
   session name), or pick it from the numbered menu.
 - **A project name:** if `tasks.toml` beside your sync config maps projects to agents under
   `[recipients]`, `slimemold attach PROJECT` resolves to that agent (including with `--fork` and
-  `--side`). It must be a complete [waiting-tasks](../reference.md#waiting-tasks) file, and placing
+  `--side`). It must be a complete [waiting-tasks](configuration-files.md#taskstoml) file, and placing
   it there turns on waiting-tasks checks. For plain `attach`, an exact agent name or attachable
   session wins over a project name; for `--fork` and `--side`, an exact agent name wins.
 
@@ -236,14 +238,35 @@ slimemold attach gardener --fork --new
 ```
 
 **You also need** [Ringleader](https://github.com/nielsmadan/ringleader) (`rl`) on your `PATH` (or
-named under `[fork]` in `config.toml`), and `node` on the launcher's `PATH` for Pi. Codex forks
-refuse the effort `persistent` and refuse `CODEX_SQLITE_HOME` / `sqlite_home`. Antigravity sessions
-themselves cannot be forked (an agent currently on Antigravity falls back to its newest earlier
-Claude Code, Codex or Pi session, if it has one).
+named under `[fork]` in `config.toml`; default verified-targets cache is `verified-targets.json`),
+and `node` on the launcher's `PATH` for Pi. Codex forks refuse the effort `persistent` and refuse
+`CODEX_SQLITE_HOME` / `sqlite_home`. Compressed `.jsonl.zst` transcripts are refused. Antigravity
+sessions themselves cannot be forked (an agent currently on Antigravity falls back to its newest
+earlier Claude Code, Codex or Pi session, if it has one).
 
-For creating a fork from a Ringleader receipt directly, see
-[`slimemold fork start`](../reference.md#fork-a-session). For all fallback, exclusion and refusal
-rules, see [Attaching to a copy of an agent](../reference.md#attaching-to-a-copy-of-an-agent).
+`attach` also reads a private snapshot of Callboard's database when it has a nonempty write-ahead
+log (256 MiB limit on the database and log together); if they exceed that limit, use `tmux`
+directly.
+
+For creating a fork from a Ringleader receipt (`version: 1`, `harness`: `"claude-code"`, `"codex"`,
+or `"pi"`) directly, see [`slimemold fork start`](commands.md#fork-start). When choosing a conversation to copy, `attach --fork`
+tries up to 10 archived ended sessions via `rl session locate --source <harness> <id> --json`, joins
+Codex `history_base` rollouts (reading `state_5.sqlite` `threads.model_provider` first and falling
+back to `session_meta.model_provider` for an archived ended session whose row is gone), retries
+`rl doctor --verify-conversion` once on `! ` warnings, and checks `rl data exclusions --check`
+before opening (retrying once on `registry_busy` and accepting `already_created` idempotently). It
+passes `XDG_DATA_HOME` and refuses `CODEX_SQLITE_HOME`. `fork start` returns one JSON refusal
+(`invalid_request` exit 2; `paused` exit 75; `start_unavailable` exit 69; `invalid_receipt`,
+`launcher_unusable`, `tmux_unavailable`, `state_unusable`, `busy` exit 1 — all eight retryable
+without starting — and terminal exit 1 codes `start_failed`, `fork_gone`, `receipt_changed`,
+`other_server`, `unsure`). Fork and side-session records stay `schema_version` 1 in
+`~/.local/state/slimemold/clock/fork-starts/` (ignoring `XDG_STATE_HOME` and `HOME` in the calling
+shell; keep it so a second call never starts a duplicate session) and `side-sessions/`, with
+monotonic `counters.json` files (ignored by older builds; damaged file refused).
+
+For Codex forks, `effort = "ultra"` maps to the wire value and `--notice-file` is capped at 256 KiB
+UTF-8; `models_cache.json` supplies `notice.model_migrations` when present. Pi forks pass
+`--slimemold-exact-model` and `--slimemold-fork-ready` (3-second startup check).
 
 ## 5. Open a fresh session beside an agent
 
@@ -256,10 +279,11 @@ Side session gardener-go-1-spring-beds of gardener. Topic: spring-beds
 ```
 
 `attach --side` starts a fresh, empty session with `gardener`'s prompt file, model and effort, in a
-tmux session named `gardener-go-<number>` (plus the slugged topic if you pass `--topic`, which takes
-up to 120 printable characters on one line; the session name is capped at 40 characters). Unlike
-`--fork`, it copies no conversation, needs no Ringleader, and works whether or not `gardener` is
-running.
+tmux session named `NAME-go-<number>` (or `NAME-go-<number>-<topic>` with `--topic`, e.g.
+`lead-a-go-4` or `lead-a-go-4-backups`; `--topic` takes up to 120 printable characters on one line;
+the session name is capped at 40 characters and the prefix at 24 characters, dropping hyphens from
+`go-<digits>`/`fork-<digits>` to avoid collisions). Unlike `--fork`, it copies no conversation, needs
+no Ringleader, and works whether or not `gardener` is running.
 
 The session is told its own name towards other agents, that `gardener` does not hear what is said
 there, and that it must never join, answer or send as `gardener`. Every call opens a new side
@@ -274,9 +298,15 @@ done, exit with the agent program's own exit command (for example `/exit` in Cla
 Antigravity and refuses without a terminal, when starts are paused, or when called from inside an
 agent session.
 
-Forgotten side sessions and forks stay open unless you configure `attached-idle.toml` beside your
-sync config; see
-[Ending idle side sessions and forks](../reference.md#ending-idle-side-sessions-and-forks).
+Forgotten side sessions and forks stay open unless you configure
+[`attached-idle.toml`](configuration-files.md#attached-idletoml) beside your sync config. When set,
+`exclusion_command` receives `{session}` as `<harness>:<session ID>` (closed stdin, 5 s timeout,
+expecting `{"excluded": true|false}`; failure treats the session as `unclear` without capturing the
+pane). Only sessions carrying the `@slimemold_fork` pane mark are eligible. Missing `lastPromptAt`
+fields, `awaitingUser = true`, or active `backgroundTasks`/`scheduledWakeups` hold closure, and
+Claude dim suggestions (SGR 2) are ignored with an `if-shell` guard. Ordinary `ended` and `unclear`
+notices are recorded under `attached-idle-events` in `digest.json` (state in
+`attached-idle.json` under `attached-idle.lock`).
 
 ## 6. Restart one agent
 
@@ -320,7 +350,12 @@ that would end it:
 Add `--json` for one JSON document on standard output (progress goes to standard error). Exit codes:
 0 all done (or preview), 1 failure, 2 refused (nothing done), 3 not finished (some agent is
 `not restarted`, `not back` or `not reached`), 130 interrupted. `restart` refuses while starts are
-paused.
+paused. Forced ends are recorded in `restart.forced.json`; `slimemold log` logs `restart-request`
+(`ending`, `asked_by`) and `restart-result`. After interruption, `--all` skips agents restarted
+within the last hour; an applied service tick takes over killed runs from `restart.json` within 30
+minutes. One group holds the clock lock for at most 25 minutes; a pause ends waits within seconds.
+An agent that opens a new session inside the same process (such as a clear command) reports
+`not restarted`.
 
 ### Without the recipient list (two commands)
 
@@ -353,10 +388,7 @@ it can start again later. To stop everything and keep it stopped, follow
   the fleet back.
 - [Schedules and the clock](schedules-and-the-clock.md): `wake`, `restart`, the recipient list,
   nudges, and running the clock as a service.
-- [All guides](README.md): spores, alerts and the rest of the planned pages.
-- [At the terminal](../reference.md#at-the-terminal): complete details for `sessions`,
-  `sessions --recorded --json`, `attach`, `--fork`, `--side` and `attached-idle.toml`.
-- [Restarting an agent now](../reference.md#restarting-an-agent-now): full `restart` rules,
-  ordering, exit codes and recovery.
-- [Fork a session](../reference.md#fork-a-session): `slimemold fork start` and its full refusal
-  table.
+- [All guides](README.md): spores, alerts and the rest of the user guides.
+- [Commands](commands.md): complete options, JSON fields and exit codes for `sessions`, `attach`,
+  `fork start` and `restart`.
+- [Configuration files](configuration-files.md#attached-idletoml): `attached-idle.toml` keys.

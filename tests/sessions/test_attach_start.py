@@ -219,7 +219,7 @@ def test_an_unclear_binding_is_not_started_and_says_what_to_do(
     assert err.startswith(
         f"slimemold attach: alder was not started: its Bellhop binding is unclear ({shown}"
     )
-    assert 'as "An agent that stays unclear" in docs/reference.md describes' in err
+    assert 'as "If an agent stays unclear" in docs/user/pausing-and-stopping.md describes' in err
     assert desk.installed.wire.launches == [] and desk.execs == []
 
 

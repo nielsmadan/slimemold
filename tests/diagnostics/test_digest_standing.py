@@ -87,9 +87,10 @@ def test_the_part_keeps_to_300_characters_and_counts_what_does_not_fit(
     assert len("\n".join(lines)) <= 300
 
 
-def test_the_part_the_reference_shows_is_at_its_limit() -> None:
-    reference = (Path(__file__).parents[2] / "docs/reference.md").read_text()
-    shown = reference.partition("This one is at its limit:\n\n```text\n")[2].partition("\n```")[0]
+def test_the_part_the_guide_shows_is_at_its_limit() -> None:
+    guide = (Path(__file__).parents[2] / "docs/user/github-poll.md").read_text()
+    shown = guide.partition("This one is at its limit:\n\n  ```text\n")[2].partition("\n  ```")[0]
+    shown = "\n".join(line.removeprefix("  ") for line in shown.splitlines())
     reason = "waits for the upstream release that fixes the parser, expected in January"
     stale = (row(12, 9), row(3, 6, repo="owner/widgets", agent=None, read_at=AT - 30 * 3600))
     parked = [row(n, 14, reason, agent="birch") for n in (9, 21, 22, 23)]

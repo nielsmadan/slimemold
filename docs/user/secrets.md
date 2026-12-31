@@ -437,7 +437,8 @@ Empty `~/first-fleet/bin` and `~/first-fleet/opencode` folders (and any lines wr
 - [Agent programs](agent-programs.md): what differs between Claude Code, Codex, Pi, Antigravity and
   OpenCode, including home variables and login isolation.
 - [Agents](agents.md): edit an agent's instructions, model, effort and memory.
-- [All guides](README.md): the full list of planned and ready pages.
+- [All guides](README.md): the full list of user guides.
 - [The launcher example](../launcher.example.toml): every key of `launcher.toml` with comments.
-- [How the launcher works](../launcher.md) and [The launcher](../reference.md#the-launcher): the
-  three launch stages, custom wrappers, and full specification.
+- [How the launcher works](../launcher.md) and
+  [Configuration files](configuration-files.md#launchertoml): the three launch stages, custom
+  wrappers, and complete key rules.

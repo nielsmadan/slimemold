@@ -162,7 +162,7 @@ def verdict(
     return (
         f"{head}: {back} of {len(final)} agents are running; {open_}. "
         f"{AGAIN} once it is clear. An agent whose state stays unclear has to be "
-        f"checked and started by hand; docs/reference.md says how.{out}"
+        f"checked and started by hand; docs/user/pausing-and-stopping.md says how.{out}"
     )
 
 

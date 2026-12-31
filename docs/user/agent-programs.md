@@ -65,8 +65,8 @@ a leading `-`; the lists in the table are enforced by Slime Mold on forks and si
   to choose a theme, log in, read security notes, and answer the folder-trust prompt (**No** is
   preselected).
 - **Self-exit:** run `slimemold exit` as a standalone shell command. `slimemold.claude_host` checks
-  the Bellhop binding and loopback hooks before sending `SIGTERM` to its child. See
-  [Self-exit on macOS](../reference.md#self-exit-on-macos).
+  the Bellhop binding and loopback hooks before sending `SIGTERM` to its child. Do not pass a second
+  `--settings` argument; set other hooks in normal Claude settings. See [Commands](commands.md#exit).
 - **What does not work:** `save_login` in `nono` is refused (Claude Code has no single login file).
   Checkout paths that produce a Claude session folder name longer than 200 characters are refused in
   `nono` or with `{session_dir}`. A second `--settings` flag is refused by `slimemold.claude_host`.
@@ -95,8 +95,7 @@ a leading `-`; the lists in the table are enforced by Slime Mold on forks and si
 - **Self-exit:** call the native no-argument `slimemold.exit` tool, not a shell command.
   `slimemold.codex_host` wraps both the `app-server` and the remote terminal and refuses unverified
   Codex versions: only `codex-cli 0.172.0` and `codex-cli 0.179.0` are tested and accepted. See
-  [Codex restart isolation](../codex-restart.md) and
-  [Self-exit on macOS](../reference.md#self-exit-on-macos).
+  [Codex restart isolation](../codex-restart.md) and [Commands](commands.md#exit).
 - **What does not work:** the remote Codex UI (`codex-ui`) never receives secrets and never runs the
   injector. `nono` sandboxes and `{session_dir}` are refused because Codex stores sessions by date.
   Command-line flags take no `--name` for standing agents. Unverified `codex-cli` versions fail to
@@ -123,8 +122,11 @@ a leading `-`; the lists in the table are enforced by Slime Mold on forks and si
 - **Self-exit:** run `slimemold exit` as a standalone shell command. Slime Mold's `adapters/pi.ts`
   extension verifies the binding twice and calls `ctx.shutdown()`. For dispatched spores it also
   reads `SLIMEMOLD_SPORE_HANDLE` and `SLIMEMOLD_SPORE_SESSION` and joins Callboard automatically on
-  the first start of the original session (never after resume, fork or reload). See
-  [Self-exit on macOS](../reference.md#self-exit-on-macos).
+  the first start of the original session (never after resume, fork or reload). Find the wheel's
+  extension with
+  `python -c 'from importlib.resources import files; print(files("slimemold") / "adapters/pi.ts")'`.
+  When loading a source checkout or copy instead of the wheel's file, set `SLIMEMOLD_PYTHON` to the
+  absolute Slime Mold interpreter at Pi startup. See [Commands](commands.md#exit).
 - **What does not work:** bare model names without `provider/` are refused. Fork/side initial
   messages cannot begin with `@` (Pi reads `@file` even after `--`).
 
@@ -159,9 +161,50 @@ a leading `-`; the lists in the table are enforced by Slime Mold on forks and si
   under `$XDG_STATE_HOME/slimemold/antigravity-exit` and `antigravity_exit_hook` sends `SIGTERM`
   after the turn finishes idle. It refuses if Antigravity's terminal sandbox hides the process
   list, so permanent agents need `enableTerminalSandbox = false` (for example in
-  `[antigravity.permanent_settings]`). End any running background command or subagent first. See
-  [Self-exit on macOS](../reference.md#self-exit-on-macos) and
-  [the origin handoff protocol](../origin-handoff.md).
+  `[antigravity.permanent_settings]`). End any running background command or subagent first. On
+  `clock-nudge`, open permanent Antigravity launch records whose `(pid, started_at)` is gone get
+  `ended_at` together with `ended_at_observed: true`, and matching
+  `.slimemold-antigravity-permanent-*` startup files are removed without following symlinks.
+  Register `slimemold.antigravity_exit_hook` in `.gemini/config/hooks.json` for `PreInvocation`
+  (records the `lastUserInput` digest on the post-request model call and cancels on
+  `invocationNum == 0` or a changed input digest), `PreToolUse` (cancels if another tool call starts
+  after `slimemold exit`), and `Stop` (schedules a brief 1-second check when
+  `terminationReason == "NO_TOOL_CALL"` and `fullyIdle` is `true`, then re-verifies the request,
+  process, and start time before removing the request and sending `SIGTERM` to that exact `agy`
+  process):
+
+  ```json
+  "slimemold-exit": {
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "/path/to/slimemold/current/bin/python -I -m slimemold.antigravity_exit_hook",
+        "timeout": 5
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": ".*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/path/to/slimemold/current/bin/python -I -m slimemold.antigravity_exit_hook",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "type": "command",
+        "command": "/path/to/slimemold/current/bin/python -I -m slimemold.antigravity_exit_hook",
+        "timeout": 5
+      }
+    ]
+  }
+  ```
+
+  See [Commands](commands.md#exit) and [the origin handoff protocol](../origin-handoff.md).
 - **What does not work:** forks and side sessions are not supported. `nono` sandboxes and
   `{session_dir}` are refused because Antigravity stores sessions by conversation ID. Because
   `HOME` moves to `[antigravity].home`, any tool configuration it expects in your real home must be
@@ -204,8 +247,9 @@ a leading `-`; the lists in the table are enforced by Slime Mold on forks and si
 - [Getting started](getting-started.md): set up your first Claude Code agent and spore.
 - [Agents](agents.md): define agents and change instructions, model, effort and memory.
 - [Secrets](secrets.md): control which environment variables and keys reach each agent program.
-- [All guides](README.md): the full list of planned and ready pages.
-- [The launcher example](../launcher.example.toml), [How the launcher works](../launcher.md), and
-  [Self-exit on macOS](../reference.md#self-exit-on-macos): full key lists and internals.
+- [All guides](README.md): the full list of user guides.
+- [The launcher example](../launcher.example.toml), [How the launcher works](../launcher.md),
+  [Commands](commands.md#exit), and [Configuration files](configuration-files.md): full key lists
+  and internals.
 - [Codex restart isolation](../codex-restart.md) and [Origin handoff](../origin-handoff.md):
   protocol details for Codex and Antigravity.

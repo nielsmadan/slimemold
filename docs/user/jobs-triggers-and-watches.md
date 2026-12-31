@@ -40,8 +40,7 @@ home.
 > [!NOTE]
 > The commands with output on this page were run on macOS with Slime Mold `0.6.2+c0f6eb8c0251`,
 > Bellhop `0.7.0`, Callboard `0.8.0` and Hooklinesinker `1.10.0` in an empty throwaway home.
-> These parts were **not** run and are described from the code and
-> [the reference](../reference.md):
+> These parts were **not** run and are described from the code:
 >
 > - trigger jobs firing a real worker through `slimemold tick --apply`, `at_once` concurrent item
 >   runs (only empty `at_once` manual `job run` was run), and `after_job` batching;
@@ -748,7 +747,7 @@ Watches never run custom caller commands or modify external task trackers; for
 - [Schedules and the clock](schedules-and-the-clock.md), [Spores and levels](spores-and-levels.md)
   and [Alerts and the daily digest](alerts-and-the-daily-digest.md): agent schedules, recipient
   lists, levels, profiles and alert delivery.
-- [All guides](README.md): the rest of the ready and planned pages (including Updating and rolling
-  back, which covers rolling back past jobs and watches).
-- [Jobs](../reference.md#jobs) and [Watches](../reference.md#watches) in the reference: complete
-  facts including the rollback sections.
+- [All guides](README.md): the rest of the user guides (including Updating and rolling back, which
+  covers rolling back past jobs and watches).
+- [Commands](commands.md#job), [Commands](commands.md#watch) and
+  [Configuration files](configuration-files.md#jobtoml): complete lookup entries.

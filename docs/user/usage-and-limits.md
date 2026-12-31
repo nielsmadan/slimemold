@@ -24,7 +24,7 @@ The first half answers four questions with only what you need the first time. Ev
   [Ringleader](https://github.com/nielsmadan/ringleader) (`rl`) for daily token usage and the
   default pacing command;
 - on top of that, for question 3 and `[notices]`: a recipient list (see
-  [The recipient list](../reference.md#the-recipient-list)); and to actually start an agent on a
+  [Configuration files](configuration-files.md#recipientstoml)); and to actually start an agent on a
   second provider, that agent program configured under `[homes]` in `config.toml` and in
   `launcher.toml`;
 - for the automatic parts (scheduled refreshes, pacing notices, nightly moves and automatic
@@ -751,11 +751,9 @@ Failover state file errors:
   that it could not record its hold. Fix `pace.toml`.
 - **`pace-move.json` unreadable:** both `sync` and `provider back --yes` exit `1`. Fix or remove
   `pace-move.json` and run `slimemold sync`.
-- **Rolling back to an older Slime Mold or Bellhop:** see the rollback notes at the end of
-  [Daily token usage](../reference.md#daily-token-usage),
-  [Subscription pacing](../reference.md#subscription-pacing),
-  [Moving agents at night](../reference.md#moving-agents-at-night) and
-  [When a provider runs out](../reference.md#when-a-provider-runs-out) before downgrading.
+- **Rolling back to an older Slime Mold or Bellhop:** see
+  [Updating and rolling back](updating-and-rolling-back.md#4-before-going-back-over-several-versions)
+  before downgrading.
 
 ### Configuration and command facts
 
@@ -827,9 +825,6 @@ Failover state file errors:
 
 - [Daily token-usage report schema](../usage-report-schema.md): complete JSON contract, attribution
   details and fixed `coverage[].reason` vocabulary.
-- [Daily token usage](../reference.md#daily-token-usage),
-  [Subscription pacing](../reference.md#subscription-pacing),
-  [Moving agents at night](../reference.md#moving-agents-at-night) and
-  [When a provider runs out](../reference.md#when-a-provider-runs-out): full specifications and
-  rollback steps.
-- [All guides](README.md): the full list of planned and ready pages.
+- [Commands](commands.md) and [Configuration files](configuration-files.md): options, exit codes
+  and complete file rules.
+- [All guides](README.md): the full list of user guides.

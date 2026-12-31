@@ -30,14 +30,14 @@ Download and verify a release source archive (`slimemold-X.Y.Z.tar.gz`) against 
 `python3 -I -B`:
 
 ```sh
-tar -xzf slimemold-0.6.1.tar.gz
-python3 -I -B slimemold-0.6.1/src/slimemold/install \
+tar -xzf slimemold-VERSION.tar.gz
+python3 -I -B slimemold-VERSION/src/slimemold/install \
   --prefix /example/prefix \
-  install -- 0.6.1
+  install -- VERSION
 ```
 
 Running `python3 -I -B` on the installer directory loads only `src/slimemold/install/` and never
-imports any installed `slimemold` package. It creates `/example/prefix/tools/slimemold/0.6.1`,
+imports any installed `slimemold` package. It creates `/example/prefix/tools/slimemold/VERSION`,
 statically verifies the installed executable and package metadata (without starting or importing the
 installed program), writes the completion marker last, links `current` and
 `/example/prefix/bin/slimemold`, and appends one line to `deploy.log`.
@@ -108,7 +108,7 @@ python3 -I -B /example/pinned/install \
   --build-requirements /example/pinned/install/build-requirements.txt \
   --complete-marker .slimemold-install-complete \
   --repo owner/slimemold \
-  install -- 0.6.1 --keep=0.5.0
+  install -- VERSION --keep=OLDER_VERSION
 ```
 
 ## Commands
@@ -197,7 +197,7 @@ interrupted deletion can never leave a half-deleted directory eligible for activ
   deleted if still protected (`current`, `previous`, `--keep`, or active in `deploy.log` within
   48 hours): `install` and `restore` refuse and explain how to recover once unused. Non-symlink
   occupants of `current`, `previous`, or `bin/slimemold` (files or directories) and non-canonical
-  `current`/`previous` symlink targets (anything other than a bare version name like `0.6.1` or
+  `current`/`previous` symlink targets (anything other than a bare version name like `VERSION` or
   `main-<12-char sha>`) are refused before any switch or replacement begins; read-only `status`
   and offline `restore` of missing versions remain usable for absent or dangling canonical links.
   `SIGINT`, `SIGTERM`, and `SIGHUP` are deferred across the short `current`, `previous`, and

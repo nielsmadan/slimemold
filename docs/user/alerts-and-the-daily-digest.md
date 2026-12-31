@@ -51,7 +51,7 @@ changes where messages go immediately.
 > - `alert-copies.toml` Callboard delivery, `leftover-alerts.toml`,
 >   `leftover-coverage-alerts.toml`, `[tasks]` / `digest-tasks.toml` list commands,
 >   `rate_limit_sessions`, and `dm-recovery` wakes (all described from the code and
->   [the reference](../reference.md#alerts)).
+>   [alerts.toml](configuration-files.md#alertstoml)).
 
 ## 1. Send your first alert
 
@@ -290,7 +290,7 @@ Each item below is optional and uses the same alert sender or daily digest:
   [Usage and limits](usage-and-limits.md).
 - **Pull requests, dependency updates, stale PRs, stalled tasks, and reviewed merges:** added to
   the digest automatically when the matching poll rules are enabled (see [All guides](README.md) and
-  [GitHub poll](../reference.md#github-poll)).
+  [GitHub poll](github-poll.md)).
 - **Forced session ends and idle side sessions:** forced ends during shutdown or restart and stuck
   idle side sessions raise alerts, while ordinary ended or unclear idle side sessions appear only
   in the daily digest (see [Pausing and stopping](pausing-and-stopping.md)).
@@ -332,8 +332,9 @@ keys. As an administrator (`sudo`), remove `alert_command` from `/etc/slimemold/
 
 ## In full
 
-The rest of this page collects the complete rules from `docs/reference.md` and the code. For
-every flag and config key across Slime Mold, see [`docs/reference.md`](../reference.md).
+The rest of this page collects the complete rules from the implementation. For every flag and
+config key across Slime Mold, see [Commands](commands.md) and
+[Configuration files](configuration-files.md).
 
 ### Alert sender contract and failure handling
 
@@ -380,12 +381,12 @@ every flag and config key across Slime Mold, see [`docs/reference.md`](../refere
 - **Dead clock:** a clock that is not running sends no alerts; see
   [Health, history and the watchdog](health-history-and-the-watchdog.md).
 
-See [`docs/reference.md#alerts`](../reference.md#alerts) for the original reference section.
+See [Configuration files](configuration-files.md#alertstoml).
 
 ### Copies for agents in full
 
 Create `~/.config/slimemold/alert-copies.toml` (or install it from the definitions repository; see
-[`docs/reference.md#installing-clock-rules`](../reference.md#installing-clock-rules)):
+[Configuration files](configuration-files.md#how-rules-and-slimemold-rules-work)):
 
 ```toml
 agents = ["gardener"]
@@ -407,9 +408,9 @@ text and key.
   `nudge --as-clock --apply`, `tick --as-clock --apply`, and `poll --apply`). The clock starts no
   new copy after 20 seconds total, and each Callboard call has up to 12 seconds. When time runs out,
   it emits `alert-copy` with status `out-of-time` and `waiting`.
-- **When the room is down:** every waiting room alert is still copied (leftover scans only run when
-  failed-run, history, forced-end, idle-session, and pacing alerts leave at least one of the 3
-  slots free).
+- **When the room is down:** every waiting room alert is still copied. Leftover scans run only
+  after `alerts.json` has been initialized, when starts are allowed, and when failed-run, history,
+  forced-end, idle-session and pacing alerts leave at least one of the 3 slots free.
 - **Deduplication and retention:** keys are recorded in `alert-copies.json` (protected by
   `alert-copies.lock`) before sending and remembered for 90 days. A timeout or lost reply is **not**
   retried (`error`). A plain refusal (`refused`) removes the note; it goes out later only if the
@@ -433,7 +434,7 @@ text and key.
   (`unknown managed files in manifest`). Remove it from the repo and beside the sync config and sync
   once before rolling back so it reports `alert-copies.toml: forgotten`.
 
-See [`docs/reference.md#copies-for-agents`](../reference.md#copies-for-agents).
+See [Configuration files](configuration-files.md#alert-copiestoml).
 
 ### Leftover sessions in full
 
@@ -458,9 +459,9 @@ enabled = true
   task, lead, and `slimemold spore close <finish receipt>` (see
   [Spores and levels](spores-and-levels.md)).
 - Removing `leftover-alerts.toml` stops new alerts without forgetting keys. Older builds ignore both
-  files.
+  files (and report still-running `finish_requested` workers as `dispatch_exit_unverified`).
 
-See [`docs/reference.md#leftover-sessions`](../reference.md#leftover-sessions).
+See [Configuration files](configuration-files.md#leftover-alertstoml).
 
 ### Leftover-session coverage in full
 
@@ -480,7 +481,7 @@ enabled = true
 - Uses the same room, lock, batch and pause recheck. A damaged state file withholds coverage notices
   without blocking individual leftover alerts. Older builds ignore both files.
 
-See [`docs/reference.md#leftover-session-coverage`](../reference.md#leftover-session-coverage).
+See [Configuration files](configuration-files.md#leftover-coverage-alertstoml).
 
 ### Unreached direct messages in full
 
@@ -505,7 +506,7 @@ On each `nudge --as-clock --apply` run, the clock checks Callboard for direct me
   `recipients.toml` back first). Keep `dm-recovery.json` so a later upgrade remembers recent
   attempts.
 
-See [`docs/reference.md#unreached-direct-messages`](../reference.md#unreached-direct-messages).
+See [Schedules and the clock](schedules-and-the-clock.md#unread-messages).
 
 ### Daily digest in full
 
@@ -523,13 +524,16 @@ See [`docs/reference.md#unreached-direct-messages`](../reference.md#unreached-di
 **The eleven sections** (in order; each has its own share so one long part cannot crowd out the
 rest, staying within 3,500 characters per message, 200 characters per line):
 
-1. **What waits for you** (while `poll.toml` exists; bot PRs summarized on one line; links over 150
-   chars dropped; snoozed items summarized on one line).
+1. **What waits for you** (while `poll.toml` exists; lines read
+   `- 3 days: owner/project#12 Add the list https://github.com/owner/project/pull/12`; bot PRs
+   summarized as `2 updates by dependabot` or `3 updates: 2 by dependabot, 1 by renovate`; empty
+   complete list reads `Nothing is waiting for you.`; links over 150 chars dropped; snoozed items
+   summarized as `2 snoozed: owner/project#12, P-12`).
 2. **Which tasks were closed** (from `[tasks]` or `digest-tasks.toml`; 700-char base share).
-3. **Tasks started because of a surplus** (optional `surplus_command`; omitted when empty; 300-char
-   base share).
-4. **The plan** (open tasks sorted by `order_field` ascending, then key number; 1,000-char base
-   share).
+3. **Tasks started because of a surplus** (optional `surplus_command`; heading
+   `Tasks started because of a surplus:`, omitted when empty; 300-char base share).
+4. **The plan** (open tasks sorted by `order_field` ascending, then key number, e.g.
+   `- P-35 Fix the timer (ann)` and `and N more`; 1,000-char base share).
 5. **What comes next** (text under `## Next` in each `[next]` file up to 400 chars; fences respected;
    fallback lines for nothing written yet or unreadable notes; 1,200-char base share).
 6. **Dependency updates waiting** (while `updates.toml` exists; max 2 updates per line, 80 chars per
@@ -537,14 +541,14 @@ rest, staying within 3,500 characters per message, 200 characters per line):
 7. **Open without progress** (stale/parked PRs and overdue stalled tasks; 300-char total share; when
    both are present, PRs get 165 chars including the heading and stalled tasks get the remaining
    135).
-8. **Merged without review by the maintainer** (when reviewed merge summaries are enabled; 450-char
-   share plus leftover space up to 3,500 after rate-limit lines).
+8. **Merged without review by the maintainer** (when reviewed merge summaries are enabled, e.g.
+   `project: #129, #131`; 450-char share plus leftover space up to 3,500 after rate-limit lines).
 9. **Direct-message wake problems** (failed or unknown `dm-recovery` wakes within retention;
    250-char base share).
 10. **Idle side sessions and forks** (ended, stuck, or unclear since last delivered digest; 700-char
     base share).
-11. **Last Claude turns that were rate-limited** (optional `rate_limit_sessions`; up to 250 chars
-    from remaining space, dropped first on a full day).
+11. **Last Claude turns that were rate-limited** (optional `rate_limit_sessions = ["sample"]`; up
+    to 250 chars from remaining space, dropped first on a full day).
 
 When a provider outage is active, an outage summary line (400-char share) is also included. When
 "What waits for you" would shrink the rest below 60% of its shares, the clock sends two messages:
@@ -575,7 +579,8 @@ order_field = "rank"
   `surplus_seen` / `surplus_staged`, which are capped at 5,000 entries). `digest-tasks-day` reserves
   the day (`YYYY-MM-DD`) so removing and re-adding `digest.toml` cannot reuse the same day's key.
   If `digest-tasks-day` is damaged, saved messages can still go out, but no new digest is built until
-  it is restored. Keep both files on backup; if `digest-tasks.json` is lost, restore
+  it is restored (logging `task-memory-unreadable` if unreadable after a saved batch). Keep both
+  files on backup; if `digest-tasks.json` is lost, restore
   `{"seen":[],"batch":null,"staged":[]}` (earlier finished tasks may reappear).
 
 **`rate_limit_sessions` caveat:** uses Hooklinesinker status records (requires `hooklinesinker` on
@@ -588,9 +593,19 @@ unless those reads are permitted.
 reported), or marked `undeliverable`. The day a digest finally goes through counts as that day's
 digest (a late-morning delivery is not followed by a second at `at`). Let a split two-message digest
 finish sending before rolling back, and remove `rate_limit_sessions` or `surplus_command` before
-rolling back to a build that predates them. To move `digest.toml` into a definitions repository or
-roll back past an installed `digest.toml` (including pausing the clock so `nudge` does not delete
-`digest.json`), follow
-[`docs/reference.md#moving-the-digest-into-the-definitions-repository`](../reference.md#moving-the-digest-into-the-definitions-repository)
-and
-[`docs/reference.md#rolling-back-past-an-installed-digesttoml`](../reference.md#rolling-back-past-an-installed-digesttoml).
+rolling back to a build that predates them.
+
+**Moving `digest-tasks.toml` into `rules/digest.toml`:**
+
+1. Deploy a build that accepts `rules/digest.toml`.
+2. Commit as `rules/digest.toml` the `digest.toml` in use, followed by a `[tasks]` header and the
+   lines of `digest-tasks.toml`.
+3. Run `slimemold sync --rules-commit FULL_COMMIT_ID`. It refuses with
+   `digest.toml: unmanaged file differs`; verify no other file is named.
+4. Run it again with `--overwrite-rules` (which applies to every file in the set).
+5. Once a digest has gone out, delete `digest-tasks.toml`.
+
+To undo the move by committing a `digest.toml` without `[tasks]`, restore `digest-tasks.toml`
+first. Keep `digest-tasks.json` and `digest-tasks-day` in place. For rolling back past an installed
+`digest.toml`, see
+[Updating and rolling back](updating-and-rolling-back.md#rolling-back-past-digesttoml).

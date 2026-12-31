@@ -24,9 +24,9 @@ the programs that start them, give them work and notice when something breaks.
 1. **Building blocks** for a software factory. The ones listed below exist today and are still
    changing.
 2. **A guide on setup.** [Getting started](docs/user/getting-started.md) takes you to a first agent
-   and a first spore. The [other guides](docs/user/README.md) are planned.
-3. **Example configurations** to get started. The first is
-   [`examples/first-fleet`](examples/first-fleet), the one from Getting started; more are planned.
+   and a first spore, and the [user guides](docs/user/README.md) cover every other part.
+3. **Example configurations** to get started: [`examples/first-fleet`](examples/first-fleet),
+   [`examples/project-leads`](examples/project-leads), and [`examples/unattended`](examples/unattended).
 
 From there you continue on your own: change the agents, the rules and the schedule until the factory
 fits your work.
@@ -120,8 +120,10 @@ Lightbooth.
 ## Documentation
 
 - [Getting started](docs/user/getting-started.md): from nothing to a first agent and a first spore
-- [User guides](docs/user/README.md): all guides, those still planned included
-- [Reference](docs/reference.md): every command and file, in detail
+- [User guides](docs/user/README.md): all guides and reference pages
+- [Commands](docs/user/commands.md): every command with its options, output and exit codes
+- [Configuration files](docs/user/configuration-files.md): every configuration file and key
+- [JSON output](docs/user/json-output.md): nested JSON fields and event shapes for programs
 - [Documentation map](docs/overview.md): all other documents
 - [Slime Mold diaries](https://nlsmdn.com/series/slimemold-diaries/): a blog series on how it is built
 - [Changelog](CHANGELOG.md): what changed in each release

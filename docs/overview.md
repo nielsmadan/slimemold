@@ -6,10 +6,13 @@ scheduler clock, nudge, run history, health and self-check; and the deploy watch
 (`watchdog/`), a separate Rust service that judges each deploy and holds the kill switch.
 
 - [README](../README.md): what Slime Mold is, its state and plan, and the parts of the factory.
-- [User guides](user/README.md): the plan of the pages for users, and which exist.
+- [User guides](user/README.md): all user guides and reference pages.
   [Getting started](user/getting-started.md) builds a first agent and a first spore from the files in
   [`examples/first-fleet`](../examples/first-fleet).
-- [Reference](reference.md): the user-facing contract of every command.
+- [Commands](user/commands.md): every `slimemold` command with its options, output and exit codes.
+- [Configuration files](user/configuration-files.md): every configuration file, its keys and rules.
+- [JSON output](user/json-output.md): nested JSON schemas and event shapes for programs.
+- [Dispatch snapshots and lifecycle helpers](dispatch-health.md): contributor Python APIs for reading `dispatch.sqlite3` and drop/shutdown hooks.
 - [Installing and rolling back](install.md): bootstrapping from a source archive, verified release and `main` installs, offline `activate` and `rollback`, retention, and recovery.
 - [Clock service](clock-service.md): how `slimemold clock` supervises `tick`, `poll`, `resources`, `waiting serve`, and the optional `models` refresh, with install, switchover, inspection, and rollback steps; [the clock-service file](clock-service.example.toml) with every key.
 - [Health contract](health-contract.md): the commands and documents the watchdog reads; the only
