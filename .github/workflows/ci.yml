@@ -2,10 +2,13 @@ name: CI
 
 on:
   push:
-    branches: ["**"]
-    tags-ignore: ["v*"]
+    branches: [main]
   pull_request:
   workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
@@ -61,6 +64,29 @@ jobs:
       - name: Static analysis, tests and coverage
         run: just check-python
 
+  check-macos:
+    runs-on: macos-latest
+    timeout-minutes: 30
+    env:
+      UV_PYTHON_PREFERENCE: only-managed
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: astral-sh/setup-uv@v10.4.2
+        with:
+          version: "0.12.13"
+          python-version: "3.13"
+      - uses: extractions/setup-just@v4.0.0
+        with:
+          just-version: "1.58.0"
+      - name: Install tmux
+        run: brew install tmux
+      - name: Install locked dependencies
+        run: uv sync --locked --all-groups
+      - name: Static analysis
+        run: just check-static
+      - name: Tests with branch coverage
+        run: just coverage
+
   watchdog:
     needs: changes
     if: ${{ !cancelled() && needs.changes.outputs.watchdog != 'false' }}
@@ -83,14 +109,11 @@ jobs:
   release-checks:
     if: github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref == 'refs/heads/main')
     runs-on: macos-latest
-    timeout-minutes: 30
+    timeout-minutes: 20
     env:
       UV_PYTHON_PREFERENCE: only-managed
     steps:
       - uses: actions/checkout@v7.0.1
-      - uses: actions/setup-python@v7.1.0
-        with:
-          python-version: "3.13"
       - uses: astral-sh/setup-uv@v10.4.2
         with:
           version: "0.12.13"
@@ -98,13 +121,5 @@ jobs:
       - uses: extractions/setup-just@v4.0.0
         with:
           just-version: "1.58.0"
-      - name: Install tmux
-        run: brew install tmux
-      - name: Install locked dependencies
-        run: uv sync --locked --all-groups
-      - name: Static analysis
-        run: just check-static
-      - name: Tests with branch coverage
-        run: just coverage
       - name: Build and smoke-test release assets
         run: just check-dist
