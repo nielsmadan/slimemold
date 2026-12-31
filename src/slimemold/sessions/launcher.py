@@ -646,6 +646,8 @@ def _codex(tail: tuple[str, ...], runtime_dir: Path | None) -> _Invocation:
             return _Invocation("codex-server", tail, socket=_socket(uri, runtime_dir))
         case ("--remote", uri, message) if not message.startswith("-"):
             return _Invocation("codex-ui", (HOOK_TRUST, *tail), socket=_socket(uri, runtime_dir))
+        case ("--remote", uri, "--", message) if message.strip():
+            return _Invocation("codex-ui", (HOOK_TRUST, *tail), socket=_socket(uri, runtime_dir))
         case _:
             raise ValueError("expected a local Codex server or remote UI command from Bellhop")
 

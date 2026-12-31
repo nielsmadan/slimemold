@@ -86,7 +86,11 @@ def endpoint(args: Sequence[str]) -> tuple[str, Path]:
     match list(args):
         case [*prefix, "app-server", "--listen", uri]:
             role = "server"
-        case [*prefix, "--remote", uri, _] | [*prefix, "--remote", uri]:
+        case (
+            [*prefix, "--remote", uri, "--", _]
+            | [*prefix, "--remote", uri, _]
+            | [*prefix, "--remote", uri]
+        ):
             role = "terminal"
         case _:
             raise ValueError("expected Bellhop's app-server --listen or --remote invocation")

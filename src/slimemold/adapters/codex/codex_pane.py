@@ -17,13 +17,18 @@ def pane_location(target: str) -> tuple[str, str]:
     return socket, match[1]
 
 
-def inventory(socket: str, env: Mapping[str, str]) -> dict[str, int]:
+def inventory(
+    socket: str, env: Mapping[str, str], *, timeout: float | None = None
+) -> dict[str, int]:
+    limit = 2.0 if timeout is None else min(2.0, timeout)
+    if limit <= 0:
+        raise TimeoutError("call deadline expired before tmux pane query")
     result = subprocess.run(
         ["tmux", "-S", socket, "list-panes", "-a", "-F", "#{pane_id} #{pane_pid}"],
         env={**env, "LC_ALL": "C"},
         capture_output=True,
         text=True,
-        timeout=2,
+        timeout=limit,
         check=False,
     )
     if result.returncode:
@@ -43,6 +48,6 @@ def inventory(socket: str, env: Mapping[str, str]) -> dict[str, int]:
     return panes
 
 
-def pane_root(target: str, env: Mapping[str, str]) -> int | None:
+def pane_root(target: str, env: Mapping[str, str], *, timeout: float | None = None) -> int | None:
     socket, pane = pane_location(target)
-    return inventory(socket, env).get(pane)
+    return inventory(socket, env, timeout=timeout).get(pane)

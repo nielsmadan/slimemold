@@ -1,0 +1,1050 @@
+import io
+import json
+import os
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+from datetime import UTC, datetime
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from slimemold.cli import main
+from slimemold.commands import common as _common
+from slimemold.commands import start as cmd
+from slimemold.config import recipient_list, service_policy
+from slimemold.config.sync import Settings as SyncSettings
+from slimemold.fleet_cycle import restart_record
+from slimemold.providers import pace, pace_config, pace_notices, provider_record, provider_started
+from slimemold.runtime.leftover_sessions import Generation
+from slimemold.runtime.self_exit import Process
+from slimemold.runtime.start_record import StartRecord, StartSource
+from slimemold.scheduler.clock_io import Snapshot
+from slimemold.sessions.permanent_start import (
+    Budget,
+    PolicyHold,
+    PolicyInput,
+    StartReply,
+    StartTarget,
+    TransientOpenError,
+    socket_name,
+)
+from slimemold.sessions.private_terminal import PrivateTerminalSpawner, TerminalCleanupError
+from slimemold.spores import origin_terminal
+
+
+def _proc(pid: int, started_at: int) -> Process:
+    return Process(parent=1, start=datetime.fromtimestamp(started_at, UTC), executable="/bin/sh")
+
+
+def _write_config_tree(tmp_path: Path) -> tuple[Path, _common.ClockPaths]:
+    cfg_home = tmp_path / "config"
+    sm_dir = cfg_home / "slimemold"
+    bh_dir = cfg_home / "bellhop"
+    agents_dir = sm_dir / "agents"
+    prompts_dir = sm_dir / "prompts"
+    claude_home = tmp_path / "claude"
+    runtime_dir = tmp_path / "run"
+    state_dir = tmp_path / "state" / "slimemold" / "clock"
+    workdir = tmp_path / "work"
+    for path in (agents_dir, prompts_dir, bh_dir, claude_home, runtime_dir, state_dir, workdir):
+        path.mkdir(parents=True, exist_ok=True)
+    program = tmp_path / "bin" / "slimemold"
+    program.parent.mkdir(parents=True, exist_ok=True)
+    program.write_text("#!/bin/sh\n", encoding="utf-8")
+    program.chmod(0o755)
+    bh_cfg = bh_dir / "config.toml"
+    bh_cfg.write_text(f'runtime_dir = "{runtime_dir}"\n', encoding="utf-8")
+    launcher = sm_dir / "launcher.toml"
+    launcher.write_text('pass = ["FLEET_ALLOWED"]\n', encoding="utf-8")
+    launcher.chmod(0o600)
+    (prompts_dir / "demo.md").write_text("# demo\n", encoding="utf-8")
+    demo_dir = agents_dir / "demo"
+    demo_dir.mkdir(parents=True, exist_ok=True)
+    (demo_dir / "agent.toml").write_text(
+        f'harness = "claude"\nmodel = "model-a"\neffort = "low"\ncwd = "{workdir}"\n',
+        encoding="utf-8",
+    )
+    sm_cfg = sm_dir / "config.toml"
+    sm_cfg.write_text(
+        "\n".join(
+            [
+                f'bellhop_config = "{bh_cfg}"',
+                f'agents_dir = "{agents_dir}"',
+                f'prompt_dir = "{prompts_dir}"',
+                f'default_cwd = "{workdir}"',
+                f'launcher_file = "{launcher}"',
+                f'program = "{tmp_path / "bin/slimemold"}"',
+                "",
+                "[homes]",
+                f'claude = "{claude_home}"',
+                "",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    paths = _common.ClockPaths(
+        home=tmp_path,
+        config_home=cfg_home,
+        state_dir=state_dir,
+        env={
+            "HOME": str(tmp_path),
+            "PATH": "/usr/bin:/bin",
+            "XDG_CONFIG_HOME": str(cfg_home),
+            "XDG_STATE_HOME": str(tmp_path / "state"),
+        },
+    )
+    return sm_cfg, paths
+
+
+def _target_for(tmp_path: Path, paths: _common.ClockPaths) -> StartTarget:
+    return StartTarget(
+        agent="demo",
+        harness="claude",
+        model="model-a",
+        effort="low",
+        cwd=tmp_path / "work",
+        prompt_path=tmp_path / "config/slimemold/prompts/demo.md",
+        launch_prefix=("/opt/bin/slimemold", "launch", "claude"),
+        runtime_dir=tmp_path / "run",
+        state_dir=paths.state_dir,
+        env={"PATH": "/usr/bin:/bin"},
+    )
+
+
+def _sync_settings(tmp_path: Path, cfg_path: Path) -> SyncSettings:
+    sm_dir = cfg_path.parent
+    return SyncSettings(
+        bellhop_config=tmp_path / "config/bellhop/config.toml",
+        agents_dir=sm_dir / "agents",
+        prompt_dir=sm_dir / "prompts",
+        default_cwd=tmp_path / "work",
+        homes={"claude": tmp_path / "claude"},
+        launcher_file=sm_dir / "launcher.toml",
+        program=tmp_path / "bin/slimemold",
+    )
+
+
+def test_wake_cli_emits_v1_json_and_exits_zero_for_all_outcomes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    cfg_path, paths = _write_config_tree(tmp_path)
+    target = _target_for(tmp_path, paths)
+    settings = _sync_settings(tmp_path, cfg_path)
+    monkeypatch.setattr(cmd, "_resolve_paths", lambda _arg: (cfg_path, paths, False))
+    monkeypatch.setattr(cmd, "_load_target", lambda *_a, **_kw: (target, settings, None, cfg_path))
+    monkeypatch.setattr(cmd, "_make_deps", lambda *_a: SimpleNamespace())
+
+    future = int(time.time()) + 120
+    cases = [
+        (StartReply("started", attempt_id="att-1", deadline=future), "started"),
+        (StartReply("already_running", session_id="s-1"), "already_running"),
+        (
+            StartReply("deferred", retry_at=future, reason="paused", message="paused"),
+            "deferred",
+        ),
+        (StartReply("failed", reason="spawn_failed", message="boom"), "failed"),
+    ]
+    for reply, expected in cases:
+        monkeypatch.setattr(cmd, "start_permanent", lambda *_a, _r=reply, **_kw: _r)
+        req = json.dumps(
+            {
+                "schema_version": 1,
+                "agent": "demo",
+                "request_id": "wk_1",
+                "deadline": "2026-12-31T18:00:30Z",
+            }
+        )
+        monkeypatch.setattr(sys, "stdin", io.StringIO(req + "\n"))
+        code = main(["start", "demo", "--config", str(cfg_path), "--wake"])
+        assert code == 0
+        payload = json.loads(capsys.readouterr().out)
+        assert payload["outcome"] == expected
+        assert payload["request_id"] == "wk_1"
+
+
+def test_wake_cli_rejects_bad_stdin_and_preserves_request_id(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    bad = json.dumps(
+        {
+            "schema_version": 1,
+            "agent": "other",
+            "request_id": "wk_bad",
+            "deadline": "2026-12-31T18:00:30Z",
+        }
+    )
+    monkeypatch.setattr(sys, "stdin", io.StringIO(bad + "\n"))
+    assert main(["start", "demo", "--wake"]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["outcome"] == "failed"
+    assert payload["reason"] == "invalid_request"
+    assert payload["request_id"] == "wk_bad"
+
+
+def test_direct_cli_exit_codes_and_error_handling(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    cfg_path, paths = _write_config_tree(tmp_path)
+    target = _target_for(tmp_path, paths)
+    settings = _sync_settings(tmp_path, cfg_path)
+    monkeypatch.setattr(cmd, "_resolve_paths", lambda _arg: (cfg_path, paths, False))
+    monkeypatch.setattr(cmd, "_load_target", lambda *_a, **_kw: (target, settings, None, cfg_path))
+    monkeypatch.setattr(cmd, "_make_deps", lambda *_a: SimpleNamespace())
+
+    future = int(time.time()) + 120
+    for reply, expected_code in (
+        (StartReply("started", attempt_id="att-1", deadline=future), 0),
+        (StartReply("already_running", session_id="s-1"), 0),
+        (StartReply("deferred", retry_at=future, reason="paused", message="paused"), 75),
+        (StartReply("failed", reason="boom", message="nope"), 1),
+    ):
+        monkeypatch.setattr(cmd, "start_permanent", lambda *_a, _r=reply, **_kw: _r)
+        assert main(["start", "demo", "--config", str(cfg_path), "--json"]) == expected_code
+        assert json.loads(capsys.readouterr().out)["outcome"] == reply.outcome
+
+    # Missing finish PIDs and finish delegation.
+    assert main(["start", "demo", "--config", str(cfg_path), "--finish", "att-1"]) == 1
+    assert "invalid_request" in capsys.readouterr().err
+    monkeypatch.setattr(
+        cmd, "finish_attempt", lambda *_a: StartReply("already_running", session_id="s-done")
+    )
+    assert (
+        main(
+            [
+                "start",
+                "demo",
+                "--config",
+                str(cfg_path),
+                "--finish",
+                "att-1",
+                "--pane-pid",
+                "10",
+                "--server-pid",
+                "9",
+                "--json",
+            ]
+        )
+        == 0
+    )
+    assert json.loads(capsys.readouterr().out)["session_id"] == "s-done"
+
+    def raise_unknown(*_a: object, **_kw: object) -> None:
+        raise LookupError("unknown agent: ghost")
+
+    monkeypatch.setattr(cmd, "_load_target", raise_unknown)
+    assert main(["start", "ghost", "--config", str(cfg_path), "--json"]) == 1
+    assert json.loads(capsys.readouterr().out)["reason"] == "unknown_agent"
+
+    def raise_cfg(*_a: object, **_kw: object) -> None:
+        raise ValueError("bad config")
+
+    monkeypatch.setattr(cmd, "_load_target", raise_cfg)
+    assert main(["start", "demo", "--config", str(cfg_path), "--json"]) == 1
+    assert json.loads(capsys.readouterr().out)["reason"] == "invalid_config"
+
+
+def test_load_target_isolates_caller_env_and_rejects_mismatched_bellhop(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg_path, paths = _write_config_tree(tmp_path)
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", "/attacker/claude")
+    monkeypatch.setenv("TERM", "xterm-256color")
+    monkeypatch.setenv("TMUX", "/evil,1,0")
+    monkeypatch.setenv("TMUX_PANE", "%7")
+    monkeypatch.setenv("MY_SECRET", "hidden")
+    monkeypatch.setenv("FLEET_ALLOWED", "allowed-value")
+    monkeypatch.setattr(cmd, "_tick_interval", lambda _home: 180)
+    monkeypatch.setattr(cmd, "configured_runtime_path", lambda *_a: tmp_path / "run")
+
+    monkeypatch.setenv("XDG_CONFIG_HOME", "/attacker/config")
+    resolved_path, resolved_paths, is_service = cmd._resolve_paths(cfg_path)
+    assert not is_service and resolved_path == cfg_path.absolute()
+    assert resolved_paths.env["XDG_CONFIG_HOME"] == str(paths.config_home)
+    target, _settings, agent, resolved_cfg = cmd._load_target(
+        "demo", cfg_path, resolved_paths, is_service=False
+    )
+    assert resolved_cfg == cfg_path
+    assert agent.name == "demo"
+    assert target.env["CLAUDE_CONFIG_DIR"] == str(tmp_path / "claude")
+    assert target.env["BELLHOP_RUNTIME_DIR"] == str(tmp_path / "run")
+    assert target.env["XDG_CONFIG_HOME"] == str(paths.config_home)
+    assert target.passed_env == {"FLEET_ALLOWED": "allowed-value"}
+    assert "FLEET_ALLOWED" not in target.env
+    assert target.tick_interval_secs == 180
+    for forbidden in ("TERM", "TMUX", "TMUX_PANE", "MY_SECRET"):
+        assert forbidden not in target.env
+
+    other_paths = _common.ClockPaths(
+        home=tmp_path,
+        config_home=tmp_path / "other-config",
+        state_dir=paths.state_dir,
+        env=paths.env,
+    )
+    with pytest.raises(ValueError, match="bellhop_config does not match"):
+        cmd._load_target("demo", cfg_path, other_paths, is_service=False)
+
+
+def test_provider_hold_and_pacing_hold(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    cfg_dir = tmp_path / "config/slimemold"
+    state_dir = tmp_path / "state"
+    cfg_dir.mkdir(parents=True)
+    state_dir.mkdir(parents=True)
+    now = 1_700_000_000
+
+    assert cmd._provider_hold(cfg_dir, "demo", now) is None
+
+    provider_record.save(
+        cfg_dir,
+        provider_record.Record(
+            out={"anthropic": provider_record.Outage(until=now + 3600, since=now - 10, by="op")},
+            waiting={"demo": ["anthropic"]},
+        ),
+    )
+    hold = cmd._provider_hold(cfg_dir, "demo", now)
+    assert hold is not None and hold.reason == "provider_out" and hold.retry_at == now + 3600
+
+    back_hold = cmd._provider_hold(cfg_dir, "demo", now + 3601)
+    assert back_hold is not None and back_hold.reason == "provider_back_pending_sync"
+
+    (cfg_dir / provider_record.NAME).write_text("{broken", encoding="utf-8")
+    bad = cmd._provider_hold(cfg_dir, "demo", now)
+    assert bad is not None and bad.reason == "provider_record_unreadable" and bad.permanent is True
+
+    pacing = SimpleNamespace(
+        notices=SimpleNamespace(skip_at_stop=frozenset({"demo"}), exempt=frozenset())
+    )
+    monkeypatch.setattr(pace_config, "load_settings", lambda _p: pacing)
+    monkeypatch.setattr(provider_started, "load", lambda _p: {"demo": ((now - 60, "anthropic"),)})
+    monkeypatch.setattr(
+        pace,
+        "standings",
+        lambda *_a: {
+            "anthropic": pace.Standing(
+                "anthropic", "stop", True, 100.0, 0.0, now + 1800, now, None, None
+            )
+        },
+    )
+    monkeypatch.setattr(pace_notices, "current", lambda *_a: True)
+    paced = cmd._pacing_hold(cfg_dir, state_dir, "demo", now)
+    assert paced is not None and paced.reason == "usage_limit" and paced.retry_at == now + 1800
+
+
+def test_check_policy_enforces_rules_and_never_checks_away(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg_path, paths = _write_config_tree(tmp_path)
+    settings = _sync_settings(tmp_path, cfg_path)
+    scope = cmd._PolicyScope(cfg_path, paths, settings)
+    target = _target_for(tmp_path, paths)
+    now = 1_700_000_000
+    budget = Budget(100.0, now + 30.0, lambda: 70.0, lambda: float(now))
+    view = Snapshot(None, frozenset())
+
+    def check(
+        source: StartSource, for_slot: str | None = None, *, require_recipient: bool = False
+    ) -> object:
+        return cmd._check_policy(
+            scope,
+            PolicyInput(target, source, for_slot, view, now, budget, require_recipient),
+        )
+
+    # Guard: Callboard away must not be queried by slimemold start.
+    monkeypatch.setattr(cmd, "unfinished_restart", lambda *_a: False)
+    monkeypatch.setattr(
+        service_policy,
+        "installed_start_decision",
+        lambda: service_policy.StartDecision("paused", "op pause"),
+    )
+    assert check("manual").reason == "paused"  # type: ignore[attr-defined]
+
+    monkeypatch.setattr(
+        service_policy,
+        "installed_start_decision",
+        lambda: service_policy.StartDecision("unavailable", "no policy"),
+    )
+    assert check("manual").reason == "policy_unavailable"  # type: ignore[attr-defined]
+
+    monkeypatch.setattr(
+        service_policy,
+        "installed_start_decision",
+        lambda: service_policy.StartDecision("allowed", "ok"),
+    )
+    monkeypatch.setattr(
+        service_policy, "installed_policy", lambda: service_policy.ClockPolicy(frozenset())
+    )
+    monkeypatch.setattr(recipient_list, "permitted", lambda *_a: frozenset())
+    denied = check("clock")
+    assert (
+        denied is not None and denied.reason == "not_allowed_recipient" and denied.permanent is True  # type: ignore[attr-defined]
+    )
+    assert check("manual") is None
+
+    monkeypatch.setattr(recipient_list, "permitted", lambda *_a: frozenset({"demo"}))
+    monkeypatch.setattr(restart_record, "under_way", lambda *_a: True)
+    assert check("wake").reason == "restart_pending"  # type: ignore[attr-defined]
+    assert check("restart") is None
+    monkeypatch.setattr(restart_record, "under_way", lambda *_a: False)
+
+    monkeypatch.setattr(cmd, "unfinished_restart", lambda *_a: True)
+    assert check("manual").reason == "restart_window"  # type: ignore[attr-defined]
+    assert check("manual", for_slot="slot-1") is None
+
+    # F: usage_limit holds clock starts, never wake messages.
+    monkeypatch.setattr(cmd, "unfinished_restart", lambda *_a: False)
+    monkeypatch.setattr(
+        cmd,
+        "_pacing_hold",
+        lambda *_a: PolicyHold("usage_limit", "at stop", retry_at=now + 600),
+    )
+    assert check("clock").reason == "usage_limit"  # type: ignore[attr-defined]
+    assert check("wake") is None
+
+    # A: require_recipient enforces clock_recipients even when source="wake".
+    monkeypatch.setattr(recipient_list, "permitted", lambda *_a: frozenset())
+    assert check("wake", require_recipient=True).reason == "not_allowed_recipient"  # type: ignore[attr-defined]
+
+
+def test_run_bellhop_parses_ok_error_and_unreachable_states(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    assert cmd._run_bellhop({}, ("agents",), 0.0).error_code == "timeout"
+
+    def ok_run(*_a: object, **_kw: object) -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess(
+            ["bellhop"], 0, json.dumps({"status": "ok", "agents": []}), ""
+        )
+
+    monkeypatch.setattr(subprocess, "run", ok_run)
+    assert cmd._run_bellhop({}, ("agents",), 5.0).ok is True
+
+    def err_run(*_a: object, **_kw: object) -> subprocess.CompletedProcess[str]:
+        body = json.dumps(
+            {"status": "error", "error": {"code": "start_in_progress", "message": "busy"}}
+        )
+        return subprocess.CompletedProcess(["bellhop"], 1, body, "")
+
+    monkeypatch.setattr(subprocess, "run", err_run)
+    err = cmd._run_bellhop({}, ("start", "announce"), 5.0)
+    assert not err.ok and not err.unreachable and err.error_code == "start_in_progress"
+
+    def missing_run(*_a: object, **_kw: object) -> subprocess.CompletedProcess[str]:
+        raise FileNotFoundError("bellhop")
+
+    monkeypatch.setattr(subprocess, "run", missing_run)
+    miss = cmd._run_bellhop({}, ("agents",), 5.0)
+    assert miss.unreachable and miss.error_code == "missing_tool"
+
+    def bad_json(*_a: object, **_kw: object) -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess(["bellhop"], 0, "not-json", "")
+
+    monkeypatch.setattr(subprocess, "run", bad_json)
+    assert cmd._run_bellhop({}, ("agents",), 5.0).unreachable is True
+
+    def non_obj(*_a: object, **_kw: object) -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess(["bellhop"], 0, "[]", "")
+
+    monkeypatch.setattr(subprocess, "run", non_obj)
+    assert cmd._run_bellhop({}, ("agents",), 5.0).unreachable is True
+
+    def bare_fail(*_a: object, **_kw: object) -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess(["bellhop"], 2, json.dumps({"status": "error"}), "")
+
+    monkeypatch.setattr(subprocess, "run", bare_fail)
+    assert cmd._run_bellhop({}, ("agents",), 5.0).unreachable is True
+
+
+def test_open_terminal_and_spawn_finisher(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    cfg_path, paths = _write_config_tree(tmp_path)
+    target = _target_for(tmp_path, paths)
+    settings = _sync_settings(tmp_path, cfg_path)
+    seen: list[tuple[tuple[str, ...], str]] = []
+
+    class FakeRoot:
+        pid = 200
+
+        def wait(self) -> int:
+            return 0
+
+    class FakeSpawner:
+        def __init__(
+            self, _state: Path, _cwd: Path, _env: object, harness: str, **_kw: object
+        ) -> None:
+            self._harness = harness
+            self.passed = _kw.get("passed")
+
+        def open_terminal(
+            self,
+            argv: tuple[str, ...],
+            sock: Path,
+            _agent: str,
+            _deadline: float,
+            *,
+            on_server: object = None,
+            cleanup_deadline: float | None = None,
+        ) -> object:
+            del cleanup_deadline
+            seen.append((argv, self._harness))
+            if callable(on_server):
+                on_server(200, (1, 2))
+            return SimpleNamespace(root=FakeRoot(), pane_pid=210, socket=sock, source=(1, 2))
+
+    monkeypatch.setattr(cmd, "PrivateTerminalSpawner", FakeSpawner)
+    monkeypatch.setattr(cmd, "binary", lambda name, _env: f"/opt/bin/{name}")
+    monkeypatch.setattr(
+        origin_terminal,
+        "identity",
+        lambda pid: SimpleNamespace(generation=lambda: Generation(pid, 1_700_000_000)),
+    )
+    record = StartRecord(
+        agent="demo",
+        attempt_id="att-1",
+        state="opening",
+        source="manual",
+        harness="claude",
+        created_at=1_700_000_000,
+        deadline=1_700_000_120,
+        updated_at=1_700_000_000,
+    )
+    recorded_gens: list[Generation] = []
+    handle = cmd._open_terminal(
+        target,
+        record,
+        ("/opt/bin/slimemold", "launch"),
+        tmp_path / "a.tmux",
+        5.0,
+        recorded_gens.append,
+    )
+    assert handle.server_pid == 200 and handle.pane_pid == 210 and handle.stop is not None
+    assert recorded_gens == [Generation(200, 1_700_000_000)]
+    assert seen[-1][1] == "claude"
+
+    codex_target = StartTarget(**{**target.__dict__, "harness": "codex"})
+    cmd._open_terminal(
+        codex_target,
+        record,
+        ("bellhop", "codex-start", "demo"),
+        tmp_path / "c.tmux",
+        5.0,
+        recorded_gens.append,
+    )
+    assert seen[-1][0][0] == "/opt/bin/bellhop"
+
+    launched: list[list[str]] = []
+
+    def fake_popen(argv: list[str], **_kw: object) -> object:
+        launched.append(argv)
+        return SimpleNamespace(pid=300)
+
+    monkeypatch.setattr(subprocess, "Popen", fake_popen)
+    monkeypatch.setattr(cmd, "slimemold_program", lambda _p: Path("/opt/bin/slimemold"))
+    monkeypatch.setattr(
+        origin_terminal,
+        "identity",
+        lambda pid: SimpleNamespace(generation=lambda: Generation(pid, 1_700_000_005)),
+    )
+    scope = cmd._PolicyScope(cfg_path, paths, settings)
+    gen = cmd._spawn_finisher(scope, target, record, handle, 5.0)
+    assert gen == Generation(300, 1_700_000_005)
+    assert launched[0][:4] == ["/opt/bin/slimemold", "start", "demo", "--config"]
+    assert "--finish" in launched[0] and "att-1" in launched[0]
+
+    def missing_identity(_pid: int) -> object:
+        raise ProcessLookupError("exited")
+
+    monkeypatch.setattr(origin_terminal, "identity", missing_identity)
+    assert cmd._spawn_finisher(scope, target, record, handle, 5.0) is None
+    with pytest.raises(TimeoutError):
+        cmd._spawn_finisher(scope, target, record, handle, 0.0)
+
+
+def test_open_terminal_handles_identity_failure_and_spawner_keeps_passed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _cfg_path, paths = _write_config_tree(tmp_path)
+    target = _target_for(tmp_path, paths)
+
+    class FakeRoot:
+        pid = 200
+
+        def wait(self) -> int:
+            return 0
+
+    class FakeSpawner:
+        def __init__(self, *_a: object, **_kw: object) -> None:
+            pass
+
+        def open_terminal(
+            self,
+            _argv: tuple[str, ...],
+            _sock: Path,
+            _agent: str,
+            _deadline: float,
+            *,
+            on_server: object = None,
+            cleanup_deadline: float | None = None,
+        ) -> object:
+            del cleanup_deadline
+            if callable(on_server):
+                on_server(200, (1, 2))
+            return SimpleNamespace(root=FakeRoot(), pane_pid=210, source=(1, 2))
+
+    monkeypatch.setattr(cmd, "PrivateTerminalSpawner", FakeSpawner)
+    monkeypatch.setattr(
+        origin_terminal, "identity", lambda _pid: (_ for _ in ()).throw(OSError("gone"))
+    )
+    record = StartRecord(
+        agent="demo",
+        attempt_id="att-1",
+        state="opening",
+        source="manual",
+        harness="claude",
+        created_at=1_700_000_000,
+        deadline=1_700_000_120,
+        updated_at=1_700_000_000,
+    )
+    with pytest.raises(TransientOpenError) as exc_info:
+        cmd._open_terminal(
+            target,
+            record,
+            ("/opt/bin/slimemold", "launch"),
+            tmp_path / "a.tmux",
+            5.0,
+            lambda _g: None,
+        )
+    assert exc_info.value.reason == "process_table_unavailable" and exc_info.value.stopped is True
+
+    monkeypatch.setattr(
+        "slimemold.sessions.private_terminal.binary", lambda name, _env: f"/opt/bin/{name}"
+    )
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        lambda *_a, **_kw: subprocess.CompletedProcess(["tmux"], 0, b"", b""),
+    )
+    spawner = PrivateTerminalSpawner(
+        paths.state_dir,
+        target.cwd,
+        {
+            "HOME": str(tmp_path),
+            "PATH": "/usr/bin:/bin",
+            "XDG_STATE_HOME": str(tmp_path / "state"),
+            "CLAUDE_CONFIG_DIR": "/c",
+            "ANTIGRAVITY_HOME": "/a",
+        },
+        "claude",
+        managed=("/opt/bin/slimemold", "launch"),
+        passed={"FLEET_ALLOWED": "kept", "PATH": "/ignored", "ANTIGRAVITY_HOME": "/ignored"},
+    )
+    assert spawner._env["FLEET_ALLOWED"] == "kept"
+    assert spawner._env["CLAUDE_CONFIG_DIR"] == "/c"
+    assert spawner._env["PATH"] == "/usr/bin:/bin"
+
+
+def test_cli_bellhop_view_subtracts_elapsed_time_and_wake_wait_rejected(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    seen: list[float] = []
+    now = [100.0]
+    monkeypatch.setattr(time, "monotonic", lambda: now[0])
+
+    def fake_run(_env: object, args: tuple[str, ...], timeout: float) -> object:
+        seen.append(timeout)
+        now[0] += 4.0
+        return SimpleNamespace(ok=True, payload={"agents": [], "sessions": []}, error_message="")
+
+    monkeypatch.setattr(cmd, "_run_bellhop", fake_run)
+    monkeypatch.setattr(cmd, "snapshot", lambda *_a: Snapshot(None, frozenset()))
+    assert isinstance(cmd._CliBellhop({}).view("demo", 10.0), Snapshot)
+    assert seen == [10.0, 6.0]
+
+    with pytest.raises(SystemExit) as exit_info:
+        main(["start", "demo", "--wake", "--wait"])
+    assert exit_info.value.code == 2
+
+
+def test_run_start_catches_lock_and_save_errors_with_fixed_wake_reply(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    cfg_path, paths = _write_config_tree(tmp_path)
+    target = _target_for(tmp_path, paths)
+    settings = _sync_settings(tmp_path, cfg_path)
+    monkeypatch.setattr(cmd, "_resolve_paths", lambda _arg: (cfg_path, paths, False))
+    monkeypatch.setattr(cmd, "_load_target", lambda *_a, **_kw: (target, settings, None, cfg_path))
+    monkeypatch.setattr(cmd, "_make_deps", lambda *_a: SimpleNamespace())
+    req = json.dumps(
+        {
+            "schema_version": 1,
+            "agent": "demo",
+            "request_id": "wk_err",
+            "deadline": "2026-12-31T18:00:30Z",
+        }
+    )
+    for exc, expected_outcome, expected_reason in (
+        (PermissionError("sandbox denied lock"), "deferred", "storage_unavailable"),
+        (OSError("disk full"), "deferred", "storage_unavailable"),
+        (ValueError("start lock file is not private"), "failed", "invalid_config"),
+    ):
+
+        def raise_exc(*_a: object, _e: Exception = exc, **_kw: object) -> None:
+            raise _e
+
+        monkeypatch.setattr(cmd, "start_permanent", raise_exc)
+        monkeypatch.setattr(sys, "stdin", io.StringIO(req + "\n"))
+        assert main(["start", "demo", "--config", str(cfg_path), "--wake"]) == 0
+        payload = json.loads(capsys.readouterr().out)
+        assert payload["outcome"] == expected_outcome
+        if expected_outcome == "failed":
+            assert payload["reason"] == expected_reason
+        else:
+            assert "retry_at" in payload
+        assert payload["request_id"] == "wk_err"
+
+
+def test_stop_terminal_verifies_socket_and_uses_sigterm_only(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with tempfile.TemporaryDirectory(dir="/tmp", prefix="smstop-") as run_name:
+        run_dir = Path(run_name)
+        _cfg_path, paths = _write_config_tree(tmp_path)
+        target = StartTarget(**{**_target_for(tmp_path, paths).__dict__, "runtime_dir": run_dir})
+        expected_sock = run_dir / socket_name("claude", "demo", "att-stop1")
+        now = 1_700_000_000
+
+        # Forged socket path is refused without signalling.
+        forged = StartRecord(
+            agent="demo",
+            attempt_id="att-stop1",
+            state="opening",
+            source="clock",
+            harness="claude",
+            created_at=now,
+            deadline=now + 120,
+            updated_at=now,
+            socket=str(tmp_path / "other.tmux"),
+            tmux_server=Generation(200, now),
+        )
+        kills: list[tuple[int, int]] = []
+        monkeypatch.setattr(os, "kill", lambda pid, sig: kills.append((pid, sig)))
+        assert cmd._stop_terminal(target, forged, 5.0) == "unverified"
+        assert not kills
+
+        # Matching socket with missing tmux_server refuses to infer ownership and stops nothing.
+        no_srv = StartRecord(
+            agent="demo",
+            attempt_id="att-stop1",
+            state="opening",
+            source="clock",
+            harness="claude",
+            created_at=now,
+            deadline=now + 120,
+            updated_at=now,
+            socket=str(expected_sock),
+            tmux_server=None,
+        )
+        monkeypatch.setattr(cmd, "socket_id", lambda _p: (1, 99))
+        monkeypatch.setattr(cmd, "binary", lambda name, _env: f"/opt/bin/{name}")
+        monkeypatch.setattr(
+            cmd,
+            "tmux_client",
+            lambda *_a: lambda *_b: subprocess.CompletedProcess(["tmux"], 0, b"200\n", b""),
+        )
+        monkeypatch.setattr(
+            cmd,
+            "processes",
+            lambda **_kw: {os.getpid(): _proc(os.getpid(), now), 200: _proc(200, now)},
+        )
+        assert cmd._stop_terminal(target, no_srv, 5.0) == "unverified"
+        assert not kills
+
+        # Verified tmux_server + matching socket + generation sends SIGTERM only.
+        verified = StartRecord(
+            agent="demo",
+            attempt_id="att-stop1",
+            state="opening",
+            source="clock",
+            harness="claude",
+            created_at=now,
+            deadline=now + 120,
+            updated_at=now,
+            socket=str(expected_sock),
+            tmux_server=Generation(200, now),
+        )
+        alive = [True]
+
+        def fake_identity(_pid: int) -> object:
+            if not alive[0]:
+                raise ProcessLookupError
+            return SimpleNamespace(generation=lambda: Generation(200, now))
+
+        def fake_kill(pid: int, sig: int) -> None:
+            kills.append((pid, sig))
+            alive[0] = False
+
+        monkeypatch.setattr(origin_terminal, "identity", fake_identity)
+        monkeypatch.setattr(os, "kill", fake_kill)
+        assert cmd._stop_terminal(target, verified, 5.0) == "stopped"
+        assert kills == [(200, signal.SIGTERM)]
+
+
+def test_stop_target_rejects_ambiguous_errors_and_swapped_socket(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _cfg_path, paths = _write_config_tree(tmp_path)
+    target = _target_for(tmp_path, paths)
+    sock = tmp_path / "claude-demo-att.tmux"
+    now = 1_700_000_000
+    monkeypatch.setattr(cmd, "binary", lambda name, _env: f"/opt/bin/{name}")
+
+    # Permission denied is unverified; exact No such file or directory is gone.
+    monkeypatch.setattr(
+        cmd,
+        "tmux_client",
+        lambda *_a: (
+            lambda *_b: subprocess.CompletedProcess(
+                ["tmux"],
+                1,
+                b"",
+                b"error connecting to " + os.fsencode(sock) + b" (Permission denied)",
+            )
+        ),
+    )
+    assert cmd._query_socket_pid(target, sock, time.monotonic() + 5.0) == "unverified"
+    monkeypatch.setattr(
+        cmd,
+        "tmux_client",
+        lambda *_a: (
+            lambda *_b: subprocess.CompletedProcess(
+                ["tmux"],
+                1,
+                b"",
+                b"error connecting to " + os.fsencode(sock) + b" (No such file or directory)\n",
+            )
+        ),
+    )
+    assert cmd._query_socket_pid(target, sock, time.monotonic() + 5.0) == "gone"
+
+    # Live recorded tmux_server + no-server reply is contradictory -> unverified.
+    live_rec = StartRecord(
+        agent="demo",
+        attempt_id="att",
+        state="opening",
+        source="clock",
+        harness="claude",
+        created_at=now,
+        deadline=now + 120,
+        updated_at=now,
+        socket=str(sock),
+        tmux_server=Generation(200, now),
+    )
+    # Incomplete process table (missing self) returns unverified instead of gone.
+    monkeypatch.setattr(cmd, "processes", lambda **_kw: {200: _proc(200, now)})
+    monkeypatch.setattr(cmd, "socket_id", lambda _p: (1, 99))
+    assert cmd._resolve_stop_target(target, live_rec, sock, (1, 99), time.monotonic() + 5.0) == (
+        "unverified"
+    )
+    assert cmd._missing_socket_status(live_rec, sock, time.monotonic() + 5.0) == "unverified"
+
+    monkeypatch.setattr(
+        cmd,
+        "processes",
+        lambda **_kw: {os.getpid(): _proc(os.getpid(), now), 200: _proc(200, now)},
+    )
+    monkeypatch.setattr(
+        cmd,
+        "tmux_client",
+        lambda *_a: (
+            lambda *_b: subprocess.CompletedProcess(
+                ["tmux"], 1, b"", b"no server running on " + os.fsencode(sock)
+            )
+        ),
+    )
+    assert cmd._resolve_stop_target(target, live_rec, sock, (1, 99), time.monotonic() + 5.0) == (
+        "unverified"
+    )
+
+    # Swapped socket_id before query refuses without invoking tmux_client.
+    called: list[bool] = []
+    monkeypatch.setattr(cmd, "socket_id", lambda _p: (2, 77))
+    monkeypatch.setattr(
+        cmd,
+        "tmux_client",
+        lambda *_a: lambda *_b: called.append(True),
+    )
+    assert cmd._resolve_stop_target(target, live_rec, sock, (1, 99), time.monotonic() + 5.0) == (
+        "unverified"
+    )
+    assert not called
+
+    # Post-query socket swap with tmux_server=None and "gone" still returns unverified.
+    no_srv_rec = StartRecord(
+        agent="demo",
+        attempt_id="att",
+        state="opening",
+        source="clock",
+        harness="claude",
+        created_at=now,
+        deadline=now + 120,
+        updated_at=now,
+        socket=str(sock),
+        tmux_server=None,
+    )
+    ids = iter(((1, 99), (2, 88)))
+    monkeypatch.setattr(cmd, "socket_id", lambda _p: next(ids))
+    monkeypatch.setattr(
+        cmd,
+        "tmux_client",
+        lambda *_a: (
+            lambda *_b: subprocess.CompletedProcess(
+                ["tmux"], 1, b"", b"no server running on " + os.fsencode(sock)
+            )
+        ),
+    )
+    assert cmd._resolve_stop_target(target, no_srv_rec, sock, (1, 99), time.monotonic() + 5.0) == (
+        "unverified"
+    )
+
+
+def test_open_terminal_maps_cleanup_error_to_unstopped_transient_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _cfg_path, paths = _write_config_tree(tmp_path)
+    target = _target_for(tmp_path, paths)
+
+    class FakeSpawner:
+        def __init__(self, *_a: object, **_kw: object) -> None:
+            pass
+
+        def open_terminal(self, *_a: object, **_kw: object) -> object:
+            raise TerminalCleanupError("stop failed")
+
+    monkeypatch.setattr(cmd, "PrivateTerminalSpawner", FakeSpawner)
+    record = StartRecord(
+        agent="demo",
+        attempt_id="att-1",
+        state="opening",
+        source="manual",
+        harness="claude",
+        created_at=1_700_000_000,
+        deadline=1_700_000_120,
+        updated_at=1_700_000_000,
+    )
+    with pytest.raises(TransientOpenError) as stop_exc:
+        cmd._open_terminal(
+            target,
+            record,
+            ("/opt/bin/slimemold", "launch"),
+            tmp_path / "a.tmux",
+            5.0,
+            lambda _g: None,
+        )
+    assert stop_exc.value.reason == "terminal_stop_unverified" and stop_exc.value.stopped is False
+
+
+def test_run_start_missing_config_and_invalid_utf8_wake_stdin(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    missing_cfg = tmp_path / "does-not-exist.toml"
+    req = json.dumps(
+        {
+            "schema_version": 1,
+            "agent": "demo",
+            "request_id": "wk_miss",
+            "deadline": "2026-12-31T18:00:30Z",
+        }
+    )
+    monkeypatch.setattr(sys, "stdin", io.StringIO(req + "\n"))
+    assert main(["start", "demo", "--config", str(missing_cfg), "--wake"]) == 0
+    missing_payload = json.loads(capsys.readouterr().out)
+    assert missing_payload["outcome"] == "failed"
+    assert missing_payload["reason"] == "invalid_config"
+    assert missing_payload["request_id"] == "wk_miss"
+
+    monkeypatch.setattr(sys, "stdin", io.TextIOWrapper(io.BytesIO(b"\xff\xfe\n"), encoding="utf-8"))
+    assert main(["start", "demo", "--config", str(missing_cfg), "--wake"]) == 0
+    utf8_payload = json.loads(capsys.readouterr().out)
+    assert utf8_payload["outcome"] == "failed"
+    assert utf8_payload["reason"] == "invalid_request"
+
+    class BrokenStdin:
+        def readline(self) -> str:
+            raise OSError("pipe broken")
+
+    monkeypatch.setattr(sys, "stdin", BrokenStdin())
+    assert main(["start", "demo", "--config", str(missing_cfg), "--wake"]) == 0
+    io_payload = json.loads(capsys.readouterr().out)
+    assert io_payload["outcome"] == "deferred"
+    assert "retry_at" in io_payload
+
+
+def test_emit_expired_started_exits_75_and_stop_owned_keeps_socket_on_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    stale = StartReply("started", attempt_id="att-exp", deadline=int(time.time()) - 5)
+    assert cmd._emit(stale, wake=False, as_json=True) == 75
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["outcome"] == "deferred" and payload["reason"] == "start_in_progress"
+
+    assert cmd._emit(stale, wake=False, as_json=False) == 75
+    assert capsys.readouterr().out.startswith("deferred (start_in_progress):")
+
+    _cfg_path, paths = _write_config_tree(tmp_path)
+    target = _target_for(tmp_path, paths)
+    sock = tmp_path / "keep.tmux"
+    sock.write_text("placeholder", encoding="utf-8")
+
+    class FakeRoot:
+        pid = 200
+
+        def wait(self) -> int:
+            return 0
+
+    class FakeSpawner:
+        def __init__(self, *_a: object, **_kw: object) -> None:
+            pass
+
+        def open_terminal(
+            self,
+            _argv: tuple[str, ...],
+            _sock: Path,
+            _agent: str,
+            _deadline: float,
+            *,
+            on_server: object = None,
+            cleanup_deadline: float | None = None,
+        ) -> object:
+            del cleanup_deadline
+            if callable(on_server):
+                on_server(200, (1, 2))
+            return SimpleNamespace(root=FakeRoot(), pane_pid=210, source=(1, 2))
+
+    monkeypatch.setattr(cmd, "PrivateTerminalSpawner", FakeSpawner)
+    monkeypatch.setattr(
+        origin_terminal,
+        "identity",
+        lambda pid: SimpleNamespace(generation=lambda: Generation(pid, 1_700_000_000)),
+    )
+    monkeypatch.setattr(
+        cmd, "stop_bootstrap", lambda _root: (_ for _ in ()).throw(OSError("still alive"))
+    )
+    monkeypatch.setattr(cmd, "socket_id", lambda _p: (1, 2))
+    record = StartRecord(
+        agent="demo",
+        attempt_id="att-1",
+        state="opening",
+        source="manual",
+        harness="claude",
+        created_at=1_700_000_000,
+        deadline=1_700_000_120,
+        updated_at=1_700_000_000,
+    )
+    handle = cmd._open_terminal(
+        target, record, ("/opt/bin/slimemold", "launch"), sock, 5.0, lambda _g: None
+    )
+    assert handle.stop is not None
+    with pytest.raises(OSError, match="still alive"):
+        handle.stop()
+    assert sock.exists()

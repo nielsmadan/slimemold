@@ -1,0 +1,886 @@
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import signal
+import subprocess
+import sys
+import time
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass
+from datetime import datetime
+from pathlib import Path
+from threading import Thread
+
+from slimemold.adapters.claude.claude_spawn import export_relay
+from slimemold.adapters.codex.codex_exit import server_gone, teardown_complete
+from slimemold.commands import common as _common
+from slimemold.config import clock_install, clock_service, recipient_list, service_policy
+from slimemold.config.launcher_file import read_launcher_file
+from slimemold.config.sync import (
+    Settings as SyncSettings,
+)
+from slimemold.config.sync import (
+    launch_prefix,
+    load_settings,
+    prompt_path,
+    slimemold_program,
+)
+from slimemold.fleet_cycle import restart_record
+from slimemold.providers import pace, pace_config, pace_notices, provider_record, provider_started
+from slimemold.runtime.bindings import configured_runtime_path
+from slimemold.runtime.layout import Agent, load_agents
+from slimemold.runtime.leftover_sessions import Generation
+from slimemold.runtime.self_exit import processes
+from slimemold.runtime.start_record import StartRecord, StartSource, format_utc
+from slimemold.scheduler.clock_io import Snapshot, child_environment, snapshot
+from slimemold.scheduler.journal import Journal
+from slimemold.scheduler.tick import unfinished_restart
+from slimemold.sessions import attach_start
+from slimemold.sessions.permanent_start import (
+    ACTIVE_POLL_RETRY_SECONDS,
+    CLEANUP_AND_REPLY_RESERVE_SECONDS,
+    DROP_CALLER_VARS,
+    WAKE_REPLY_RESERVE_SECONDS,
+    BellhopReply,
+    Deps,
+    OwnedHandle,
+    PolicyDecision,
+    PolicyHold,
+    PolicyInput,
+    StartReply,
+    StartTarget,
+    StopResult,
+    TransientOpenError,
+    WakeRequest,
+    build_spawn_env,
+    capped_retry,
+    default_sandbox_check,
+    finish_attempt,
+    is_complete_table,
+    parse_wake_request,
+    safe_message,
+    socket_name,
+    start_permanent,
+)
+from slimemold.sessions.private_terminal import (
+    CHILD_EXIT_SECONDS,
+    PrivateTerminalSpawner,
+    TerminalCleanupError,
+    binary,
+    socket_id,
+    stop_bootstrap,
+    tmux_client,
+)
+from slimemold.spores import origin_terminal
+
+SOURCES: tuple[StartSource, ...] = (
+    "wake",
+    "clock",
+    "attach",
+    "restart",
+    "cycle",
+    "provider-return",
+    "manual",
+)
+_CLOCK_SOURCES = frozenset({"clock", "provider-return", "restart", "cycle"})
+_PACED_SOURCES = frozenset({"clock"})
+
+
+def add_start(commands: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
+    parser = commands.add_parser(
+        "start",
+        help="start one configured permanent agent",
+        description=(
+            "Check start policy, serialize concurrent starts, announce to Bellhop, and open "
+            "one permanent agent in a private tmux terminal. With --wake, speaks Bellhop's "
+            "public v1 wake_command JSON protocol on stdin/stdout."
+        ),
+        allow_abbrev=False,
+    )
+    parser.add_argument("agent", help="configured agent name")
+    parser.add_argument("--config", type=Path, help="sync config.toml path")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--wake", action="store_true", help="Bellhop wake_command protocol mode")
+    mode.add_argument("--wait", action="store_true", help="wait until session binds or fails")
+    parser.add_argument("--cause", metavar="TEXT", help="audit cause string (no private text)")
+    parser.add_argument("--source", choices=SOURCES, default="manual", help="caller source")
+    parser.add_argument("--for-slot", metavar="KEY", help="scheduled slot fulfilled by this start")
+    parser.add_argument("--cycle-id", metavar="ID", help="fleet shutdown cycle ID")
+    parser.add_argument("--json", action="store_true", help="print one JSON reply")
+    parser.add_argument("--finish", metavar="ATTEMPT_ID", help=argparse.SUPPRESS)
+    parser.add_argument("--pane-pid", type=int, help=argparse.SUPPRESS)
+    parser.add_argument("--server-pid", type=int, help=argparse.SUPPRESS)
+
+
+def _emit(reply: StartReply, *, wake: bool, as_json: bool, request_id: str | None = None) -> int:
+    now = int(time.time())
+    if reply.outcome == "started" and (reply.deadline is None or reply.deadline <= now):
+        reply = StartReply(
+            "deferred",
+            retry_at=capped_retry(None, now, ACTIVE_POLL_RETRY_SECONDS),
+            reason="start_in_progress",
+            message="start deadline passed before reply",
+            attempt_id=reply.attempt_id,
+        )
+    if wake or as_json:
+        print(
+            json.dumps(
+                reply.to_json(request_id=request_id, wake=wake, now=now),
+                separators=(",", ":"),
+            ),
+            flush=True,
+        )
+    elif reply.outcome == "started":
+        print(f"started {reply.attempt_id}")
+    elif reply.outcome == "already_running":
+        print(f"already_running {reply.session_id}")
+    elif reply.outcome == "deferred":
+        print(f"deferred ({reply.reason}): {reply.message}")
+    else:
+        print(f"failed ({reply.reason}): {reply.message}", file=sys.stderr)
+    return reply.exit_code(wake=wake)
+
+
+def _parse_bellhop_output(command: str, returncode: int, stdout: str) -> BellhopReply:
+    try:
+        payload = json.loads(stdout)
+    except ValueError:
+        return BellhopReply(
+            False,
+            {},
+            "bellhop_unavailable",
+            f"bellhop {command} returned invalid JSON",
+            unreachable=True,
+        )
+    if type(payload) is not dict:
+        return BellhopReply(
+            False,
+            {},
+            "bellhop_unavailable",
+            "bellhop returned a non-object JSON payload",
+            unreachable=True,
+        )
+    if returncode == 0 and payload.get("status") == "ok":
+        return BellhopReply(True, payload)
+    error = payload.get("error")
+    if isinstance(error, dict):
+        code = error.get("code")
+        msg = str(error.get("message") or code or "bellhop error")
+        return BellhopReply(False, payload, code if isinstance(code, str) else "bellhop_error", msg)
+    return BellhopReply(
+        False,
+        payload,
+        "bellhop_unavailable",
+        f"bellhop {command} exited {returncode}",
+        unreachable=True,
+    )
+
+
+def _run_bellhop(env: Mapping[str, str], args: tuple[str, ...], timeout: float) -> BellhopReply:
+    if timeout <= 0:
+        return BellhopReply(False, {}, "timeout", "call deadline expired", unreachable=True)
+    try:
+        done = subprocess.run(
+            ["bellhop", *args, "--json"],
+            env=dict(env),
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+    except FileNotFoundError:
+        return BellhopReply(False, {}, "missing_tool", "bellhop is not on PATH", unreachable=True)
+    except subprocess.TimeoutExpired:
+        return BellhopReply(False, {}, "timeout", f"bellhop {args[0]} timed out", unreachable=True)
+    except (OSError, subprocess.SubprocessError, UnicodeError) as exc:
+        return BellhopReply(False, {}, "bellhop_unavailable", str(exc), unreachable=True)
+    return _parse_bellhop_output(args[0], done.returncode, done.stdout)
+
+
+class _CliBellhop:
+    def __init__(self, env: Mapping[str, str]) -> None:
+        self._env = env
+
+    def _fetch(self, command: str, deadline: float) -> BellhopReply | str:
+        left = deadline - time.monotonic()
+        if left <= 0:
+            return "call deadline expired"
+        reply = _run_bellhop(self._env, (command,), left)
+        return reply if reply.ok else (reply.error_message or f"could not list Bellhop {command}")
+
+    def view(self, agent: str, timeout: float) -> Snapshot | str:
+        deadline = time.monotonic() + timeout
+        agents = self._fetch("agents", deadline)
+        if isinstance(agents, str):
+            return agents
+        sessions = self._fetch("sessions", deadline)
+        if isinstance(sessions, str):
+            return sessions
+        if deadline - time.monotonic() <= 0:
+            return "call deadline expired"
+        try:
+            return snapshot(
+                agent,
+                dict(agents.payload),
+                dict(sessions.payload),
+                lambda sid: server_gone(self._env, agent, sid, deadline=deadline),
+            )
+        except (ValueError, KeyError, RuntimeError) as exc:
+            return str(exc) or type(exc).__name__
+
+    def announce(
+        self,
+        agent: str,
+        attempt_id: str,
+        deadline: int,
+        session_id: str | None,
+        timeout: float,
+    ) -> BellhopReply:
+        args: list[str] = [
+            "start",
+            "announce",
+            agent,
+            "--attempt",
+            attempt_id,
+            "--deadline",
+            format_utc(deadline),
+        ]
+        if session_id is not None:
+            args.extend(("--session", session_id))
+        return _run_bellhop(self._env, tuple(args), timeout)
+
+    def status(self, agent: str, attempt_id: str, timeout: float) -> BellhopReply:
+        return _run_bellhop(self._env, ("start", "status", agent, "--attempt", attempt_id), timeout)
+
+    def complete(
+        self, agent: str, attempt_id: str, session_id: str, timeout: float
+    ) -> BellhopReply:
+        return _run_bellhop(
+            self._env,
+            ("start", "complete", agent, "--attempt", attempt_id, "--session", session_id),
+            timeout,
+        )
+
+    def fail(self, agent: str, attempt_id: str, reason: str, timeout: float) -> BellhopReply:
+        return _run_bellhop(
+            self._env,
+            ("start", "fail", agent, "--attempt", attempt_id, "--reason", reason),
+            timeout,
+        )
+
+
+def _hls_sessions(env: Mapping[str, str], timeout: float) -> Mapping[str, object]:
+    if timeout <= 0:
+        raise TimeoutError("call deadline expired before hooklinesinker check")
+    done = subprocess.run(
+        ["hooklinesinker", "sessions", "--json"],
+        env=dict(env),
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+        check=False,
+    )
+    if done.returncode != 0:
+        raise RuntimeError(f"hooklinesinker exited {done.returncode}")
+    data = json.loads(done.stdout)
+    if type(data) is not dict:
+        raise ValueError("hooklinesinker returned invalid JSON")
+    return data
+
+
+def _tick_interval(home: Path) -> int:
+    uid = os.getuid()
+    try:
+        installed = clock_install.discover(home, uid)
+        if installed is not None and installed.supervised and installed.service_config is not None:
+            cfg = clock_service.read_clock_service_config(
+                installed.service_config, home, uid=uid, require_protected=True
+            )
+            return cfg.tick_interval_secs
+    except (OSError, ValueError):
+        pass
+    return clock_service.DEFAULT_TICK_INTERVAL_SECS
+
+
+def _resolve_paths(
+    config_arg: Path | None,
+) -> tuple[Path, _common.ClockPaths, bool]:
+    service_home = service_policy.service_home()
+    default_cfg = (service_home / ".config/slimemold/config.toml").resolve()
+    if config_arg is None or config_arg.resolve() == default_cfg:
+        paths = _common.service_clock_paths()
+        return paths.config_home / "slimemold/config.toml", paths, True
+    cfg = config_arg.absolute()
+    cfg_dir = cfg.parent
+    cfg_home = cfg_dir.parent
+    base = {k: v for k, v in child_environment(os.environ).items() if k not in DROP_CALLER_VARS}
+    base["XDG_CONFIG_HOME"] = str(cfg_home)
+    home = service_policy.account_home(os.environ)
+    state_home = Path(base.get("XDG_STATE_HOME") or home / ".local/state")
+    paths = _common.ClockPaths(home, cfg_home, (state_home / "slimemold/clock").absolute(), base)
+    return cfg, paths, False
+
+
+def _load_target(
+    agent_name: str,
+    config_path: Path,
+    paths: _common.ClockPaths,
+    *,
+    is_service: bool,
+) -> tuple[StartTarget, SyncSettings, Agent, Path]:
+    settings = load_settings(config_path, account_home=paths.home)
+    bellhop_expected = paths.config_home / "bellhop/config.toml"
+    if not is_service and bellhop_expected.resolve() != settings.bellhop_config.resolve():
+        raise ValueError(
+            "bellhop_config does not match the current XDG_CONFIG_HOME bellhop instance"
+        )
+    if (
+        is_service
+        and (paths.config_home / "bellhop/config.toml").resolve()
+        != settings.bellhop_config.resolve()
+    ):
+        raise ValueError("bellhop_config does not match the service bellhop instance")
+    agents = load_agents(settings.agents_dir)
+    agent = next((item for item in agents if item.name == agent_name), None)
+    if agent is None:
+        raise LookupError(f"unknown agent: {agent_name}")
+    harness = agent.harness
+    if harness not in ("claude", "codex", "pi", "antigravity"):
+        raise ValueError(f"unsupported harness: {harness}")
+    harness_home = settings.homes.get(harness)
+    if harness_home is None:
+        raise ValueError(f"missing homes.{harness}")
+    passed_vars: tuple[str, ...] = ()
+    extra_path: list[str] = []
+    if settings.launcher_file is not None:
+        launcher = read_launcher_file(settings.launcher_file, paths.home)
+        passed_vars = launcher.passed
+        extra_path.extend(str(p) for p in launcher.path_first)
+    if settings.wrapper_dir is not None:
+        extra_path.append(str(settings.wrapper_dir))
+    base_path = paths.env.get("PATH", os.defpath)
+    merged_path = os.pathsep.join(dict.fromkeys([*extra_path, *base_path.split(os.pathsep)]))
+    runtime_dir = configured_runtime_path(settings.bellhop_config, paths.env)
+    passed_map = {key: os.environ[key] for key in passed_vars if key in os.environ}
+    spawn_env = build_spawn_env(
+        paths.env,
+        harness,  # type: ignore[arg-type]
+        harness_home,
+        runtime_dir,
+        path=merged_path,
+    )
+    cwd = Path(agent.cwd) if agent.cwd else settings.default_cwd
+    prefix = tuple(launch_prefix(settings, harness))
+    target = StartTarget(
+        agent=agent.name,
+        harness=harness,  # type: ignore[arg-type]
+        model=agent.model,
+        effort=agent.effort,
+        cwd=cwd,
+        prompt_path=prompt_path(settings, agent),
+        launch_prefix=prefix,
+        runtime_dir=runtime_dir,
+        state_dir=paths.state_dir,
+        env=spawn_env,
+        tick_interval_secs=_tick_interval(paths.home),
+        passed_env=passed_map or None,
+        export_claude_relay=lambda role, env, timeout: export_relay(role, env, timeout=timeout),
+    )
+    return target, settings, agent, config_path
+
+
+def _pacing_hold(config_dir: Path, state_dir: Path, agent: str, now: int) -> PolicyHold | None:
+    try:
+        pacing = pace_config.load_settings(config_dir / pace_config.CONFIG)
+        if pacing is None or pacing.notices is None:
+            return None
+        if agent not in pacing.notices.skip_at_stop or agent in pacing.notices.exempt:
+            return None
+        history = provider_started.load(config_dir).get(agent, ())
+        provider = history[-1][1] if history and history[-1][0] <= now else None
+        if provider is None:
+            return None
+        standing = pace.standings(state_dir, pacing, now).get(provider)
+        if standing is None or standing.level != "stop" or not pace_notices.current(standing, now):
+            return None
+        retry_at = (
+            int(standing.resets_at) if standing.resets_at and standing.resets_at > now else None
+        )
+        return PolicyHold("usage_limit", f"{provider} subscription is at stop", retry_at=retry_at)
+    except (OSError, ValueError, RecursionError):
+        return None
+
+
+def _provider_hold(config_dir: Path, agent: str, now: int) -> PolicyHold | None:
+    try:
+        record = provider_record.load(config_dir)
+    except ValueError as exc:
+        return PolicyHold("provider_record_unreadable", str(exc), permanent=True)
+    providers = record.waiting.get(agent)
+    if providers is None:
+        return None
+    active = record.active(now)
+    if any(name not in active for name in providers):
+        return PolicyHold(
+            "provider_back_pending_sync",
+            "provider is back and waits for sync before starting",
+        )
+    until = min(active[name].until for name in providers)
+    return PolicyHold("provider_out", provider_record.waits(providers, active), retry_at=until)
+
+
+def _clock_recipient_hold(
+    config_path: Path,
+    settings: SyncSettings,
+    agent: str,
+    source: StartSource,
+    *,
+    require_recipient: bool = False,
+) -> PolicyHold | None:
+    if not require_recipient and source not in _CLOCK_SOURCES:
+        return None
+    try:
+        policy = service_policy.installed_policy()
+        allowed = recipient_list.permitted(config_path, settings, policy)
+    except (OSError, ValueError) as exc:
+        return PolicyHold("policy_unavailable", str(exc))
+    if agent not in allowed:
+        return PolicyHold(
+            "not_allowed_recipient",
+            f"{agent} is not in clock_recipients",
+            permanent=True,
+        )
+    return None
+
+
+@dataclass(frozen=True)
+class _PolicyScope:
+    config_path: Path
+    paths: _common.ClockPaths
+    settings: SyncSettings
+
+
+def _view_hold(scope: _PolicyScope, query: PolicyInput) -> PolicyHold | None:
+    if query.view is None:
+        return None
+    journal = Journal(scope.paths.state_dir)
+    if query.source not in ("clock", "restart") and scope.settings.schedule_file is not None:
+        try:
+            jobs = _common.scheduled(scope.settings.schedule_file)
+            if due := attach_start.clock_due(
+                query.target.agent, jobs, journal, query.now, datetime.fromtimestamp
+            ):
+                return PolicyHold("clock_due", due)
+        except (OSError, ValueError):
+            return PolicyHold("policy_unavailable", "schedule could not be read")
+    if query.for_slot is None:
+        if query.budget.remaining() <= 0:
+            return PolicyHold("policy_unavailable", "call deadline expired")
+        if unfinished_restart(
+            journal,
+            _Teardown(scope.paths.env, query.budget.monotonic_deadline),
+            query.target.agent,
+            query.view,
+        ):
+            return PolicyHold("restart_window", "previous restart teardown not confirmed")
+    return None
+
+
+def _check_policy(scope: _PolicyScope, query: PolicyInput) -> PolicyDecision:
+    decision = service_policy.installed_start_decision()
+    if decision.decision == "paused":
+        return PolicyHold("paused", decision.reason)
+    if decision.decision != "allowed":
+        return PolicyHold("policy_unavailable", decision.reason)
+    agent = query.target.agent
+    checks = (
+        _clock_recipient_hold(
+            scope.config_path,
+            scope.settings,
+            agent,
+            query.source,
+            require_recipient=query.require_recipient,
+        ),
+        _provider_hold(scope.config_path.parent, agent, query.now),
+        _pacing_hold(scope.config_path.parent, scope.paths.state_dir, agent, query.now)
+        if query.source in _PACED_SOURCES
+        else None,
+        PolicyHold("restart_pending", "an interrupted restart is not finished")
+        if query.source != "restart"
+        and restart_record.under_way(scope.paths.state_dir, agent, query.now)
+        else None,
+        _view_hold(scope, query),
+    )
+    return next((hold for hold in checks if hold is not None), None)
+
+
+class _Teardown:
+    def __init__(self, env: Mapping[str, str], deadline: float) -> None:
+        self._env = env
+        self._deadline = deadline
+
+    def gone(self, generation: object) -> bool:
+        return teardown_complete(self._env, generation, deadline=self._deadline)  # type: ignore[arg-type]
+
+
+def _open_terminal(  # noqa: PLR0913, PLR0917
+    target: StartTarget,
+    record: StartRecord,
+    argv: tuple[str, ...],
+    sock: Path,
+    timeout: float,
+    on_server: Callable[[Generation], None],
+) -> OwnedHandle:
+    del record
+    deadline = time.monotonic() + timeout
+    if target.harness == "codex":
+        spawner = PrivateTerminalSpawner(
+            target.state_dir,
+            target.cwd,
+            target.env,
+            "codex",
+            executable="bellhop",
+            passed=target.passed_env,
+            probe_timeout=deadline - time.monotonic(),
+        )
+        full_argv = (binary("bellhop", target.env), *argv[1:])
+    else:
+        spawner = PrivateTerminalSpawner(
+            target.state_dir,
+            target.cwd,
+            target.env,
+            target.harness,
+            managed=target.launch_prefix,
+            passed=target.passed_env,
+            probe_timeout=deadline - time.monotonic(),
+        )
+        full_argv = argv
+    server_gens: list[Generation] = []
+
+    def handle_server(server_pid: int, _source: tuple[int, int]) -> None:
+        try:
+            gen = origin_terminal.identity(server_pid).generation()
+        except (OSError, ValueError) as exc:
+            raise TransientOpenError(
+                "process_table_unavailable", str(exc) or type(exc).__name__, stopped=True
+            ) from exc
+        server_gens.append(gen)
+        on_server(gen)
+
+    cleanup_deadline = deadline + CLEANUP_AND_REPLY_RESERVE_SECONDS - WAKE_REPLY_RESERVE_SECONDS
+    try:
+        owned = spawner.open_terminal(
+            full_argv,
+            sock,
+            target.agent,
+            deadline,
+            on_server=handle_server,
+            cleanup_deadline=cleanup_deadline,
+        )
+    except TerminalCleanupError as exc:
+        raise TransientOpenError(
+            "terminal_stop_unverified", str(exc) or type(exc).__name__, stopped=False
+        ) from exc
+    if not server_gens:
+        raise OSError("private tmux server generation was not recorded")
+    server_gen = server_gens[0]
+
+    def stop_owned() -> None:
+        stop_bootstrap(owned.root)
+        if socket_id(sock) == owned.source:
+            sock.unlink(missing_ok=True)
+
+    Thread(target=owned.root.wait, daemon=True).start()
+    return OwnedHandle(owned.root.pid, server_gen.started_at, owned.pane_pid, sock, stop=stop_owned)
+
+
+def _finisher_command(
+    settings: SyncSettings,
+    config_path: Path,
+    target: StartTarget,
+    record: StartRecord,
+    handle: OwnedHandle,
+) -> list[str]:
+    program: list[str]
+    try:
+        resolved = slimemold_program(settings.program)
+        program = [str(resolved)]
+    except ValueError:
+        program = [sys.executable, "-I", "-m", "slimemold"]
+    return [
+        *program,
+        "start",
+        target.agent,
+        "--config",
+        str(config_path),
+        "--finish",
+        record.attempt_id,
+        "--pane-pid",
+        str(handle.pane_pid),
+        "--server-pid",
+        str(handle.server_pid),
+    ]
+
+
+def _spawn_finisher(
+    scope: _PolicyScope,
+    target: StartTarget,
+    record: StartRecord,
+    handle: OwnedHandle,
+    timeout: float,
+) -> Generation | None:
+    if timeout <= 0:
+        raise TimeoutError("call deadline expired before launching start finisher")
+    cmd = _finisher_command(scope.settings, scope.config_path, target, record, handle)
+    child = subprocess.Popen(
+        cmd,
+        env=dict(target.env),
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+        close_fds=True,
+    )
+    try:
+        return origin_terminal.identity(child.pid).generation()
+    except (OSError, ValueError):
+        return None
+
+
+def _processes_within(timeout: float) -> Mapping[int, object]:
+    if timeout <= 0:
+        raise TimeoutError("call deadline expired")
+    return processes(timeout=timeout)
+
+
+def _no_tmux_server(stderr: bytes, sock: Path) -> bool:
+    text = stderr.strip()
+    sock_bytes = os.fsencode(sock)
+    return text.startswith(b"no server running on ") or text == (
+        b"error connecting to " + sock_bytes + b" (No such file or directory)"
+    )
+
+
+def _query_socket_pid(target: StartTarget, sock: Path, deadline: float) -> int | StopResult:
+    try:
+        query = tmux_client(binary("tmux", target.env), target.cwd, target.env)(
+            sock, ("display-message", "-p", "#{pid}"), deadline
+        )
+    except (OSError, TimeoutError, subprocess.SubprocessError):
+        return "unverified"
+    if query.returncode != 0:
+        return "gone" if _no_tmux_server(query.stderr, sock) else "unverified"
+    text = query.stdout.strip()
+    if not text.isdigit():
+        return "unverified"
+    pid = int(text)
+    return pid if pid > 0 else "unverified"
+
+
+def _confirm_pid_stopped(pid: int, expected_gen: Generation, deadline: float) -> StopResult:
+    stop_deadline = min(deadline, time.monotonic() + CHILD_EXIT_SECONDS)
+    while time.monotonic() < stop_deadline:
+        try:
+            if origin_terminal.identity(pid).generation() != expected_gen:
+                return "stopped"
+        except ProcessLookupError:
+            return "stopped"
+        except (OSError, ValueError):
+            return "unverified"
+        time.sleep(0.05)
+    return "unverified"
+
+
+def _resolve_stop_target(
+    target: StartTarget, record: StartRecord, sock: Path, source: tuple[int, int], deadline: float
+) -> tuple[int, int] | StopResult:
+    if record.tmux_server is None:
+        return "unverified"
+    left = deadline - time.monotonic()
+    try:
+        table = processes(timeout=left) if left > 0 else None
+    except (OSError, ValueError, subprocess.SubprocessError):
+        table = None
+    if table is None or not is_complete_table(table) or socket_id(sock) != source:
+        return "unverified"
+    if not record.tmux_server.live(table):
+        return "gone"
+    found = _query_socket_pid(target, sock, deadline)
+    if socket_id(sock) != source or not isinstance(found, int) or found != record.tmux_server.pid:
+        return "unverified"
+    return record.tmux_server.pid, record.tmux_server.started_at
+
+
+def _missing_socket_status(record: StartRecord, sock: Path, deadline: float) -> StopResult:
+    del sock
+    if record.tmux_server is None:
+        return "unverified"
+    left = deadline - time.monotonic()
+    if left <= 0:
+        return "unverified"
+    try:
+        table = processes(timeout=left)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return "unverified"
+    if not is_complete_table(table):
+        return "unverified"
+    return "gone" if not record.tmux_server.live(table) else "unverified"
+
+
+def _send_sigterm(
+    sock: Path, source: tuple[int, int], expected_gen: Generation, deadline: float
+) -> StopResult:
+    try:
+        if (
+            socket_id(sock) != source
+            or origin_terminal.identity(expected_gen.pid).generation() != expected_gen
+        ):
+            return "unverified"
+        os.kill(expected_gen.pid, signal.SIGTERM)
+    except ProcessLookupError:
+        return "stopped"
+    except (OSError, ValueError):
+        return "unverified"
+    return _confirm_pid_stopped(expected_gen.pid, expected_gen, deadline)
+
+
+def _stop_terminal(target: StartTarget, record: StartRecord, timeout: float) -> StopResult:
+    if record.socket is None:
+        return "gone" if record.tmux_server is None else "unverified"
+    if record.tmux_server is None:
+        return "unverified"
+    sock = Path(record.socket)
+    expected = target.runtime_dir.resolve() / socket_name(
+        record.harness, record.agent, record.attempt_id
+    )
+    if sock.resolve(strict=False) != expected:
+        return "unverified"
+    deadline = time.monotonic() + timeout
+    source = socket_id(sock)
+    if source is None:
+        return _missing_socket_status(record, sock, deadline)
+    resolved = _resolve_stop_target(target, record, sock, source, deadline)
+    if not isinstance(resolved, tuple):
+        return resolved
+    return _send_sigterm(sock, source, Generation(resolved[0], resolved[1]), deadline)
+
+
+def _make_deps(
+    settings: SyncSettings, config_path: Path, paths: _common.ClockPaths, target: StartTarget
+) -> Deps:
+    scope = _PolicyScope(config_path, paths, settings)
+    return Deps(
+        bellhop=_CliBellhop(target.env),
+        hls_sessions=lambda timeout: _hls_sessions(target.env, timeout),
+        processes=_processes_within,  # type: ignore[arg-type]
+        policy=lambda req: _check_policy(scope, req),
+        sandbox_check=lambda tgt, _timeout: default_sandbox_check(tgt.runtime_dir, os.environ),
+        open_terminal=_open_terminal,
+        spawn_finisher=lambda tgt, rec, handle, timeout: _spawn_finisher(
+            scope, tgt, rec, handle, timeout
+        ),
+        stop_terminal=_stop_terminal,
+    )
+
+
+def _read_wake_request(agent: str) -> tuple[WakeRequest | None, str | None, StartReply | None]:
+    request_id: str | None = None
+    try:
+        raw_line = sys.stdin.readline()
+    except UnicodeDecodeError as exc:
+        reply = StartReply(
+            "failed", reason="invalid_request", message=safe_message(str(exc) or type(exc).__name__)
+        )
+        return None, None, reply
+    except OSError as exc:
+        reply = StartReply(
+            "deferred",
+            retry_at=capped_retry(None, int(time.time()), 15),
+            reason="storage_unavailable",
+            message=safe_message(str(exc) or type(exc).__name__),
+        )
+        return None, None, reply
+    try:
+        wake_request = parse_wake_request(raw_line, agent)
+        return wake_request, wake_request.request_id, None
+    except ValueError as exc:
+        try:
+            parsed = json.loads(raw_line)
+            if isinstance(parsed, dict) and isinstance(parsed.get("request_id"), str):
+                request_id = parsed["request_id"]
+        except ValueError:
+            pass
+        reply = StartReply(
+            "failed", reason="invalid_request", message=safe_message(str(exc) or type(exc).__name__)
+        )
+        return None, request_id, reply
+
+
+def run_start(args: argparse.Namespace) -> int:
+    request_id: str | None = None
+    wake_request = None
+    if args.wake:
+        wake_request, request_id, bad = _read_wake_request(args.agent)
+        if bad is not None:
+            return _emit(bad, wake=True, as_json=True, request_id=request_id)
+    try:
+        try:
+            config_path, paths, is_service = _resolve_paths(args.config)
+            target, settings, _agent, config_path = _load_target(
+                args.agent, config_path, paths, is_service=is_service
+            )
+        except (FileNotFoundError, IsADirectoryError, NotADirectoryError) as exc:
+            reply = StartReply(
+                "failed",
+                reason="invalid_config",
+                message=safe_message(str(exc) or type(exc).__name__),
+            )
+            return _emit(reply, wake=args.wake, as_json=args.json, request_id=request_id)
+        deps = _make_deps(settings, config_path, paths, target)
+        if args.finish is not None:
+            if args.pane_pid is None or args.server_pid is None:
+                return _emit(
+                    StartReply(
+                        "failed",
+                        reason="invalid_request",
+                        message="--finish needs --pane-pid and --server-pid",
+                    ),
+                    wake=False,
+                    as_json=args.json,
+                )
+            reply = finish_attempt(target, args.finish, args.pane_pid, args.server_pid, deps)
+            return _emit(reply, wake=False, as_json=args.json)
+        reply = start_permanent(
+            target,
+            deps,
+            source=args.source,
+            wake_request=wake_request,
+            cause=args.cause,
+            for_slot=args.for_slot,
+            cycle_id=args.cycle_id,
+            wait=args.wait,
+        )
+    except LookupError as exc:
+        reply = StartReply(
+            "failed", reason="unknown_agent", message=safe_message(str(exc) or type(exc).__name__)
+        )
+    except ValueError as exc:
+        reply = StartReply(
+            "failed", reason="invalid_config", message=safe_message(str(exc) or type(exc).__name__)
+        )
+    except (OSError, TimeoutError, subprocess.SubprocessError) as exc:
+        reply = StartReply(
+            "deferred",
+            retry_at=capped_retry(None, int(time.time()), 15),
+            reason="storage_unavailable",
+            message=safe_message(str(exc) or type(exc).__name__),
+        )
+    except Exception as exc:  # noqa: BLE001
+        reply = StartReply(
+            "failed", reason="internal_error", message=safe_message(str(exc) or type(exc).__name__)
+        )
+    return _emit(reply, wake=args.wake, as_json=args.json, request_id=request_id)

@@ -1,6 +1,7 @@
 import os
 import sqlite3
 import subprocess
+import time
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime
@@ -126,29 +127,49 @@ def pid_gone(pid: int) -> bool:
     return False
 
 
-def server_ended(pid: int, started: str | None) -> bool:
+def _remaining(deadline: float | None) -> float | None:
+    if deadline is None:
+        return None
+    left = deadline - time.monotonic()
+    if left <= 0:
+        raise TimeoutError("call deadline expired")
+    return left
+
+
+def _list_processes(deadline: float | None) -> dict[int, Process]:
+    left = _remaining(deadline)
+    return processes() if left is None else processes(timeout=left)
+
+
+def server_ended(pid: int, started: str | None, *, deadline: float | None = None) -> bool:
     if pid_gone(pid):
         return True
     if started is None:
         return False
-    current = processes().get(pid)
+    current = _list_processes(deadline).get(pid)
     return current is not None and current.start != datetime.fromisoformat(started)
 
 
-def teardown_complete(env: Mapping[str, str], generation: CodexGeneration) -> bool:
-    return generation in gone_in_round(env, {generation})
+def teardown_complete(
+    env: Mapping[str, str], generation: CodexGeneration, *, deadline: float | None = None
+) -> bool:
+    return generation in gone_in_round(env, {generation}, deadline=deadline)
 
 
 def gone_in_round(
-    env: Mapping[str, str], generations: set[CodexGeneration]
+    env: Mapping[str, str],
+    generations: set[CodexGeneration],
+    *,
+    deadline: float | None = None,
 ) -> set[CodexGeneration]:
     @cache
     def table() -> dict[int, Process]:
-        return processes()
+        return _list_processes(deadline)
 
     @cache
     def panes(socket: str) -> dict[str, int]:
-        return inventory(socket, env)
+        left = _remaining(deadline)
+        return inventory(socket, env) if left is None else inventory(socket, env, timeout=left)
 
     def gone(pid: int, stamp: str | None) -> bool:
         if stamp is None:
@@ -176,9 +197,16 @@ def gone_in_round(
     return {g for g in generations if finished(g)}
 
 
-def server_gone(env: Mapping[str, str], agent: str, sid: str) -> bool:
+def server_gone(
+    env: Mapping[str, str], agent: str, sid: str, *, deadline: float | None = None
+) -> bool:
     try:
+        _remaining(deadline)
         pid, target, started, _ = recorded(env, agent, sid, "failed")
-        return server_ended(pid, started) and pane_root(target, env) is None
+        if not server_ended(pid, started, deadline=deadline):
+            return False
+        left = _remaining(deadline)
+        found = pane_root(target, env) if left is None else pane_root(target, env, timeout=left)
+        return found is None
     except (ValueError, OSError, sqlite3.Error, subprocess.SubprocessError):
         return False
