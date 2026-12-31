@@ -10,12 +10,16 @@ from pathlib import Path
 import pytest
 
 from slimemold.adapters.codex.codex_exit import server_gone
+from slimemold.fleet_cycle import cycle_start
+from slimemold.runtime import start_record
 from slimemold.runtime.self_exit import Process
+from slimemold.runtime.start_record import StartRecord
 from slimemold.scheduler.clock_io import (
     CLOCK,
     HISTORY_LIMIT,
     JSON,
     START_PROMPT,
+    DeferredStart,
     DeliveryFailed,
     ServiceError,
     Services,
@@ -27,6 +31,7 @@ from slimemold.scheduler.clock_io import (
 )
 from slimemold.scheduler.journal import Intent
 from slimemold.scheduler.schedule import Cron, Job, Slot
+from slimemold.scheduler.tick import classify
 
 SLOT = Slot(Job("test", "restart", Cron.parse("30 10 * * *")), 12345678)
 MSG = "cb_0123456789ab"
@@ -436,3 +441,217 @@ def test_bad_message_ids_are_refused_on_response_and_before_notification(
     monkeypatch.setattr(Services, "call", lambda *a, **k: pytest.fail("unexpected notification"))
     with pytest.raises(ValueError, match="Callboard message ID"):
         service.notify("old", "key", "cb_wrong")
+
+
+def test_services_routes_managed_start_and_falls_back_when_none(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[dict[str, object]] = []
+
+    def fake_managed(  # noqa: PLR0913
+        agent: str,
+        *,
+        source: str,
+        cause: str,
+        for_slot: str | None = None,
+        cycle_id: str | None = None,
+        within: float | None = None,
+    ) -> tuple[str, str | None, str | None, int | None] | None:
+        calls.append(
+            {
+                "agent": agent,
+                "source": source,
+                "cause": cause,
+                "for_slot": for_slot,
+                "cycle_id": cycle_id,
+                "within": within,
+            }
+        )
+        responses: dict[str, tuple[str, str | None, str | None, int | None] | None] = {
+            "unmanaged": None,
+            "paused": ("deferred", "paused", "service paused", 1_700_000_060),
+            "running": ("deferred", "start_in_progress", "already starting", 1_700_000_010),
+            "locked": ("deferred", "lock_busy", "lock busy", 1_700_000_010),
+            "unclear": ("deferred", "binding_unclear", "binding unclear", 1_700_000_010),
+            "broken": ("failed", "invalid_config", "bad config", None),
+        }
+        return responses.get(agent, ("started", None, None, None))
+
+    svc = Services({}, start_managed=fake_managed)
+    svc.launch(SLOT, Intent("launch", None))
+    assert calls[-1] == {
+        "agent": "test",
+        "source": "restart",
+        "cause": f"schedule {SLOT.key}:0",
+        "for_slot": SLOT.key,
+        "cycle_id": None,
+        "within": None,
+    }
+    for busy_agent, expected_reason in (
+        ("running", "start_in_progress"),
+        ("locked", "lock_busy"),
+        ("unclear", "binding_unclear"),
+    ):
+        with pytest.raises(DeferredStart) as busy_exc:
+            svc.request_start(busy_agent, cause="attach 1", key="k1", prompt="p", source="attach")
+        assert busy_exc.value.reason == expected_reason
+        assert "error" not in busy_exc.value.payload
+    svc.request_start(
+        "test", cause="cycle c1", key="k2", prompt="p", source="cycle", cycle_id="c1", within=12
+    )
+    assert calls[-1]["source"] == "cycle" and calls[-1]["cycle_id"] == "c1"
+    assert calls[-1]["within"] == 12
+
+    with pytest.raises(DeferredStart, match="service paused") as paused_exc:
+        svc.request_start("paused", cause="c", key="k3", prompt="p")
+    assert paused_exc.value.reason == "paused"
+    assert paused_exc.value.retry_at == 1_700_000_060
+    assert "error" not in paused_exc.value.payload
+
+    with pytest.raises(ServiceError, match="bad config") as failed_exc:
+        svc.request_start("broken", cause="c", key="k4", prompt="p")
+    assert failed_exc.value.payload["error"] == {"code": "invalid_config"}
+
+    bellhop_calls: list[tuple[object, ...]] = []
+    monkeypatch.setattr(Services, "check_provider_hold", lambda *_a: None)
+
+    def fake_call(_self: Services, *args: str, **_kw: object) -> dict[str, object]:
+        bellhop_calls.append(args)
+        return {}
+
+    monkeypatch.setattr(Services, "call", fake_call)
+    svc.request_start("unmanaged", cause="c", key="k5", prompt="p")
+    assert bellhop_calls and bellhop_calls[0][:3] == ("bellhop", "launch", "unmanaged")
+
+
+def test_services_inspect_and_views_fall_back_to_managed_start_cause(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    start_record.save(
+        tmp_path,
+        StartRecord(
+            agent="test",
+            attempt_id="att-1",
+            state="live",
+            source="clock",
+            harness="claude",
+            created_at=100,
+            deadline=200,
+            updated_at=150,
+            cause="schedule test:0",
+            session_id="s-live",
+        ),
+    )
+    agents: dict[str, object] = {
+        "agents": [
+            {
+                "agent": "test",
+                "configured": True,
+                "harness": "claude",
+                "binding": {"session_id": "s-live", "state": "live", "cause": None},
+            }
+        ]
+    }
+    sessions: dict[str, object] = {
+        "sessions": [{"session_id": "s-live", "agent": "test", "reachable": True}]
+    }
+
+    def fake_call(_self: Services, *args: str, **_kw: object) -> JSON:
+        return agents if args[1] == "agents" else sessions
+
+    monkeypatch.setattr(Services, "call", fake_call)
+    svc = Services({}, state_dir=tmp_path)
+    assert svc.inspect("test").cause == "schedule test:0"
+    views = svc.views(["test"])
+    assert not isinstance(views["test"], str) and views["test"].cause == "schedule test:0"
+
+    agents_list = agents["agents"]
+    assert isinstance(agents_list, list)
+    agents_list[0]["binding"]["session_id"] = "s-other"
+    sessions_list = sessions["sessions"]
+    assert isinstance(sessions_list, list)
+    sessions_list[0]["session_id"] = "s-other"
+    assert svc.inspect("test").cause is None
+
+
+def test_services_resolves_bellhop_start_cause_to_classify_fired(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    start_record.save(
+        tmp_path,
+        StartRecord(
+            agent="test",
+            attempt_id="att-real",
+            state="live",
+            source="clock",
+            harness="claude",
+            created_at=100,
+            deadline=200,
+            updated_at=150,
+            cause=f"schedule {SLOT.key}:0",
+            session_id="s-live",
+        ),
+    )
+    agents: dict[str, object] = {
+        "agents": [
+            {
+                "agent": "test",
+                "configured": True,
+                "harness": "claude",
+                "binding": {"session_id": "s-live", "state": "live", "cause": "start att-real"},
+            }
+        ]
+    }
+    sessions: dict[str, object] = {
+        "sessions": [{"session_id": "s-live", "agent": "test", "reachable": True}]
+    }
+    monkeypatch.setattr(
+        Services, "call", lambda _s, *a, **_kw: agents if a[1] == "agents" else sessions
+    )
+    svc = Services({}, state_dir=tmp_path)
+    snap = svc.inspect("test")
+    assert snap.cause == f"schedule {SLOT.key}:0"
+    assert classify(SLOT, Intent("launch", None, attempt=0), snap).status == "fired"
+    views = svc.views(["test"])
+    assert not isinstance(views["test"], str) and views["test"].cause == f"schedule {SLOT.key}:0"
+
+    # Binding live while record is still opening (before finisher writes live) still resolves.
+    start_record.save(
+        tmp_path,
+        StartRecord(
+            agent="test",
+            attempt_id="att-open",
+            state="opening",
+            source="clock",
+            harness="claude",
+            created_at=100,
+            deadline=200,
+            updated_at=150,
+            cause=f"schedule {SLOT.key}:0",
+            session_id="s-live",
+        ),
+    )
+    agents_list = agents["agents"]
+    assert isinstance(agents_list, list)
+    agents_list[0]["binding"]["cause"] = "start att-open"
+    opening_snap = svc.inspect("test")
+    assert opening_snap.cause == f"schedule {SLOT.key}:0"
+    assert classify(SLOT, Intent("launch", None, attempt=0), opening_snap).status == "fired"
+    agents_list[0]["binding"]["session_id"] = "s-other"
+    sessions["sessions"] = [{"session_id": "s-other", "agent": "test", "reachable": True}]
+    assert svc.inspect("test").cause == "start att-open"
+    agents_list[0]["binding"]["session_id"] = "s-live"
+    sessions["sessions"] = [{"session_id": "s-live", "agent": "test", "reachable": True}]
+
+    agents_list[0]["binding"]["cause"] = "start other-att"
+    assert svc.inspect("test").cause == "start other-att"
+
+    # cycle_start.request_reply treats DeferredStart as unknown (keeps waiting and rechecks).
+    class Deferring:
+        def request_start(self, *_a: object, **_kw: object) -> None:
+            raise DeferredStart("busy", reason="start_in_progress")
+
+    assert (
+        cycle_start.request_reply(Deferring(), "test", cause="c", key="k", prompt="p")[0]
+        == "unknown"
+    )

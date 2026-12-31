@@ -16,10 +16,17 @@ from slimemold.adapters.codex.codex_exit import CodexGeneration, UncertainGenera
 from slimemold.commands import common as _common
 from slimemold.fleet_cycle.restart_health import read_restart_evidence
 from slimemold.runtime.events import Sink
-from slimemold.scheduler.clock_io import DeliveryFailed, Snapshot, launch_cause, notice, snapshot
+from slimemold.scheduler.clock_io import (
+    DeferredStart,
+    DeliveryFailed,
+    Snapshot,
+    launch_cause,
+    notice,
+    snapshot,
+)
 from slimemold.scheduler.journal import DAY, MAX_TICK, Intent, Journal, tick_lock
 from slimemold.scheduler.schedule import Cron, Job, Slot
-from slimemold.scheduler.tick import EXIT_WAIT, Dispatch, TickClock, Wait, tick
+from slimemold.scheduler.tick import EXIT_WAIT, Dispatch, Log, TickClock, Wait, Work, settle, tick
 from slimemold.sessions import terminal
 
 OLD = "old-session"
@@ -1649,3 +1656,22 @@ def test_only_idle_tick_checks_tmux_client_activity(
         assert [(e["status"], e["reason"]) for e in case.slot_events()] == [
             ("skipped", expected_reason)
         ]
+
+
+def test_settle_defers_on_start_in_progress_deferred_start(tmp_path: Path) -> None:
+    case = TickCase(tmp_path)
+    case.clock.now = case.now
+    case.schedule("launch")
+    slot = Slot(Job("test", "launch", Cron.parse("* * * * *")), int(case.now // 60))
+    work = Work(slot, Intent("launch", None))
+
+    def busy(*_a: object, **_kw: object) -> None:
+        raise DeferredStart("busy", reason="start_in_progress")
+
+    case.backend.launch = busy  # type: ignore[method-assign]
+    events: list[dict[str, object]] = []
+    log = Log(
+        Sink(emit=lambda _s: None, record=lambda row, _t: events.append(dict(row))), case.clock.read
+    )
+    out = settle(work, case.dispatch, TickClock(case.clock.read), log)
+    assert out.status == "deferred" and "busy" in (out.reason or "")

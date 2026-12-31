@@ -40,6 +40,7 @@ from slimemold.runtime.store import (
 )
 from slimemold.scheduler.clock_io import (
     CLOCK,
+    DeferredStart,
     ServiceError,
     Services,
 )
@@ -125,9 +126,16 @@ def start_returned(
                 key = f"provider-back:{name}:{int(time.time()) // provider_return.TRY_EVERY}"
                 try:
                     services.request_start(
-                        name, cause="provider back", key=key, prompt=BACK_PROMPT, within=30
+                        name,
+                        cause="provider back",
+                        key=key,
+                        prompt=BACK_PROMPT,
+                        within=30,
+                        source="provider-return",
                     )
                     note("starting", target=name)
+                except DeferredStart as exc:
+                    note("deferred", target=name, reason=exc.reason)
                 except (ServiceError, ValueError, OSError) as exc:
                     note("error", target=name, error=printable(exc))
                     failed = True

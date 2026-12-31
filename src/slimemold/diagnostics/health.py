@@ -1,13 +1,16 @@
 import re
 import subprocess
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass, field
 from itertools import pairwise
+from pathlib import Path
 from typing import Literal
 
 from slimemold.config.service_policy import StartDecision
 from slimemold.fleet_cycle.restart_health import RestartEvidence, diagnose
+from slimemold.runtime import start_record
 from slimemold.runtime._build import Build
+from slimemold.runtime.launch_records import check_directory
 from slimemold.runtime.store import Entry, Record
 from slimemold.scheduler.supervisor_state import (
     JobFailure,
@@ -17,6 +20,7 @@ from slimemold.scheduler.supervisor_state import (
     job_snapshot_to_dict,
     startup_error_to_dict,
 )
+from slimemold.sessions.permanent_start import effective_deadline
 
 SCHEMA = 1
 DAY = 24 * 60 * 60
@@ -608,6 +612,168 @@ def document(observed: Observations, now: int, build: Build) -> dict[str, object
     if supervised:
         payload["supervisor"] = _supervisor_section(observed.supervisor, observed.launchd)
     return payload
+
+
+def _start_event_warnings(
+    records: Sequence[Record],
+    state_dir: Path,
+    now: int,
+    seen_unreadable: set[str],
+    live_at: Mapping[str, int],
+) -> list[str]:
+    latest: dict[str, tuple[int, str, str, str]] = {}
+    for item in records:
+        body = item.entry.body
+        if (
+            item.entry.kind != "event"
+            or body.get("event") != "managed-start"
+            or item.entry.at < now - DAY
+        ):
+            continue
+        agent = body.get("agent")
+        if not isinstance(agent, str):
+            continue
+        status = body.get("status")
+        reason = body.get("reason")
+        if status in ("started", "already_running", "settled"):
+            latest.pop(agent, None)
+            continue
+        if reason in ("terminal_stop_unverified", "binding_unclear", "record_unreadable"):
+            path = body.get("path")
+            shown_path = (
+                path
+                if isinstance(path, str)
+                else str(start_record.starts_dir(state_dir) / f"{agent}.json")
+            )
+            detail = body.get("message")
+            message = detail if isinstance(detail, str) and detail else reason
+            latest[agent] = (item.entry.at, str(reason), shown_path, message)
+    notes: list[str] = []
+    for agent, (at, reason, path, message) in sorted(latest.items()):
+        if (started_at := live_at.get(agent)) is not None and started_at > at:
+            continue
+        if reason == "record_unreadable":
+            if agent not in seen_unreadable:
+                notes.append(
+                    f"managed start record unreadable ({path}): {message} (last seen in history); "
+                    "inspect it and move it aside only after confirming no agent session is running"
+                )
+        elif reason == "terminal_stop_unverified":
+            notes.append(
+                f"managed start terminal_stop_unverified ({path}): {message} "
+                "(last seen in history); verify whether the tmux server owns a live session "
+                f"before stopping it or retrying `slimemold start {agent}`"
+            )
+        else:
+            notes.append(
+                f"managed start binding_unclear ({path}): {message} (last seen in history); "
+                "check the Bellhop binding as docs/user/agents.md describes before retrying "
+                f"`slimemold start {agent}`"
+            )
+    return notes
+
+
+def start_record_warnings(
+    state_dir: Path,
+    records: Sequence[Record],
+    now: int,
+    *,
+    interval_secs: int = INTERVAL,
+) -> list[str]:
+    directory = start_record.starts_dir(state_dir)
+    warnings: list[str] = []
+    seen_unreadable: set[str] = set()
+    live_at: dict[str, int] = {}
+    if directory.is_symlink():
+        warnings.append(
+            f"managed start directory is a symlink ({directory}): "
+            "replace it with a private directory before enabling managed_start"
+        )
+    elif directory.exists():
+        try:
+            check_directory(directory)
+        except (OSError, ValueError) as exc:
+            warnings.append(
+                f"managed start directory is unusable ({directory}): {exc}; "
+                "replace it with a private directory before enabling managed_start"
+            )
+        else:
+            for entry in sorted(directory.glob("*.json")):
+                name = entry.stem
+                try:
+                    record = start_record.load(state_dir, name)
+                except (OSError, ValueError, RecursionError) as exc:
+                    seen_unreadable.add(name)
+                    warnings.append(
+                        f"managed start record unreadable ({entry}): {exc}; "
+                        "inspect it and move it aside only after confirming no agent session is running"
+                    )
+                    continue
+                if record is not None and record.state == "live":
+                    live_at[record.agent] = record.updated_at
+                if (
+                    record is not None
+                    and start_record.is_active(record)
+                    and now >= effective_deadline(record, interval_secs, now)
+                ):
+                    details = []
+                    if record.socket:
+                        details.append(f"socket={record.socket}")
+                    if record.tmux_server is not None:
+                        details.append(
+                            f"tmux_server={record.tmux_server.pid}:{record.tmux_server.started_at}"
+                        )
+                    extra = f", {', '.join(details)}" if details else ""
+                    warnings.append(
+                        f"managed start stuck past deadline ({entry}, state={record.state}, "
+                        f"attempt={record.attempt_id}{extra}): run `slimemold start {record.agent}` "
+                        f"or verify the session and socket before moving {entry} aside"
+                    )
+    warnings.extend(_start_request_warnings(state_dir, now, interval_secs=interval_secs))
+    warnings.extend(_start_event_warnings(records, state_dir, now, seen_unreadable, live_at))
+    return warnings
+
+
+def _start_request_warnings(state_dir: Path, now: int, *, interval_secs: int) -> list[str]:
+    root = start_record.starts_dir(state_dir)
+    folder = start_record.requests_dir(state_dir)
+    if root.is_symlink():
+        return []
+    if folder.is_symlink():
+        return [
+            (
+                f"managed start requests directory is a symlink ({folder}): "
+                "replace it with a private directory before enabling managed_start"
+            )
+        ]
+    if not folder.exists():
+        return []
+    try:
+        check_directory(folder)
+    except (OSError, ValueError) as exc:
+        return [
+            (
+                f"managed start requests directory is unusable ({folder}): {exc}; "
+                "replace it with a private directory before enabling managed_start"
+            )
+        ]
+    warnings: list[str] = []
+    for entry in sorted(folder.glob("*.json")):
+        name = entry.stem
+        try:
+            record = start_record.load_request(state_dir, name)
+        except (OSError, ValueError, RecursionError) as exc:
+            warnings.append(
+                f"managed start request unreadable ({entry}): {exc}; "
+                "check permissions or inspect before removing it"
+            )
+            continue
+        if record is not None and now >= effective_deadline(record, interval_secs, now):
+            warnings.append(
+                f"managed start request stuck past deadline ({entry}, "
+                f"attempt={record.attempt_id}): verify the clock tick is running"
+            )
+    return warnings
 
 
 def unreadable(now: int, build: Build, message: str) -> dict[str, object]:

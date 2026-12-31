@@ -17,6 +17,9 @@ from slimemold.runtime.leftover_sessions import Generation
 from slimemold.runtime.self_exit import Process
 from slimemold.runtime.start_record import StartHarness, StartRecord, format_utc, parse_utc
 from slimemold.scheduler.clock_io import Snapshot
+from slimemold.scheduler.journal import Intent
+from slimemold.scheduler.schedule import Cron, Job, Slot
+from slimemold.scheduler.tick import classify
 from slimemold.sessions import permanent_start as ps
 from slimemold.sessions.permanent_start import (
     BellhopReply,
@@ -437,8 +440,9 @@ def test_point_a_sandboxed_wake_defers_checks_recipient_and_clock_opens_fresh_at
     )
     assert first.outcome == "deferred" and first.retry_at == now + 300
     assert not bh.calls
-    stored = start_record.load(target.state_dir, "demo")
+    stored = start_record.load_request(target.state_dir, "demo")
     assert stored is not None and stored.state == "requested" and stored.sandboxed_request is True
+    assert start_record.load(target.state_dir, "demo") is None
 
     # While open, a second wake also returns deferred.
     second = start_permanent(
@@ -446,7 +450,7 @@ def test_point_a_sandboxed_wake_defers_checks_recipient_and_clock_opens_fresh_at
     )
     assert second.outcome == "deferred" and second.retry_at == now + 300
 
-    # Clock opens its own fresh attempt (never reuses sb-req-1).
+    # Clock opens its own fresh attempt (never reuses sb-req-1) and removes the request file.
     clock.now += 300
     fulfilled = fulfill_requested(
         target, _deps(bh, clock, attempt_id="clock-fresh-1", session_id="sb-sess")
@@ -454,10 +458,12 @@ def test_point_a_sandboxed_wake_defers_checks_recipient_and_clock_opens_fresh_at
     assert fulfilled is not None and fulfilled.outcome == "started"
     assert fulfilled.attempt_id == "clock-fresh-1"
     assert ("announce", "demo", "clock-fresh-1", int(clock.wall()) + 120, "sb-sess") in bh.calls
+    assert start_record.load_request(target.state_dir, "demo") is None
 
-    # Expired sandboxed request settles locally without calling Bellhop.
+    # Expired request file does not block a fresh direct start.
+    start_record.record_path(target.state_dir, "demo").unlink()
     bh_exp = FakeBellhop()
-    start_record.save(
+    start_record.save_request(
         target.state_dir,
         StartRecord(
             agent="demo",
@@ -806,8 +812,15 @@ def test_crash_after_complete_and_corrupt_record_and_policy_hold(tmp_path: Path)
     os.chmod(path, 0o600)
     assert start_permanent(target, _deps(bh, clock), source="clock").reason == "record_unreadable"
     assert settle_agent(target, _deps(bh, clock)) == "unreadable"
+    req_dir = start_record.requests_dir(target.state_dir)
+    req_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    req_bad = start_record.request_path(target.state_dir, "demo")
+    req_bad.write_text("{corrupt\n", encoding="utf-8")
+    os.chmod(req_bad, 0o600)
     bad_f = fulfill_requested(target, _deps(bh, clock))
-    assert bad_f is not None and bad_f.reason == "record_unreadable"
+    assert bad_f is not None
+    assert bad_f.outcome == "deferred" and bad_f.reason == "request_unreadable"
+    assert not req_bad.exists()
 
     path.unlink()
     held = start_permanent(
@@ -924,7 +937,7 @@ def test_fulfill_requested_ignores_forged_fields_and_settles_live(tmp_path: Path
     target = _target(tmp_path)
     clock = Clock()
     now = int(clock.wall())
-    start_record.save(
+    start_record.save_request(
         target.state_dir,
         StartRecord(
             agent="demo",
@@ -953,8 +966,23 @@ def test_fulfill_requested_ignores_forged_fields_and_settles_live(tmp_path: Path
     assert reply is not None and reply.outcome == "started" and reply.attempt_id == "clock-owned"
     assert opened and "real-sess" in opened[0] and "evil-sess" not in opened[0]
 
-    # requested -> live succeeds when another starter already brought the agent up.
+    # When another starter already brought the agent up, the main record is left untouched.
     start_record.save(
+        target.state_dir,
+        StartRecord(
+            agent="demo",
+            attempt_id="orig-live",
+            state="live",
+            source="clock",
+            harness="claude",
+            created_at=now - 50,
+            deadline=now + 70,
+            updated_at=now - 48,
+            cause="schedule demo:1",
+            session_id="live-99",
+        ),
+    )
+    start_record.save_request(
         target.state_dir,
         StartRecord(
             agent="demo",
@@ -972,7 +1000,9 @@ def test_fulfill_requested_ignores_forged_fields_and_settles_live(tmp_path: Path
     bh_live = FakeBellhop(view_result=Snapshot("live-99", frozenset({"live-99"})))
     live = fulfill_requested(target, _deps(bh_live, clock))
     assert live is not None and live.outcome == "already_running" and live.session_id == "live-99"
-    assert start_record.load(target.state_dir, "demo").state == "live"  # type: ignore[union-attr]
+    assert start_record.load_request(target.state_dir, "demo") is None
+    kept = start_record.load(target.state_dir, "demo")
+    assert kept is not None and kept.attempt_id == "orig-live" and kept.cause == "schedule demo:1"
 
 
 def test_check_before_stop_defers_when_bellhop_status_unreachable(tmp_path: Path) -> None:
@@ -1277,7 +1307,7 @@ def test_fulfill_requested_preserves_queued_record_when_save_fails(
         for_wake=True,
         sandboxed_request=True,
     )
-    start_record.save(target.state_dir, queued)
+    start_record.save_request(target.state_dir, queued)
 
     def fail_save(_state_dir: Path, _record: StartRecord) -> None:
         raise OSError("disk full")
@@ -1285,7 +1315,7 @@ def test_fulfill_requested_preserves_queued_record_when_save_fails(
     monkeypatch.setattr(start_record, "save", fail_save)
     with pytest.raises(OSError, match="disk full"):
         fulfill_requested(target, _deps(FakeBellhop(), clock, attempt_id="clock-new"))
-    still = start_record.load(target.state_dir, "demo")
+    still = start_record.load_request(target.state_dir, "demo")
     assert still is not None and still.attempt_id == "sb-keep" and still.sandboxed_request is True
 
 
@@ -1387,7 +1417,7 @@ def test_binding_unclear_defers_and_keeps_sandbox_request(tmp_path: Path) -> Non
     assert direct.outcome == "deferred" and direct.reason == "binding_unclear"
     assert direct.retry_at is not None and direct.retry_at <= now + 900
 
-    start_record.save(
+    start_record.save_request(
         target.state_dir,
         StartRecord(
             agent="demo",
@@ -1405,7 +1435,7 @@ def test_binding_unclear_defers_and_keeps_sandbox_request(tmp_path: Path) -> Non
     fulfilled = fulfill_requested(target, _deps(bh, clock))
     assert fulfilled is not None
     assert fulfilled.outcome == "deferred" and fulfilled.reason == "binding_unclear"
-    still = start_record.load(target.state_dir, "demo")
+    still = start_record.load_request(target.state_dir, "demo")
     assert still is not None and still.state == "requested" and still.attempt_id == "sb-unclear"
 
 
@@ -1463,7 +1493,7 @@ def test_binding_unclear_defers_and_keeps_sandbox_request(tmp_path: Path) -> Non
             0,
         ),
         ("live_saved", "live", "server_only", "already_running", 0, 0),
-        ("sandbox_req_open", "none", "alive_all", "deferred", 0, 0),
+        ("sandbox_req_open", "none", "alive_all", "started", 0, 1),
         ("sandbox_req_expired", "none", "alive_all", "started", 0, 1),
     ],
 )
@@ -2102,7 +2132,7 @@ def test_untrusted_stored_request_ignores_for_wake_and_attempt_id_bootstrap_clea
     now = int(clock.wall())
 
     # Forged for_wake=False still uses source="wake" + require_recipient=True, and never deletes victim.
-    start_record.save(
+    start_record.save_request(
         target.state_dir,
         StartRecord(
             agent="demo",
@@ -2129,7 +2159,7 @@ def test_untrusted_stored_request_ignores_for_wake_and_attempt_id_bootstrap_clea
         seen.append(inp)
         return None
 
-    start_record.save(
+    start_record.save_request(
         target.state_dir,
         StartRecord(
             agent="demo",
@@ -2170,7 +2200,7 @@ def test_time_rereads_to_json_guard_and_cleanup_reserve(tmp_path: Path) -> None:
     assert parse_utc(str(payload_d["retry_at"])) > now
 
     # Stored request with 1 s left and a 2 s view refuses request_expired instead of opening.
-    start_record.save(
+    start_record.save_request(
         target.state_dir,
         StartRecord(
             agent="demo",
@@ -2446,3 +2476,564 @@ def test_view_guard_refuses_stop_before_deadline(tmp_path: Path) -> None:
     assert reply is not None
     assert reply.outcome == "deferred" and reply.reason == "start_in_progress"
     assert not stops
+
+
+def test_start_permanent_wait_returns_started_with_session_id(tmp_path: Path) -> None:
+    target = _target(tmp_path)
+    clock = Clock()
+    now = int(clock.wall())
+    bh = FakeBellhop(view_result=Snapshot(None, frozenset()))
+    hls = {"sessions": [{"session": {"id": "sess-wait"}, "process": {"pid": 211}}]}
+    deps = _deps(bh, clock, hls=hls, attempt_id="att-wait", session_id="sess-wait")
+
+    first = start_permanent(target, deps, source="manual", wait=True)
+    assert first.outcome == "started"
+    assert first.attempt_id == "att-wait"
+    assert first.deadline == now + ps.DEFAULT_STARTUP_SECONDS
+    assert first.session_id == "sess-wait"
+
+    direct = first.to_json(now=(first.deadline or 0) + 5)
+    assert direct["outcome"] == "started"
+    assert direct["attempt_id"] == "att-wait"
+    assert direct["session_id"] == "sess-wait"
+
+    wake_payload = first.to_json(request_id="wk_wait", wake=True, now=now)
+    assert wake_payload["outcome"] == "started"
+    assert "session_id" not in wake_payload
+
+    bh_live = FakeBellhop(view_result=Snapshot("sess-wait", frozenset()))
+    second = start_permanent(target, _deps(bh_live, clock), source="manual", wait=True)
+    assert second.outcome == "already_running"
+    assert second.session_id == "sess-wait"
+
+
+def test_sandbox_request_preserves_live_record_and_recovers_after_exit(tmp_path: Path) -> None:
+    target = _target(tmp_path)
+    clock = Clock()
+    now = int(clock.wall())
+    slot = Slot(Job("demo", "launch", Cron.parse("* * * * *")), now // 60)
+    live = StartRecord(
+        agent="demo",
+        attempt_id="att-slot",
+        state="live",
+        source="clock",
+        harness="claude",
+        created_at=now - 60,
+        deadline=now + 60,
+        updated_at=now - 58,
+        cause=f"schedule {slot.key}:0",
+        session_id="live123",
+    )
+    start_record.save(target.state_dir, live)
+    queued = start_permanent(
+        target,
+        _deps(FakeBellhop(), clock, sandboxed=True, attempt_id="sb-1"),
+        wake_request=WakeRequest("demo", "wk_sb", now + 30),
+    )
+    assert queued.outcome == "deferred" and queued.reason == "sandboxed_queued"
+    assert start_record.load(target.state_dir, "demo") == live
+    assert start_record.load_request(target.state_dir, "demo") is not None
+
+    # Session still running: clears request, preserves attempt/session/cause, classify == fired.
+    bh_live = FakeBellhop(view_result=Snapshot("live123", frozenset({"live123"}), "start att-slot"))
+    served = fulfill_requested(target, _deps(bh_live, clock))
+    assert served is not None and served.outcome == "already_running"
+    assert start_record.load_request(target.state_dir, "demo") is None
+    after = start_record.load(target.state_dir, "demo")
+    assert after == live
+    resolved_cause = start_record.resolve_cause(
+        target.state_dir, "demo", "start att-slot", session_id="live123"
+    )
+    assert (
+        classify(
+            slot,
+            Intent("launch", None, attempt=0),
+            Snapshot("live123", frozenset(), resolved_cause),
+        ).status
+        == "fired"
+    )
+
+    # After normal exit (record still says live, Bellhop view is empty), request starts fresh.
+    start_permanent(
+        target,
+        _deps(FakeBellhop(), clock, sandboxed=True, attempt_id="sb-2"),
+        wake_request=WakeRequest("demo", "wk_sb2", now + 30),
+    )
+    bh_gone = FakeBellhop(view_result=Snapshot(None, frozenset()))
+    restarted = fulfill_requested(target, _deps(bh_gone, clock, attempt_id="att-fresh"))
+    assert restarted is not None and restarted.outcome == "started"
+    assert restarted.attempt_id == "att-fresh"
+    assert start_record.load_request(target.state_dir, "demo") is None
+    fresh = start_record.load(target.state_dir, "demo")
+    assert fresh is not None and fresh.attempt_id == "att-fresh"
+
+
+def test_fulfill_requested_preserves_request_when_tick_budget_too_small(tmp_path: Path) -> None:
+    target = _target(tmp_path)
+    clock = Clock()
+    now = int(clock.wall())
+    req = StartRecord(
+        agent="demo",
+        attempt_id="sb-7s",
+        state="requested",
+        source="wake",
+        harness="claude",
+        created_at=now - 10,
+        deadline=now + 600,
+        updated_at=now - 10,
+        for_wake=True,
+        sandboxed_request=True,
+    )
+    start_record.save_request(target.state_dir, req)
+    bh = FakeBellhop()
+    orig_view = bh.view
+
+    def slow_view(agent: str, timeout: float) -> Snapshot | str:
+        clock.now += 1.0
+        clock.mono += 1.0
+        return orig_view(agent, timeout)
+
+    bh.view = slow_view  # type: ignore[method-assign]
+    opened: list[tuple[str, ...]] = []
+    reply = fulfill_requested(target, _deps(bh, clock, opened_argv=opened), budget_seconds=8.0)
+    assert reply is not None and reply.outcome == "deferred" and reply.reason == "timeout"
+    assert not opened
+    assert all(c[0] != "announce" for c in bh.calls)
+    kept = start_record.load_request(target.state_dir, "demo")
+    assert kept is not None and kept.attempt_id == "sb-7s"
+    assert start_record.load(target.state_dir, "demo") is None
+
+
+def test_fulfill_defers_on_active_start_and_keeps_request_on_unreachable_announce(
+    tmp_path: Path,
+) -> None:
+    target = _target(tmp_path)
+    clock = Clock()
+    now = int(clock.wall())
+    start_record.save(
+        target.state_dir,
+        StartRecord(
+            agent="demo",
+            attempt_id="att-active",
+            state="opening",
+            source="manual",
+            harness="claude",
+            created_at=now,
+            deadline=now + 120,
+            updated_at=now,
+            session_id="sess-a",
+            starter=Generation(100, now),
+        ),
+    )
+    start_record.save_request(
+        target.state_dir,
+        StartRecord(
+            agent="demo",
+            attempt_id="sb-wait",
+            state="requested",
+            source="wake",
+            harness="claude",
+            created_at=now - 5,
+            deadline=now + 600,
+            updated_at=now - 5,
+            for_wake=True,
+            sandboxed_request=True,
+        ),
+    )
+    active = fulfill_requested(target, _deps(FakeBellhop(), clock))
+    assert active is not None
+    assert active.outcome == "deferred" and active.reason == "start_in_progress"
+    assert start_record.load_request(target.state_dir, "demo") is not None
+
+    # Legacy requested+sandboxed_request record in starts/<agent>.json settles cleanly (never started).
+    start_record.save(
+        target.state_dir,
+        StartRecord(
+            agent="demo",
+            attempt_id="legacy-sb",
+            state="requested",
+            source="wake",
+            harness="claude",
+            created_at=now,
+            deadline=now + 600,
+            updated_at=now,
+            for_wake=True,
+            sandboxed_request=True,
+        ),
+    )
+    bh_down = FakeBellhop(
+        announce_reply=BellhopReply(False, {}, "bellhop_unavailable", "down", unreachable=True)
+    )
+    legacy = fulfill_requested(target, _deps(bh_down, clock, attempt_id="after-legacy"))
+    assert legacy is not None and legacy.outcome == "deferred"
+    assert legacy.reason == "bellhop_unavailable"
+    # Request survives when announce was unreachable.
+    kept = start_record.load_request(target.state_dir, "demo")
+    assert kept is not None and kept.attempt_id == "sb-wait"
+
+
+def test_competing_manual_wait_retires_prior_sandbox_request(tmp_path: Path) -> None:
+    target = _target(tmp_path)
+    clock = Clock()
+    now = int(clock.wall())
+    start_permanent(
+        target,
+        _deps(FakeBellhop(), clock, sandboxed=True, attempt_id="sb-before"),
+        wake_request=WakeRequest("demo", "wk_sb", now + 30),
+    )
+    assert start_record.load_request(target.state_dir, "demo") is not None
+
+    clock.sleep(1.0)
+    hls = {"sessions": [{"session": {"id": "sess-m"}, "process": {"pid": 211}}]}
+    manual = start_permanent(
+        target,
+        _deps(FakeBellhop(), clock, attempt_id="att-m", session_id="sess-m", hls=hls),
+        source="manual",
+        wait=True,
+    )
+    assert manual.outcome == "started" and manual.session_id == "sess-m"
+    assert start_record.load_request(target.state_dir, "demo") is None
+
+    clock.sleep(30.0)
+    opened: list[tuple[str, ...]] = []
+    after = fulfill_requested(
+        target,
+        _deps(FakeBellhop(view_result=Snapshot(None, frozenset())), clock, opened_argv=opened),
+    )
+    assert after is None
+    assert not opened
+
+
+def test_competing_start_already_running_retires_sandbox_request(tmp_path: Path) -> None:
+    target = _target(tmp_path)
+    clock = Clock()
+    now = int(clock.wall())
+    start_permanent(
+        target,
+        _deps(FakeBellhop(), clock, sandboxed=True, attempt_id="sb-live"),
+        wake_request=WakeRequest("demo", "wk_live", now + 30),
+    )
+    assert start_record.load_request(target.state_dir, "demo") is not None
+
+    reply = start_permanent(
+        target,
+        _deps(FakeBellhop(view_result=Snapshot("sess-live", frozenset())), clock),
+        source="manual",
+    )
+    assert reply.outcome == "already_running" and reply.session_id == "sess-live"
+    assert start_record.load_request(target.state_dir, "demo") is None
+
+    clock.sleep(30.0)
+    opened: list[tuple[str, ...]] = []
+    after = fulfill_requested(
+        target,
+        _deps(FakeBellhop(view_result=Snapshot(None, frozenset())), clock, opened_argv=opened),
+    )
+    assert after is None
+    assert not opened
+
+
+def test_competing_manual_without_wait_retires_sandbox_request(tmp_path: Path) -> None:
+    target = _target(tmp_path)
+    clock = Clock()
+    now = int(clock.wall())
+    start_permanent(
+        target,
+        _deps(FakeBellhop(), clock, sandboxed=True, attempt_id="sb-nowait"),
+        wake_request=WakeRequest("demo", "wk_nw", now + 30),
+    )
+    started = start_permanent(
+        target,
+        _deps(FakeBellhop(), clock, attempt_id="att-nw", session_id="sess-nw"),
+        source="manual",
+    )
+    assert started.outcome == "started"
+    assert start_record.load_request(target.state_dir, "demo") is None
+
+
+def test_competing_manual_wait_preserves_request_replaced_during_finish(tmp_path: Path) -> None:
+    target = _target(tmp_path)
+    clock = Clock()
+    now = int(clock.wall())
+    start_permanent(
+        target,
+        _deps(FakeBellhop(), clock, sandboxed=True, attempt_id="sb-old"),
+        wake_request=WakeRequest("demo", "wk_old", now + 30),
+    )
+    base = _deps(FakeBellhop(), clock, attempt_id="att-race", session_id="sess-race")
+    replaced = False
+
+    def hls_replacing(_timeout: float) -> Mapping[str, object]:
+        nonlocal replaced
+        if not replaced:
+            replaced = True
+            start_record.save_request(
+                target.state_dir,
+                StartRecord(
+                    agent="demo",
+                    attempt_id="sb-new",
+                    state="requested",
+                    source="wake",
+                    harness="claude",
+                    created_at=now + 5,
+                    deadline=now + 600,
+                    updated_at=now + 5,
+                    for_wake=True,
+                    sandboxed_request=True,
+                ),
+            )
+        return {"sessions": [{"session": {"id": "sess-race"}, "process": {"pid": 211}}]}
+
+    manual = start_permanent(
+        target, replace(base, hls_sessions=hls_replacing), source="manual", wait=True
+    )
+    assert manual.outcome == "started" and manual.session_id == "sess-race"
+    kept = start_record.load_request(target.state_dir, "demo")
+    assert kept is not None and kept.attempt_id == "sb-new"
+
+    opened: list[tuple[str, ...]] = []
+    restarted = fulfill_requested(
+        target,
+        _deps(
+            FakeBellhop(view_result=Snapshot(None, frozenset())),
+            clock,
+            attempt_id="att-after",
+            opened_argv=opened,
+        ),
+    )
+    assert restarted is not None and restarted.outcome == "started"
+    assert len(opened) == 1
+    assert start_record.load_request(target.state_dir, "demo") is None
+
+
+def test_fulfill_requested_retires_request_when_settlement_finds_live(tmp_path: Path) -> None:
+    target = _target(tmp_path)
+    clock = Clock()
+    now = int(clock.wall())
+    start_record.save(
+        target.state_dir,
+        StartRecord(
+            agent="demo",
+            attempt_id="att-old",
+            state="opening",
+            source="manual",
+            harness="claude",
+            created_at=now - 200,
+            deadline=now - 10,
+            updated_at=now - 200,
+            session_id="sess-live",
+            starter=Generation(100, now - 200),
+        ),
+    )
+    start_record.save_request(
+        target.state_dir,
+        StartRecord(
+            agent="demo",
+            attempt_id="sb-settle",
+            state="requested",
+            source="wake",
+            harness="claude",
+            created_at=now - 5,
+            deadline=now + 600,
+            updated_at=now - 5,
+            for_wake=True,
+            sandboxed_request=True,
+        ),
+    )
+    bh = FakeBellhop(
+        view_result=Snapshot("sess-live", frozenset({"sess-live"})),
+        status_reply=BellhopReply(
+            True,
+            {
+                "attempt": {
+                    "attempt_id": "att-old",
+                    "state": "live",
+                    "session_id": "sess-live",
+                }
+            },
+        ),
+    )
+    reply = fulfill_requested(target, _deps(bh, clock))
+    assert reply is not None and reply.outcome == "already_running"
+    assert reply.session_id == "sess-live"
+    assert start_record.load_request(target.state_dir, "demo") is None
+
+
+def test_fulfill_requested_keeps_request_when_spawn_finisher_times_out_then_retries(
+    tmp_path: Path,
+) -> None:
+    target = _target(tmp_path)
+    clock = Clock()
+    now = int(clock.wall())
+    start_permanent(
+        target,
+        _deps(FakeBellhop(), clock, sandboxed=True, attempt_id="sb-fin"),
+        wake_request=WakeRequest("demo", "wk_fin", now + 30),
+    )
+    stops: list[StartRecord] = []
+    base = _deps(
+        FakeBellhop(view_result=Snapshot(None, frozenset())),
+        clock,
+        attempt_id="att-fail",
+        stops=stops,
+    )
+
+    def timeout_finisher(
+        _t: StartTarget, _r: StartRecord, _h: OwnedHandle, _to: float
+    ) -> Generation | None:
+        raise TimeoutError("finisher timed out")
+
+    first = fulfill_requested(target, replace(base, spawn_finisher=timeout_finisher))
+    assert first is not None and first.outcome == "deferred" and first.reason == "timeout"
+    assert len(stops) == 1
+    failed = start_record.load(target.state_dir, "demo")
+    assert failed is not None and failed.state == "failed" and failed.reason == "timeout"
+    kept = start_record.load_request(target.state_dir, "demo")
+    assert kept is not None and kept.attempt_id == "sb-fin"
+
+    clock.sleep(30.0)
+    second = fulfill_requested(
+        target,
+        _deps(
+            FakeBellhop(view_result=Snapshot(None, frozenset())),
+            clock,
+            attempt_id="att-retry",
+        ),
+    )
+    assert second is not None and second.outcome == "started" and second.attempt_id == "att-retry"
+    assert start_record.load_request(target.state_dir, "demo") is None
+
+
+def test_competing_start_consumes_request_left_after_finisher_timeout(tmp_path: Path) -> None:
+    target = _target(tmp_path)
+    clock = Clock()
+    now = int(clock.wall())
+    start_permanent(
+        target,
+        _deps(FakeBellhop(), clock, sandboxed=True, attempt_id="sb-comp"),
+        wake_request=WakeRequest("demo", "wk_comp", now + 30),
+    )
+    base = _deps(
+        FakeBellhop(view_result=Snapshot(None, frozenset())),
+        clock,
+        attempt_id="att-timeout",
+    )
+
+    def timeout_finisher(
+        _t: StartTarget, _r: StartRecord, _h: OwnedHandle, _to: float
+    ) -> Generation | None:
+        raise TimeoutError("finisher timed out")
+
+    deferred = fulfill_requested(target, replace(base, spawn_finisher=timeout_finisher))
+    assert deferred is not None and deferred.outcome == "deferred" and deferred.reason == "timeout"
+    assert start_record.load_request(target.state_dir, "demo") is not None
+
+    hls = {"sessions": [{"session": {"id": "sess-c"}, "process": {"pid": 211}}]}
+    manual = start_permanent(
+        target,
+        _deps(FakeBellhop(), clock, attempt_id="att-c", session_id="sess-c", hls=hls),
+        source="manual",
+        wait=True,
+    )
+    assert manual.outcome == "started" and manual.session_id == "sess-c"
+    assert start_record.load_request(target.state_dir, "demo") is None
+
+
+@pytest.mark.parametrize("live_offset", [0, 1], ids=["same_second", "newer"])
+def test_fulfill_requested_retires_request_when_live_record_not_older(
+    tmp_path: Path, live_offset: int
+) -> None:
+    target = _target(tmp_path)
+    clock = Clock()
+    now = int(clock.wall())
+    start_record.save_request(
+        target.state_dir,
+        StartRecord(
+            agent="demo",
+            attempt_id="sb-net",
+            state="requested",
+            source="wake",
+            harness="claude",
+            created_at=now,
+            deadline=now + 600,
+            updated_at=now,
+            for_wake=True,
+            sandboxed_request=True,
+        ),
+    )
+    start_record.save(
+        target.state_dir,
+        StartRecord(
+            agent="demo",
+            attempt_id="att-broke-before-unlink",
+            state="live",
+            source="manual",
+            harness="claude",
+            created_at=now + live_offset,
+            deadline=now + 120,
+            updated_at=now + live_offset,
+            session_id="sess-done",
+        ),
+    )
+    opened: list[tuple[str, ...]] = []
+    reply = fulfill_requested(
+        target,
+        _deps(
+            FakeBellhop(view_result=Snapshot(None, frozenset())),
+            clock,
+            attempt_id="att-should-not-run",
+            opened_argv=opened,
+        ),
+    )
+    assert reply is None
+    assert not opened
+    assert start_record.load_request(target.state_dir, "demo") is None
+
+
+def test_fulfill_requested_starts_when_older_live_record_exited(tmp_path: Path) -> None:
+    target = _target(tmp_path)
+    clock = Clock()
+    now = int(clock.wall())
+    start_record.save(
+        target.state_dir,
+        StartRecord(
+            agent="demo",
+            attempt_id="att-old-exit",
+            state="live",
+            source="manual",
+            harness="claude",
+            created_at=now - 1,
+            deadline=now + 120,
+            updated_at=now - 1,
+            session_id="sess-old",
+        ),
+    )
+    start_record.save_request(
+        target.state_dir,
+        StartRecord(
+            agent="demo",
+            attempt_id="sb-after-exit",
+            state="requested",
+            source="wake",
+            harness="claude",
+            created_at=now,
+            deadline=now + 600,
+            updated_at=now,
+            for_wake=True,
+            sandboxed_request=True,
+        ),
+    )
+    opened: list[tuple[str, ...]] = []
+    reply = fulfill_requested(
+        target,
+        _deps(
+            FakeBellhop(view_result=Snapshot(None, frozenset())),
+            clock,
+            attempt_id="att-fresh-after-exit",
+            opened_argv=opened,
+        ),
+    )
+    assert reply is not None and reply.outcome == "started"
+    assert reply.attempt_id == "att-fresh-after-exit"
+    assert len(opened) == 1
+    assert start_record.load_request(target.state_dir, "demo") is None

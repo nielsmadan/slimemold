@@ -254,6 +254,24 @@ def report_pause(
             to_stderr(json.dumps(error_event("pause-history", exc)))
 
 
+def state_store_mismatch(
+    caller_env: Mapping[str, str], target_env: Mapping[str, str], *, command: str
+) -> str | None:
+    yours, target = binding_store(caller_env), binding_store(target_env)
+    if yours.resolve() == target.resolve():
+        return None
+    return (
+        f"this shell reads Bellhop's sessions from {yours}, but the clock starts agents "
+        f"through {target}; run {command} without a different HOME or XDG_STATE_HOME"
+    )
+
+
+def config_state_mismatch(config_path: Path, env: Mapping[str, str], *, command: str) -> str | None:
+    expected = service_policy.start_state_dir(config_path, env)
+    target_env = {**env, "XDG_STATE_HOME": str(expected.parent.parent)}
+    return state_store_mismatch(env, target_env, command=command)
+
+
 def clock_state_dir(state_dir: Path | None) -> Path:
     state_home = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state")
     return (state_dir or state_home / "slimemold/clock").absolute()
@@ -361,10 +379,22 @@ def clock_for(
 ) -> CycleClock:
     if (paths.config_home / "bellhop/config.toml").resolve() != settings.bellhop_config.resolve():
         raise Refused("bellhop_config does not match the current bellhop instance")
+    from slimemold.commands.start import make_managed_starter  # noqa: PLC0415
+
     return CycleClock(
         paths,
         binding_store(paths.env),
-        Services(paths.env, agents, paths.config_home / "slimemold"),
+        Services(
+            paths.env,
+            agents,
+            paths.config_home / "slimemold",
+            start_managed=make_managed_starter(
+                paths, paths.config_home / "slimemold/config.toml", is_service=True
+            ),
+            state_dir=service_policy.start_state_dir(
+                paths.config_home / "slimemold/config.toml", paths.env
+            ),
+        ),
         policy.pause_marker,
         settings.default_cwd,
         settings.agents_dir,
@@ -487,6 +517,7 @@ __all__ = [
     "clock_paths",
     "clock_state_dir",
     "clock_work_due",
+    "config_state_mismatch",
     "cycle_caller",
     "cycle_clock",
     "cycle_console",
@@ -515,6 +546,7 @@ __all__ = [
     "send",
     "service_clock_paths",
     "service_paths",
+    "state_store_mismatch",
     "stored_pulls",
     "to_stderr",
 ]

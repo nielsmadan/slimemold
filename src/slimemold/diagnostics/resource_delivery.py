@@ -569,7 +569,7 @@ def draft(db: sqlite3.Connection, monitor: str, signals: list[Signal], now: int)
     return wake
 
 
-def exchange(services: Services, wake: Wake, timeout: float) -> JSON:
+def exchange(services: Services, wake: Wake, timeout: float, *, managed: bool = False) -> JSON:
     if wake.message is not None:
         messages = rows(
             services.call("bellhop", "status", wake.message, timeout=timeout), "messages"
@@ -578,20 +578,35 @@ def exchange(services: Services, wake: Wake, timeout: float) -> JSON:
             return messages[0]
         raise ServiceError("Bellhop could not find the resource wake receipt")
     try:
-        reply = services.call(
-            "bellhop",
-            "launch",
-            wake.monitor,
-            *services.sender,
-            "--no-wait",
-            "--cause",
-            wake.key,
-            "--key",
-            wake.key,
-            "--prompt",
-            wake.body,
-            timeout=timeout,
-        )
+        if managed:
+            reply = services.call(
+                "bellhop",
+                "send",
+                "--wake",
+                "--urgency",
+                "idle",
+                *services.sender,
+                "--key",
+                wake.key,
+                wake.monitor,
+                wake.body,
+                timeout=timeout,
+            )
+        else:
+            reply = services.call(
+                "bellhop",
+                "launch",
+                wake.monitor,
+                *services.sender,
+                "--no-wait",
+                "--cause",
+                wake.key,
+                "--key",
+                wake.key,
+                "--prompt",
+                wake.body,
+                timeout=timeout,
+            )
     except ServiceError as exc:
         if isinstance(exc.payload.get("message"), dict):
             return message_object(exc.payload)
@@ -641,8 +656,14 @@ def delivered_at(value: object, wake: Wake, now: int) -> int:
     return now
 
 
-def transmit(
-    db: sqlite3.Connection, services: Services, wake: Wake, now: int, timeout: float
+def transmit(  # noqa: PLR0913
+    db: sqlite3.Connection,
+    services: Services,
+    wake: Wake,
+    now: int,
+    timeout: float,
+    *,
+    managed: bool = False,
 ) -> None:
     if wake.errors >= MAX_ERRORS:
         with db:
@@ -654,7 +675,7 @@ def transmit(
             (now + RETRY_DELAY * 2**wake.errors, wake.token),
         )
 
-    reply = exchange(services, wake, timeout)
+    reply = exchange(services, wake, timeout, managed=managed)
     msg, state = receipt(reply, wake)
     with db:
         if state in ("sent", "confirmed"):
@@ -676,13 +697,14 @@ def transmit(
         raise ServiceError(f"resource wake {wake.key} failed after {MAX_ATTEMPTS} attempts")
 
 
-def deliver(
+def deliver(  # noqa: PLR0913
     config_home: Path,
     clock_dir: Path,
     services: Services,
     now: int,
     *,
     allowed: Callable[[str], bool],
+    managed: Callable[[str], bool] | None = None,
 ) -> None:
     deadline = time.monotonic() + DELIVERY_SECONDS
     config = config_home / "slimemold" / resource_policy.CONFIG
@@ -710,4 +732,11 @@ def deliver(
         ):
             timeout = deadline - time.monotonic()
             if timeout > 0:
-                transmit(db, services, wake, now, timeout)
+                transmit(
+                    db,
+                    services,
+                    wake,
+                    now,
+                    timeout,
+                    managed=managed(monitor) if managed is not None else False,
+                )

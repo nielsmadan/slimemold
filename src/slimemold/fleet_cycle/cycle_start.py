@@ -21,8 +21,17 @@ Reply = Literal["requested", "failed", "unknown"]
 
 
 class Requester(Protocol):
-    def request_start(
-        self, agent: str, *, cause: str, key: str, prompt: str, within: float | None = None
+    def request_start(  # noqa: PLR0913
+        self,
+        agent: str,
+        *,
+        cause: str,
+        key: str,
+        prompt: str,
+        within: float | None = None,
+        source: str = "manual",
+        for_slot: str | None = None,
+        cycle_id: str | None = None,
     ) -> None: ...
 
 
@@ -95,9 +104,19 @@ def request_reply(  # noqa: PLR0913
     key: str,
     prompt: str,
     within: float | None = None,
+    source: str = "manual",
+    cycle_id: str | None = None,
 ) -> tuple[Reply, str]:
     try:
-        services.request_start(agent, cause=cause, key=key, prompt=prompt, within=within)
+        services.request_start(
+            agent,
+            cause=cause,
+            key=key,
+            prompt=prompt,
+            within=within,
+            source=source,
+            cycle_id=cycle_id,
+        )
     except ServiceError as exc:
         return ("failed" if exc.payload.get("error") else "unknown"), plain(exc)
     except LOOK_ERRORS as exc:
@@ -115,6 +134,8 @@ def requested(
         key=start_key(cycle.id, agent, run),
         prompt=prompt(cycle.id),
         within=within,
+        source="cycle",
+        cycle_id=cycle.id,
     )
 
 

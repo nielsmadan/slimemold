@@ -367,6 +367,7 @@ Included immediately after root `AGENTS.md` in agent and worker prompts. See [Ag
 | `effort` | yes | Non-empty printable string. |
 | `cwd` | no | Working directory override (default: `default_cwd` in `config.toml`). |
 | `strength` | no | Row name in `strengths.toml` used when failing over or moving between providers. |
+| `managed_start` | no | Boolean (default `false`). When `true`, `sync` writes `wake_command` and Slime Mold routes every start of the agent through `slimemold start`. Requires `launcher_file` without `wrapper_dir`. See [Managed start](agents.md#managed-start). |
 
 Scheduling keys (`wake`, `wake_days`, `keepalive`, `restart`, `restart_only_idle`): see
 [Schedules and the clock](schedules-and-the-clock.md#agenttoml-scheduling-keys).

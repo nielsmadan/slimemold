@@ -10,7 +10,13 @@ from typing import Literal, Protocol
 from slimemold.adapters.codex.codex_exit import CodexGeneration, UncertainGeneration
 from slimemold.runtime.events import STDOUT, Sink, stamp
 from slimemold.runtime.layout import read_source
-from slimemold.scheduler.clock_io import DeliveryFailed, Snapshot, launch_cause, launched_for
+from slimemold.scheduler.clock_io import (
+    DeferredStart,
+    DeliveryFailed,
+    Snapshot,
+    launch_cause,
+    launched_for,
+)
 from slimemold.scheduler.journal import MAX_TICK, BusyError, Intent, Journal, issued, tick_lock
 from slimemold.scheduler.schedule import (
     RECOVERY_MINUTES,
@@ -616,6 +622,8 @@ def plan_tick(
 def settle(work: Work, dispatch: Dispatch, clock: TickClock, log: Log) -> Outcome:
     try:
         result = dispatch.reconcile(work, clock.now)
+    except DeferredStart as exc:
+        result = Outcome("deferred", str(exc))
     except JOB_ERRORS as exc:
         result = Outcome("error", str(exc))
     log.slot(work.slot, result)

@@ -33,6 +33,7 @@ from slimemold.runtime.layout import Engine
 from slimemold.runtime.self_exit import Process
 from slimemold.runtime.store import NAME as HISTORY
 from slimemold.runtime.store import events_after
+from slimemold.scheduler.clock_io import DeferredStart, Snapshot
 from slimemold.scheduler.journal import Intent, Journal
 from slimemold.scheduler.schedule import Cron, Job, Slot
 from slimemold.sessions import attach_start, fork_attach, terminal
@@ -1151,3 +1152,60 @@ def test_a_fork_refuses_an_agent_that_stopped_being_configured_while_it_waited(
         "and only those can be forked by name\n"
     )
     assert desk.execs == []
+
+
+@pytest.mark.parametrize(
+    ("reason", "expected_code"),
+    [
+        ("paused", attach_start.PAUSED),
+        ("provider_out", attach_start.REFUSED),
+        ("start_in_progress", None),
+        ("lock_busy", None),
+        ("binding_unclear", None),
+    ],
+)
+def test_attach_start_waits_only_on_running_or_unclear_deferred_starts(
+    tmp_path: Path, reason: str, expected_code: int | None
+) -> None:
+    waits: list[float] = []
+    notes: list[dict[str, object]] = []
+    said: list[str] = []
+
+    class StubServices:
+        def views(self, names: Sequence[str]) -> Mapping[str, Snapshot | str]:
+            return {n: Snapshot(None, frozenset()) for n in names}
+
+        def provider_hold(self, _agent: str) -> str | None:
+            return None
+
+        def gone(self, _gen: object) -> bool:
+            return True
+
+        def request_start(self, *_a: object, **_kw: object) -> None:
+            raise DeferredStart(f"held: {reason}", reason=reason)
+
+    now = [100.0]
+    edges = attach_start.Edges(
+        say=said.append,
+        note=lambda row: notes.append(dict(row)),
+        now=lambda: now[0],
+        elapsed=lambda: now[0],
+        sleep=lambda secs: (waits.append(secs), now.__setitem__(0, now[0] + secs))[1],  # type: ignore[func-returns-value]
+    )
+    records = attach_start.Records(StubServices(), (), Journal(tmp_path))
+    if expected_code is not None:
+        with pytest.raises(attach_start.Stop) as exc:
+            attach_start.start("alder", records, lambda _l: None, edges, run_id="r1")
+        assert exc.value.code == expected_code
+        assert exc.value.under_way is False
+        assert not waits
+    else:
+        place = attach_start.start(
+            "alder",
+            records,
+            lambda _l: terminal.Verified(("/s", "%1"), "attach r1"),
+            edges,
+            run_id="r1",
+        )
+        assert place == ("/s", "%1")
+        assert any(f"start deferred ({reason}:" in line for line in said)

@@ -16,7 +16,7 @@ from slimemold.commands import poll_rounds as _poll_rounds
 from slimemold.commands import resource_cli
 from slimemold.config import recipient_list, service_policy
 from slimemold.config.sync import Settings as SyncSettings
-from slimemold.config.sync import load_settings, parse_settings
+from slimemold.config.sync import load_settings, parse_settings, rendered_wake_agents
 from slimemold.diagnostics import (
     alert_copies,
     cleanup_store,
@@ -171,12 +171,14 @@ def deliver_resource_findings(paths: _common.ClockPaths) -> None:
             return
         recipients = partial(resource_cli.recipients, paths.config_home, paths.home)
         services = Services(paths.env, recipients(), paths.config_home / "slimemold")
+        managed_names = rendered_wake_agents(paths.config_home / "bellhop/config.toml")
         resource_delivery.deliver(
             paths.config_home,
             paths.state_dir,
             services,
             int(time.time()),
             allowed=lambda name: name in recipients() and services.provider_hold(name) is None,
+            managed=lambda name: name in managed_names,
         )
     except (OSError, ValueError, ServiceError, sqlite3.Error) as exc:
         _common.to_stderr(json.dumps(_common.error_event("resources-delivery", exc)))

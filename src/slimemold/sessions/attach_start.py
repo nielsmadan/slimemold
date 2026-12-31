@@ -5,8 +5,8 @@ from typing import Protocol
 
 from slimemold.config.service_policy import StartDecision
 from slimemold.fleet_cycle.cycle_record import plain
-from slimemold.fleet_cycle.cycle_start import LOOK_ERRORS, Requester, request_reply
-from slimemold.scheduler.clock_io import Snapshot
+from slimemold.fleet_cycle.cycle_start import LOOK_ERRORS, Requester
+from slimemold.scheduler.clock_io import DeferredStart, ServiceError, Snapshot
 from slimemold.scheduler.journal import Journal, issued
 from slimemold.scheduler.schedule import Job
 from slimemold.scheduler.tick import JOB_ERRORS, Teardown, choose, unfinished_restart
@@ -175,14 +175,31 @@ def start(
         f"ready (up to {WAIT} seconds)"
     )
     edges.note({**event, "status": "requested"})
+    detail = ""
     try:
-        reply, detail = request_reply(
-            records.services, agent, cause=cause, key=f"attach:{agent}:{run_id}", prompt=PROMPT
-        )
-        if reply == "failed":
-            edges.note({**event, "status": "failed", "reason": detail})
-            raise Stop(FAILED, f"the start failed: {detail}", under_way=True)
-        if reply == "unknown":
+        try:
+            records.services.request_start(
+                agent,
+                cause=cause,
+                key=f"attach:{agent}:{run_id}",
+                prompt=PROMPT,
+                source="attach",
+            )
+        except DeferredStart as exc:
+            detail = plain(exc)
+            if exc.reason not in ("start_in_progress", "lock_busy", "binding_unclear"):
+                edges.note({**event, "status": "deferred", "reason": exc.reason})
+                code = PAUSED if exc.reason == "paused" else REFUSED
+                raise Stop(code, f"the start is deferred ({exc.reason}): {detail}") from None
+            edges.say(f"slimemold attach: start deferred ({exc.reason}: {detail}); waiting")
+        except ServiceError as exc:
+            detail = plain(exc)
+            if exc.payload.get("error"):
+                edges.note({**event, "status": "failed", "reason": detail})
+                raise Stop(FAILED, f"the start failed: {detail}", under_way=True) from None
+            edges.say(f"slimemold attach: no clear reply to the start request ({detail}); waiting")
+        except LOOK_ERRORS as exc:
+            detail = plain(exc)
             edges.say(f"slimemold attach: no clear reply to the start request ({detail}); waiting")
         found = awaited(ready, edges, deadline)
         if found is None:

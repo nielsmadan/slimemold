@@ -25,7 +25,7 @@ the shell reports the exit code of the last program, not `slimemold`.
 | Preview or run one clock tick or quiet-team nudge | `slimemold tick`, `nudge` | you, or the clock |
 | List live or recorded sessions | `slimemold sessions` | you, or a program |
 | Attach to an agent, a copy, or a side session | `slimemold attach` | you at a terminal (refuses agents when starting a stopped agent, `--fork`, or `--side`) |
-| Start one configured permanent agent | `slimemold start` | a program such as Bellhop's `wake_command`, or you (nothing calls it yet) |
+| Start one configured permanent agent | `slimemold start` | Bellhop's `wake_command`, Slime Mold (for agents with `managed_start = true`), or you |
 | Start a fork pane from a capture receipt | `slimemold fork start` | Slime Mold (or a tool) |
 | Start an agent program from `launcher.toml` | `slimemold launch` | Bellhop, or Slime Mold |
 | Ask your own bound session to exit | `slimemold exit` | an agent in its session |
@@ -921,24 +921,29 @@ Record a manual judgement (`follows` or `differs`) for a judged standard.
 ## `start`
 
 Start one configured permanent agent in a private tmux terminal after checking start policy,
-serializing concurrent starts and announcing to Bellhop. Nothing calls this command yet; it is
-meant for a program such as Bellhop's `wake_command`.
+serializing concurrent starts and announcing to Bellhop. For agents with `managed_start = true`
+(and `wake_command` rendered in Bellhop's config), Bellhop, the clock, `attach`, `restart`, fleet
+cycles, provider return, and resource wakes all start the agent through this command.
 
-- **Who runs it:** a program (with `--wake`), or you.
+- **Who runs it:** Bellhop (with `--wake`), Slime Mold, or you.
 - **Call:** `slimemold start AGENT [--config FILE] [--wake | --wait] [--cause TEXT] [--source {wake,clock,attach,restart,cycle,provider-return,manual}] [--for-slot KEY] [--cycle-id ID] [--json]`
 - **Options:** `--config` (`config.toml`), `--wake` (speak Bellhop's v1 `wake_command` JSON protocol
-  on stdin/stdout), `--wait` (wait until the session binds or fails), `--cause` (audit cause text),
+  on stdin/stdout), `--wait` (wait until the session binds or fails; returns `started` with
+  `session_id` once bound), `--cause` (audit cause text),
   `--source` (default `manual`), `--for-slot` (scheduled slot key), `--cycle-id` (fleet shutdown
   cycle ID), `--json`. Hidden options (passed only by Slime Mold to its detached finisher):
   `--finish`, `--pane-pid`, `--server-pid`.
 - **Output:** `--wake` and `--json` print one JSON object: `schema_version`, `outcome` (`"started"`,
   `"already_running"`, `"deferred"`, or `"failed"`), optional `request_id` (echoed under `--wake`),
-  plus `attempt_id` and `deadline` (`started`), `session_id` (`already_running`), `retry_at`
-  (`deferred`; non-`--wake` adds `reason`, `message`, optional `attempt_id`), or `reason` and
-  `message` (`failed`). Text prints a one-line status.
+  plus `attempt_id` and `deadline` (`started`; `--wait` adds `session_id` once bound), `session_id`
+  (`already_running`, only for a session that existed before the call), `retry_at`
+  (`deferred` only, capped at 15 minutes; non-`--wake` adds `reason`, `message`, optional
+  `attempt_id`), or `reason` and `message` (`failed`). Under `--wake`, unreadable or missing local
+  config, launcher, definitions, provider record, or start record answer `deferred` so waiting
+  messages are not dropped. Text prints a one-line status.
 - **Exit codes:** with `--wake`, always `0` (outcome is in JSON). Without `--wake`: `0` `started`
-  or `already_running`, `75` `deferred`, `1` `failed`.
-- **Guide:** [Day-to-day operation](day-to-day-operation.md).
+  or `already_running`, `75` `deferred`, `1` `failed`, `2` usage error.
+- **Guide:** [Managed start](agents.md#managed-start).
 
 ## `status`
 

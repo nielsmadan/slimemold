@@ -62,6 +62,17 @@ def account_home(env: Mapping[str, str] | None = None) -> Path:
     return Path(home) if home else Path.home()
 
 
+def start_state_dir(config: Path | None = None, env: Mapping[str, str] | None = None) -> Path:
+    srv_home = service_home()
+    default_cfg = (srv_home / ".config/slimemold/config.toml").resolve()
+    if config is None or config.resolve() == default_cfg:
+        return (srv_home / ".local/state/slimemold/clock").absolute()
+    source = os.environ if env is None else env
+    home = account_home(source)
+    state_home = Path(source.get("XDG_STATE_HOME") or home / ".local/state")
+    return (state_home / "slimemold/clock").absolute()
+
+
 def expand_account_home(
     value: str,
     home: Path | None = None,

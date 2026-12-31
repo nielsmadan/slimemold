@@ -33,8 +33,9 @@ These keys in `agent.toml` describe a single agent:
 | `effort` | yes | The reasoning effort value passed to the agent program |
 | `cwd` | no | The folder the agent starts in (otherwise `default_cwd` from `config.toml`) |
 
-`agent.toml` also accepts `wake`, `wake_days`, `keepalive`, `restart`, `restart_only_idle` and
-`strength` for scheduling and provider outages. Unknown keys stop `slimemold sync`.
+`agent.toml` also accepts `wake`, `wake_days`, `keepalive`, `restart`, `restart_only_idle`,
+`strength` and `managed_start` (off by default; see [Managed start](#managed-start)) for
+scheduling, provider outages and starting sessions. Unknown keys stop `slimemold sync`.
 
 > [!NOTE]
 > This page was tried on macOS with Claude Code 2.1.355, tmux 3.8, Bellhop 0.7.0, Callboard 0.8.0
@@ -62,6 +63,9 @@ session has ended; until Bellhop has looked, `slimemold sessions` can show `unkn
 ```sh
 bellhop launch gardener --start-prompt "Start as your instructions say."
 ```
+
+When `managed_start = true` is set for `gardener`, run `slimemold start gardener` instead (Bellhop
+refuses `bellhop launch` with `wake_command_configured`).
 
 If an agent refuses to run `slimemold exit`, attach with `slimemold attach gardener`, type `/exit`
 and press Enter, then wait for `bellhop agents` to show `failed`.
@@ -315,6 +319,101 @@ default hold log if `launcher.toml` was not read yet or cannot be used), and `1`
 on standard error (for example a missing home folder or an agent program not on `PATH`).
 
 See the [launcher example](../launcher.example.toml) for every key of `launcher.toml`.
+
+## Managed start
+
+Set `managed_start = true` in an agent's `agent.toml` when you want `slimemold start` to own every
+start of that agent (the clock, `attach`, `restart`, cycles, provider return, resource wakes, and
+waiting messages from Bellhop). It is **off by default**; with nothing configured, `slimemold sync`
+writes the exact same Bellhop configuration as before and never probes Bellhop.
+
+`managed_start` requires `launcher_file` without `wrapper_dir`, and `bellhop_config` must match
+the Bellhop instance in the same config home (both `sync` and `start` check it before writing).
+
+### What `slimemold start` does
+
+- **One start at a time.** A per-agent lock (`starts/<agent>.lock` under the clock state directory)
+  covers the policy check, announcement and opening. A record (`starts/<agent>.json`) outlives the
+  lock so a crash is settled before another session opens.
+- **Reads Bellhop's rendered entry.** New starts read harness, model, effort, prompt, and `cwd`
+  (expanding `~/`) from Bellhop's managed entry and recheck it under the start lock before opening
+  or queuing a sandbox request. Missing, drifted, or out-of-sync entries (including a `--wake` call
+  whose definition is gone before `sync`) answer `deferred` so waiting messages are not dropped.
+  For those deferred replies, direct `slimemold start --json` includes `reason` and `message` (for
+  example `"run slimemold sync"`), while `--wake` returns only `schema_version`, `outcome`,
+  `request_id`, and `retry_at` (`started` carries `attempt_id` and `deadline`; `already_running`
+  carries `session_id`). Finishing and settling an existing start use the record instead.
+- **Exact binding and public bootstrap.** `slimemold start` announces the attempt to Bellhop before
+  opening the terminal and confirms that exact binding. For Codex and Antigravity, the first text
+  holds only the attempt marker and a short public phrase (never a queued message or secret),
+  because the process list shows it.
+- **Isolated environment.** Spawned sessions receive only Slime Mold's configured environment, never
+  caller variables. If your shell points `XDG_STATE_HOME` elsewhere than the configuration's state
+  directory, `slimemold tick --apply` and routed managed starts refuse before opening or writing a
+  lock or record (`state_home_mismatch`).
+- **Sandboxed callers.** Any `slimemold start` call inside a sandbox stores a queued request under
+  `starts/.requests/<agent>.json` (never overwriting `starts/<agent>.json`) and returns `deferred`;
+  the clock tick expires old requests first, then fulfills up to 4 active attempts per tick within a
+  shared 30 s budget (reserving room when settlements are also running; held requests rotate without
+  counting against the 4).
+
+`slimemold start --json` returns fixed outcomes (`--wake` always exits `0` and speaks Bellhop's v1
+JSON protocol):
+
+| Outcome | Meaning | Direct exit code |
+| --- | --- | --- |
+| `started` | Announced and terminal opened; binding finishes in the background (with `--wait`, waits until bound and returns `started` with `session_id`). | 0 |
+| `already_running` | Bellhop already has a live binding for the agent. | 0 |
+| `deferred` | Held or busy now (pause, outage, active start, sandboxed request, drift, passing error); includes `reason` and `retry_at` (capped at 15 minutes). | 75 |
+| `failed` | Permanent refusal or confirmed failure; includes `reason` and `message`. | 1 |
+
+Exit code `2` is only for command-line usage errors.
+
+### Switching it on
+
+1. Install a Bellhop build with `wake_command`, `bellhop start` and `bellhop codex-start`. Bellhop's
+   version string alone does not identify this ability, so `slimemold sync` probes `bellhop` itself
+   when switching an agent on.
+2. Install a Slime Mold build with `slimemold start`.
+3. Add `managed_start = true` to the agent's `agent.toml` and run `slimemold sync`.
+
+While `managed_start = true`, `sync` writes `wake_command`, keeps `command` (and `server_command`
+for Codex) whenever an engine is usable so `bellhop codex-start` still works, and omits
+`unavailable`. During a provider outage with no fallback engine, `sync` omits `command` and
+`server_command` while keeping `wake_command` and still omitting `unavailable`. Re-syncing while
+already on does not probe Bellhop again.
+
+### Rolling back
+
+An older Bellhop refuses its entire configuration if `wake_command` is present, so take
+`wake_command` out before rolling Bellhop back:
+
+1. Wait until no start is running and switch off while no message waits (`bellhop agents`): a
+   Bellhop wake that is `invoking` or `deferred` is not visible to Slime Mold and fails with
+   `config_changed` if `wake_command` is removed.
+2. Set `managed_start = false` (or remove the key) in `agent.toml` and run `slimemold sync` with
+   the newer build. `sync` settles any active record, holds the agent's start lock while writing
+   Bellhop's `config.toml`, refuses the whole `sync` if anything blocks, and does not probe Bellhop.
+3. Confirm `wake_command` is gone from Bellhop's `config.toml`, then roll back Bellhop or Slime Mold.
+   An older Slime Mold build ignores any leftover files in `starts/.requests/` after a rollback.
+
+If `program` is downgraded while an agent still has `managed_start = true`, `sync` and
+`slimemold provider out` refuse and tell you to set `managed_start = false` and sync with the newer
+build first. If a `sync` was interrupted so `provider-out.sides.json` and Bellhop's `config.toml`
+disagree on `wake_command`, `slimemold provider back` and the clock's automatic outage return refuse
+and tell you to run `slimemold sync`.
+
+### Health warnings
+
+`slimemold health --json` inspects `starts/`, `starts/.requests/`, and recent `managed-start`
+events read-only. It warns about unreadable records or requests, active records or requests stuck
+past their deadline, `terminal_stop_unverified`, `binding_unclear`, and a symlinked or non-private
+`starts/` or `starts/.requests/` folder, naming the file path and next step.
+
+For `binding_unclear`, run `bellhop agents`, `bellhop sessions`, and `slimemold sessions` to confirm
+whether a live session already belongs to the agent before retrying `slimemold start <agent>`.
+History-only warnings clear after the next managed start or settlement event for that agent (or
+after 24 hours).
 
 ## Where to go next
 

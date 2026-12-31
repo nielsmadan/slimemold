@@ -811,3 +811,58 @@ def test_steady_shortage_with_missing_figures_wakes_once(
         return DiskReading("/", 1_000, 50, 90, "macos_important")
 
     assert simulate(configured, 240, reading).count("Review sustained disk space") == 1
+
+
+def test_managed_monitor_wakes_via_bellhop_send_with_receipt(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls: list[tuple[str, ...]] = []
+
+    def fake_call(_self: Services, *args: str, timeout: float = 12) -> JSON:
+        assert 0 < timeout <= resource_delivery.DELIVERY_SECONDS
+        calls.append(args)
+        assert args[:6] == ("bellhop", "send", "--wake", "--urgency", "idle", "--from")
+        assert args[6] == CLOCK and args[7] == "--key" and args[9] == MONITOR
+        key = args[8]
+        return {
+            "message": {
+                "id": "bh_0000000000aa",
+                "key": key,
+                "sender": CLOCK,
+                "target": {"kind": "agent", "agent": MONITOR},
+                "state": "sent",
+                "sent_at": datetime.fromtimestamp(START, UTC).isoformat(),
+            }
+        }
+
+    monkeypatch.setattr(Services, "call", fake_call)
+    clock_dir = tmp_path / "clock"
+    config_home = tmp_path / "config"
+    (config_home / "slimemold").mkdir(parents=True)
+    (config_home / "slimemold/resources.toml").write_text(f'monitor = "{MONITOR}"\n')
+    history = clock_dir / "resources/readings.sqlite3"
+    policy = DiskPolicy(available_warning_bytes=100, free_floor_bytes=15)
+    for minute in range(2):
+        sample = Sample(
+            "boot",
+            START + 60 * minute,
+            float(60 * minute),
+            "normal",
+            (),
+            {},
+            (),
+            disk=DiskReading("/", 1_000, 10, 900, "macos_important"),
+        )
+        assert resource_history.record(history, sample, {}, (), policy)
+    services = Services({}, frozenset({MONITOR}), config_home / "slimemold")
+    resource_delivery.deliver(
+        config_home,
+        clock_dir,
+        services,
+        START + 60,
+        allowed=lambda name: name == MONITOR,
+        managed=lambda name: name == MONITOR,
+    )
+    assert len(calls) == 1
+    assert calls[0][:2] == ("bellhop", "send")
+    assert "Review critical disk space" in calls[0][10]

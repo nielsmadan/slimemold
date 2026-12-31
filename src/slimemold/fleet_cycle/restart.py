@@ -19,7 +19,7 @@ from slimemold.fleet_cycle.restart_record import Round, slot_at
 from slimemold.runtime.events import Sink, stamp
 from slimemold.runtime.layout import HARNESS_PROVIDERS, Agent
 from slimemold.runtime.self_exit import Process
-from slimemold.scheduler.clock_io import JSON, ServiceError, Services
+from slimemold.scheduler.clock_io import JSON, DeferredStart, ServiceError, Services
 from slimemold.scheduler.journal import STAMP, BusyError, Intent, Journal, issued, tick_lock
 from slimemold.scheduler.schedule import WINDOW, Job, Slot, recovery_deadline
 from slimemold.scheduler.tick import (
@@ -620,6 +620,8 @@ class Group:
                     outcome = Outcome("deferred", reason)
                     break
                 outcome = self.dispatch.reconcile(work, console.now)
+            except DeferredStart as exc:
+                outcome = Outcome("deferred", str(exc))
             except JOB_ERRORS as exc:
                 outcome = Outcome("error", str(exc))
             if outcome.status == "fired" or self.found_running(work):
@@ -848,6 +850,8 @@ def ask_once(
 def check_once(group: Group, work: Work) -> None:
     try:
         result = group.dispatch.reconcile(work, group.desk.console.now)
+    except DeferredStart as exc:
+        result = Outcome("deferred", str(exc))
     except JOB_ERRORS as exc:
         result = Outcome("error", str(exc))
     group.log.slot(work.slot, result)

@@ -3,9 +3,9 @@ import re
 import subprocess
 import time
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Any
+from typing import Any, Protocol
 
 from slimemold.adapters.codex.codex_exit import (
     CODEX_EXITS,
@@ -16,6 +16,7 @@ from slimemold.adapters.codex.codex_exit import (
     teardown_complete,
 )
 from slimemold.providers import provider_record
+from slimemold.runtime import start_record
 from slimemold.runtime.layout import valid_name
 from slimemold.scheduler.journal import Intent, message_id
 from slimemold.scheduler.schedule import Slot
@@ -235,11 +236,37 @@ def failed_notice(msg: object, sid: str, key: str) -> bool:
     return isinstance(msg, dict) and msg.get("state") == "failed" and addressed(msg, sid, key)
 
 
+class DeferredStart(ServiceError):
+    def __init__(self, message: str, *, reason: str, retry_at: int | None = None) -> None:
+        detail: dict[str, object] = {"code": reason}
+        if retry_at is not None:
+            detail["retry_at"] = retry_at
+        # Intentionally omits "error" so cycle_start.request_reply treats this as transient.
+        super().__init__(message, {"deferred": detail})
+        self.reason = reason
+        self.retry_at = retry_at
+
+
+class ManagedStarter(Protocol):
+    def __call__(  # noqa: PLR0913
+        self,
+        agent: str,
+        *,
+        source: str,
+        cause: str,
+        for_slot: str | None = None,
+        cycle_id: str | None = None,
+        within: float | None = None,
+    ) -> tuple[str, str | None, str | None, int | None] | None: ...
+
+
 @dataclass(frozen=True)
 class Services:
     env: Mapping[str, str]
     clock_recipients: frozenset[str] | None = None
     config_dir: Path | None = None
+    start_managed: ManagedStarter | None = None
+    state_dir: Path | None = None
 
     def provider_hold(self, agent: str) -> str | None:
         home = Path(self.env.get("HOME") or Path.home())
@@ -268,7 +295,7 @@ class Services:
     ) -> Snapshot:
         self.check_recipient(agent)
         lookup = observe or (lambda kind: self.call("bellhop", kind))
-        return snapshot(
+        snap = snapshot(
             agent,
             lookup("agents"),
             lookup("sessions"),
@@ -278,6 +305,14 @@ class Services:
                 else server_gone(self.env, agent, sid)
             ),
         )
+        resolved = start_record.resolve_cause(
+            self.state_dir,
+            agent,
+            snap.cause,
+            session_id=snap.live,
+            failed=snap.failed_before_ready,
+        )
+        return replace(snap, cause=resolved) if resolved != snap.cause else snap
 
     def generation(self, agent: str, sid: str) -> CodexGeneration:
         self.check_recipient(agent)
@@ -411,12 +446,55 @@ class Services:
 
     def launch(self, slot: Slot, intent: Intent) -> None:
         cause = launch_cause(slot, intent)
-        self.request_start(slot.job.agent, cause=cause, key=cause, prompt=START_PROMPT)
+        source = "restart" if slot.job.action == "restart" else "clock"
+        self.request_start(
+            slot.job.agent,
+            cause=cause,
+            key=cause,
+            prompt=START_PROMPT,
+            source=source,
+            for_slot=slot.key,
+        )
 
-    def request_start(
-        self, agent: str, *, cause: str, key: str, prompt: str, within: float | None = None
+    def request_start(  # noqa: PLR0913
+        self,
+        agent: str,
+        *,
+        cause: str,
+        key: str,
+        prompt: str,
+        within: float | None = None,
+        source: str = "manual",
+        for_slot: str | None = None,
+        cycle_id: str | None = None,
     ) -> None:
         self.check_recipient(agent)
+        if self.start_managed is not None:
+            started = self.start_managed(
+                agent,
+                source=source,
+                cause=cause,
+                for_slot=for_slot,
+                cycle_id=cycle_id,
+                within=within,
+            )
+            if started is not None:
+                outcome, reason, message, retry_at = started
+                if outcome in ("started", "already_running"):
+                    return
+                if outcome == "deferred":
+                    raise DeferredStart(
+                        f"slimemold start {agent}: {message or reason or outcome}",
+                        reason=reason or "deferred",
+                        retry_at=retry_at,
+                    )
+                error: dict[str, object] = {"code": reason or "failed"}
+                if retry_at is not None:
+                    error["retry_at"] = retry_at
+                raise ServiceError(
+                    f"slimemold start {agent}: {message or reason or outcome}",
+                    {"error": error},
+                )
         self.check_provider_hold(agent)
         self.call(
             "bellhop",
@@ -448,9 +526,17 @@ class Services:
         def view(agent: str) -> Snapshot | str:
             try:
                 self.check_recipient(agent)
-                return snapshot(
+                snap = snapshot(
                     agent, agents, sessions, lambda sid: server_gone(self.env, agent, sid)
                 )
+                resolved = start_record.resolve_cause(
+                    self.state_dir,
+                    agent,
+                    snap.cause,
+                    session_id=snap.live,
+                    failed=snap.failed_before_ready,
+                )
+                return replace(snap, cause=resolved) if resolved != snap.cause else snap
             except (ServiceError, ValueError, KeyError) as exc:
                 return str(exc) or type(exc).__name__
 

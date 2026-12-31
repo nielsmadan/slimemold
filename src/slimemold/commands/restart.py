@@ -13,6 +13,7 @@ from uuid import uuid4
 
 from slimemold.commands import common as _common
 from slimemold.commands import cycle as _cycle
+from slimemold.commands import start as _start
 from slimemold.config import recipient_list, service_policy
 from slimemold.config.sync import Settings as SyncSettings
 from slimemold.config.sync import load_settings
@@ -65,7 +66,7 @@ def restart_view(args: argparse.Namespace) -> RestartView:
     allowed = recipient_list.permitted(config, settings, policy)
     if args.agent is not None and args.agent not in allowed:
         raise _common.Refused(f"{args.agent} {restart.NOT_ALLOWED}")
-    services = Services(paths.env, allowed, config.parent)
+    services = Services(paths.env, allowed, config.parent, state_dir=paths.state_dir)
     holds = {
         agent.name: reason
         for agent in agents
@@ -110,6 +111,12 @@ def restart_desk(
         clock.paths.env,
         clock.services.clock_recipients,
         clock.paths.config_home / "slimemold",
+        start_managed=_start.make_managed_starter(
+            clock.paths, clock.paths.config_home / "slimemold/config.toml", is_service=True
+        ),
+        state_dir=service_policy.start_state_dir(
+            clock.paths.config_home / "slimemold/config.toml", clock.paths.env
+        ),
         elapsed=console.elapsed,
     )
     dispatch = Dispatch(
