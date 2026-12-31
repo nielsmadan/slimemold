@@ -1,0 +1,4 @@
+harness = "claude"
+model = "sonnet"
+effort = "medium"
+cwd = "~/project-leads/repos/compost"

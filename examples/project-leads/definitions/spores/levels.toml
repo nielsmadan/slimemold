@@ -1,0 +1,8 @@
+[low]
+anthropic = "claude-low"
+
+[mid]
+anthropic = "claude-mid"
+
+[high]
+anthropic = "claude-high"

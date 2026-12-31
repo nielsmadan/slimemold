@@ -24,8 +24,8 @@ use it. Most of them are still **planned**. Until a page exists, the facts are i
 | start, watch, talk to, restart and stop an agent from the terminal, or talk to a copy while it works on | [Day-to-day operation](day-to-day-operation.md) | ready |
 | stop everything, keep it stopped, and start it again | [Pausing and stopping](pausing-and-stopping.md) | ready |
 | have agents start, restart and wake at fixed times, for unread messages or when a team goes quiet, with the clock as a service and its rules installed | [Schedules and the clock](schedules-and-the-clock.md) | ready |
-| hand out single tasks to short-lived workers, and choose and compare the models they run on | Spores and levels | planned |
-| limit what a spore can read and write, and which projects a model may see | Sandboxes and private projects | planned |
+| hand out single tasks to short-lived workers, and choose and compare the models they run on | [Spores and levels](spores-and-levels.md) | ready |
+| limit what a spore can read and write, and which projects a model may see | [Sandboxes and private projects](sandboxes-and-private-projects.md) | ready |
 | run the same work every week, when something new turns up, or once an event has happened | Jobs, triggers and watches | planned |
 | see what each agent uses, stay within my subscriptions, and keep working when one is used up | [Usage and limits](usage-and-limits.md) | ready |
 | hear about failures, and get one summary a day | Alerts and the daily digest | planned |
@@ -48,5 +48,5 @@ use it. Most of them are still **planned**. Until a page exists, the facts are i
 | Example | What it shows | State |
 | --- | --- | --- |
 | [First fleet](../../examples/first-fleet) | One agent and one level of spores, as built in [Getting started](getting-started.md) | ready |
-| Project leads | A lead for each repository, spores on three levels, and the GitHub poll | planned |
+| [Project leads](../../examples/project-leads) | A lead for each repository and spores on three levels, as shown in [Spores and levels](spores-and-levels.md#example-project-leads) (GitHub poll planned) | ready |
 | Unattended | The clock as a service, with alerts, usage limits and the watchdog | planned |

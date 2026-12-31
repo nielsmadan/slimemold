@@ -1,0 +1,4 @@
+path_first = ["~/project-leads/prefix/bin", "~/.local/bin", "/opt/homebrew/bin"]
+
+[claude]
+home = "~/project-leads/claude"
