@@ -1,0 +1,17 @@
+state_dir = "/var/db/watchdog"
+clock_policy = "/etc/slimemold/clock.toml"
+
+poll_interval_secs = 300
+command_timeout_secs = 120
+selfcheck_deadline_secs = 300
+window_secs = 86400
+failed_runs_for_rollback = 1
+missed_slots_for_rollback = 1
+
+[commands]
+version = ["/usr/bin/sudo", "-n", "-H", "-u", "example", "/opt/example/bin/slimemold", "--version"]
+health = ["/usr/bin/sudo", "-n", "-H", "-u", "example", "/opt/example/bin/slimemold", "health", "--json"]
+selfcheck = ["/usr/bin/sudo", "-n", "-H", "-u", "example", "/opt/example/bin/slimemold", "selfcheck", "--json"]
+alert = ["/usr/local/libexec/watchdog/alert"]
+pause = [["/usr/bin/sudo", "-n", "/bin/launchctl", "bootout", "gui/501/org.example.slimemold-clock"]]
+resume = [["/usr/bin/sudo", "-n", "/bin/launchctl", "bootstrap", "gui/501", "/Library/LaunchAgents/org.example.slimemold-clock.plist"]]

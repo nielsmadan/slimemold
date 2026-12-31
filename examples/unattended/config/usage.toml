@@ -1,0 +1,5 @@
+at = "00:30"
+zone = "UTC"
+
+[roots]
+claude = "~/first-fleet/claude/projects"

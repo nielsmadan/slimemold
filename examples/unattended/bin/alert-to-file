@@ -1,0 +1,39 @@
+#!/usr/bin/env python3
+import argparse
+import fcntl
+import json
+import re
+import sys
+from pathlib import Path
+
+parser = argparse.ArgumentParser()
+sub = parser.add_subparsers(dest="cmd", required=True)
+send = sub.add_parser("send")
+send.add_argument("room")
+send.add_argument("--from", dest="sender", required=True)
+send.add_argument("--key", required=True)
+send.add_argument("--json", action="store_true")
+args = parser.parse_args()
+
+if not re.fullmatch(r"[a-z0-9][a-z0-9_-]*", args.room):
+    print(json.dumps({"ok": False, "error": {"code": "invalid_room", "message": "invalid room"}}))
+    sys.exit(2)
+
+out_dir = Path.home() / "first-fleet/alerts"
+out_dir.mkdir(parents=True, exist_ok=True)
+log = out_dir / f"{args.room}.jsonl"
+text = sys.stdin.read()
+with (out_dir / ".lock").open("a+", encoding="utf-8") as lock:
+    fcntl.flock(lock, fcntl.LOCK_EX)
+    seen = (
+        {json.loads(line)["key"] for line in log.read_text(encoding="utf-8").splitlines() if line}
+        if log.exists()
+        else set()
+    )
+    if args.key not in seen:
+        with log.open("a", encoding="utf-8") as stream:
+            stream.write(
+                json.dumps({"room": args.room, "from": args.sender, "key": args.key, "text": text})
+                + "\n"
+            )
+print(json.dumps({"ok": True}))

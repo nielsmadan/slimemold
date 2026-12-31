@@ -1,0 +1,18 @@
+path = ["/opt/example/bin", "/usr/bin", "/bin", "/usr/sbin", "/sbin"]
+alert_command = "/opt/example/bin/alert-to-file"
+
+[jobs.tick]
+interval_secs = 300
+timeout_secs = 1800
+
+[jobs.nudge]
+timeout_secs = 300
+
+[jobs.resources]
+interval_secs = 60
+timeout_secs = 45
+nice = 5
+low_priority_io = true
+
+[jobs.waiting]
+enabled = false
