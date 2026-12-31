@@ -780,25 +780,41 @@ class Ringleader:
         timeout: float,
         env: Mapping[str, str] | None = None,
     ) -> subprocess.CompletedProcess[bytes]:
+        def note(signum: int, frame: FrameType | None) -> None:
+            noted.append((signum, frame))
+
         with _exclusive_reaping():
-            process = subprocess.Popen(
-                argv,
-                env=self.env if env is None else env,
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                start_new_session=True,
-            )
+            noted: list[tuple[int, FrameType | None]] = []
+            process: subprocess.Popen[bytes] | None = None
             try:
+                deferred = [name for name in ENDINGS if signal.getsignal(name) is interrupt]
+                for name in deferred:
+                    signal.signal(name, note)
+                try:
+                    process = subprocess.Popen(
+                        argv,
+                        env=self.env if env is None else env,
+                        stdin=subprocess.DEVNULL,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE,
+                        start_new_session=True,
+                    )
+                finally:
+                    for name in deferred:
+                        signal.signal(name, interrupt)
+                    if noted:
+                        interrupt(*noted[0])
                 stdout, stderr = process.communicate(timeout=timeout)
             except BaseException:
-                stop_process_group(process)
+                if process is not None:
+                    stop_process_group(process)
                 raise
             finally:
-                for stream in (process.stdout, process.stderr, process.stdin):
-                    if stream is not None:
-                        with suppress(OSError):
-                            stream.close()
+                if process is not None:
+                    for stream in (process.stdout, process.stderr, process.stdin):
+                        if stream is not None:
+                            with suppress(OSError):
+                                stream.close()
             return subprocess.CompletedProcess(argv, process.returncode, stdout, stderr)
 
     def verify_args(self, agent: str) -> tuple[str, ...]:
