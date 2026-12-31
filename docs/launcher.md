@@ -591,8 +591,13 @@ adapter's arguments and the final child environment.
 ## Antigravity worker wrappers
 
 Antigravity uses a separate two-stage API because the injected process must be observed before
-it execs `agy`. It supports dispatched spore roles, not standing agents or resume. It does not
-establish readiness; the dispatcher still verifies the original conversation, delivery and answer.
+it execs `agy`. It supports dispatched spore roles and permanent agents (without
+`--require-origin-ack` or a dispatch origin, writing `.gemini/config/agents/<name>.md`, running
+`agy --agent <name>`, and passing optional `permanent_settings` via `agy --settings`), not Slime
+Mold resume or forks. `slimemold.launch` also calls `require_antigravity_profile` to require the
+`slimemold.antigravity_exit_hook` events in `hooks.json`; custom wrappers using the two-stage API
+directly must run that check themselves. It does not establish readiness; the dispatcher still
+verifies the original conversation, delivery and answer.
 
 A wrapper with code of its own calls `prepare_antigravity` from `slimemold.antigravity_launch`
 before the injection and `exec_antigravity` after it, both under the resolved runtime's isolated

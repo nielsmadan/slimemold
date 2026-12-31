@@ -20,7 +20,7 @@ use it. Most of them are still **planned**. Until a page exists, the facts are i
 | I want to… | Page | State |
 | --- | --- | --- |
 | describe an agent, give it instructions, a model and a memory, and change them later | [Agents](agents.md) | ready |
-| give agents the keys and tokens they need, and only those | Secrets | planned |
+| give agents the keys and tokens they need, and only those | [Secrets](secrets.md) | ready |
 | start, watch, talk to, restart and stop an agent from the terminal, or talk to a copy while it works on | Day-to-day operation | planned |
 | stop everything, keep it stopped, and start it again | Pausing and stopping | planned |
 | have agents start, restart and wake at fixed times, for unread messages or when a team goes quiet, with the clock as a service and its rules installed | Schedules and the clock | planned |
@@ -41,7 +41,7 @@ use it. Most of them are still **planned**. Until a page exists, the facts are i
 | --- | --- | --- |
 | Commands | Every command with its options, output and exit codes | planned |
 | Configuration files | Every file with every key: where it goes, who may write to it, what happens without it | planned |
-| Agent programs | What differs between Claude Code, Codex, Pi, Antigravity and OpenCode | planned |
+| [Agent programs](agent-programs.md) | What differs between Claude Code, Codex, Pi, Antigravity and OpenCode | ready |
 
 ## Example configurations
 

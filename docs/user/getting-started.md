@@ -486,6 +486,7 @@ Each has its own first start and login, and its own settings for what it may do 
 
 ## Where to go next
 
+- [Secrets](secrets.md): give agents the keys they need and only those.
 - [All guides](README.md), most of them still planned.
 - [Reference](../reference.md): every command and file.
 - [How the launcher works](../launcher.md), with [every key of its file](../launcher.example.toml).
