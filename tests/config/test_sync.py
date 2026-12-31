@@ -10,6 +10,7 @@ from slimemold.config.service_policy import ClockPolicy
 from slimemold.config.sync import (
     BEGIN,
     check_output_collisions,
+    installed_program,
     launch_operands,
     load_settings,
     merge_config,
@@ -701,10 +702,17 @@ def executable(path: Path) -> Path:
     return path
 
 
+def installed(runtime: Path) -> Path:
+    save(runtime / "lib/python3.13/site-packages/slimemold/launch.py", "")
+    save(runtime / "lib/python3.13/site-packages/slimemold/commands/launch.py", "")
+    executable(runtime / "bin/python")
+    return executable(runtime / "bin/slimemold")
+
+
 def stable_program(base: Path) -> Path:
     link = base / "stable/slimemold"
     link.parent.mkdir()
-    link.symlink_to(executable(base / "versions/1/bin/slimemold"))
+    link.symlink_to(installed(base.resolve() / "versions/1"))
     return link
 
 
@@ -803,10 +811,10 @@ def test_the_program_is_found_on_the_path(config: Path, monkeypatch: pytest.Monk
 def test_the_program_falls_back_to_the_running_runtime(
     config: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    program = executable(config.parent / "runtime/bin/slimemold")
+    program = installed(config.parent.resolve() / "runtime")
     monkeypatch.setenv("PATH", str(config.parent))
     monkeypatch.setattr("sys.argv", ["/example/__main__.py"])
-    monkeypatch.setattr("sys.prefix", str(config.parent / "runtime"))
+    monkeypatch.setattr("sys.prefix", str(program.parents[1]))
     without_wrappers(config)
 
     assert rendered(config)["reviewer"]["command"] == built_in(config, program, "pi", "reviewer")
@@ -815,7 +823,7 @@ def test_the_program_falls_back_to_the_running_runtime(
 @pytest.mark.parametrize(
     ("extra", "said"),
     [
-        pytest.param("", "cannot locate the slimemold executable; set program", id="not-found"),
+        pytest.param("", "cannot locate an installed slimemold", id="not-found"),
         pytest.param(
             'program = "missing"\n', "program: expected an executable file", id="wrong-setting"
         ),
@@ -837,6 +845,102 @@ def test_sync_writes_nothing_without_a_usable_program(
     assert main(["sync", "--config", str(config)]) == 1
     assert said in capsys.readouterr().err
     assert not (config.parent / "bellhop.toml").exists()
+
+
+def checkout_program(base: Path) -> Path:
+    runtime = base.resolve() / "checkout/.venv"
+    save(runtime / "lib/python3.13/site-packages/_editable.pth", str(base / "checkout/src"))
+    executable(runtime / "bin/python")
+    return executable(runtime / "bin/slimemold")
+
+
+@pytest.mark.parametrize("source", ["called", "on-path", "running"])
+def test_a_program_that_is_not_installed_is_passed_over(
+    config: Path, monkeypatch: pytest.MonkeyPatch, source: str
+) -> None:
+    checkout = checkout_program(config.parent)
+    program = stable_program(config.parent)
+    called, on_path, prefix = {
+        "called": (checkout, program.parent, config.parent),
+        "on-path": (program, checkout.parent, config.parent),
+        "running": (checkout, checkout.parent, program.resolve().parents[1]),
+    }[source]
+    monkeypatch.setattr("sys.argv", [str(called)])
+    monkeypatch.setenv("PATH", str(on_path))
+    monkeypatch.setattr("sys.prefix", str(prefix))
+    expected = program.resolve() if source == "running" else program
+    without_wrappers(config)
+
+    assert rendered(config)["reviewer"]["command"] == built_in(config, expected, "pi", "reviewer")
+
+
+@pytest.mark.parametrize("source", ["setting", "called", "on-path", "running"])
+def test_sync_refuses_an_editable_install_and_writes_nothing(
+    config: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    source: str,
+) -> None:
+    checkout = checkout_program(config.parent)
+    nowhere = str(config.parent)
+    called = str(checkout) if source == "called" else "/example/__main__.py"
+    monkeypatch.setattr("sys.argv", [called])
+    monkeypatch.setenv("PATH", str(checkout.parent) if source == "on-path" else nowhere)
+    monkeypatch.setattr("sys.prefix", str(checkout.parents[1]) if source == "running" else nowhere)
+    without_wrappers(config, f'program = "{checkout}"\n' if source == "setting" else "")
+    save(config.parent / "agents/reviewer/agent.toml", MANIFEST)
+
+    assert main(["sync", "--config", str(config)]) == 1
+    said = {"setting": "is not the slimemold of an installed Slime Mold"}
+    assert said.get(source, "cannot locate an installed slimemold") in capsys.readouterr().err
+    assert not (config.parent / "bellhop.toml").exists()
+
+
+@pytest.mark.parametrize(
+    "broken",
+    [
+        "no-python",
+        "no-launch-command",
+        "launcher-links-outside",
+        "program-outside-bin",
+        "other-program",
+    ],
+)
+def test_an_incomplete_runtime_is_not_installed(tmp_path: Path, broken: str) -> None:
+    program = installed(tmp_path.resolve() / "runtime")
+    package = tmp_path / "runtime/lib/python3.13/site-packages/slimemold"
+    match broken:
+        case "no-python":
+            (program.parent / "python").unlink()
+        case "no-launch-command":
+            (package / "commands/launch.py").unlink()
+        case "launcher-links-outside":
+            (package / "launch.py").unlink()
+            save(tmp_path / "source.py", "")
+            (package / "launch.py").symlink_to(tmp_path / "source.py")
+        case "program-outside-bin":
+            program = executable(tmp_path / "runtime/slimemold")
+        case _:
+            program = program.parent / "python"
+
+    assert not installed_program(program)
+
+
+@pytest.mark.parametrize("source", ["setting", "recorded"])
+def test_an_automatic_render_does_not_check_the_program_again(
+    config: Path, monkeypatch: pytest.MonkeyPatch, source: str
+) -> None:
+    program = stable_program(config.parent)
+    monkeypatch.setattr("sys.argv", [str(program)])
+    without_wrappers(config, 'program = "stable/slimemold"\n' if source == "setting" else "")
+    before = rendered(config)
+    package = program.resolve().parents[1] / "lib/python3.13/site-packages/slimemold"
+    (package / "launch.py").unlink()
+
+    until = int(time.time()) + 3600
+    provider_out.take_out(provider_out.Source(config, time.time), "elsewhere", until, "clock")
+
+    assert tomllib.loads((config.parent / "bellhop.toml").read_text())["agents"] == before
 
 
 def test_wrappers_stay_in_use_beside_a_launcher_file(config: Path) -> None:

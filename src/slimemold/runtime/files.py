@@ -78,3 +78,11 @@ def acquire_lock(descriptor: int, wait: float, poll: float = 0.05) -> None:
             if remaining <= 0:
                 raise
             time.sleep(min(remaining, poll))
+
+
+def installed_in(prefix: Path, origin: Path) -> bool:
+    try:
+        pinned = prefix.is_absolute() and prefix.resolve(strict=True) == prefix and prefix.is_dir()
+        return pinned and origin.resolve(strict=True).is_relative_to(prefix)
+    except (OSError, ValueError):
+        return False
