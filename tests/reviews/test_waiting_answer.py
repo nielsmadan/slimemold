@@ -149,6 +149,23 @@ def test_confirm_fields_priority_and_snoozed_answer(
     assert answer(waits, capsys)["id"] != result["id"]
 
 
+def test_a_trial_described_by_its_hold_reason_carries_the_text_once(
+    waits: Waits, capsys: pytest.CaptureFixture[str]
+) -> None:
+    steps = "Open the window and look at the list. " * 15
+    configure(
+        waits,
+        task(1, tags=("for-keeper", "try"), asker="lead", why=steps),
+        detail_field="why",
+    )
+
+    item = waits.shown(capsys)["items"][0]
+
+    assert item["reason"] == steps.strip()
+    assert "detail" not in item
+    assert answer(waits, capsys)["status"] == "answered"
+
+
 @pytest.mark.parametrize(
     ("key", "text", "reason"),
     [

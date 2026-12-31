@@ -1,6 +1,7 @@
 import json
 import threading
 import time
+from dataclasses import asdict, replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -311,6 +312,45 @@ def test_snooze_ends_on_changed_since_changed_reason_and_left_list(
     }
 
 
+LONG = "waits for Ada to pick " + "one of the many colours " * 20
+
+
+@pytest.mark.parametrize(
+    ("snoozed", "reason", "same"),
+    [
+        pytest.param(LONG[:199] + "…", LONG, True, id="cut-by-an-earlier-build"),
+        pytest.param(LONG[:199] + "…", "Now " + LONG, False, id="cut-text-changed"),
+        pytest.param(LONG[:199] + "…", LONG[:199], False, id="cut-text-shortened"),
+        pytest.param(LONG, LONG + "or none", False, id="whole-text-changed-at-its-end"),
+        pytest.param(LONG[:200], LONG, False, id="whole-text-continued"),
+        pytest.param(LONG[:199] + "…", None, False, id="reason-removed"),
+        pytest.param(None, LONG, False, id="reason-added"),
+    ],
+)
+def test_a_snoozed_reason_matches_whole_or_as_an_earlier_build_cut_it(
+    snoozed: str | None, reason: str | None, same: bool
+) -> None:
+    assert waiting.same_reason(snoozed, reason) is same
+
+
+def test_a_snooze_set_before_the_whole_reason_was_stored_goes_on(
+    waits: Waits, capsys: pytest.CaptureFixture[str]
+) -> None:
+    waits.fleet.tasks(task(2, state="blocked", why=LONG))
+    waits.poll()
+    assert snooze_cmd(waits, capsys, "P-2", utc(NOW + DAY))[0] == 0
+    path = waits.fleet.state / waiting.SNOOZES
+    data = json.loads(path.read_text())
+    data["snoozes"][0]["reason"] = LONG[:199] + "…"
+    path.write_text(json.dumps(data))
+
+    waits.poll(at=NOW + 300)
+
+    assert {s.key for s in waiting.load_snoozes(path)} == {"P-2"}
+    snoozed = waits.shown(capsys, at=NOW + 300)["snoozed"]
+    assert [item["reason"] for item in snoozed] == [LONG.strip()]
+
+
 def test_bad_reading_never_ends_snooze_on_since_reason_or_left(
     waits: Waits, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -422,6 +462,34 @@ def test_damaged_json_is_reported_on_read_and_replaced_on_write_and_poll(
     snooze_file.write_text("{damaged json")
     waits.poll(at=NOW + 60)
     assert not snooze_file.exists()
+
+
+def snoozes_of_size(size: int) -> tuple[waiting.Snooze, ...]:
+    entry = waiting.Snooze("task", "P-1", utc(NOW + DAY), utc(NOW), utc(NOW), "字")
+    data = {"version": waiting.SNOOZE_VERSION, "snoozes": [asdict(entry)]}
+    bare = len(json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode()) + 1
+    return (replace(entry, reason="字" + "x" * (size - bare)),)
+
+
+def test_a_snoozed_list_that_fills_the_file_is_read_back(tmp_path: Path) -> None:
+    path = tmp_path / waiting.SNOOZES
+    full = snoozes_of_size(waiting.SNOOZE_LIMIT)
+
+    waiting.save_snoozes(path, full)
+
+    assert path.stat().st_size == waiting.SNOOZE_LIMIT
+    assert waiting.load_snoozes(path) == full
+
+
+def test_a_snoozed_list_too_large_to_read_leaves_the_stored_one(tmp_path: Path) -> None:
+    path = tmp_path / waiting.SNOOZES
+    before = snoozes_of_size(400)
+    waiting.save_snoozes(path, before)
+
+    with pytest.raises(waiting.SnoozeError, match="no room for another snoozed item"):
+        waiting.save_snoozes(path, snoozes_of_size(waiting.SNOOZE_LIMIT + 1))
+
+    assert waiting.load_snoozes(path) == before
 
 
 def test_foreign_version_and_unopenable_file_stay_untouched_and_error(

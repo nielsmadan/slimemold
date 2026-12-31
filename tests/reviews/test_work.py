@@ -1377,7 +1377,7 @@ def test_an_extra_owner_missing_from_an_incomplete_view_is_unknown(
 
 
 def test_shown_text_is_cleaned_and_cut(fleet: Fleet, capsys: pytest.CaptureFixture[str]) -> None:
-    long = "a" * 250
+    long = "a" * 1100
     row = task(
         1,
         key="P\x1b-1",
@@ -1397,7 +1397,7 @@ def test_shown_text_is_cleaned_and_cut(fleet: Fleet, capsys: pytest.CaptureFixtu
     assert first["key"] == "P -1"
     assert first["title"] == ("Two lines [31m " + long)[:139] + "…"
     assert first["state"] == "wait ing"
-    assert first["hold_reason"] == ("because " + long)[:199] + "…"
+    assert first["hold_reason"] == ("because " + long)[:999] + "…"
     assert (second["title"], second["state"], second["phase"]) == ("t" * 140, None, "unknown")
     assert lead["pulls"][0]["title"] == "p" * 139 + "…"
     assert lead["session"]["title"] == "a" * 139 + "…"
