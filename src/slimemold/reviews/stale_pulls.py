@@ -22,18 +22,21 @@ SLUG = re.compile(r"[a-z0-9_.-]+/[a-z0-9_.-]+")
 NUMBER = re.compile(r"[1-9][0-9]{0,8}")
 
 
+def parse_quiet_days(text: str) -> int:
+    data = tomllib.loads(text)
+    days = data.get("quiet_days")
+    if data.keys() != {"quiet_days"} or type(days) is not int or days < 1:
+        raise ValueError("expected only quiet_days, a whole number of at least 1")
+    return days
+
+
 def load_quiet_days(path: Path) -> int | None:
     try:
-        text = path.read_text(encoding="utf-8")
-        data = tomllib.loads(text)
+        return parse_quiet_days(path.read_text(encoding="utf-8"))
     except FileNotFoundError:
         return None
     except (ValueError, RecursionError) as exc:
         raise ValueError(f"{path}: {exc}") from exc
-    days = data.get("quiet_days")
-    if data.keys() != {"quiet_days"} or type(days) is not int or days < 1:
-        raise ValueError(f"{path}: expected only quiet_days, a whole number of at least 1")
-    return days
 
 
 @dataclass(frozen=True)

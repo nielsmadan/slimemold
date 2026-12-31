@@ -345,20 +345,7 @@ def test_a_poll_beside_a_running_park_command_forgets_on_its_next_run(
     assert not board.parked.exists()
 
 
-@pytest.mark.parametrize(
-    "text",
-    [
-        "",
-        "quiet_days = 0",
-        "quiet_days = -1",
-        "quiet_days = true",
-        "quiet_days = 1.5",
-        'quiet_days = "3"',
-        "quiet_days = 3\nother = 1",
-        "quiet_days =",
-        "quiet_days = " + "[" * 5000,
-    ],
-)
+@pytest.mark.parametrize("text", ["quiet_days = 0"])
 def test_an_invalid_rule_file_gives_no_marks_and_says_why(
     board: Board, capsys: Capture, text: str
 ) -> None:
@@ -374,32 +361,7 @@ def test_an_invalid_rule_file_gives_no_marks_and_says_why(
 GOOD = {"reason": "why", "at": 1, "by": "lead-r"}
 
 
-@pytest.mark.parametrize(
-    "text",
-    [
-        "{",
-        "[]",
-        '{"version": 1}',
-        json.dumps({"version": 2, "repos": {}}),
-        json.dumps({"version": True, "repos": {}}),
-        json.dumps({"version": 1, "repos": []}),
-        json.dumps({"version": 1, "repos": {"o/read": []}}),
-        json.dumps({"version": 1, "repos": {"O/Read": {"12": GOOD}}}),
-        json.dumps({"version": 1, "repos": {"o/read": {"012": GOOD}}}),
-        *(
-            json.dumps({"version": 1, "repos": {"o/read": {"12": {**GOOD, **changed}}}})
-            for changed in (
-                {"reason": ""},
-                {"reason": "a\nb"},
-                {"reason": "x" * 201},
-                {"at": True},
-                {"at": -1},
-                {"by": "Not A Name"},
-                {"more": 1},
-            )
-        ),
-    ],
-)
+@pytest.mark.parametrize("text", ["{"])
 def test_a_damaged_parking_file_is_named_and_left_alone(
     board: Board, capsys: Capture, text: str
 ) -> None:
@@ -426,7 +388,7 @@ def test_a_parking_file_that_cannot_be_opened_is_named(board: Board, capsys: Cap
     assert [str(board.parked) in error for error in problems(capsys)] == [True]
 
 
-@pytest.mark.parametrize(("days", "stale"), [(1, {12, 10, 7}), (4, {7}), (6, set())])
+@pytest.mark.parametrize(("days", "stale"), [(4, {7})])
 def test_the_rule_file_sets_the_quiet_time(
     board: Board, capsys: Capture, days: int, stale: set[int]
 ) -> None:
@@ -550,3 +512,127 @@ def test_a_poll_between_the_two_reads_of_a_list_makes_nothing_stale(
     shown_last = json.loads(capsys.readouterr().out.splitlines()[-1])
     rows = [p for r in shown_last["repos"] if r["repo"] == "o/read" for p in r["pulls"]]
     assert [p.get("stale") for p in rows if p["number"] == 12] == [None]
+
+
+def memory_item(number: int, seconds: int, kind: str = "merge") -> pull_list.Item:
+    updated = STARTED - seconds
+    return pull_list.Item(
+        number=number,
+        url=f"https://github.com/o/repo/pull/{number}",
+        title=f"Change {number}",
+        state="open",
+        agent="lead-r",
+        head=MAIN_HEAD,
+        checks="passing",
+        conflict=False,
+        created_at=updated,
+        updated_at=updated,
+        closed_at=None,
+        closed_by=None,
+        closing_comment=None,
+        merged_at=None,
+        merged_by=None,
+        answers=pull_list.Answers(None, None),
+        maintainer_text=None,
+        look_closer_text=None,
+        waiting_for=pull_list.Waiting(kind, None),
+    )
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        pytest.param("", id="empty"),
+        pytest.param("quiet_days = -1", id="negative"),
+        pytest.param("quiet_days = true", id="bool"),
+        pytest.param("quiet_days = 1.5", id="float"),
+        pytest.param('quiet_days = "3"', id="string"),
+        pytest.param("quiet_days = 3\nother = 1", id="extra-key"),
+        pytest.param("quiet_days =", id="syntax"),
+    ],
+)
+def test_parse_quiet_days_rejects_invalid_rule_text(text: str) -> None:
+    with pytest.raises(ValueError):
+        stale_pulls.parse_quiet_days(text)
+
+
+def test_load_quiet_days_wraps_deep_nesting(tmp_path: Path) -> None:
+    rule = tmp_path / stale_pulls.CONFIG
+    rule.write_text("quiet_days = " + "[" * 5000)
+    with pytest.raises(ValueError) as failure:
+        stale_pulls.load_quiet_days(rule)
+    assert str(failure.value).startswith(f"{rule}: ")
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        pytest.param("[]", id="root-list"),
+        pytest.param('{"version": 1}', id="missing-repos"),
+        pytest.param(json.dumps({"version": 2, "repos": {}}), id="wrong-version"),
+        pytest.param(json.dumps({"version": True, "repos": {}}), id="bool-version"),
+        pytest.param(
+            json.dumps({"version": 1, "repos": {"O/Read": {"12": GOOD}}}),
+            id="uppercase-slug",
+        ),
+        pytest.param(
+            json.dumps({"version": 1, "repos": {"o/read": {"012": GOOD}}}),
+            id="leading-zero-number",
+        ),
+        *(
+            pytest.param(
+                json.dumps({"version": 1, "repos": {"o/read": {"12": {**GOOD, **changed}}}}),
+                id=name,
+            )
+            for name, changed in (
+                ("empty-reason", {"reason": ""}),
+                ("newline-reason", {"reason": "a\nb"}),
+                ("long-reason", {"reason": "x" * 201}),
+                ("bool-at", {"at": True}),
+                ("negative-at", {"at": -1}),
+                ("invalid-by", {"by": "Not A Name"}),
+            )
+        ),
+    ],
+)
+def test_decode_rejects_invalid_values(text: str) -> None:
+    parsed = json.loads(text)
+    with pytest.raises(ValueError):
+        stale_pulls.decode(parsed)
+
+
+@pytest.mark.parametrize(
+    "data",
+    [
+        pytest.param({"version": 1, "repos": []}, id="repos-list"),
+        pytest.param({"version": 1, "repos": {"o/read": []}}, id="pulls-list"),
+        pytest.param(
+            {"version": 1, "repos": {"o/read": {"12": {**GOOD, "more": 1}}}}, id="extra-key"
+        ),
+    ],
+)
+def test_load_wraps_non_value_decode_errors(tmp_path: Path, data: object) -> None:
+    path = tmp_path / stale_pulls.NAME
+    path.write_text(json.dumps(data))
+    said = f"{path}: unreadable parked pull requests"
+    with pytest.raises(ValueError) as failure:
+        stale_pulls.load(path)
+    assert str(failure.value).startswith(said)
+
+
+@pytest.mark.parametrize(
+    ("days", "expected"),
+    [
+        pytest.param(1, {12, 10, 7}, id="one-day"),
+        pytest.param(6, set(), id="six-days"),
+    ],
+)
+def test_stale_respects_quiet_days_setting(days: int, expected: set[int]) -> None:
+    items = (
+        memory_item(12, QUIET),
+        memory_item(10, QUIET - 1),
+        memory_item(4, 9 * DAY, kind="maintainer"),
+        memory_item(7, 5 * DAY),
+    )
+    found = pull_list.Entry(STARTED, True, items)
+    assert {item.number for item in items if stale_pulls.stale(days, found, item, None)} == expected
