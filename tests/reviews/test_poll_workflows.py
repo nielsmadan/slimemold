@@ -2,6 +2,7 @@ import io
 import json
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from dataclasses import replace
 from email.message import Message
@@ -845,3 +846,180 @@ def test_spreads_reads_across_rounds_at_max_repos_per_round(world: WorkflowWorld
 
     assert world.run() == 0
     assert [slug for slug, _ in world.read_calls] == ["o/r1", "o/r2", "o/r3", "o/r4", "o/r5"]
+
+
+FAILED_BY_HAND = make_run(
+    100, event="workflow_dispatch", name="Release", created_at="2027-01-10T08:00:00Z"
+)
+PASSED_FOR_TAG = make_run(
+    200,
+    event="push",
+    name="Release",
+    conclusion="success",
+    head_branch="v1.0.1",
+    created_at="2027-01-12T08:00:00Z",
+)
+
+
+def test_later_tag_pass_clears_a_known_failed_manual_run() -> None:
+    before = poll_workflows.evaluate_repo(make_repo(), "main", [FAILED_BY_HAND], None, NOW)
+    assert list(before.failing) == ["10"]
+    after = poll_workflows.evaluate_repo(
+        make_repo(), "main", [FAILED_BY_HAND], before, NOW, tag_passes=[PASSED_FOR_TAG]
+    )
+    assert after.failing == {}
+
+
+def test_tag_pass_leaves_a_scheduled_failure_of_the_same_workflow() -> None:
+    scheduled = replace(FAILED_BY_HAND, id=90, event="schedule", created_at="2027-01-09T08:00:00Z")
+    state = poll_workflows.evaluate_repo(
+        make_repo(), "main", [FAILED_BY_HAND, scheduled], None, NOW, tag_passes=[PASSED_FOR_TAG]
+    )
+    assert state.failing["10"].run_id == scheduled.id
+
+
+@pytest.mark.parametrize(
+    ("runs", "ids"),
+    [
+        pytest.param([FAILED_BY_HAND], [100], id="failed"),
+        pytest.param(
+            [FAILED_BY_HAND, replace(FAILED_BY_HAND, id=101, conclusion="success")], [], id="passed"
+        ),
+        pytest.param(
+            [FAILED_BY_HAND, replace(FAILED_BY_HAND, id=101, created_at="2027-01-13T08:00:00Z")],
+            [100],
+            id="oldest-of-a-streak",
+        ),
+        pytest.param([replace(FAILED_BY_HAND, event="schedule")], [], id="scheduled"),
+        pytest.param(
+            [replace(FAILED_BY_HAND, created_at="2026-11-01T08:00:00Z")], [], id="expired"
+        ),
+    ],
+)
+def test_manual_runs_worth_a_look_for_a_tag_pass(runs: list[WorkflowRun], ids: list[int]) -> None:
+    found = poll_workflows.failed_manual_runs(make_repo(), "main", runs, NOW)
+    assert [run.id for run in found] == ids
+
+
+def test_manual_failure_after_a_tag_pass_between_polls_starts_a_new_streak() -> None:
+    before = poll_workflows.evaluate_repo(make_repo(), "main", [FAILED_BY_HAND], None, NOW)
+    told = replace(before, failing={"10": replace(before.failing["10"], told=True)})
+    again = replace(FAILED_BY_HAND, id=300, created_at="2027-01-13T08:00:00Z")
+    after = poll_workflows.evaluate_repo(
+        make_repo(), "main", [again, FAILED_BY_HAND], told, NOW, tag_passes=[PASSED_FOR_TAG]
+    )
+    assert (after.failing["10"].since, after.failing["10"].told) == (again.created_at, False)
+
+
+def tag_api(tags: list[str], runs: list[WorkflowRun]) -> github.GetRest:
+    def get(url: str, token: str) -> bytes:
+        parts = urllib.parse.urlsplit(url)
+        if "/git/matching-refs/tags/" in parts.path:
+            prefix = parts.path.rsplit("/tags/", maxsplit=1)[1]
+            return json.dumps(
+                [{"ref": f"refs/tags/{tag}"} for tag in tags if tag.startswith(prefix)]
+            ).encode()
+        query = {key: values[0] for key, values in urllib.parse.parse_qs(parts.query).items()}
+        matched = [
+            vars(run)
+            for run in sorted(runs, key=lambda run: run.created_at, reverse=True)
+            if run.event == query.get("event", run.event)
+            and run.conclusion == query.get("status", run.conclusion)
+            and run.created_at > query.get("created", ">").removeprefix(">")
+        ]
+        return json.dumps({"workflow_runs": matched[: int(query["per_page"])]}).encode()
+
+    return get
+
+
+@pytest.mark.parametrize(
+    "run",
+    [
+        pytest.param(replace(PASSED_FOR_TAG, conclusion="failure"), id="failed"),
+        pytest.param(replace(PASSED_FOR_TAG, event="workflow_dispatch"), id="not-pushed"),
+        pytest.param(replace(PASSED_FOR_TAG, created_at="2027-01-09T08:00:00Z"), id="earlier"),
+        pytest.param(replace(PASSED_FOR_TAG, head_branch="v1"), id="branch-named-like-a-tag"),
+    ],
+)
+def test_fetch_tag_pass_finds_none(run: WorkflowRun) -> None:
+    get = tag_api(["v1.0.1"], [run])
+    assert github.fetch_tag_pass("owner/app", FAILED_BY_HAND, "tok", get) is None
+
+
+def test_fetch_tag_pass_looks_past_many_later_branch_pushes() -> None:
+    pushes = [
+        make_run(300 + i, event="push", conclusion="success", created_at="2027-01-14T08:00:00Z")
+        for i in range(30)
+    ]
+    get = tag_api(["v1.0.1"], [*pushes, PASSED_FOR_TAG])
+    assert github.fetch_tag_pass("owner/app", FAILED_BY_HAND, "tok", get) == PASSED_FOR_TAG
+
+
+def manual_failure(run_id: int = 100, created_at: str = FAILED_BY_HAND.created_at) -> WorkflowRun:
+    return make_run(
+        run_id, slug="o/n", event="workflow_dispatch", name="Release", created_at=created_at
+    )
+
+
+def test_poll_sends_nothing_for_a_superseded_manual_run(
+    world: WorkflowWorld, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    world.runs_by_repo["o/n"] = (manual_failure(),)
+    monkeypatch.setattr(
+        _cmd_poll, "fetch_tag_pass", lambda slug, failed, token, get: PASSED_FOR_TAG
+    )
+    assert world.run() == 0
+    assert world.ledger().repos["o/n"].failing == {}
+    assert world.dms == []
+
+
+def refuse_tag_passes(monkeypatch: pytest.MonkeyPatch, error: Exception) -> None:
+    def refuse(slug: str, failed: WorkflowRun, token: str, get: github.GetRest) -> None:
+        raise error
+
+    monkeypatch.setattr(_cmd_poll, "fetch_tag_pass", refuse)
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        pytest.param(Unreachable("GitHub is unreachable: TimeoutError"), id="unreachable"),
+        pytest.param(RateLimited("GitHub rate limited workflow runs with HTTP 403"), id="limited"),
+    ],
+)
+def test_poll_keeps_a_known_failure_when_tag_runs_cannot_be_read(
+    world: WorkflowWorld, monkeypatch: pytest.MonkeyPatch, error: Exception
+) -> None:
+    world.runs_by_repo["o/n"] = (manual_failure(),)
+    assert world.run() == 0
+    known = world.ledger().repos["o/n"].failing
+    world.runs_by_repo["o/n"] = (manual_failure(101, "2027-01-13T08:00:00Z"), manual_failure())
+    world.now += poll_workflows.REFRESH
+    refuse_tag_passes(monkeypatch, error)
+    assert world.run() == 0
+    assert list(known) == ["10"]
+    assert world.ledger().repos["o/n"].failing == known
+
+
+def test_poll_reports_the_failure_when_the_token_may_not_read_tag_runs(
+    world: WorkflowWorld, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    world.runs_by_repo["o/n"] = (manual_failure(),)
+    refuse_tag_passes(monkeypatch, ActionsWithheld("GitHub refused workflow runs with HTTP 403"))
+    assert world.run() == 0
+    assert list(world.ledger().repos["o/n"].failing) == ["10"]
+    assert len(world.dms) == 1
+
+
+def test_rate_limited_tag_lookup_stops_reading_further_repositories(
+    world: WorkflowWorld, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    world.config.write_text(
+        'dev = "dev"\nmaintainer = "maintainer"\nalerts_room = "room"\n'
+        '[repo."o/r1"]\nlead = "lead"\nreview = "author"\n'
+        '[repo."o/r2"]\nlead = "lead"\nreview = "author"\n'
+    )
+    world.runs_by_repo["o/r1"] = (make_run(slug="o/r1", event="workflow_dispatch"),)
+    refuse_tag_passes(monkeypatch, RateLimited("GitHub rate limited workflow runs with HTTP 403"))
+    assert world.run() == 0
+    assert [slug for slug, _ in world.read_calls] == ["o/r1"]

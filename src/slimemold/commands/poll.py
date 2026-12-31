@@ -51,6 +51,7 @@ from slimemold.reviews.github import (
     Unreachable,
     WorkflowRuns,
     fetch,
+    fetch_tag_pass,
     fetch_with_updates,
     fetch_workflow_runs,
     review_requests,
@@ -535,11 +536,31 @@ def bounded_get(deadline: float) -> github.GetRest:
     return get
 
 
-def _read_workflow_runs(repo: PollRepo, branch: str, deadline: float) -> WorkflowRuns:
+def _read_workflow_runs(repo: PollRepo, branch: str, deadline: float, now: int) -> WorkflowRuns:
     token = token_for(repo.slug, os.environ)
+    get = bounded_get(deadline)
     if fetch_workflow_runs is github.fetch_workflow_runs:
-        return fetch_workflow_runs(repo.slug, branch, token, get=bounded_get(deadline))
-    return fetch_workflow_runs(repo.slug, branch, token)
+        result = fetch_workflow_runs(repo.slug, branch, token, get=get)
+    else:
+        result = fetch_workflow_runs(repo.slug, branch, token)
+    passes = []
+    try:
+        for failed in poll_workflows.failed_manual_runs(repo, branch, result.runs, now):
+            passed = fetch_tag_pass(repo.slug, failed, token, get)
+            if passed is not None:
+                passes.append(passed)
+    except RateLimited:
+        raise
+    except ActionsWithheld:
+        pass
+    except (Unreachable, ValueError) as exc:
+        return replace(
+            result,
+            failed_events=tuple(dict.fromkeys((*result.failed_events, poll_workflows.MANUAL))),
+            errors=(*result.errors, str(exc)),
+            tag_passes=tuple(passes),
+        )
+    return replace(result, tag_passes=tuple(passes))
 
 
 def preview_workflows(  # noqa: PLR0913
@@ -566,7 +587,7 @@ def preview_workflows(  # noqa: PLR0913
             lines.append({"event": "poll", "status": "workflows-skipped", "repo": repo.slug})
             continue
         try:
-            result = _read_workflow_runs(repo, branch, deadline)
+            result = _read_workflow_runs(repo, branch, deadline, now)
         except ActionsWithheld:
             failed = True
             lines.append(poll_workflows.withheld_line(repo.slug))
@@ -620,6 +641,7 @@ def preview_workflows(  # noqa: PLR0913
             now,
             assigned=assigned,
             failed_events=result.failed_events,
+            tag_passes=result.tag_passes,
         )
         if observed is not None:
             observed[0][repo.slug] = evaluated
@@ -799,7 +821,7 @@ def _refresh_workflow_repos(  # noqa: PLR0913
             )
             continue
         try:
-            result = _read_workflow_runs(repo, branch, read_deadline)
+            result = _read_workflow_runs(repo, branch, read_deadline, now)
         except ActionsWithheld:
             unread_events[repo.slug] = poll_workflows.WATCHED_EVENTS
             updated, newly_withheld = poll_workflows.mark_withheld(
@@ -877,6 +899,7 @@ def _refresh_workflow_repos(  # noqa: PLR0913
             now,
             assigned=assigned,
             failed_events=result.failed_events,
+            tag_passes=result.tag_passes,
         )
         if read_events is not None:
             read_events[repo.slug] = poll_workflows.WATCHED_EVENTS - poll_workflows.skipped_events(

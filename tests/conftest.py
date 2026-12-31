@@ -80,6 +80,7 @@ def no_review_search(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(
         _cmd_poll, "fetch_workflow_runs", lambda slug, branch, token: github.WorkflowRuns(())
     )
+    monkeypatch.setattr(_cmd_poll, "fetch_tag_pass", lambda slug, failed, token, get: None)
 
 
 @pytest.fixture(autouse=True)
