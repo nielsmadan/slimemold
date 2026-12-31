@@ -24,13 +24,14 @@ STALE_DAYS = 40
 STALE_SECONDS = STALE_DAYS * 24 * 3600
 WATCHED_EVENTS = frozenset({"schedule", "workflow_dispatch", "dynamic"})
 FAILURE_CONCLUSIONS = frozenset({"failure", "timed_out", "startup_failure"})
+MANUAL = "workflow_dispatch"
 NON_DECISIVE_CONCLUSIONS = frozenset({"cancelled", "skipped"})
 DEPENDABOT_SUFFIX = re.compile(r"\s+-\s+Update\s+#\d+$")
 ISO_MINUTE_LEN = 16
 HEAD = "From the clock, about failing workflows on the default branch:"
 FOOT = (
     "Note: scheduled, manual, and dynamic workflows may be skipped on pull requests; "
-    "verify a repair by running the workflow on the branch."
+    "verify a repair by running the workflow on the branch, unless that would publish something."
 )
 
 
@@ -171,6 +172,41 @@ def _evaluate_workflow(  # noqa: PLR0913
     )
 
 
+def failed_manual_runs(
+    repo: Repo, branch: str, runs: Sequence[WorkflowRun], now: int
+) -> list[WorkflowRun]:
+    """The run that began each workflow's present streak of failed manual runs."""
+    streaks: dict[int, list[WorkflowRun]] = {}
+    for run in sorted(runs, key=lambda r: (parse_timestamp(r.created_at), r.id)):
+        if (
+            run.event == MANUAL
+            and run.head_branch == branch
+            and run.status == "completed"
+            and run.conclusion is not None
+            and run.conclusion not in NON_DECISIVE_CONCLUSIONS
+        ):
+            streak = streaks.setdefault(run.workflow_id, [])
+            if run.conclusion in FAILURE_CONCLUSIONS:
+                streak.append(run)
+            else:
+                streak.clear()
+    return [
+        streak[0]
+        for streak in streaks.values()
+        if streak
+        and not _expired(streak[-1].created_at, now)
+        and not is_ignored(repo, display_name(streak[-1]), streak[-1].path)
+    ]
+
+
+def _superseded(event: str, failed_at: str, passed_at: str | None) -> bool:
+    return (
+        event == MANUAL
+        and passed_at is not None
+        and parse_timestamp(failed_at) < parse_timestamp(passed_at)
+    )
+
+
 def skipped_events(events: Sequence[str] | frozenset[str]) -> frozenset[str]:
     skipped = set(events)
     if skipped & {"schedule", "workflow_dispatch"}:
@@ -187,6 +223,7 @@ def evaluate_repo(  # noqa: PLR0913
     *,
     assigned: Mapping[tuple[str, str], Sequence[str]] = {},
     failed_events: Sequence[str] = (),
+    tag_passes: Sequence[WorkflowRun] = (),
 ) -> RepoState:
     skipped = skipped_events(failed_events)
     relevant = [
@@ -201,13 +238,29 @@ def evaluate_repo(  # noqa: PLR0913
     grouped: dict[str, list[WorkflowRun]] = {}
     for run in relevant:
         grouped.setdefault(workflow_key(run), []).append(run)
-    for wf_runs in grouped.values():
-        wf_runs.sort(key=lambda r: (parse_timestamp(r.created_at), r.id), reverse=True)
+    passed_at = {str(run.workflow_id): run.created_at for run in tag_passes}
+    for key, wf_runs in grouped.items():
+        grouped[key] = sorted(
+            (
+                run
+                for run in wf_runs
+                if run.conclusion not in FAILURE_CONCLUSIONS
+                or not _superseded(run.event, run.created_at, passed_at.get(key))
+            ),
+            key=lambda r: (parse_timestamp(r.created_at), r.id),
+            reverse=True,
+        )
 
-    prev_failing = previous.failing if previous and previous.branch == branch else {}
+    prev_failing = {
+        key: wf
+        for key, wf in (previous.failing if previous and previous.branch == branch else {}).items()
+        if not _superseded(wf.event, wf.last_failed_at, passed_at.get(key))
+    }
     next_failing: dict[str, FailingWorkflow] = {}
 
     for key, wf_runs in grouped.items():
+        if not wf_runs:
+            continue
         found = _evaluate_workflow(
             repo,
             branch,

@@ -1024,6 +1024,7 @@ def review_requests(reviewer: str, token: str, send: Post = post) -> Requests:
 REST_URL = "https://api.github.com"
 WORKFLOW_RUNS_PAGE = 100
 WORKFLOW_EVENTS = ("schedule", "workflow_dispatch", "dynamic")
+TAG_NAMES_MAX = 10
 GetRest = Callable[[str, str], bytes]
 
 
@@ -1040,6 +1041,7 @@ class WorkflowRuns:
     runs: tuple["WorkflowRun", ...]
     failed_events: tuple[str, ...] = ()
     errors: tuple[str, ...] = ()
+    tag_passes: tuple["WorkflowRun", ...] = ()
 
 
 @dataclass(frozen=True)
@@ -1215,3 +1217,48 @@ def fetch_workflow_runs(  # noqa: PLR0913
             raise Unreachable(summary)
         raise ValueError(summary)
     return WorkflowRuns(tuple(found), tuple(failed_events), tuple(errors))
+
+
+def _rest_json(url: str, token: str, get: GetRest) -> object:
+    raw = get(url, token)
+    try:
+        return json.loads(raw)
+    except ValueError:
+        raise Unreachable("GitHub's answer is not JSON") from None
+
+
+def _is_tag(slug: str, name: str, token: str, get: GetRest) -> bool:
+    url = f"{REST_URL}/repos/{slug}/git/matching-refs/tags/{urllib.parse.quote(name)}"
+    refs = _rest_json(url, token, get)
+    if not isinstance(refs, list) or not all(isinstance(ref, Mapping) for ref in refs):
+        raise ValueError("unexpected answer from GitHub: invalid tag list")
+    return any(ref.get("ref") == f"{TAGS}{name}" for ref in refs)
+
+
+def fetch_tag_pass(
+    slug: str, failed: WorkflowRun, token: str, get: GetRest = get_rest
+) -> WorkflowRun | None:
+    """The newest successful run of the workflow that pushing a tag started after `failed`."""
+    query = urllib.parse.urlencode(
+        {
+            "event": "push",
+            "status": "success",
+            "created": f">{failed.created_at}",
+            "per_page": WORKFLOW_RUNS_PAGE,
+        }
+    )
+    url = f"{REST_URL}/repos/{slug}/actions/workflows/{failed.workflow_id}/runs?{query}"
+    reply = _rest_json(url, token, get)
+    nodes = reply.get("workflow_runs") if isinstance(reply, Mapping) else None
+    try:
+        if not isinstance(nodes, list):
+            raise Unexpected("workflow_runs is not a list")
+        runs = [_workflow_run(node, slug) for node in nodes]
+    except Unexpected as exc:
+        raise ValueError(f"unexpected answer from GitHub: {exc}") from None
+    newest: dict[str, WorkflowRun] = {}
+    for run in runs:
+        if run.head_branch:
+            newest.setdefault(run.head_branch, run)
+    names = list(newest)[:TAG_NAMES_MAX]
+    return next((newest[name] for name in names if _is_tag(slug, name, token, get)), None)
