@@ -588,12 +588,109 @@ def test_prompt_seen_by_the_wake_recheck_survives_another_workers_notice(
     assert [text.split()[0] for _, text in sclock.dms] == ["project/other", "project/task"]
 
 
+def agent_file(transcript: Path | None, name: str, at: float) -> None:
+    assert transcript is not None
+    path = transcript.with_suffix("") / "subagents" / f"agent-{name}.jsonl"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("")
+    os.utime(path, (at, at))
+
+
+def turn(sclock: SilentClock, sid: str, *, subagents: int) -> None:
+    sclock.update(sid, phase="working", at=sclock.now)
+    sclock.field.native[0]["event"] = "Stop" if subagents else "UserPromptSubmit"
+    sclock.field.native[0]["activity"]["subagents"] = subagents
+
+
+def test_subagent_prompt_hidden_by_later_main_turns_is_reported_once(
+    sclock: SilentClock, capsys: pytest.CaptureFixture[str]
+) -> None:
+    sid, transcript = sclock.add_worker(phase="permission", obs_ago=0, mtime_ago=0)
+    native_event(sclock, "child:PermissionRequest")
+    sclock.field.native[0]["activity"]["subagents"] = 1
+    agent_file(transcript, "finished", NOW - 7200)
+    agent_file(transcript, "asking", NOW)
+    told_at = []
+    for at in range(0, 7201, 300):
+        sclock.now = NOW + at
+        if at:
+            turn(sclock, sid, subagents=at // 300 % 2)
+        if at == 3900:
+            capsys.readouterr()
+            sclock.preview()
+            [shown] = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+            assert (shown["kind"], shown["to"]) == (poll_silent.KIND, ["lead"])
+        before = len(sclock.dms)
+        assert sclock.run() == 0
+        told_at += [at] * (len(sclock.dms) - before)
+    assert told_at == [3900]
+    [(to, text)] = sclock.dms
+    assert to == "lead"
+    assert text == (
+        f"project/task (attempt {ATTEMPT}) reports a running subagent, but none of its "
+        f"subagents has written anything since {poll_silent.iso_utc(NOW)}. One may be waiting "
+        "at a permission prompt or hang. Please look at the worker's terminal."
+    )
+    assert sclock.bellhop_sends == []
+
+
+def test_subagent_that_writes_again_starts_a_new_period(sclock: SilentClock) -> None:
+    sid, transcript = sclock.add_worker(obs_ago=0, mtime_ago=0)
+    turn(sclock, sid, subagents=1)
+    agent_file(transcript, "one", NOW - 3600)
+    assert sclock.run() == 0 and len(sclock.dms) == 1
+
+    agent_file(transcript, "one", NOW)
+    assert sclock.run() == 0
+    sclock.now += 3599
+    assert sclock.run() == 0 and len(sclock.dms) == 1
+    sclock.now += 1
+    assert sclock.run() == 0 and len(sclock.dms) == 2
+
+
+def test_main_session_silent_after_a_stalled_subagent_is_still_woken(sclock: SilentClock) -> None:
+    sid, transcript = sclock.add_worker(obs_ago=0, mtime_ago=0)
+    turn(sclock, sid, subagents=1)
+    agent_file(transcript, "one", NOW - 3600)
+    assert sclock.run() == 0 and len(sclock.dms) == 1
+
+    turn(sclock, sid, subagents=0)
+    assert sclock.run() == 0 and sclock.bellhop_sends == []
+    sclock.now += 3600
+    assert sclock.run() == 0 and len(sclock.bellhop_sends) == 1
+
+
+def test_notice_waits_while_no_subagent_is_reported(sclock: SilentClock) -> None:
+    sid, transcript = sclock.add_worker(obs_ago=0, mtime_ago=0)
+    agent_file(transcript, "one", NOW - 3600)
+    entry = poll_silent.Entry(NOW - 3600, NOW - 3600, agents=True)
+    poll_silent.save(sclock.state / poll_silent.NAME, poll_silent.Ledger({ATTEMPT: entry}))
+    turn(sclock, sid, subagents=0)
+    assert sclock.run() == 0 and sclock.dms == []
+
+    turn(sclock, sid, subagents=1)
+    assert sclock.run() == 0 and len(sclock.dms) == 1
+
+
+def test_permanent_agent_with_a_stalled_subagent_gives_no_notice(
+    sclock: SilentClock, capsys: pytest.CaptureFixture[str]
+) -> None:
+    sid, transcript = sclock.add_agent("agent", obs_ago=0, mtime_ago=0)
+    agent_file(transcript, "one", NOW - 3600)
+    for subagents in (1, 0):
+        turn(sclock, sid, subagents=subagents)
+        assert sclock.run() == 0
+    assert "worker-wake-no-effect" not in capsys.readouterr().out
+    assert sclock.dms == [] and sclock.bellhop_sends == []
+
+
 def test_stored_prompt_is_kept_apart_from_wakes(tmp_path: Path) -> None:
     path = tmp_path / poll_silent.NAME
     ledger = poll_silent.Ledger(
         {
             ATTEMPT: poll_silent.Entry(NOW - 3600, NOW),
             ATTEMPT_2: poll_silent.Entry(NOW - 900, NOW - 900, told=True, prompt=True),
+            ATTEMPT_3: poll_silent.Entry(NOW - 3600, NOW - 3600, agents=True),
         }
     )
     poll_silent.save(path, ledger)

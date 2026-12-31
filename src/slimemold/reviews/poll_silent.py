@@ -68,6 +68,7 @@ class Sample:
     last_activity: float | None = None
     problem: str | None = None
     asked: bool = False
+    agents_at: float | None = None
 
 
 @dataclass(frozen=True)
@@ -76,6 +77,7 @@ class Entry:
     woke_at: int
     told: bool = False
     prompt: bool = False
+    agents: bool = False
 
 
 @dataclass(frozen=True)
@@ -123,6 +125,12 @@ def lead_body(task: str, attempt_id: str, entry: Entry, problem: str | None) -> 
         return (
             f"{task} (attempt {attempt_id}) has been waiting at a permission prompt since "
             f"{iso_utc(entry.silent_since)}. Answer or decline it in the worker's terminal."
+        )
+    if entry.agents:
+        return (
+            f"{task} (attempt {attempt_id}) reports a running subagent, but none of its subagents "
+            f"has written anything since {iso_utc(entry.silent_since)}. One may be waiting at a "
+            "permission prompt or hang. Please look at the worker's terminal."
         )
     text = (
         f"{task} (attempt {attempt_id}) has had no activity since {iso_utc(entry.silent_since)}. "
@@ -330,6 +338,29 @@ def matched_row(worker: Worker, report: JSON, table: Mapping[int, Process]) -> J
     return origin_row(report, worker.harness, worker.session, worker.origin)
 
 
+def transcript_path(session: JSON) -> Path | None:
+    raw = session.get("transcriptPath")
+    if raw is None:
+        return None
+    if not isinstance(raw, str) or not raw or not Path(raw).is_absolute():
+        raise ValueError("invalid transcript path")
+    return Path(raw)
+
+
+def written_at(path: Path, now: float) -> float:
+    info = path.lstat()
+    if not stat.S_ISREG(info.st_mode) or not 0 <= info.st_mtime <= now:
+        raise ValueError("unusable transcript file")
+    return info.st_mtime
+
+
+def agents_written_at(transcript: Path | None, now: float) -> float | None:
+    if transcript is None:
+        return None
+    files = transcript.with_suffix("").glob("subagents/**/*.jsonl")
+    return max((written_at(path, now) for path in files), default=None)
+
+
 def sample(worker: Worker, report: JSON, table: Mapping[int, Process], now: float) -> Sample:
     native = matched_row(worker, report, table)
     if native is None:
@@ -349,18 +380,17 @@ def sample(worker: Worker, report: JSON, table: Mapping[int, Process], now: floa
         return Sample("unknown")
     if phase == "permission":
         return Sample("prompt", stamp.timestamp(), asked=native.get("event") in PROMPT_EVENTS)
-    if agents > 0 or not (phase == "working" or (phase == "idle" and problem in SILENT_PROBLEMS)):
+    quiet = phase == "working" or (phase == "idle" and problem in SILENT_PROBLEMS)
+    if agents == 0 and not quiet:
         return Sample("active")
-    raw_path = session.get("transcriptPath")
-    last = stamp.timestamp()
-    if raw_path is not None:
-        if not isinstance(raw_path, str) or not raw_path or not Path(raw_path).is_absolute():
-            raise ValueError("invalid transcript path")
-        info = Path(raw_path).lstat()
-        if not stat.S_ISREG(info.st_mode) or not 0 <= info.st_mtime <= now:
-            raise ValueError("unusable transcript file")
-        last = max(last, info.st_mtime)
-    return Sample("silent", last, problem)
+    transcript = transcript_path(session)
+    agents_at = agents_written_at(transcript, now)
+    if agents > 0:
+        status, last = "active" if agents_at is None else "agents", agents_at
+    else:
+        own = 0 if transcript is None else written_at(transcript, now)
+        status, last = "silent", max(stamp.timestamp(), own)
+    return Sample(status, last, problem if status == "silent" else None, agents_at=agents_at)
 
 
 def observe(
@@ -416,6 +446,12 @@ def full_subscriptions(config_dir: Path, state_dir: Path, now: float) -> frozens
 def continues(entry: Entry, seen: Sample) -> bool:
     if seen.status == "unknown":
         return True
+    if entry.agents:
+        return (
+            seen.status in ("agents", "silent")
+            and seen.agents_at is not None
+            and int(seen.agents_at) <= entry.silent_since
+        )
     if seen.status != ("prompt" if entry.prompt else "silent"):
         return False
     if seen.last_activity is None:
@@ -425,13 +461,18 @@ def continues(entry: Entry, seen: Sample) -> bool:
     return seen.last_activity <= entry.woke_at + WAKE_GRACE
 
 
-def with_prompts(ledger: Ledger, samples: Mapping[str, Sample]) -> Ledger:
+def with_waits(ledger: Ledger, samples: Mapping[str, Sample], cutoff: float) -> Ledger:
     since = {
-        k: int(seen.last_activity)
+        k: (int(seen.last_activity), seen.status)
         for k, seen in samples.items()
-        if k not in ledger.entries and seen.status == "prompt" and seen.last_activity is not None
+        if k not in ledger.entries
+        and seen.last_activity is not None
+        and (seen.status == "prompt" or (seen.status == "agents" and seen.last_activity <= cutoff))
     }
-    found = {k: Entry(at, at, prompt=True) for k, at in since.items()}
+    found = {
+        k: Entry(at, at, prompt=status == "prompt", agents=status == "agents")
+        for k, (at, status) in since.items()
+    }
     return replace(ledger, entries={**ledger.entries, **found})
 
 
@@ -456,7 +497,7 @@ def wakes_due(  # noqa: PLR0913
     ranked = sorted(
         (int(seen.last_activity), k, w)
         for k, w in workers.items()
-        if k not in ledger.entries
+        if ((entry := ledger.entries.get(k)) is None or entry.agents)
         and (seen := samples.get(k)) is not None
         and seen.status == "silent"
         and seen.last_activity is not None
@@ -483,7 +524,12 @@ def leads_due(
     ready: list[Notice] = []
     for k, entry in ledger.entries.items():
         old, seen, w = waiting.get(k), samples.get(k), workers.get(k)
-        if seen is None or w is None or seen.status == "unknown":
+        if (
+            seen is None
+            or w is None
+            or seen.status == "unknown"
+            or (entry.agents and seen.status != "agents")
+        ):
             if old is not None:
                 pending.append(old)
             continue
@@ -502,7 +548,7 @@ def no_effect_due(
     return [
         w
         for k, entry in ledger.entries.items()
-        if not entry.told
+        if not (entry.told or entry.agents)
         and now >= entry.woke_at + WAKE_WAIT
         and (w := workers.get(k)) is not None
         and w.permanent
@@ -561,11 +607,16 @@ def load(path: Path) -> tuple[Ledger, str | None]:
             entries[k] = Entry(since, woke, told)
         for k, v in data.get("prompts", {}).items():
             checked_id(k, "attempt")
-            since, told = v["silent_since"], v["told"]
-            if type(since) is not int or type(told) is not bool or since < 0:
+            since, told, agents = v["silent_since"], v["told"], v.get("agents", False)
+            if (
+                type(since) is not int
+                or type(told) is not bool
+                or type(agents) is not bool
+                or since < 0
+            ):
                 raise ValueError("invalid prompt entry")
             datetime.fromtimestamp(since, UTC)
-            entries[k] = Entry(since, since, told, prompt=True)
+            entries[k] = Entry(since, since, told, prompt=not agents, agents=agents)
         pending = tuple(pending_notice(item) for item in data["pending"])
         for n in pending:
             key, _, stamp = n.mark.partition("-")
@@ -602,16 +653,20 @@ def save(path: Path, ledger: Ledger) -> None:
         return
     # Earlier builds read every row of "entries" as a wake that was sent.
     prompts = {
-        k: {"silent_since": e.silent_since, "told": e.told}
+        k: {
+            "silent_since": e.silent_since,
+            "told": e.told,
+            **({"agents": True} if e.agents else {}),
+        }
         for k, e in sorted(ledger.entries.items())
-        if e.prompt
+        if e.prompt or e.agents
     }
     doc = {
         "version": 1,
         "entries": {
             k: {"silent_since": e.silent_since, "woke_at": e.woke_at, "told": e.told}
             for k, e in sorted(ledger.entries.items())
-            if not e.prompt
+            if not (e.prompt or e.agents)
         },
         "pending": [asdict(n) for n in ledger.pending],
         **({"prompts": prompts} if prompts else {}),
