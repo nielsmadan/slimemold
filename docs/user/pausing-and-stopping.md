@@ -1,0 +1,286 @@
+# Pausing and stopping
+
+> [!WARNING]
+> Slime Mold is pre-alpha. It runs on one Mac today, and commands, files and formats change without
+> notice. Follow this page to try it out, not to depend on it.
+
+At the end of this page you can stop all new agent starts and keep them stopped, end every running
+fleet session in order, check whether anything is still running or unsaved, and bring the fleet
+back.
+
+For the [Getting started](getting-started.md) setup:
+
+```sh
+sudo touch /etc/slimemold/paused   # pause new starts
+sudo rm /etc/slimemold/paused      # allow new starts again
+slimemold policy start-check       # check whether starts are allowed
+```
+
+On that setup, pause with the marker, end `gardener` by hand as in
+[Day-to-day operation](day-to-day-operation.md#7-stop-one-agent), and check with
+`slimemold cycle status`. `slimemold cycle shutdown` needs a recipient list, which comes with the
+planned page on schedules ([All guides](README.md)).
+
+**You need:**
+
+- `pause_marker` set in `/etc/slimemold/clock.toml` (step 3 of [Getting started](getting-started.md)
+  sets it to `/etc/slimemold/paused`). Without `pause_marker` there is no pause switch and
+  `slimemold cycle shutdown` cannot run;
+- administrator (`sudo`) access on the Mac to create or remove the pause marker.
+
+If you only want to stop or restart one agent, follow [Day-to-day operation](day-to-day-operation.md)
+instead.
+
+> [!NOTE]
+> The pause marker and `/etc/slimemold/clock.toml` are always the real administrator-owned files on
+> this Mac, even inside a throwaway home. Because of that, **none of the pause, resume, shutdown or
+> start commands on this page were run against a live fleet** when writing it: `slimemold-fleet`,
+> `watchdog pause`/`resume`, `sudo touch`/`rm` on the marker, `cycle shutdown` and `cycle start` are
+> described from the code, `--help`, [`watchdog/README.md`](../../watchdog/README.md) and
+> [`docs/health-contract.md`](../health-contract.md). Only the read-only `slimemold policy
+> start-check` and `slimemold cycle status` were run.
+
+## 1. Stop all starts and keep them stopped
+
+There is no `slimemold pause` or `slimemold resume` command. Starts are paused by placing the pause
+marker file named by `pause_marker` in `/etc/slimemold/clock.toml` (a file only an administrator
+can change). While that marker exists, `slimemold launch`, `slimemold tick --as-clock`,
+`slimemold nudge --as-clock`, `slimemold attach` auto-starts, `attach --fork`/`--side`,
+`slimemold fork start`, `slimemold cycle start` and `slimemold restart --apply` all refuse to start
+anything.
+
+Pick the command that matches how your Mac manages the marker:
+
+| Setup | Pause | Resume |
+| --- | --- | --- |
+| [Getting started](getting-started.md) (no watchdog or `slimemold-fleet`) | `sudo touch /etc/slimemold/paused` | `sudo rm /etc/slimemold/paused` |
+| `slimemold-fleet` installed (with or without watchdog) | `sudo slimemold-fleet stop "reason"` | `sudo slimemold-fleet start` |
+| `slimemold-fleet`, only until the next reboot | `sudo slimemold-fleet stop --until-boot` | automatic at boot if the `boot` job is installed, else `sudo slimemold-fleet start` |
+| Watchdog owns the marker directly | `sudo -u _watchdog /usr/local/libexec/watchdog/watchdog pause --reason "reason"` | `sudo -u _watchdog /usr/local/libexec/watchdog/watchdog resume` |
+
+Do not mix two writers on the same marker. `slimemold-fleet` takes a lock next to the marker and
+requires a root-owned directory; the watchdog's `pause`/`resume` require a directory writable by
+`_watchdog`.
+
+`slimemold-fleet stop` does two things: it pauses starts immediately, and it writes a shutdown
+request into the marker. While the clock's LaunchAgent stays loaded, each applied service tick asks
+every bound session on the clock's recipient list to save and exit (for up to 12 hours), without
+forcing any session closed. It does not wait for sessions to exit, so check step 4 before powering
+the Mac off.
+
+The watchdog's `pause` writes a plain pause marker (no shutdown request) and runs its configured
+`commands.pause` commands, which typically unload the clock's LaunchAgent.
+
+**If the marker directory itself is damaged or writable by the fleet user, group or others,** Slime
+Mold treats starts as paused (`unavailable`, exit 69) until an administrator repairs the directory.
+Removing the marker does not fix an `unavailable` directory.
+
+## 2. Check whether it is paused
+
+Run as your normal fleet user:
+
+```sh
+slimemold policy start-check
+```
+
+```json
+{"schema_version": 1, "decision": "paused", "reason": "pause marker present"}
+```
+
+| Exit code | `decision` | Meaning |
+| --- | --- | --- |
+| `0` | `"allowed"` | No marker present; starts are allowed |
+| `75` | `"paused"` | Pause marker is present; starts are held |
+| `69` | `"unavailable"` | Clock policy or marker directory cannot be verified; starts are held |
+
+Other ways to see pause state:
+
+- `slimemold cycle status` prints `Starts: paused`, `Starts: not paused` or `Starts: unknown` on its
+  first line.
+- `/usr/local/libexec/watchdog/watchdog status` (when the watchdog is installed) shows whether it
+  sees the marker or `unknown (work held)`.
+- `slimemold restart NAME` (preview, without `--apply`, for an agent on the recipient list)
+  mentions a pause that would hold it.
+- `slimemold health --json` includes `latest_pause`, showing the last applied clock hold observed in
+  the past 24 hours (an observation, not necessarily the current state).
+
+## 3. What a pause does not stop
+
+A pause holds new launches and service ticks at command entry. It does **not** stop:
+
+- **Sessions already running.** Agents, spores, side sessions, forks and your own terminal sessions
+  keep running until they exit or you shut them down (step 4).
+- **Work a tick already admitted.** Only new commands check the marker.
+- **Interactive `slimemold tick` and `slimemold nudge`** run by hand without `--as-clock`.
+- **Messages sent to already-running sessions** (for example `bellhop send` without starting a new
+  session).
+- **A shutdown request inside the marker.** While the clock's LaunchAgent stays loaded, an applied
+  service tick still serves a `"request": "shutdown"` marker written by `slimemold-fleet stop`.
+
+If the watchdog's `commands.pause` unloads the clock's LaunchAgent, no service ticks run at all, so
+a shutdown request is not served until the clock is loaded again.
+
+## 4. Check what is open and end what runs
+
+First check what is still running or unsaved (changes nothing):
+
+```sh
+slimemold cycle status
+```
+
+```text
+Starts: not paused
+Sessions bound: 1
+  gardener  claude  8f4fe7e2-12fa-4c6b-b8f1-b9b656f13ad8
+Worktrees with unsaved work: 0
+Open:
+  starts are not paused
+  sessions still bound: gardener
+Not checked, look yourself:
+  unmanaged sessions not reported by hooklinesinker or not verified against a local process
+  whether the remotes still hold the branches: commits are compared with what was last fetched
+  tmux servers and other processes the sessions left running
+  repositories outside the configured working directories unless --repo or --split-repo names them
+```
+
+It reports:
+
+- whether starts are paused;
+- live Bellhop bindings (and separately, stale bindings whose process has ended);
+- verified unmanaged local sessions (never stopped by `cycle shutdown`);
+- leftover-session status if it is not `ok`;
+- git worktrees in your configured working directories that have uncommitted, untracked or unpushed
+  work (add `--repo PATH` or `--split-repo GIT_DIR WORK_TREE` for extra repositories).
+
+It ends with what is open (or `Nothing is open among what was checked.`) and always lists what it
+could not check (for example, remotes are not contacted, and extra tmux processes are not listed).
+Add `--json` for machine-readable output.
+
+Then, once the pause marker is set, ask every bound fleet session to save and exit:
+
+```sh
+slimemold cycle shutdown
+```
+
+Run it from your terminal, outside any agent session. It refuses unless the pause marker is set and
+at least one agent is allowed by both the administrator policy (`/etc/slimemold/clock.toml`) and the
+recipient list (`recipients.toml` or `clock_recipients` in `clock.toml`). In the
+[Getting started](getting-started.md) setup there is no recipient list yet, so `cycle shutdown`
+refuses with exit 2; end `gardener` by hand as in
+[Day-to-day operation](day-to-day-operation.md#7-stop-one-agent) instead.
+
+When it runs, `cycle shutdown` records the shutdown in `cycle.json` (in the clock state directory,
+`~/.local/state/slimemold/clock`), asks every bound session on the recipient list or in
+`agents_dir` (including agents started with `attach`, but not hand-written Bellhop entries outside
+both) to push, save memory, mark itself away and exit, and waits up to 600 seconds
+(`--wait SECONDS` changes that). Unmanaged sessions are never asked or ended.
+
+If a shutdown was interrupted or timed out, running `slimemold cycle shutdown` again continues the
+same shutdown for 12 hours.
+
+### If a session does not exit in time
+
+Two options close the tmux pane of any session asked in this run that still runs after the wait. Both
+require the wait to be at least 90 seconds (the default `600` satisfies this; `--wait` below `90` is
+refused), and you can pass only one of them:
+
+- **`slimemold cycle shutdown --force`:** closes panes of sessions that had their notice seen in
+  their transcript for at least 60 seconds during this run.
+- **`slimemold cycle shutdown --force-unseen`:** same, but also ends sessions whose notice was never
+  found in their transcript (for a shutdown nobody watches).
+
+> [!CAUTION]
+> Closing a pane cannot be undone. The running turn, unsaved memory state, in-flight git operation
+> and pane scrollback are lost. Files already written in worktrees stay untouched. Run
+> `slimemold cycle status` first.
+
+Exit codes for `cycle shutdown`: `0` every recorded session has ended (or none was bound), `1`
+failure reading config/policy/records, `2` refused (nothing sent), `3` not finished (check the lines
+printed), `130` interrupted (`cycle.json` is saved; rerun to continue).
+
+If you used `sudo slimemold-fleet stop` and left the clock loaded, you do not need to run
+`cycle shutdown` by hand for agents on the recipient list: the clock runs the equivalent of
+`cycle shutdown --wait 0` on every applied tick for up to 12 hours. It never forces a session closed.
+Configured agents outside the recipient list are not asked by a shutdown request; stop those by hand
+if needed.
+
+## 5. Start everything again
+
+First lift the pause using the same tool that set it:
+
+- `sudo slimemold-fleet start` (prints `not paused` and exits 0 if already clear), or
+- `sudo -u _watchdog /usr/local/libexec/watchdog/watchdog resume`, or
+- `sudo rm /etc/slimemold/paused` (for the [Getting started](getting-started.md) setup).
+
+Resuming does **not** replay wakes or restarts that were skipped during the pause. Check launcher
+and Callboard logs for holds and retry only what you still want.
+
+### After a manual `cycle shutdown`
+
+Run `slimemold cycle start` right after lifting the pause (default wait 300 seconds; change with
+`--wait SECONDS`):
+
+```sh
+slimemold cycle start
+```
+
+It reads `cycle.json` (and `cycle.waiting.json` if an earlier start left agents waiting for their
+provider) and starts the recorded agents that are plainly not running. Run it **alone**: send no
+messages to those agents until it prints its last line, and avoid the window from 5 minutes before
+to 45 minutes after a scheduled `launch` or `restart`, because two concurrent starters can open a
+duplicate session.
+
+Exit codes for `cycle start`: `0` all in scope are running (`cycle.json` becomes `cycle.done.json`),
+`1` missing record or read failure, `2` refused (for example, still paused), `3` not finished, `130`
+interrupted (rerun to continue).
+
+**If an agent stays unclear** (still `starting` or `failed` in a way that might have left a session
+behind), `cycle start` will not start it. First run `bellhop agents` and `slimemold sessions` to
+see its state; if it still has a running session you can reach, attach with
+`slimemold attach gardener` and close it cleanly.
+
+<details>
+<summary>Inspect Bellhop's binding directly (for maintainers)</summary>
+
+Read Bellhop's binding read-only and verify its pane and process are gone before starting it by hand:
+
+```sh
+sqlite3 -readonly ~/.local/state/bellhop/bellhop.sqlite \
+  "SELECT state, detail, session_id, tmux_target, pid, app_server_pid, process_started_at FROM bindings WHERE agent = 'gardener'"
+tmux -S /path/from/tmux_target list-panes -a
+ps -o pid=,lstart=,comm= -p 12345
+```
+
+Replace `/path/from/tmux_target` with the socket path and `12345` with the `pid` from the query
+above. If both pane and process are gone, start it with:
+
+```sh
+bellhop launch gardener --from slimemold-clock --prompt "Start after the fleet shutdown. Consult your standing instructions."
+```
+
+Unlike `--start-prompt`, `--prompt` also delivers or queues the message if the agent is already
+starting or live.
+
+</details>
+
+### After `slimemold-fleet stop` (automatic start)
+
+When a shutdown was served from a pause marker request, the clock saved `cycle.requested.json`. Once
+you remove the marker with `sudo slimemold-fleet start`, the next applied service tick starts the
+recorded agents that are plainly not running, without waiting for them, and reports `back` once all
+are running, or `overdue` after 300 seconds. Running `slimemold cycle start` by hand removes
+`cycle.requested.json` and takes over; deleting that file calls off the automatic start.
+
+## Where to go next
+
+- [Day-to-day operation](day-to-day-operation.md): check, message, attach, fork, side-session and
+  restart individual agents.
+- [All guides](README.md): schedules, health, alerts and the rest of the planned pages.
+- [Service pause](../reference.md#service-pause),
+  [Bringing the fleet down](../reference.md#bringing-the-fleet-down),
+  [A shutdown on request](../reference.md#a-shutdown-on-request) and
+  [Starting the fleet again](../reference.md#starting-the-fleet-again): complete rules, records and
+  alerts.
+- [`slimemold-fleet` and the kill switch](../../watchdog/README.md#stop-and-start-the-fleet):
+  installation, config and exit codes.
+- [Health contract](../health-contract.md#pause-marker): marker JSON format and rules.

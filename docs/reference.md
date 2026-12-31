@@ -3017,7 +3017,7 @@ A dispatched worker appears as `spore` under its `project/task` when one verifie
 
 | `state` | Meaning |
 |---|---|
-| `working`, `idle` and the other phases hooklinesinker reports | the bound session's latest phase, with a problem from its last failed turn in brackets |
+| `working`, `idle` and the other phases hooklinesinker reports | the bound session's latest phase, with a problem from its last failed turn in parentheses |
 | `not running` | Bellhop's bindings were read and none is live for the agent |
 | `unknown` | the bindings could not be read, or a session is bound and nothing certain is reported for it |
 

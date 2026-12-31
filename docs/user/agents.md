@@ -67,7 +67,8 @@ If an agent refuses to run `slimemold exit`, attach with `slimemold attach garde
 and press Enter, then wait for `bellhop agents` to show `failed`.
 
 With the clock policy and recipient list configured, `slimemold restart NAME --apply` (run from your
-terminal outside any bound agent session) does both steps at once. See [All guides](README.md) and
+terminal outside any bound agent session) does both steps at once. See
+[Day-to-day operation](day-to-day-operation.md#6-restart-one-agent) and
 [Restarting an agent now](../reference.md#restarting-an-agent-now).
 
 ## 1. Change the instructions
@@ -257,15 +258,19 @@ slimemold sync
 
 ```text
 Synced 1 agents: gardener
+Moved prompt files of gone agents to /Users/you/first-fleet/prompts/gone: /Users/you/first-fleet/prompts/seed-clerk.md
 ```
 
-`sync` removes `seed-clerk` from Bellhop's config and the schedule file, but leaves
-`~/first-fleet/prompts/seed-clerk.md` on disk. Delete that prompt file (and any memory file of its
-own) by hand if you no longer want it.
+`sync` removes `seed-clerk` from Bellhop's config and the schedule file, and moves
+`~/first-fleet/prompts/seed-clerk.md` to `~/first-fleet/prompts/gone/seed-clerk-<UTC time>/seed-clerk.md`
+(for example `seed-clerk-20261231T175754/seed-clerk.md`). Putting the definition folder back and
+running `slimemold sync` creates a fresh `~/first-fleet/prompts/seed-clerk.md` and leaves the moved
+copy in `gone/`. Delete that folder under `gone/` (and any memory file of its own) by hand if you no
+longer want it.
 
 If you want `gardener` back as it was after Getting started, change `model` back to `"haiku"` and
 `effort` back to `"low"`, remove the extra lines from `definitions/gardener/AGENTS.md`, delete
-`~/first-fleet/work/memory` and `~/first-fleet/prompts/seed-clerk.md`, run `slimemold sync`, and
+`~/first-fleet/work/memory` and `~/first-fleet/prompts/gone`, run `slimemold sync`, and
 restart `gardener`.
 
 ## The files behind it
@@ -302,7 +307,8 @@ See the [launcher example](../launcher.example.toml) for every key of `launcher.
 
 - [How it fits together](how-it-fits-together.md): which tool handles definitions, starts, state
   and messages.
-- [All guides](README.md): secrets, schedules, spores, sandboxes and the rest of the planned pages.
+- [Secrets](secrets.md): give agents the keys and tokens they need, and only those.
+- [All guides](README.md): schedules, spores, sandboxes and the rest of the planned pages.
 - [Sync agent definitions](../reference.md#sync-agent-definitions) and
   [The launcher](../reference.md#the-launcher): complete key lists and rules.
 - [Getting started](getting-started.md#10-take-everything-away): remove everything from `~/first-fleet`.
