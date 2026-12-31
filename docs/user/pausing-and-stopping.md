@@ -18,8 +18,8 @@ slimemold policy start-check       # check whether starts are allowed
 
 On that setup, pause with the marker, end `gardener` by hand as in
 [Day-to-day operation](day-to-day-operation.md#7-stop-one-agent), and check with
-`slimemold cycle status`. `slimemold cycle shutdown` needs a recipient list, which comes with the
-planned page on schedules ([All guides](README.md)).
+`slimemold cycle status`. `slimemold cycle shutdown` needs a recipient list; see
+[Schedules and the clock](schedules-and-the-clock.md#2-set-the-recipient-list).
 
 **You need:**
 
@@ -275,7 +275,9 @@ are running, or `overdue` after 300 seconds. Running `slimemold cycle start` by 
 
 - [Day-to-day operation](day-to-day-operation.md): check, message, attach, fork, side-session and
   restart individual agents.
-- [All guides](README.md): schedules, health, alerts and the rest of the planned pages.
+- [Schedules and the clock](schedules-and-the-clock.md): `wake`, `restart`, the recipient list,
+  nudges, and running the clock as a service.
+- [All guides](README.md): health, alerts and the rest of the planned pages.
 - [Service pause](../reference.md#service-pause),
   [Bringing the fleet down](../reference.md#bringing-the-fleet-down),
   [A shutdown on request](../reference.md#a-shutdown-on-request) and
