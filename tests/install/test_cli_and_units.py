@@ -65,6 +65,85 @@ def _make_complete_dummy(paths: InstallPaths, version: str) -> None:
     paths.complete_marker(version).touch()
 
 
+@pytest.mark.parametrize("action", ["install", "restore"])
+def test_main_complete_exact_commit_works_offline(
+    tmp_path: Path, action: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    commit = "a" * 40
+    paths = InstallPaths.from_prefix(tmp_path / "prefix")
+    version = f"main-{commit[:12]}"
+    _make_complete_dummy(paths, version)
+    build = paths.version_dir(version) / "lib/python3.13/site-packages/slimemold/runtime/_build.py"
+    build.parent.mkdir(parents=True)
+    build.write_text(f'ARCHIVED = "{commit}"\n')
+    git = tmp_path / "git"
+    git.write_text("#!/bin/sh\necho fetch-failed >&2\nexit 1\n")
+    git.chmod(0o755)
+
+    rc = standalone_main(
+        [
+            "--prefix",
+            str(tmp_path / "prefix"),
+            "--repo",
+            TEST_REPO_SLUG,
+            "--git",
+            str(git),
+            action,
+            "--main",
+            "--",
+            commit,
+        ]
+    )
+
+    assert rc == 0
+    assert version in capsys.readouterr().out
+    if action == "install":
+        assert os.readlink(paths.current_link) == version
+    else:
+        assert not paths.current_link.exists()
+
+
+@pytest.mark.parametrize("case", ["incomplete", "different-commit", "missing-record", "short-ref"])
+def test_main_without_matching_complete_record_fetches(
+    tmp_path: Path, case: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    commit = "a" * 40
+    paths = InstallPaths.from_prefix(tmp_path / "prefix")
+    version = f"main-{commit[:12]}"
+    _make_complete_dummy(paths, version)
+    build = paths.version_dir(version) / "lib/python3.13/site-packages/slimemold/runtime/_build.py"
+    build.parent.mkdir(parents=True)
+    if case != "missing-record":
+        recorded = "a" * 12 + "b" * 28 if case == "different-commit" else commit
+        build.write_text(f'ARCHIVED = "{recorded}"\n')
+    if case == "incomplete":
+        paths.complete_marker(version).unlink()
+    git = tmp_path / "git"
+    git.write_text(
+        '#!/bin/sh\ncase "$*" in *fetch*) echo fetch-failed >&2; exit 1;; esac\nexit 0\n'
+    )
+    git.chmod(0o755)
+    target = commit[:12] if case == "short-ref" else commit
+
+    rc = standalone_main(
+        [
+            "--prefix",
+            str(tmp_path / "prefix"),
+            "--repo",
+            TEST_REPO_SLUG,
+            "--git",
+            str(git),
+            "restore",
+            "--main",
+            "--",
+            target,
+        ]
+    )
+
+    assert rc == 1
+    assert "could not fetch slimemold's main: fetch-failed" in capsys.readouterr().err
+
+
 def test_slimemold_self_cli_fixed_options_separator_and_exit_codes(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:

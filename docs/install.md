@@ -21,7 +21,7 @@ remain outside this tool and belong to your machine setup.
 
 - **Python 3.13 or newer** with `venv` and `ensurepip` (isolated `python -I -m venv` and `pip --isolated`).
 - **For exact releases:** HTTPS access to GitHub releases (or a local mirror via `--github-url` / `--github-api-url`). Slime Mold has zero runtime dependencies.
-- **For commits on `main`:** `git` in `/usr/bin:/bin:/usr/sbin:/sbin` (or an explicit `--git PATH`), plus HTTPS access to the repository and PyPI for the hash-pinned `hatchling` build backend (or a local wheelhouse via `--build-find-links`).
+- **For commits on `main`:** `git` in `/usr/bin:/bin:/usr/sbin:/sbin` (or an explicit `--git PATH`). A new build also needs HTTPS access to the repository and PyPI for the hash-pinned `hatchling` build backend (or a local wheelhouse via `--build-find-links`). A complete installed version with a matching full 40-character commit can be reused offline.
 
 ## First-time bootstrap
 
@@ -128,7 +128,7 @@ python3 -I -B /example/pinned/install \
   (legacy plain releases without `_build.py` remain supported), before writing the completion marker
   last and switching `current`.
 - **Commit on `main` (omitted target, a commit/ref, or `--main` before `--`):** fetches only
-  `refs/heads/main` (`--no-tags`) into `<versions-dir>/.src.git`, refuses any commit not on
+  `refs/heads/main` (`--no-tags`) into `<versions-dir>/.src.git`, refuses a fetched commit not on
   `origin/main`, exports with `git archive` (so `.gitattributes` `export-subst` expands the commit
   ID into `runtime/_build.py`), builds a wheel in a temporary virtualenv using the hash-pinned
   `build-requirements.txt` (`--require-hashes --only-binary=:all: --no-deps`, then
@@ -142,7 +142,9 @@ python3 -I -B /example/pinned/install \
   [health contract](health-contract.md)), writes the completion marker last, and switches `current`.
 - **Idempotent:** if the target version already exists with its completion marker and executable,
   reuses it without downloading or rebuilding (and ensures `<bin-dir>/slimemold` points through
-  `current`).
+  `current`). For a `main` commit, skipping the fetch also requires the full 40-character ID to
+  match the installed archive revision; this relies on the ancestry check at installation time,
+  rather than checking current `main` again. Short IDs, refs and omitted targets still fetch.
 
 ### `restore [--main] [-- <VERSION_OR_COMMIT>]`
 
