@@ -164,7 +164,8 @@ def wrapper_args(
         if job.input_path is not None:
             lines.append(f"Trigger input file: {job.input_path}")
         lines.append(
-            "Write your result to a file outside the git checkout (for example under $TMPDIR) "
+            "Write your result to a file outside the git checkout "
+            "(for example under ${TMPDIR:-/tmp}) "
             "and run `slimemold job finish --result <file>` "
             "(or add `--failed` if the job failed)."
         )
