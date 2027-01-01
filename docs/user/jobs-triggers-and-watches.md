@@ -624,6 +624,9 @@ max_items = 8
 - **Late rather than lost:** missed cron slots stay pending during downtime, pause or pacing holds
   and run once conditions clear. If a newer slot arrives first, the gap collapses into one alerted
   `missed` row and the latest slot runs.
+- **Holds during startup:** if a pause or subscription pacing blocks an automatic run after the
+  clock creates it, the watcher records `skipped`. The clock tries the slot again when the hold
+  clears. Trigger items stay eligible at the next poll and keep their previous failure counts.
 - **Start retry:** a failure before readiness verifies try 1 exited (force-ending pinned processes
   if needed), cleans up try 1's checkout and retries once as try 2 within the 300-second startup
   deadline.

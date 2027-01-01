@@ -4,7 +4,7 @@ import time
 import uuid
 from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 from slimemold.jobs.definitions import validate_job_name
@@ -1220,6 +1220,20 @@ def save_schedule_state(db: sqlite3.Connection, state: ScheduleState) -> None:
         "last_slot_minute = excluded.last_slot_minute",
         (state.job, state.last_checked_minute, state.pending_slot_minute, state.last_slot_minute),
     )
+
+
+def requeue_skipped_slot(db: sqlite3.Connection, run: JobRun) -> JobRun:
+    if run.slot_minute is None:
+        return run
+    state = get_schedule_state(db, run.job) or ScheduleState(
+        run.job, run.slot_minute, None, run.slot_minute
+    )
+    if state.pending_slot_minute is not None or state.last_slot_minute != run.slot_minute:
+        return run
+    # Free the unique slot key before the scheduler creates a fresh run for it.
+    db.execute("UPDATE job_runs SET slot_minute = NULL WHERE run_id = ?", (run.run_id,))
+    save_schedule_state(db, replace(state, pending_slot_minute=run.slot_minute))
+    return replace(run, slot_minute=None)
 
 
 def get_trigger_state(db: sqlite3.Connection, job: str) -> TriggerState | None:
