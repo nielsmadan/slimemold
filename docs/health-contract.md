@@ -123,8 +123,8 @@ The optional `leftover_sessions` object is an observation, separate from job hea
 | `findings[].agent`, `harness` | strings | The recorded fleet name and harness |
 | `findings[].launch_id` | string | The recorded launch ID, scoped to `agent` and `harness`; Codex may reuse it |
 | `findings[].session_id` | string or null | The native session ID recorded at launch, when known; not a current binding |
-| `findings[].reason` | string | `duplicate`: another recorded launch has the verified live binding. `unbound`: there is no binding or the binding failed. `ended`: the native process's exit was recorded and verified, yet another process from that launch is still live. `finished`: a dispatched worker's task is finished and its processes still run, at least six hours after its lead accepted the work. When no acceptance is recorded, the time counts from its latest start or its readiness deadline, whichever is later. A reader must tolerate new reasons |
-| `findings[].task`, `lead` | strings | Only with `finished`: the worker's task as `project/task`, and the agent that dispatched it |
+| `findings[].reason` | string | `duplicate`: another recorded launch has the verified live binding. `unbound`: there is no binding or the binding failed. `ended`: the native process's exit was recorded and verified, yet another process from that launch is still live. `finished`: a dispatched spore's task is finished and its processes still run, at least six hours after its lead accepted the work. When no acceptance is recorded, the time counts from its latest start or its readiness deadline, whichever is later. A reader must tolerate new reasons |
+| `findings[].task`, `lead` | strings | Only with `finished`: the spore's task as `project/task`, and the agent that dispatched it |
 | `findings[].finish_receipt` | string | Only with `finished`: the receipt for `slimemold spore close` |
 | `findings[].processes` | array | The surviving processes verified by `pid` and `started_at` (integer Unix seconds) |
 
