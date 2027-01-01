@@ -379,6 +379,11 @@ from the dispatcher even if named in `pass`. Missing tool folders are created at
   folder's mode; unlinking `*.json` / `*.key` is denied (the next Claude Code that starts outside
   clears them). Slime Mold sets `CLAUDE_CODE_SANDBOXED=1`
   (undocumented by Anthropic) to skip the fresh-clone trust prompt.
+- Every sandboxed Pi spore, also with a custom sandbox command, starts with `--no-approve`. Pi then
+  skips its project trust prompt, which nobody could answer, and the repository's trust-gated
+  resources, such as `.pi` extensions, packages and MCP servers, and `.agents/skills`. It still
+  reads `AGENTS.md`, `CLAUDE.md` and the `sessionDir` setting in `.pi/settings.json`, which Pi looks
+  up before it decides on trust.
 
 ### Known limits
 

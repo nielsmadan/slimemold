@@ -277,7 +277,13 @@ def finish(harness: str, params: Sequence[str], env: Mapping[str, str]) -> Never
             sandbox_exec=sandbox_exec,
         )
     codex = confined.codex
-    plan = harness_plan(launch, args, handoff.process, codex=codex)
+    plan = harness_plan(
+        launch,
+        args,
+        handoff.process,
+        codex=codex,
+        sandboxed=handoff.sandbox_attempt is not None,
+    )
     if (
         codex is None
         and plan.role in ("codex", "codex-server", "codex-ui")
@@ -391,6 +397,7 @@ def harness_plan(
     env: Mapping[str, str],
     *,
     codex: spore_sandbox.CodexConfinement | None = None,
+    sandboxed: bool = False,
 ) -> LaunchPlan:
     runtime_dir = env.get("BELLHOP_RUNTIME_DIR")
     return plan_launch(
@@ -399,6 +406,7 @@ def harness_plan(
         args,
         runtime_dir=Path(runtime_dir) if runtime_dir else None,
         codex_sandbox=(codex.home, codex.checkout) if codex is not None else None,
+        sandboxed=sandboxed,
     )
 
 
