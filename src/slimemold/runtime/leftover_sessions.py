@@ -543,6 +543,7 @@ class DispatchAttempt:
     finish_receipt: str | None = None
     opencode_pane: Generation | None = None
     retirement: str | None = None
+    failed_start_retirement: str | None = None
 
     @property
     def generations(self) -> frozenset[Generation]:
@@ -603,9 +604,25 @@ def dispatch_attempt(row: Mapping[str, object]) -> DispatchAttempt:
     start = dispatch_start(row["start"])
     deadline = row["readiness_deadline"]
     readiness_deadline = None if deadline is None else positive_int(deadline)
-    raw_task, raw_lead, raw_state_at, raw_receipt, raw_oc_pane, raw_retirement = (
+    (
+        raw_task,
+        raw_lead,
+        raw_state_at,
+        raw_receipt,
+        raw_oc_pane,
+        raw_retirement,
+        raw_failed_retirement,
+    ) = (
         row.get(field)
-        for field in ("task", "lead", "state_at", "finish_receipt", "opencode_pane", "retirement")
+        for field in (
+            "task",
+            "lead",
+            "state_at",
+            "finish_receipt",
+            "opencode_pane",
+            "retirement",
+            "failed_start_retirement",
+        )
     )
     if raw_task is not None and (not isinstance(raw_task, str) or not raw_task.strip()):
         raise ValueError("invalid dispatch task")
@@ -619,6 +636,12 @@ def dispatch_attempt(row: Mapping[str, object]) -> DispatchAttempt:
     oc_pane = None if raw_oc_pane is None else generation(raw_oc_pane)
     if raw_retirement is not None and raw_retirement not in {"requested", "accepted", "exited"}:
         raise ValueError("invalid dispatch retirement state")
+    if raw_failed_retirement is not None and raw_failed_retirement not in {
+        "requested",
+        "accepted",
+        "exited",
+    }:
+        raise ValueError("invalid dispatch failed-start retirement state")
     if (
         not isinstance(state, str)
         or state not in {"unknown", "live", "finish_requested", "verified_exit"}
@@ -645,6 +668,9 @@ def dispatch_attempt(row: Mapping[str, object]) -> DispatchAttempt:
             raw_lead,
             opencode_pane=oc_pane,
             retirement=raw_retirement if isinstance(raw_retirement, str) else None,
+            failed_start_retirement=(
+                raw_failed_retirement if isinstance(raw_failed_retirement, str) else None
+            ),
         )
     if not isinstance(key, list):
         raise TypeError("invalid dispatch launch key")
@@ -684,6 +710,7 @@ def dispatch_attempt(row: Mapping[str, object]) -> DispatchAttempt:
         raw_receipt,
         oc_pane,
         raw_retirement if isinstance(raw_retirement, str) else None,
+        raw_failed_retirement if isinstance(raw_failed_retirement, str) else None,
     )
 
 
@@ -876,7 +903,11 @@ def _check_opencode_attempt(
 ) -> None:
     pins = attempt.generations
     live = {pin for pin in pins if pin.live(table)}
-    if attempt.state == "verified_exit" or attempt.retirement == "exited":
+    if (
+        attempt.state == "verified_exit"
+        or attempt.retirement == "exited"
+        or attempt.failed_start_retirement == "exited"
+    ):
         if live:
             issues.add("dispatch_exit_conflict")
         return

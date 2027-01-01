@@ -3,6 +3,8 @@ import os
 import sqlite3
 import subprocess
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
@@ -475,6 +477,14 @@ def test_accept_diagnosed_drop_and_wrong_caller_refusals(
     )
     with pytest.raises(ValueError, match="already finished"):
         attempt_drop.record_drop(first.directory, first.attempt, "too late", lambda: "lead")
+    with (
+        transaction(first.directory, initialize=False) as db,
+        pytest.raises(sqlite3.IntegrityError, match="already finished"),
+    ):
+        db.execute(
+            "INSERT INTO attempt_drops VALUES (?, ?, ?)",
+            (first.attempt, "d" * 32, "bypassed app guard"),
+        )
 
     # Drop -> finish flow on second worker.
     decision = attempt_drop.record_drop(
@@ -1145,6 +1155,78 @@ def test_cleanup_socket_requires_private_directory(
     assert unlinked == [sock]
 
 
+def _assert_mixed_store_contracts(
+    db: sqlite3.Connection,
+    oc_attempt: str,
+    oc_retired_attempt: str,
+    pi_attempt: str,
+    pi_sid: str,
+) -> None:
+    assert db.execute("PRAGMA user_version").fetchone() == (1,)
+    assert db.execute("PRAGMA foreign_key_check").fetchall() == []
+    assert {
+        name: [row[1] for row in db.execute(f"PRAGMA table_info({name})")]
+        for name in (
+            "requests",
+            "attempts",
+            "attempt_pulls",
+            "attempt_drops",
+            "attempt_opencode",
+        )
+    } == {
+        "requests": ["project", "task", "lead", "profile", "brief", "receipt"],
+        "attempts": ["receipt", "attempt_id"],
+        "attempt_pulls": ["repo", "number", "attempt_id"],
+        "attempt_drops": ["attempt_id", "decision", "reason"],
+        "attempt_opencode": [
+            "attempt_id",
+            "cwd",
+            "deadline",
+            "challenge",
+            "tmux_pid",
+            "tmux_started_at",
+            "pane_pid",
+            "pane_started_at",
+            "pid",
+            "started_at",
+            "session",
+            "message_id",
+            "delivered",
+            "answered",
+            "failure",
+        ],
+    }
+    assert db.execute("SELECT harness FROM attempt_launches").fetchall() == [("pi",)]
+    assert db.execute("SELECT session FROM attempt_readiness").fetchall() == [(pi_sid,)]
+    assert db.execute("SELECT role FROM attempt_processes").fetchall() == [("pi",)]
+    assert db.execute("SELECT harness FROM attempt_starts").fetchall() == []
+    assert db.execute("SELECT role FROM attempt_roots").fetchall() == []
+    with pytest.raises(sqlite3.IntegrityError, match="already accepted"):
+        db.execute("INSERT INTO attempt_pulls VALUES ('owner/widgets', 76, ?)", (oc_attempt,))
+    with pytest.raises(sqlite3.IntegrityError, match="retirement request"):
+        db.execute(
+            "INSERT INTO attempt_pulls VALUES ('owner/widgets', 77, ?)", (oc_retired_attempt,)
+        )
+    with pytest.raises(sqlite3.IntegrityError, match="already finished"):
+        db.execute(
+            "INSERT INTO attempt_drops VALUES (?, ?, ?)",
+            (oc_attempt, "e" * 32, "late rollback drop"),
+        )
+    db.execute("INSERT INTO attempt_pulls VALUES ('owner/widgets', 78, ?)", (pi_attempt,))
+    rec_attempts, rec_issues = recorded_sessions.read_attempts(db)
+    assert rec_issues == []
+    by_task = {item.spore.task: item for item in rec_attempts}
+    assert [
+        (by_task[t].spore.outcome, by_task[t].ended is not None)
+        for t in ("oc-done", "oc-retired", "oc-failed", "after-rollback")
+    ] == [
+        ("accepted", True),
+        ("open", True),
+        ("open", True),
+        ("dropped", False),
+    ]
+
+
 def test_mixed_store_keeps_schema_user_version_and_existing_table_contracts(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1222,54 +1304,8 @@ def test_mixed_store_keeps_schema_user_version_and_existing_table_contracts(
     attempt_drop.record_drop(store_dir, after_att.id, "withdrawn", lambda: "lead")
 
     with transaction(store_dir, initialize=False) as db:
-        assert db.execute("PRAGMA user_version").fetchone() == (1,)
-        assert db.execute("PRAGMA foreign_key_check").fetchall() == []
-        assert {
-            name: [row[1] for row in db.execute(f"PRAGMA table_info({name})")]
-            for name in (
-                "requests",
-                "attempts",
-                "attempt_pulls",
-                "attempt_drops",
-                "attempt_opencode",
-            )
-        } == {
-            "requests": ["project", "task", "lead", "profile", "brief", "receipt"],
-            "attempts": ["receipt", "attempt_id"],
-            "attempt_pulls": ["repo", "number", "attempt_id"],
-            "attempt_drops": ["attempt_id", "decision", "reason"],
-            "attempt_opencode": [
-                "attempt_id",
-                "cwd",
-                "deadline",
-                "challenge",
-                "tmux_pid",
-                "tmux_started_at",
-                "pane_pid",
-                "pane_started_at",
-                "pid",
-                "started_at",
-                "session",
-                "message_id",
-                "delivered",
-                "answered",
-                "failure",
-            ],
-        }
-        assert db.execute("SELECT harness FROM attempt_launches").fetchall() == [("pi",)]
-        assert db.execute("SELECT session FROM attempt_readiness").fetchall() == [(pi_worker.sid,)]
-        assert db.execute("SELECT role FROM attempt_processes").fetchall() == [("pi",)]
-        assert db.execute("SELECT harness FROM attempt_starts").fetchall() == []
-        assert db.execute("SELECT role FROM attempt_roots").fetchall() == []
-
-        with pytest.raises(sqlite3.IntegrityError, match="already accepted"):
-            db.execute("INSERT INTO attempt_pulls VALUES ('owner/widgets', 76, ?)", (oc.attempt,))
-        with pytest.raises(sqlite3.IntegrityError, match="retirement request"):
-            db.execute(
-                "INSERT INTO attempt_pulls VALUES ('owner/widgets', 77, ?)", (oc_retired.attempt,)
-            )
-        db.execute(
-            "INSERT INTO attempt_pulls VALUES ('owner/widgets', 78, ?)", (pi_worker.attempt,)
+        _assert_mixed_store_contracts(
+            db, oc.attempt, oc_retired.attempt, pi_worker.attempt, pi_worker.sid
         )
 
     snap = attempt_snapshot.read_snapshot(store_dir)
@@ -1285,3 +1321,438 @@ def test_mixed_store_keeps_schema_user_version_and_existing_table_contracts(
         "work": "ready",
         "after-rollback": "dropped",
     }
+
+
+def _claim_close_submitting(directory: Path, receipt: str) -> None:
+    with transaction(directory, initialize=False) as db:
+        assert (
+            db.execute(
+                "UPDATE attempt_opencode_shutdowns SET submission='submitting' "
+                "WHERE finish_receipt=? AND submission='pending'",
+                (receipt,),
+            ).rowcount
+            == 1
+        )
+
+
+def test_concurrent_close_does_not_clobber_active_claim(
+    oc_pair: tuple[OpenCodeWorker, OpenCodeWorker, dict[int, Process], dict[int, int]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    first, second, table, _ = oc_pair
+    for worker in (first, second):
+        worker.start_ready()
+        attempt_accept.accept_diagnosis(
+            worker.directory, worker.attempt, [["f1", "ok", "src:1"]], lambda: "lead"
+        )
+
+    monkeypatch.setenv("OPENCODE_SESSION_ID", first.sid)
+    table[os.getpid()] = Process(first.server_pid, STAMP, "slimemold")
+    r1 = attempt_finish.finish_attempt(
+        first.directory,
+        attempt_finish.FinishReport("diagnosed", "done", {"f1": "ok"}),
+        first.call,
+        attempt_finish.StoredObservation(attempt_accept.observe_diagnosis),
+    )
+    calls = 0
+
+    def losing_claim_quit(*_a: object, claim: object, **_k: object) -> opencode_control.QuitOutcome:
+        nonlocal calls
+        calls += 1
+        assert callable(claim)
+        _claim_close_submitting(first.directory, r1)
+        reason = claim()
+        assert reason == "another controller is already closing this worker"
+        return opencode_control.QuitOutcome(reason, exit_started=False)
+
+    refusals: list[str] = []
+    monkeypatch.setattr(opencode_control, "request_quit", losing_claim_quit)
+    assert (
+        attempt_shutdown.close_spore(
+            first.directory, r1, lambda: "lead", on_refusal=refusals.append
+        )
+        == "accepted"
+    )
+    assert calls == 1
+    assert refusals == ["another controller is already closing this worker"]
+    with transaction(first.directory, initialize=False, read_only=True) as db:
+        assert db.execute(
+            "SELECT submission FROM attempt_opencode_shutdowns WHERE finish_receipt=?", (r1,)
+        ).fetchone() == ("submitting",)
+    with transaction(first.directory, initialize=False) as db:
+        db.execute(
+            "UPDATE attempt_opencode_shutdowns SET submission='submitted' "
+            "WHERE finish_receipt=? AND submission='submitting'",
+            (r1,),
+        )
+    assert attempt_shutdown.close_spore(first.directory, r1, lambda: "lead") == "accepted"
+    assert calls == 1
+
+    monkeypatch.setenv("OPENCODE_SESSION_ID", second.sid)
+    table[os.getpid()] = Process(second.server_pid, STAMP, "slimemold")
+    r2 = attempt_finish.finish_attempt(
+        second.directory,
+        attempt_finish.FinishReport("diagnosed", "done", {"f1": "ok"}),
+        second.call,
+        attempt_finish.StoredObservation(attempt_accept.observe_diagnosis),
+    )
+
+    def refused_before_claim_quit(*_a: object, **_k: object) -> opencode_control.QuitOutcome:
+        _claim_close_submitting(second.directory, r2)
+        return opencode_control.QuitOutcome("busy", exit_started=False)
+
+    monkeypatch.setattr(opencode_control, "request_quit", refused_before_claim_quit)
+    assert attempt_shutdown.close_spore(second.directory, r2, lambda: "lead") == "accepted"
+    with transaction(second.directory, initialize=False, read_only=True) as db:
+        assert db.execute(
+            "SELECT submission FROM attempt_opencode_shutdowns WHERE finish_receipt=?", (r2,)
+        ).fetchone() == ("submitting",)
+
+
+def _claim_retire_submitting(directory: Path, attempt: str, queued_at: int) -> None:
+    with transaction(directory, initialize=False) as db:
+        assert (
+            db.execute(
+                "UPDATE attempt_opencode_retirements SET submission='submitting', queued_at=? "
+                "WHERE attempt_id=? AND submission='pending'",
+                (queued_at, attempt),
+            ).rowcount
+            == 1
+        )
+
+
+def test_concurrent_retire_does_not_clobber_active_claim(
+    oc_pair: tuple[OpenCodeWorker, OpenCodeWorker, dict[int, Process], dict[int, int]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    first, second, _, _ = oc_pair
+    first.start_ready()
+    second.start_ready()
+    claimed_at = int(time.time())
+    calls = 0
+
+    def losing_claim_quit(*_a: object, claim: object, **_k: object) -> opencode_control.QuitOutcome:
+        nonlocal calls
+        calls += 1
+        assert callable(claim)
+        _claim_retire_submitting(first.directory, first.attempt, claimed_at)
+        reason = claim()
+        assert reason == "another controller is already retiring this worker"
+        return opencode_control.QuitOutcome(reason, exit_started=False)
+
+    refusals: list[str] = []
+    monkeypatch.setattr(opencode_control, "request_quit", losing_claim_quit)
+    retired = attempt_retire.retire(
+        first.directory, first.attempt, lambda: "lead", on_refusal=refusals.append
+    )
+    assert calls == 1
+    assert retired.state == "accepted"
+    assert retired.queued_at == claimed_at
+    assert refusals == ["another controller is already retiring this worker"]
+    with transaction(first.directory, initialize=False, read_only=True) as db:
+        assert db.execute(
+            "SELECT submission, queued_at FROM attempt_opencode_retirements WHERE attempt_id=?",
+            (first.attempt,),
+        ).fetchone() == ("submitting", claimed_at)
+    with transaction(first.directory, initialize=False) as db:
+        db.execute(
+            "UPDATE attempt_opencode_retirements SET submission='submitted' "
+            "WHERE attempt_id=? AND submission='submitting'",
+            (first.attempt,),
+        )
+    assert attempt_retire.retire(first.directory, first.attempt, lambda: "lead").state == "accepted"
+    assert calls == 1
+
+    def refused_before_claim_quit(*_a: object, **_k: object) -> opencode_control.QuitOutcome:
+        _claim_retire_submitting(second.directory, second.attempt, claimed_at + 1)
+        return opencode_control.QuitOutcome("busy", exit_started=False)
+
+    monkeypatch.setattr(opencode_control, "request_quit", refused_before_claim_quit)
+    retired2 = attempt_retire.retire(second.directory, second.attempt, lambda: "lead")
+    assert retired2.state == "accepted"
+    assert retired2.queued_at == claimed_at + 1
+    with transaction(second.directory, initialize=False, read_only=True) as db:
+        assert db.execute(
+            "SELECT submission, queued_at FROM attempt_opencode_retirements WHERE attempt_id=?",
+            (second.attempt,),
+        ).fetchone() == ("submitting", claimed_at + 1)
+
+
+def test_empty_opencode_prompt_rejects_multiline_drafts_and_ambiguous_layouts(
+    oc_pair: tuple[OpenCodeWorker, OpenCodeWorker, dict[int, Process], dict[int, int]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    base = IDLE_SCREEN.split(b"\n")
+    bar, mode, border, status = base[2], base[3], base[4], base[5]
+    draft_ending_blank = b"\n".join([*base[:2], bar + b"draft", bar, mode, border, status])
+    cases = [
+        ("draft_one_blank", draft_ending_blank, b"5|3|1\n"),
+        (
+            "draft_two_blanks",
+            b"\n".join([*base[:2], bar + b"draft", bar, bar, mode, border, status]),
+            b"5|4|1\n",
+        ),
+        (
+            "text_above_cursor",
+            b"\n".join([b"", bar + b"earlier", bar, bar, mode, border, status]),
+            b"5|3|1\n",
+        ),
+        (
+            "no_top_boundary",
+            b"\n".join([bar, bar, mode, border, status]),
+            b"5|1|1\n",
+        ),
+        (
+            "no_blank_above_cursor",
+            b"\n".join([b"", bar, mode, border, status]),
+            b"5|1|1\n",
+        ),
+        (
+            "draft_below_cursor",
+            b"\n".join([b"", bar, bar, bar + b"draft", mode, border, status]),
+            b"5|2|1\n",
+        ),
+        (
+            "draft_without_mode_line",
+            b"\n".join([b"", bar, bar, bar + b"draft", border, status]),
+            b"5|2|1\n",
+        ),
+        (
+            "missing_mode_line",
+            b"\n".join([b"", bar, bar, border, status]),
+            b"5|2|1\n",
+        ),
+        (
+            "blank_between_mode_and_border",
+            b"\n".join([b"", bar, bar, mode, bar, border, status]),
+            b"5|2|1\n",
+        ),
+    ]
+    for label, screen, cursor in cases:
+        assert opencode_control.empty_opencode_prompt(screen, cursor) is None, label
+
+    empty_tall = b"\n".join([b"", bar, bar, bar, mode, border, status])
+    assert opencode_control.empty_opencode_prompt(empty_tall, b"5|2|1\n") == 2
+
+    first, _, _, _ = oc_pair
+    first.start_ready()
+    with transaction(first.directory, initialize=False, read_only=True) as db:
+        start = attempt_opencode.stored(db, first.attempt)
+        witness = attempt_opencode.stored_witness(db, first.attempt)
+    assert start is not None and witness is not None
+    sent: list[str] = []
+    started = False
+
+    def mark() -> None:
+        nonlocal started
+        started = True
+
+    control = Mock()
+    control.query.side_effect = [
+        subprocess.CompletedProcess((), 0, draft_ending_blank, b""),
+        subprocess.CompletedProcess((), 0, b"5|3|1\n", b""),
+    ]
+    monkeypatch.setattr(opencode_control, "_require_owned", lambda *_a: None)
+    monkeypatch.setattr(
+        opencode_control, "_send_key", lambda _s, _w, _c, key, **_k: sent.append(key)
+    )
+    with pytest.raises(Refused, match="prompt"):
+        opencode_control.send_quit(
+            start,
+            witness,
+            control,
+            time.monotonic() + 5,
+            mode="idle",
+            busy=lambda: None,
+            claim=lambda: None,
+            mark_sending=mark,
+        )
+    assert not started and not sent
+
+
+def test_failed_start_retirement_exit_conflict(
+    oc_pair: tuple[OpenCodeWorker, OpenCodeWorker, dict[int, Process], dict[int, int]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    first, _, table, _ = oc_pair
+    attempt_start.advance_startup(
+        first.directory,
+        first.receipt,
+        first.launcher,
+        lambda *_: {"protocol": 1, "sessions": [], "problems": []},
+        deadline=first.deadline,
+        lead="lead",
+        origin_call=lambda *_: pytest.fail("unexpected origin"),
+    )
+    attempt_readiness.record_start_failure(first.directory, first.attempt, "failed before server")
+    table[os.getpid()] = Process(1, STAMP, "slimemold")
+    monkeypatch.setattr(
+        opencode_control,
+        "request_quit",
+        lambda *_a, **_k: opencode_control.QuitOutcome("still running", exit_started=False),
+    )
+    retired = attempt_retire.retire(first.directory, first.attempt, lambda: "lead", env={})
+    assert retired.state == "requested"
+    with transaction(first.directory, initialize=False) as db:
+        db.execute(
+            "UPDATE attempt_opencode_retirements SET exited_at=? WHERE attempt_id=?",
+            (int(time.time()), first.attempt),
+        )
+    snap = attempt_snapshot.read_snapshot(first.directory)
+    assert snap is not None
+    row = next(item for item in snap["attempts"] if item["attempt"] == first.attempt)
+    assert row["failed_start_retirement"] == "exited"
+    report = classify([], {}, table, int(time.time()), attempts=snap["attempts"])
+    assert report["issues"] == ["dispatch_exit_conflict"]
+    assert report["findings"] == []
+
+
+def _install_fake_quit_control(
+    monkeypatch: pytest.MonkeyPatch,
+    sends: list[str],
+    replies: list[tuple[bool, bytes] | Exception],
+) -> None:
+    monkeypatch.setattr(opencode_control, "EXIT_SECONDS", 0.0)
+    monkeypatch.setattr(opencode_control, "CTRL_C_PAUSE_SECONDS", 0.0)
+    monkeypatch.setattr(opencode_control, "_require_owned", lambda *_a: None)
+    monkeypatch.setattr(opencode_control, "_require_prompt", lambda *_a: 2)
+    monkeypatch.setattr(opencode_control, "opencode_busy_reason", lambda *_a, **_k: None)
+    monkeypatch.setattr(opencode_control, "require_private_directory", lambda _info: None)
+
+    class FakeControl:
+        def send(self, command: str) -> None:
+            sends.append(command)
+
+        def reply(self) -> tuple[bool, bytes]:
+            item = replies.pop(0)
+            if isinstance(item, Exception):
+                raise item
+            return item
+
+    @contextmanager
+    def fake_connect(*_a: object) -> Iterator[FakeControl]:
+        yield FakeControl()
+
+    monkeypatch.setattr(opencode_control, "connect", fake_connect)
+
+
+def test_first_key_tmux_refusal_releases_claim_while_lost_reply_keeps_it(
+    oc_pair: tuple[OpenCodeWorker, OpenCodeWorker, dict[int, Process], dict[int, int]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    first, second, table, _ = oc_pair
+    first.start_ready()
+    second.start_ready()
+    table[os.getpid()] = Process(1, STAMP, "slimemold")
+    sends: list[str] = []
+    replies: list[tuple[bool, bytes] | Exception] = [
+        (True, b"refused|2|0|1|1|1\n"),
+        (True, b"requested\n"),
+    ]
+    _install_fake_quit_control(monkeypatch, sends, replies)
+
+    refusals: list[str] = []
+    first_try = attempt_retire.retire(
+        first.directory, first.attempt, lambda: "lead", env={}, on_refusal=refusals.append
+    )
+    assert first_try.state == "requested"
+    assert first_try.queued_at is None
+    assert len(sends) == 1
+    assert any("detach" in item for item in refusals)
+    with transaction(first.directory, initialize=False, read_only=True) as db:
+        assert db.execute(
+            "SELECT submission, queued_at FROM attempt_opencode_retirements WHERE attempt_id=?",
+            (first.attempt,),
+        ).fetchone() == ("pending", None)
+    second_try = attempt_retire.retire(first.directory, first.attempt, lambda: "lead", env={})
+    assert second_try.state == "accepted"
+    assert second_try.queued_at is not None
+    assert len(sends) == 2
+    with transaction(first.directory, initialize=False, read_only=True) as db:
+        assert db.execute(
+            "SELECT submission FROM attempt_opencode_retirements WHERE attempt_id=?",
+            (first.attempt,),
+        ).fetchone() == ("submitted",)
+
+    sends.clear()
+    replies[:] = [OSError("broken pipe")]
+    lost = attempt_retire.retire(second.directory, second.attempt, lambda: "lead", env={})
+    assert lost.state == "accepted"
+    assert len(sends) == 1
+    with transaction(second.directory, initialize=False, read_only=True) as db:
+        assert db.execute(
+            "SELECT submission FROM attempt_opencode_retirements WHERE attempt_id=?",
+            (second.attempt,),
+        ).fetchone() == ("submitted",)
+    assert (
+        attempt_retire.retire(second.directory, second.attempt, lambda: "lead", env={}).state
+        == "accepted"
+    )
+    assert len(sends) == 1
+
+
+def test_second_ctrl_c_tmux_refusal_keeps_claim(
+    oc_pair: tuple[OpenCodeWorker, OpenCodeWorker, dict[int, Process], dict[int, int]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    first, _, table, birth_map = oc_pair
+    table[os.getpid()] = Process(1, STAMP, "slimemold")
+    sends: list[str] = []
+    replies: list[tuple[bool, bytes] | Exception] = [
+        (True, b"pressed\n"),
+        (True, b"refused|2|0|1|1|1\n"),
+    ]
+    _install_fake_quit_control(monkeypatch, sends, replies)
+    failed_worker = OpenCodeWorker(
+        first.directory,
+        monkeypatch,
+        task="failed-2nd",
+        base_pid=90,
+        table=table,
+        birth_map=birth_map,
+    )
+    orig_lstat = Path.lstat
+    monkeypatch.setattr(
+        Path,
+        "lstat",
+        lambda path: (
+            SimpleNamespace(
+                st_mode=0o140600, st_dev=failed_worker.source[0], st_ino=failed_worker.source[1]
+            )
+            if path == failed_worker.sock
+            else orig_lstat(path)
+        ),
+    )
+    attempt_start.advance_startup(
+        failed_worker.directory,
+        failed_worker.receipt,
+        failed_worker.launcher,
+        lambda *_: {"protocol": 1, "sessions": [], "problems": []},
+        deadline=failed_worker.deadline,
+        lead="lead",
+        origin_call=lambda *_: pytest.fail("unexpected origin"),
+    )
+    attempt_readiness.record_start_failure(failed_worker.directory, failed_worker.attempt, "boom")
+    second_refusals: list[str] = []
+    failed_ret = attempt_retire.retire(
+        failed_worker.directory,
+        failed_worker.attempt,
+        lambda: "lead",
+        env={},
+        on_refusal=second_refusals.append,
+    )
+    assert failed_ret.state == "accepted"
+    assert len(sends) == 2
+    assert any("first Ctrl-C was sent" in item for item in second_refusals)
+    with transaction(failed_worker.directory, initialize=False, read_only=True) as db:
+        assert db.execute(
+            "SELECT submission FROM attempt_opencode_retirements WHERE attempt_id=?",
+            (failed_worker.attempt,),
+        ).fetchone() == ("submitting",)
+    assert (
+        attempt_retire.retire(
+            failed_worker.directory, failed_worker.attempt, lambda: "lead", env={}
+        ).state
+        == "accepted"
+    )
+    assert len(sends) == 2

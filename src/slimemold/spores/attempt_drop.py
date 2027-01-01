@@ -11,13 +11,7 @@ from slimemold.spores.dispatch import checked_id, transaction
 from slimemold.spores.retirement_record import require_not_retired
 
 MAX_REASON_BYTES = 16 * 1024
-SCHEMA = """
-CREATE TABLE IF NOT EXISTS attempt_drops (
-    attempt_id TEXT PRIMARY KEY REFERENCES attempts(attempt_id),
-    decision TEXT NOT NULL UNIQUE,
-    reason TEXT NOT NULL
-) STRICT
-"""
+SCHEMA = attempt_opencode.DROPS_SCHEMA
 
 
 @contextmanager

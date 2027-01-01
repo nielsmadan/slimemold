@@ -274,6 +274,8 @@ def record_report(
     receipt = uuid4().hex
     if attempt_opencode.stored(db, task.attempt_id) is not None:
         db.execute(attempt_opencode.FINISHES_SCHEMA)
+        db.execute(attempt_opencode.DROPS_SCHEMA)
+        db.execute(attempt_opencode.FREEZE_DROPS)
         db.execute(
             "INSERT INTO attempt_opencode_finishes(attempt_id, receipt, report) VALUES(?,?,?)",
             (task.attempt_id, receipt, encoded),

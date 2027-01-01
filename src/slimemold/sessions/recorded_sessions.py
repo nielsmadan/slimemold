@@ -125,7 +125,16 @@ def outcome(db: sqlite3.Connection, attempt: str) -> Outcome:
 
     if dropped(db, attempt):
         return "dropped"
-    accepted = any(map(recorded, ("attempt_acceptances", *ORIGIN_ACCEPTANCES.values())))
+    accepted = any(
+        map(
+            recorded,
+            (
+                "attempt_acceptances",
+                attempt_opencode.ACCEPTANCES_TABLE,
+                *ORIGIN_ACCEPTANCES.values(),
+            ),
+        )
+    )
     return "accepted" if accepted else "open"
 
 

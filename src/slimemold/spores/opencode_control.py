@@ -164,7 +164,7 @@ def empty_opencode_prompt(screen: bytes, cursor: bytes) -> int | None:
     lines = [SGR.sub("", line) for line in screen.decode("utf-8", errors="replace").split("\n")]
     if row <= 0 or row >= len(lines) or lines[row].rstrip(" ") != "  ┃":
         return None
-    if not lines[row - 1].startswith("  ┃"):
+    if not _blank_above(lines, row):
         return None
     border = _border_below(lines, row)
     if border is None or border + 1 >= len(lines):
@@ -173,16 +173,29 @@ def empty_opencode_prompt(screen: bytes, cursor: bytes) -> int | None:
     return row if ("ctrl+p commands" in status and "esc interrupt" not in status) else None
 
 
+def _blank_above(lines: list[str], row: int) -> bool:
+    for idx in range(row - 1, -1, -1):
+        stripped = lines[idx].rstrip(" ")
+        if stripped == "  ┃":
+            continue
+        if stripped.startswith("  ┃"):
+            return False
+        return idx < row - 1
+    return False
+
+
 def _border_below(lines: list[str], row: int) -> int | None:
-    nonempty = 0
+    nonempty: int | None = None
     for idx in range(row + 1, min(len(lines), row + 6)):
         stripped = lines[idx].rstrip(" ")
         if BOTTOM_BORDER.fullmatch(stripped):
-            return idx
+            return idx if nonempty == idx - 1 else None
         if stripped == "  ┃":
+            if nonempty is not None:
+                return None
             continue
-        if stripped.startswith("  ┃  ") and nonempty == 0:
-            nonempty += 1
+        if stripped.startswith("  ┃  ") and nonempty is None and " · " in stripped:
+            nonempty = idx
             continue
         return None
     return None
@@ -291,6 +304,10 @@ def _require_prompt(
     return row
 
 
+class _RefusedUnsent(Refused):
+    pass
+
+
 def _send_key(  # noqa: PLR0913
     start: attempt_opencode.Start,
     witness: attempt_opencode.TerminalWitness,
@@ -325,7 +342,8 @@ def _send_key(  # noqa: PLR0913
                     f"first Ctrl-C was sent, then refused before the second Ctrl-C: {reason}; "
                     "it will not be sent again; if the worker stays open, exit it manually"
                 )
-            raise Refused(reason)
+                raise Refused(reason)
+            raise _RefusedUnsent(reason)
 
 
 def send_quit(  # noqa: PLR0913
@@ -395,6 +413,8 @@ def request_quit(  # noqa: PLR0913
                 claim=claim,
                 mark_sending=mark_sending,
             )
+    except _RefusedUnsent as exc:
+        return QuitOutcome(str(exc), exit_started=False)
     except Refused as exc:
         return QuitOutcome(str(exc), exit_started=exit_started)
     except (OSError, ValueError, subprocess.SubprocessError) as exc:

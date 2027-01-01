@@ -69,6 +69,22 @@ CREATE TABLE IF NOT EXISTS attempt_opencode_finishes (
 ) STRICT
 """
 
+DROPS_SCHEMA = """
+CREATE TABLE IF NOT EXISTS attempt_drops (
+    attempt_id TEXT PRIMARY KEY REFERENCES attempts(attempt_id),
+    decision TEXT NOT NULL UNIQUE,
+    reason TEXT NOT NULL
+) STRICT
+"""
+
+FREEZE_DROPS = """
+CREATE TRIGGER IF NOT EXISTS freeze_opencode_finished_drops BEFORE INSERT ON attempt_drops
+WHEN EXISTS (SELECT 1 FROM attempt_opencode_finishes WHERE attempt_id=NEW.attempt_id)
+BEGIN
+    SELECT RAISE(ABORT, 'attempt already finished and cannot be dropped');
+END
+"""
+
 SHUTDOWNS_TABLE = "attempt_opencode_shutdowns"
 SHUTDOWNS_SCHEMA = """
 CREATE TABLE IF NOT EXISTS attempt_opencode_shutdowns (

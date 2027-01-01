@@ -56,7 +56,8 @@ attempt as unobserved):
   times for the tmux server, pane and OpenCode server, tmux session/pane IDs, and session name.
 - `attempt_opencode_acceptances` stores accepted `--merged` / `--diagnosed` outcomes and installs
   `freeze_opencode_accepted_claims` on `attempt_pulls`.
-- `attempt_opencode_finishes` stores the worker's finish receipt and report.
+- `attempt_opencode_finishes` stores the worker's finish receipt and report and installs
+  `freeze_opencode_finished_drops` on `attempt_drops`.
 - `attempt_opencode_shutdowns` tracks close requests (`submission` state `pending`, `submitting`,
   or `submitted`) and verified `exited_at`.
 - `attempt_opencode_retirements` tracks live (`failed = 0`) and failed-start (`failed = 1`)
@@ -68,7 +69,8 @@ adds `opencode_pane` so leftover checks track both the private tmux server and p
 readiness deadline reports `unbound` (with `task`, `lead`, and live `processes`); a finished
 OpenCode attempt still alive past the finish grace window reports `finished` (with
 `finish_receipt`); and any live pinned process (`tmux`, pane, or server) on an attempt marked
-`verified_exit` or `retirement == "exited"` reports `dispatch_exit_conflict`. Once every pinned
+`verified_exit`, `retirement == "exited"`, or `failed_start_retirement == "exited"` reports
+`dispatch_exit_conflict`. Once every pinned
 process is gone, the attempt clears cleanly and `recorded_sessions` and `spore list --json`
 report the verified exit and `exited_at`.
 

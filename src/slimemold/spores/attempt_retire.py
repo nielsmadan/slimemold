@@ -350,8 +350,10 @@ def _submit_opencode_quit(  # noqa: PLR0913
     on_refusal: Callable[[str], None] | None,
 ) -> tuple[Retirement, bool]:
     assert target.witness is not None  # noqa: S101
+    claimed = False
 
     def claim() -> str | None:
+        nonlocal claimed
         if caller() != target.lead:
             return "the calling lead changed before retiring the worker"
         with transaction(directory, initialize=False, timeout=0.5) as db:
@@ -364,7 +366,10 @@ def _submit_opencode_quit(  # noqa: PLR0913
                 "AND exited_at IS NULL",
                 (int(time.time()), target.attempt, retirement.receipt),
             ).rowcount
-            return None if changed == 1 else "another controller is already retiring this worker"
+            if changed == 1:
+                claimed = True
+                return None
+            return "another controller is already retiring this worker"
 
     def busy() -> str | None:
         if target.is_failed or target.session is None:
@@ -385,21 +390,21 @@ def _submit_opencode_quit(  # noqa: PLR0913
     sent_now = False
     try:
         with transaction(directory, initialize=False) as db:
-            if outcome.refused is None:
+            if claimed and outcome.refused is None:
                 db.execute(
                     "UPDATE attempt_opencode_retirements SET submission='submitted' "
                     "WHERE attempt_id=? AND receipt=? AND submission='submitting'",
                     (target.attempt, retirement.receipt),
                 )
                 sent_now = True
-            elif not outcome.exit_started:
+            elif claimed and not outcome.exit_started:
                 db.execute(
                     "UPDATE attempt_opencode_retirements "
                     "SET submission='pending', queued_at=NULL "
                     "WHERE attempt_id=? AND receipt=? AND submission='submitting'",
                     (target.attempt, retirement.receipt),
                 )
-            else:
+            elif claimed:
                 sent_now = True
             if updated := _load_opencode(db, target):
                 retirement = updated[0]

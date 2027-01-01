@@ -75,8 +75,10 @@ def _submit_opencode_close(  # noqa: PLR0913
     on_refusal: Callable[[str], None] | None,
 ) -> tuple[str, bool]:
     assert target.witness is not None  # noqa: S101
+    claimed = False
 
     def claim() -> str | None:
+        nonlocal claimed
         if caller() != target.lead:
             return "the calling lead changed before closing the worker"
         with transaction(directory, initialize=False, timeout=0.5) as db:
@@ -92,7 +94,10 @@ def _submit_opencode_close(  # noqa: PLR0913
                 "WHERE finish_receipt=? AND submission='pending' AND exited_at IS NULL",
                 (target.finish_receipt,),
             ).rowcount
-            return None if changed == 1 else "another controller is already closing this worker"
+            if changed == 1:
+                claimed = True
+                return None
+            return "another controller is already closing this worker"
 
     outcome = opencode_control.request_quit(
         target.start,
@@ -106,22 +111,29 @@ def _submit_opencode_close(  # noqa: PLR0913
         claim=claim,
     )
     with transaction(directory, initialize=False) as db:
-        if outcome.refused is None:
+        if claimed and outcome.refused is None:
             db.execute(
                 "UPDATE attempt_opencode_shutdowns SET submission='submitted' "
                 "WHERE finish_receipt=? AND submission='submitting'",
                 (target.finish_receipt,),
             )
             submission, sent_now = "submitted", True
-        elif not outcome.exit_started:
+        elif claimed and not outcome.exit_started:
             db.execute(
                 "UPDATE attempt_opencode_shutdowns SET submission='pending' "
                 "WHERE finish_receipt=? AND submission='submitting'",
                 (target.finish_receipt,),
             )
             submission, sent_now = "pending", False
-        else:
+        elif claimed:
             submission, sent_now = "submitting", True
+        else:
+            row = db.execute(
+                "SELECT submission FROM attempt_opencode_shutdowns WHERE finish_receipt=?",
+                (target.finish_receipt,),
+            ).fetchone()
+            submission = str(row[0]) if row is not None else "pending"
+            sent_now = False
     if outcome.refused is not None and on_refusal is not None:
         on_refusal(outcome.refused)
     return submission, sent_now
