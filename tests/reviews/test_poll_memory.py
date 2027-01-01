@@ -957,3 +957,46 @@ def test_known_carries_what_decides_who_reviews() -> None:
         claims, {"o/stewards": kept, "o/project": {}}, {"enki": 2}, "o/project"
     )
     assert known(None, claims) == Known(claims)
+
+
+def test_maintainer_notices_off_drops_pending_notice_and_hides_preview(tmp_path: Path) -> None:
+    head = 'dev = "dev"\nmaintainer = "maintainer"\nalerts_room = "alerts"\n'
+    table = '[repo."o/first"]\nlead = "lead"\nreview = "author"\n'
+    on_path = tmp_path / "on.toml"
+    off_path = tmp_path / "off.toml"
+    on_path.write_text(head + table)
+    off_path.write_text(head + "maintainer_notices = false\n" + table)
+    on_settings = load_poll(on_path)
+    off_settings = load_poll(off_path)
+    assert on_settings is not None and off_settings is not None
+
+    asked = pull(requested=frozenset({"maintainer"}))
+    views = {"o/first": snap(asked)}
+
+    on_lines, _ = survey(on_settings, lambda repo: views[repo.slug], Down, lambda: False)
+    off_lines, _ = survey(off_settings, lambda repo: views[repo.slug], Down, lambda: False)
+    assert [line["kind"] for line in on_lines] == ["maintainer"]
+    assert off_lines == []
+
+    pending_maintainer = Notice(None, "maintainer", "o/first", 7, "1", "first-pr-7-review")
+    pending_outage = Notice(None, "unreachable", "", None, "1000", "github-poll-unreachable")
+    seed = Memory(
+        {
+            "o/first": RepoMemory(
+                pulls={
+                    7: Seen(maintainer_head=asked.head, maintainer_rounds=1, maintainer_asked=True)
+                }
+            )
+        },
+        pending=(pending_maintainer, pending_outage),
+        unreachable_since=1000,
+    )
+    after_outage = advance(off_settings, seed, {}, reader({"o/first": Down("offline")}), 2000)
+    assert [(n.kind, n.key) for n in after_outage.ready] == [
+        ("unreachable", "github-poll-unreachable")
+    ]
+    assert after_outage.memory.pending == (pending_outage,)
+    assert after_outage.memory.repos["o/first"].pulls[7].maintainer_head == asked.head
+
+    after_back_on = advance(on_settings, after_outage.memory, {}, reader(views), 3000)
+    assert after_back_on.ready == ()

@@ -595,7 +595,7 @@ Keys: `command`, `zone`, `day_start`, `max_age_minutes`, `alert_after_minutes`,
 - **Without it:** GitHub poll and `waiting` collection are off.
 - **Unknown key:** refused in top level and `[repo."owner/name"]`.
 
-Keys: `dev`, `review`, `maintainer`, `alerts_room`, `commit_emails`, `[reviewers]`,
+Keys: `dev`, `review`, `maintainer`, `alerts_room`, `maintainer_notices` (boolean, default `true`; older builds refuse `poll.toml` as an unknown key on rollback), `commit_emails`, `[reviewers]`,
 `[repo."owner/name"]` (`lead`, `owners`, `review`, `requested`, `merged`, `ignored_status`,
 `ignored_workflows`). See [GitHub poll](github-poll.md#polltoml-keys).
 

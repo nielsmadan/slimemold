@@ -1669,3 +1669,32 @@ def test_posted_recovered_notice_checks_receipt_only_and_is_never_resent_after_t
     memory, failed = deliver_poll(waiting, Memory(pending=(posted, duplicate)), (duplicate,), sink)
     assert (world.asked, world.dms, failed) == (["cb_0123456789ab"], [], False)
     assert memory.pending == (posted,)
+
+
+def test_poll_apply_with_maintainer_notices_off_skips_maintainer_but_sends_outage_alert(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    world.config.write_text(
+        'dev = "dev"\nmaintainer = "maintainer"\nalerts_room = "alerts"\n'
+        'maintainer_notices = false\n[repo."o/n"]\nlead = "lead"\nreview = "author"\n'
+    )
+    argv = ["poll", "--apply", "--config", str(world.config), "--state-dir", str(world.state)]
+    assert main(argv) == 0
+
+    world.pulls = (
+        Pull(7, "dev", False, "h1", "SUCCESS", "MERGEABLE", frozenset({"maintainer"}), ()),
+    )
+    assert main(argv) == 0
+    assert world.alerts == []
+
+    since = int(time.time()) - 4000
+    saved = poll_memory.load(world.state / poll_memory.NAME)
+    assert saved is not None
+    poll_memory.save(world.state / poll_memory.NAME, replace(saved, unreachable_since=since))
+    monkeypatch.setattr(
+        _cmd_poll, "fetch", lambda *_a, **_kw: (_ for _ in ()).throw(Unreachable("down"))
+    )
+    assert main(argv) == 0
+    assert [(room, key) for room, key, _ in world.alerts] == [
+        ("alerts", f"slimemold-poll-unreachable-{since}")
+    ]

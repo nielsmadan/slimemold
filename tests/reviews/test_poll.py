@@ -680,3 +680,35 @@ def test_a_reviewing_account_left_in_the_config_is_still_read_and_still_checked(
     path.write_text(head + 'review = ""\n' + table)
     with pytest.raises(ValueError, match="review: expected a GitHub login"):
         load_settings(path)
+
+
+def test_maintainer_notices_switch_and_validation(tmp_path: Path) -> None:
+    head = 'dev = "dev"\nmaintainer = "maintainer"\nalerts_room = "alerts"\n'
+    table = '[repo."o/own"]\nlead = "lead-c"\nreview = "author"\n'
+    path = tmp_path / "poll.toml"
+    asked = pull(requested=frozenset({"maintainer"}))
+
+    path.write_text(head + table)
+    default_settings = load_settings(path)
+    assert default_settings is not None and default_settings.maintainer_notices is True
+    on_outcome = observe(
+        default_settings, repo(default_settings, "o/own"), RepoMemory(), {}, snap(asked)
+    )
+    assert [(e.kind, e.alert) for e in on_outcome.events] == [("maintainer", "own-pr-7-review")]
+
+    path.write_text(head + "maintainer_notices = false\n" + table)
+    off_settings = load_settings(path)
+    assert off_settings is not None and off_settings.maintainer_notices is False
+    off_outcome = observe(off_settings, repo(off_settings, "o/own"), RepoMemory(), {}, snap(asked))
+    assert off_outcome.events == ()
+    assert off_outcome.memory.pulls[7].maintainer_head == asked.head
+
+    resumed = observe(
+        default_settings, repo(default_settings, "o/own"), off_outcome.memory, {}, snap(asked)
+    )
+    assert resumed.events == ()
+
+    for bad in ('"false"', "0", "1"):
+        path.write_text(head + f"maintainer_notices = {bad}\n" + table)
+        with pytest.raises(ValueError, match="maintainer_notices: expected true or false"):
+            load_settings(path)

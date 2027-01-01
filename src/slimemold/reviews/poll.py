@@ -21,7 +21,16 @@ STEWARD, MAINTAINER, AUTHOR = "steward", "maintainer", "author"
 AFTER, ALONE = "after", "alone"
 UNCLAIMED_RUNS = 3
 READ_WORKERS = 4
-TOP = {"dev", "review", "maintainer", "alerts_room", "commit_emails", "reviewers", "repo"}
+TOP = {
+    "dev",
+    "review",
+    "maintainer",
+    "alerts_room",
+    "maintainer_notices",
+    "commit_emails",
+    "reviewers",
+    "repo",
+}
 BOT_EMAIL = re.compile(r"^(?:\d+\+)?[^@\s]+\[bot\]@users\.noreply\.github\.com$", re.IGNORECASE)
 BOT_EMAILS = frozenset({"bot@renovateapp.com"})
 CONTROL_CHARS = re.compile(r"[\x00-\x1f\x7f]+")
@@ -97,6 +106,7 @@ class Settings:
     reviewers: Mapping[str, tuple[str, ...]]
     repos: tuple[Repo, ...]
     commit_emails: tuple[str, ...] = ()
+    maintainer_notices: bool = True
 
 
 def watched(settings: Settings, slug: str) -> Repo:
@@ -224,6 +234,9 @@ def parse_settings(data: Mapping[str, object]) -> Settings:
             f"{stewarded[missing[0]]} has review = {STEWARD!r} (the default); "
             f"or set review = {AUTHOR!r} there"
         )
+    maintainer_notices = data.get("maintainer_notices", True)
+    if type(maintainer_notices) is not bool:
+        raise ValueError("maintainer_notices: expected true or false")
     commit_emails = (
         email_addresses(data["commit_emails"], "commit_emails") if "commit_emails" in data else ()
     )
@@ -235,6 +248,7 @@ def parse_settings(data: Mapping[str, object]) -> Settings:
         allowed,
         listed,
         commit_emails,
+        maintainer_notices,
     )
 
 
@@ -724,7 +738,11 @@ def observe_pull(
         round_ = seen.maintainer_rounds + 1
         name = repo.slug.partition("/")[2]
         key = f"{name}-pr-{pull.number}-review" + ("" if round_ == 1 else f"-{round_}")
-        event("maintainer", str(round_), alert=key)
+        events.extend(
+            [Event("maintainer", repo.slug, pull.number, str(round_), (), key)]
+            if settings.maintainer_notices
+            else ()
+        )
         seen = replace(
             seen, maintainer_head=pull.head, maintainer_rounds=round_, maintainer_renewed=False
         )
