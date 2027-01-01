@@ -5,7 +5,7 @@ import sqlite3
 import stat
 import tempfile
 from collections.abc import Callable, Iterator, Mapping
-from contextlib import contextmanager, suppress
+from contextlib import ExitStack, contextmanager, suppress
 from dataclasses import dataclass, replace
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -111,6 +111,35 @@ def recorded(db: sqlite3.Connection, attempt: str) -> Checkout | None:
     )
 
 
+@dataclass(frozen=True)
+class CodexDirectories:
+    shared_home: Path
+    home_identity: tuple[int, int]
+    sessions_identity: tuple[int, int]
+    archived_identity: tuple[int, int]
+    removed: bool
+
+
+def codex_home_path(checkout: Path) -> Path:
+    return checkout.with_name(f".{checkout.name}.codex")
+
+
+def recorded_codex_directories(db: sqlite3.Connection, attempt: str) -> CodexDirectories | None:
+    if not table_exists(db, "attempt_codex_homes"):
+        return None
+    row = db.execute(
+        "SELECT shared_home, home_device, home_inode, sessions_device, sessions_inode, "
+        "archived_device, archived_inode, removed "
+        "FROM attempt_codex_homes WHERE attempt_id=?",
+        (attempt,),
+    ).fetchone()
+    if row is None:
+        return None
+    return CodexDirectories(
+        Path(row[0]), (row[1], row[2]), (row[3], row[4]), (row[5], row[6]), bool(row[7])
+    )
+
+
 def identity(info: os.stat_result) -> tuple[int, int]:
     return info.st_dev, info.st_ino
 
@@ -158,15 +187,20 @@ def locked(
     attempt: str,
     *,
     wait: float = 5.0,
+    create: bool = True,
     deadline: Deadline | None = None,
 ) -> Iterator[None]:
     lock_wait = remaining(deadline, wait)
     locks = directory / "attempt-checkout-locks"
-    locks.mkdir(mode=0o700, exist_ok=True)
+    if create:
+        locks.mkdir(mode=0o700, exist_ok=True)
     with opened_directory(locks) as parent:
         require_private_directory(os.fstat(parent))
         lock = os.open(
-            attempt, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600, dir_fd=parent
+            attempt,
+            (os.O_CREAT if create else 0) | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK,
+            0o600,
+            dir_fd=parent,
         )
         try:
             info = os.fstat(lock)
@@ -663,17 +697,20 @@ def check_work(
 
 
 def remove(checkout: Checkout, parent: int) -> None:
+    remove_directory(parent, checkout.path.name, checkout.identity)
+
+
+def remove_directory(parent: int, name: str, expected: tuple[int, int]) -> None:
     if not shutil.rmtree.avoids_symlink_attacks:
         raise ValueError("safe worker checkout deletion is unavailable")
     holding = f".remove-spore-{uuid4().hex}"
     os.mkdir(holding, mode=0o700, dir_fd=parent)
     try:
         with opened_directory(holding, parent=parent) as target:
-            name = checkout.path.name
-            if identity(os.stat(name, dir_fd=parent, follow_symlinks=False)) != checkout.identity:
+            if identity(os.stat(name, dir_fd=parent, follow_symlinks=False)) != expected:
                 raise ValueError("worker checkout changed before removal")
             os.rename(name, name, src_dir_fd=parent, dst_dir_fd=target)
-            if identity(os.stat(name, dir_fd=target, follow_symlinks=False)) != checkout.identity:
+            if identity(os.stat(name, dir_fd=target, follow_symlinks=False)) != expected:
                 raise ValueError(
                     f"checkout changed during removal and is preserved under {holding}"
                 )
@@ -684,6 +721,23 @@ def remove(checkout: Checkout, parent: int) -> None:
     finally:
         with suppress(OSError):
             os.rmdir(holding, dir_fd=parent)
+
+
+def _remove_codex_home(parent: int, name: str, expected: tuple[int, int]) -> None:
+    with ExitStack() as stack:
+        try:
+            home = stack.enter_context(opened_directory(name, parent=parent))
+        except FileNotFoundError:
+            return
+        info = os.fstat(home)
+        require_private_directory(info)
+        if identity(info) != expected:
+            raise ValueError("worker Codex home changed before removal")
+        for history in ("sessions", "archived_sessions"):
+            entry = os.stat(history, dir_fd=home, follow_symlinks=False)
+            if not stat.S_ISLNK(entry.st_mode):
+                raise ValueError(f"worker Codex home contains local {history}")
+        remove_directory(parent, name, expected)
 
 
 def cleanup(  # noqa: PLR0913
@@ -710,6 +764,7 @@ def cleanup(  # noqa: PLR0913
             tx_timeout = remaining(deadline, 5.0)
             with transaction(directory, initialize=False, read_only=True, timeout=tx_timeout) as db:
                 checkout = recorded(db, attempt)
+                codex = recorded_codex_directories(db, attempt)
         except sqlite3.Error:
             if deadline is not None and deadline.expired():
                 raise BudgetExpired("checkout cleanup time budget expired") from None
@@ -727,6 +782,15 @@ def cleanup(  # noqa: PLR0913
                 check_work(checkout, fd, env, accepted=accepted, deadline=deadline)
                 verify(checkout)
                 remaining(deadline, 1.0)
+                if codex is not None and not codex.removed:
+                    _remove_codex_home(
+                        parent, codex_home_path(checkout.path).name, codex.home_identity
+                    )
+                    with transaction(directory, initialize=False) as db:
+                        db.execute(
+                            "UPDATE attempt_codex_homes SET removed=1 WHERE attempt_id=?",
+                            (attempt,),
+                        )
                 remove(checkout, parent)
         except ValueError as exc:
             return {**result, "state": "retained", "detail": str(exc)}

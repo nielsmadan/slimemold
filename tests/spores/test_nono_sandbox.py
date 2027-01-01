@@ -17,7 +17,7 @@ import pytest
 from fixtures.launch_fixture import SECRETS, Installation, build_runtime
 from fixtures.non_temp import non_temp_dir
 from slimemold.config.launcher_file import LauncherFile, NonoWorker, parse_launcher_file
-from slimemold.spores import nono_sandbox, spore_sandbox
+from slimemold.spores import nono_sandbox, spore_checkout, spore_sandbox
 from slimemold.spores.dispatch import Request, begin_attempt, record_request
 from slimemold.spores.nono_profile import Folders
 from slimemold.spores.spore_start import launcher_for
@@ -519,6 +519,15 @@ def test_a_missing_nono_refuses_before_the_clone(site: Site) -> None:
     assert not list(site.root.iterdir())
 
 
+def test_codex_worker_requires_a_sign_in_source_before_cloning(site: Site) -> None:
+    program = site.installation.file("tools/nono", "made up")
+    program.chmod(0o755)
+    site.configure(str(program))
+    with pytest.raises(ValueError, match=r"set spore_sandbox\.nono\.codex_auth_dir"):
+        site.prepare("codex")
+    assert not list(site.root.iterdir())
+
+
 @dataclass(frozen=True)
 class Disk:
     account: Path
@@ -596,6 +605,103 @@ def disk() -> Iterator[Disk]:
         ):
             (base / name).mkdir(parents=True)
         yield Disk(base)
+
+
+@pytest.mark.parametrize(
+    "location",
+    ["~/profiles/codex", "~/profiles/codex/saved", "~/profiles", "~/work/checkouts/auth"],
+    ids=["shared home", "inside shared home", "above shared home", "in checkout root"],
+)
+def test_codex_login_refuses_overlap(disk: Disk, location: str) -> None:
+    file = disk.file({"codex_auth_dir": location}, {"codex": {"home": "~/profiles/codex"}})
+    with pytest.raises(ValueError, match=r"codex_auth_dir: a worker must not write"):
+        nono_sandbox.checked_folders(file, disk.caller({}), "codex", saved_codex_login=True)
+
+
+def test_saved_login_is_granted_only_to_codex_profiles_that_use_it(disk: Disk) -> None:
+    directory = disk.account / "worker-auth"
+    file = disk.file(
+        {"codex_auth_dir": "~/worker-auth"},
+        {"codex": {"home": "~/codex"}},
+    )
+    saved = nono_sandbox.checked_folders(file, disk.caller({}), "codex", saved_codex_login=True)
+    assert saved.codex_auth == directory and directory in saved.all_granted
+    keyed = nono_sandbox.checked_folders(file, disk.caller({}), "codex")
+    assert directory in keyed.denied
+    assert disk.account / "codex/auth.json" in keyed.denied
+    pi = nono_sandbox.checked_folders(file, disk.caller({}), "pi")
+    assert directory in pi.denied
+
+
+def test_codex_configuration_target_must_be_read_only(disk: Disk) -> None:
+    home = disk.account / "codex"
+    home.mkdir()
+    (home / "config.toml").symlink_to(disk.account / "cache/config.toml")
+    file = disk.file({"write": ["~/cache"]}, {"codex": {"home": "~/codex"}})
+    with pytest.raises(ValueError, match="it contains shared Codex configuration"):
+        nono_sandbox.checked_folders(file, disk.caller({}), "codex")
+
+
+@pytest.mark.parametrize("history", ["sessions", "archived_sessions"])
+def test_codex_history_root_cannot_be_a_write_grant(disk: Disk, history: str) -> None:
+    (disk.account / history).mkdir()
+    file = disk.file({"write": [f"~/{history}"]}, {"codex": {"home": str(disk.account)}})
+    with pytest.raises(ValueError, match="it contains shared Codex history"):
+        nono_sandbox.checked_folders(file, disk.caller({}), "codex")
+
+
+@pytest.mark.host_capability
+@pytest.mark.skipif(NONO is None, reason="requires nono on macOS")
+def test_both_codex_processes_get_the_private_sqlite_home(site: Site, runtime: Path) -> None:
+    assert NONO is not None
+    site.configure(NONO)
+    auth = site.home / "codex-sign-in"
+    auth.mkdir(mode=0o700)
+    site.installation.file("codex-sign-in/auth.json", "{}")
+    site.installation.file("injected.json", json.dumps(SECRETS))
+    site.installation.write(
+        site.installation.config.read_text().replace(
+            "[spore_sandbox.nono.env]\n",
+            'codex_auth_dir = "~/codex-sign-in"\n[spore_sandbox.nono.env]\n'
+            'CODEX_SQLITE_HOME = "~/shared-db"\n',
+        )
+    )
+    worker, caller = site.prepare("codex")
+    private = str(spore_checkout.codex_home_path(worker.checkout.path))
+    for role in ("codex-server", "codex-ui"):
+        result = _run_worker_launch(site.installation, runtime, worker, caller, role)
+        assert result.returncode == 0, result.stderr
+        environment = json.loads(result.stdout)["env"]
+        assert environment["CODEX_HOME"] == environment["CODEX_SQLITE_HOME"] == private
+
+
+def test_codex_auth_lock_files_are_created_next_to_the_login(tmp_path: Path) -> None:
+    auth = tmp_path / "auth"
+    auth.mkdir(mode=0o700)
+    (auth / "auth.json").write_text("{}")
+    nono_sandbox.prepare_codex_login(auth, create=True)
+    assert {path.name for path in auth.iterdir()} == {"auth.json", "auth.lock", "auth.json.lock"}
+
+
+@pytest.mark.parametrize("filename", ["auth.json", "auth.lock", "auth.json.lock"])
+def test_codex_login_refuses_a_link_at_a_credential_file(tmp_path: Path, filename: str) -> None:
+    auth = tmp_path / "auth"
+    auth.mkdir(mode=0o700)
+    target = tmp_path / "some-file"
+    target.touch()
+    if filename != "auth.json":
+        (auth / "auth.json").touch()
+    (auth / filename).symlink_to(target)
+    with pytest.raises(ValueError, match="expected an owned regular file with no links"):
+        nono_sandbox.prepare_codex_login(auth, create=True)
+
+
+def test_codex_provider_key_must_be_selected_as_a_secret(tmp_path: Path) -> None:
+    (tmp_path / "config.toml").write_text(
+        'model_provider = "fixture"\n[model_providers.fixture]\nenv_key = "FIXTURE_KEY"\n'
+    )
+    assert nono_sandbox.codex_provider_key(tmp_path, frozenset({"FIXTURE_KEY"})) == "FIXTURE_KEY"
+    assert nono_sandbox.codex_provider_key(tmp_path, frozenset({"OTHER_KEY"})) is None
 
 
 def test_the_check_before_the_clone_uses_only_what_the_worker_gets(disk: Disk) -> None:

@@ -665,6 +665,24 @@ def _codex_options(prompt: str, model: str, effort: str) -> tuple[str, ...]:
     return tuple(arg for key, value in settings for arg in ("-c", f"{key}={_toml_string(value)}"))
 
 
+def _codex_sandbox_options(sandbox: tuple[Path, Path] | None) -> tuple[str, ...]:
+    if sandbox is None:
+        return ()
+    home, checkout = sandbox
+    project = _toml_string(str(checkout))
+    trusted = f'projects={{ {project} = {{ trust_level = "trusted" }} }}'
+    settings = (
+        ("sqlite_home", str(home)),
+        ("cli_auth_credentials_store", "file"),
+        ("sandbox_mode", "danger-full-access"),
+    )
+    return (
+        "-c",
+        trusted,
+        *(arg for key, value in settings for arg in ("-c", f"{key}={_toml_string(value)}")),
+    )
+
+
 def _identity(agent: str, socket: Path | None) -> dict[str, str]:
     if not valid_name(agent):
         return {}
@@ -804,7 +822,12 @@ def _opencode_plan(
 
 
 def plan_launch(
-    python: Path, harness: str, args: Sequence[str], *, runtime_dir: Path | None = None
+    python: Path,
+    harness: str,
+    args: Sequence[str],
+    *,
+    runtime_dir: Path | None = None,
+    codex_sandbox: tuple[Path, Path] | None = None,
 ) -> LaunchPlan:
     if harness not in ("claude", "codex", "pi", "opencode"):
         raise ValueError("unknown harness")
@@ -835,6 +858,7 @@ def plan_launch(
         raise ValueError("cannot determine the platform argument size limit")
     prompt_text = _read_prompt(prompt, limit)
     options = _codex_options(prompt_text, model, effort) if limit is not None else ()
+    options += _codex_sandbox_options(codex_sandbox)
     argv = (*_adapter(harness, python), *options, *invocation.args)
     if limit is not None and sum(len(os.fsencode(arg)) + 1 for arg in argv) > limit:
         raise ValueError("Codex launch arguments exceed the platform size limit")

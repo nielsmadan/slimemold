@@ -33,7 +33,7 @@ from slimemold.runtime import self_exit
 from slimemold.runtime.leftover_sessions import Generation
 from slimemold.runtime.self_exit import Process
 from slimemold.sessions import launch as launcher
-from slimemold.sessions.launcher import fork_arguments
+from slimemold.sessions.launcher import fork_arguments, plan_launch
 from slimemold.sessions.private_terminal import OwnedTerminal
 from slimemold.spores import origin_observer
 from slimemold.spores.attempt_origin import OriginStart
@@ -183,6 +183,29 @@ def test_codex_ui_gets_no_secret_and_needs_no_injection(site: Installation) -> N
         "PRATFALL_RUN_LOG": run_log(site, "tester", "0123abcd"),
     }
     assert not site.was_injected
+
+
+@pytest.mark.parametrize("leg", ["codex-server", "codex-ui"])
+def test_confined_codex_trusts_the_checkout_and_keeps_sqlite_private(
+    site: Installation, leg: str
+) -> None:
+    home = site.home / "worker home"
+    checkout = site.home / "assigned.checkout"
+    args = site.args(leg)[1:]
+    plan = plan_launch(
+        site.runtime / "bin/python",
+        "codex",
+        args,
+        runtime_dir=site.socket_dir,
+        codex_sandbox=(home, checkout),
+    )
+    assert plan.role == leg
+    assert (
+        f'projects={{ {json.dumps(str(checkout))} = {{ trust_level = "trusted" }} }}' in plan.argv
+    )
+    assert f"sqlite_home={json.dumps(str(home))}" in plan.argv
+    assert 'cli_auth_credentials_store="file"' in plan.argv
+    assert 'sandbox_mode="danger-full-access"' in plan.argv
 
 
 def test_pi_loads_the_packaged_adapter_and_its_own_fixed_variables(site: Installation) -> None:
@@ -976,8 +999,11 @@ def test_the_example_file_is_valid(tmp_path: Path) -> None:
     example.write_text(uncommented)
     with_sandbox = read_launcher_file(example, tmp_path)
     assert with_sandbox.spore_sandbox is not None
+    assert with_sandbox.spore_sandbox.nono is not None
+    assert with_sandbox.spore_sandbox.nono.codex_auth_dir == tmp_path / "example/codex-worker-auth"
     assert with_sandbox.spore_sandbox.profiles == {
         "claude-small": NonoWorker(),
+        "codex-small": NonoWorker(),
         "pi-small": NonoWorker(save_login=True, secrets=("EXAMPLE_GIT_TOKEN",)),
         "pi-other": (
             "/opt/example/bin/confine",
@@ -1260,6 +1286,7 @@ def test_nono_worker_profiles_parse_with_their_shared_settings() -> None:
                     "write": ["~/notes"],
                     "read_protected": ["~/.npmrc"],
                     "deny_read": ["~/keys"],
+                    "codex_auth_dir": "~/worker-login",
                     "env": {"EXAMPLE": "~/one"},
                 },
                 "profiles": {
@@ -1282,6 +1309,7 @@ def test_nono_worker_profiles_parse_with_their_shared_settings() -> None:
         read_protected=(Path("/account/.npmrc"),),
         deny_read=(Path("/account/keys"),),
         env={"EXAMPLE": "/account/one"},
+        codex_auth_dir=Path("/account/worker-login"),
     )
     assert parsed.profiles == {
         "short": NonoWorker(),

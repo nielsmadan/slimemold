@@ -587,7 +587,7 @@ def test_sync_refuses_session_dir_for_unsupported_harnesses(
 @pytest.mark.parametrize(
     ("worker", "reason"),
     [
-        ('oak = "nono"', "the nono sandbox is not supported for codex (Codex stores sessions"),
+        ('maple = "nono"', "the nono sandbox is not supported for antigravity"),
         (
             'spruce = { sandbox = "nono", save_login = true }',
             "save_login is not supported for claude",
@@ -664,7 +664,7 @@ def test_sync_checks_the_checkout_root_for_nono(
     config.with_name("launcher.toml").write_text(
         f'[spore_sandbox]\nroot = "{root}"\n'
         '[spore_sandbox.nono]\nprogram = "/opt/example/bin/nono"\n'
-        '[spore_sandbox.profiles]\nspruce = "nono"\ncedar = "nono"\n'
+        '[spore_sandbox.profiles]\nspruce = "nono"\ncedar = "nono"\noak = "nono"\n'
     )
     assert cli.main(["sync", "--config", str(config)]) == code
     assert message in capsys.readouterr().err

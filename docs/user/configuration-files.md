@@ -182,8 +182,14 @@ profile name to `"nono"`, `{ sandbox = "nono", save_login = bool, secrets = [...
 list with absolute `command[0]` containing `{workdir}` and optional `{session_dir}`), and optional
 `[spore_sandbox.nono]` (required if any profile uses `"nono"`): `program` (required path), `tools`
 (subset of `cargo`, `npm`, `pnpm`, `swift`, `mise`, `gh`, `uv`, `browser`, `caches`), `write`,
-`read_protected`, `deny_read` (path lists), `env` (fixed map; refuses `TMUX_TMPDIR` and
-`CLAUDE_CODE_SANDBOXED`).
+`read_protected`, `deny_read` (path lists), `codex_auth_dir` (optional path to an existing worker-only
+Codex sign-in directory), and `env` (fixed map; refuses `TMUX_TMPDIR` and `CLAUDE_CODE_SANDBOXED`).
+
+`"nono"` supports Claude Code, Codex and Pi. `save_login` is Pi-only, and custom sandbox commands
+accept `{session_dir}` for Claude Code and Pi only. For a `"nono"` Codex profile, set `[codex].home`
+to match `[homes].codex` in the sync config. A saved sign-in requires a separate, owned mode `0700`
+directory with a file-store `auth.json`. See
+[sign-in for sandboxed Codex workers](secrets.md#sign-in-for-sandboxed-codex-workers).
 
 **Reserved variables and overlap rules:** `HOME`, `PATH`, `SSH_AUTH_SOCK`,
 `OPENCODE_CONFIG_CONTENT`, `SLIMEMOLD_*`, `PRATFALL_RUN_LOG`, `TMUX`, `TMUX_PANE`, the five

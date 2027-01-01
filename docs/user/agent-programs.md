@@ -33,7 +33,8 @@ when Slime Mold launches them. It runs no commands and changes no files.
 | Standing agents (`agent.toml` / `sync`) | yes | yes | yes | yes | no |
 | Dispatched spores | yes | yes | yes | yes | no |
 | Fork and side sessions (`slimemold attach`) | yes | yes | yes | no | no |
-| Built-in `nono` sandbox and `{session_dir}` | yes | no (sessions by date) | yes | no (sessions by conversation ID) | no (one database) |
+| Built-in `nono` sandbox | yes | yes | yes | no | no |
+| Custom sandbox `{session_dir}` | yes | no | yes | no | no |
 | Self-exit on macOS | `slimemold exit` via `slimemold.claude_host` | `slimemold.exit` tool via `slimemold.codex_host` | `slimemold exit` via `adapters/pi.ts` | `slimemold exit` via `antigravity_exit_hook` | none |
 | Login & home sharing | separate `home`; keychain blocked inside `nono` | `~/.codex` for Hooklinesinker hooks | `auth.json` inside `home` | private `0700` `home` | `OPENCODE_CONFIG_DIR` from `home` |
 | Hooklinesinker hooks | `--agent claude` with `CLAUDE_CONFIG_DIR` set | `--agent codex` (writes `~/.codex` only) | `--agent pi` with `PI_CODING_AGENT_DIR` set | `ingest --agent antigravity --event SessionStart` (must sort before startup hook) | none |
@@ -73,9 +74,15 @@ a leading `-`; the lists in the table are enforced by Slime Mold on forks and si
 
 ## Codex
 
-- **Home:** set `[homes].codex` in `config.toml` and `[codex].home` in `launcher.toml`. The launcher
-  sets `CODEX_HOME` and keeps `HOME` as your account's home.
-- **Login:** kept in `CODEX_HOME`.
+- **Home:** set `[homes].codex` in `config.toml` and `[codex].home` in `launcher.toml` to the same
+  directory. The launcher sets `CODEX_HOME` and keeps `HOME` as your account's home.
+- **Login:** ordinary Codex sessions use their usual sign-in. Sandboxed workers use a key for the
+  active custom provider or a worker-only file-store sign-in. Only their app-server receives
+  injected secrets. See [sign-in for sandboxed Codex workers](secrets.md#sign-in-for-sandboxed-codex-workers).
+- **Worker sandbox.** Choose `"nono"` for the worker profile under `[spore_sandbox.profiles]`. The
+  app-server and remote terminal share a private `CODEX_HOME` beside the checkout. `nono` confines
+  both processes and their tools. See
+  [Add a Codex worker](sandboxes-and-private-projects.md#add-a-codex-worker).
 - **Permissions:** `claude/settings.json` has no effect on Codex. For Git worktrees, Codex keys
   folder trust to the main clone's `[projects."<clone_root>"]` entry in `CODEX_HOME/config.toml`;
   optional `trusted_clone_roots` under `[codex]` in `launcher.toml` lists parent directories whose
@@ -83,6 +90,7 @@ a leading `-`; the lists in the table are enforced by Slime Mold on forks and si
   starts without overwriting existing entries. The launcher passes
   `--dangerously-bypass-hook-trust` on both the remote terminal (`codex-ui`) and Codex forks/side
   sessions so enabled hooks run without a review screen; vet hooks in `CODEX_HOME` before opting in.
+  The launcher trusts a `nono` worker's checkout for its own launch.
 - **Hooks:** Hooklinesinker writes Codex hooks to `~/.codex` only, so name `~/.codex` as `home` when
   using it. When running Codex outside the launcher, approve them once under `/hooks`.
 - **Model names and effort:** passed as `-c model=<model> -c model_reasoning_effort=<effort>`, with
@@ -96,10 +104,9 @@ a leading `-`; the lists in the table are enforced by Slime Mold on forks and si
   `slimemold.codex_host` wraps both the `app-server` and the remote terminal and refuses unverified
   Codex versions: only `codex-cli 0.172.0` and `codex-cli 0.179.0` are tested and accepted. See
   [Codex restart isolation](../codex-restart.md) and [Commands](commands.md#exit).
-- **What does not work:** the remote Codex UI (`codex-ui`) never receives secrets and never runs the
-  injector. `nono` sandboxes and `{session_dir}` are refused because Codex stores sessions by date.
-  Command-line flags take no `--name` for standing agents. Unverified `codex-cli` versions fail to
-  start through `slimemold.codex_host`.
+- **What does not work:** custom sandbox commands accept `{session_dir}` for Claude Code and Pi
+  only. Command-line flags take no `--name` for standing agents. Unverified `codex-cli` versions
+  fail to start through `slimemold.codex_host`.
 
 ## Pi
 
