@@ -17,10 +17,13 @@ from slimemold.runtime.leftover_sessions import classify
 from slimemold.runtime.self_exit import Process
 from slimemold.scheduler.clock_io import JSON
 from slimemold.spores import (
+    attempt_drop,
     attempt_opencode,
     attempt_readiness,
     attempt_snapshot,
     attempt_start,
+    attempt_start_notice,
+    spore_checkout,
     spore_list,
     spore_start,
 )
@@ -74,6 +77,7 @@ class OpenCode:
             "cwd": str(self.directory),
         }
         self.people: list[JSON] = []
+        self.displaced: list[str] = []
         self.who: JSON = {"session_id": self.sid, "harness": "opencode", "agent": None}
         self.target: JSON = {
             "kind": "session",
@@ -83,6 +87,7 @@ class OpenCode:
             "process_generation": {"pid": 12, "started_at": STAMP.isoformat()},
         }
         self.state = "confirmed"
+        self.transport = "opencode-plugin"
         self.mid = MESSAGE
         self.launches: list[tuple[str, ...]] = []
         self.calls: list[tuple[str, ...]] = []
@@ -118,7 +123,7 @@ class OpenCode:
                 assert (handle, sid) == (self.handle, self.sid)
                 person = {"handle": handle, "kind": "agent", "route": sid}
                 self.people = [person]
-                reply = {"participant": person, "displaced": []}
+                reply = {"participant": person, "displaced": self.displaced}
             case ("callboard", "who", "--json"):
                 reply = {
                     "participants": self.people,
@@ -143,7 +148,7 @@ class OpenCode:
             "key": key,
             "state": self.state,
             "target": self.target,
-            "route": "opencode-plugin",
+            "route": self.transport,
         }
 
     def exchange(self) -> attempt_readiness.Exchange:
@@ -269,6 +274,19 @@ def test_a_misbound_handle_cannot_receive_a_challenge(oc: OpenCode) -> None:
     assert not oc.sent
 
 
+def test_join_that_displaced_a_participant_cannot_authorize_a_challenge(oc: OpenCode) -> None:
+    oc.displaced = ["other-worker"]
+    assert oc.start().state == "failed"
+    assert not oc.sent
+
+
+def test_bellhop_must_report_the_pinned_working_directory_before_join(oc: OpenCode) -> None:
+    oc.route["cwd"] = str(oc.directory.parent)
+    assert oc.start().state == "failed"
+    assert not oc.people
+    assert not oc.sent
+
+
 @pytest.mark.parametrize(
     ("section", "key", "value"),
     [
@@ -310,7 +328,66 @@ def test_opencode_uses_the_retained_server_generation_across_retries(oc: OpenCod
     assert not oc.people
 
 
+def test_opencode_server_below_a_staying_injector(oc: OpenCode) -> None:
+    oc.table[11] = Process(10, STAMP, "/bin/sh")
+    oc.table[13] = Process(11, STAMP, "/bin/opencode")
+    oc.table[12] = Process(13, STAMP, "opencode")
+    assert oc.start().session == oc.sid
+    assert oc.answer().brief == f"Task widgets/open from lead:\n{BRIEF}"
+    assert oc.start().state == "ready"
+    snapshot = attempt_snapshot.read_snapshot(oc.directory)
+    assert snapshot is not None
+    report = classify([], {}, oc.table, int(time.time()), attempts=snapshot["attempts"])
+    assert report == {"status": "ok", "issues": [], "findings": []}
+
+
+def test_server_under_another_pane_cannot_answer_after_pinning(oc: OpenCode) -> None:
+    oc.start()
+    oc.table[13] = Process(1, STAMP, "opencode")
+    oc.table[12] = Process(13, STAMP, "opencode")
+    with pytest.raises(ValueError, match="pinned pane"):
+        oc.answer()
+    assert not oc.exchange().answered
+
+
+def test_python_policy_helper_is_never_pinned_as_the_server(oc: OpenCode) -> None:
+    oc.table[11] = Process(10, STAMP, "/bin/python")
+    oc.table[12] = Process(11, STAMP, "/bin/python")
+    oc.sessions.clear()
+    assert oc.start().state == "waiting"
+    assert recover_launch(oc.directory, oc.attempt) is None
+    assert not oc.calls
+
+    del oc.table[12]
+    oc.table[11] = Process(10, STAMP, "opencode")
+    oc.table[13] = Process(11, STAMP, "opencode")
+    oc.table[os.getpid()] = Process(13, STAMP, "slimemold")
+    oc.root["process"]["pid"] = 13
+    oc.target["process_generation"]["pid"] = 13
+    oc.sessions.append(oc.root)
+    assert oc.start().session == oc.sid
+    assert oc.answer().state == "ready"
+    assert len(oc.launches) == 1
+
+
+def test_pane_must_belong_to_the_terminal_before_ownership_is_saved(oc: OpenCode) -> None:
+    oc.table[11] = Process(1, STAMP, "opencode")
+    assert oc.start().state == "failed"
+    with transaction(oc.directory, initialize=False, read_only=True) as db:
+        start = attempt_opencode.stored(db, oc.attempt)
+    assert start is not None and start.terminal is None and start.pane is None
+    assert not oc.sent
+
+
+def test_a_server_older_than_the_pane_is_never_pinned(oc: OpenCode) -> None:
+    oc.table[11] = Process(10, STAMP.replace(second=1), "opencode")
+    assert oc.start().state == "failed"
+    assert recover_launch(oc.directory, oc.attempt) is None
+    assert not oc.people
+
+
 def test_the_server_must_belong_to_the_launched_pane(oc: OpenCode) -> None:
+    oc.table[99] = Process(1, STAMP, "opencode")
     oc.table[12] = Process(99, STAMP, "opencode")
     assert oc.start().state == "waiting"
     assert not oc.people
@@ -334,6 +411,16 @@ def test_unreadable_terminal_processes_fail_without_a_second_launch(
     assert oc.start() == first
     assert len(oc.launches) == 1
     assert not oc.sent
+
+
+def test_failed_opencode_start_keeps_the_checkout(
+    oc: OpenCode, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cleanup = Mock(return_value=None)
+    monkeypatch.setattr(spore_checkout, "cleanup", cleanup)
+    oc.root["session"]["cwd"] = "/wrong"
+    assert oc.start().state == "failed"
+    cleanup.assert_not_called()
 
 
 def test_reply_before_send_returns_waits_for_the_keyed_start_notice(
@@ -402,6 +489,32 @@ def test_late_answer_after_confirmation_receives_the_brief(oc: OpenCode) -> None
     assert oc.start().state == "waiting"
     assert oc.exchange().delivered
     assert oc.answer().brief == f"Task widgets/open from lead:\n{BRIEF}"
+
+
+def test_drop_before_brief_retrieval_blocks_the_answer(oc: OpenCode) -> None:
+    oc.start()
+    attempt_drop.record_drop(oc.directory, oc.attempt, "withdrawn", lambda: REQUEST.lead)
+    with pytest.raises(ValueError, match="dropped this attempt"):
+        oc.answer()
+
+
+def test_start_notice_with_a_stale_target_is_not_recorded(oc: OpenCode) -> None:
+    oc.start()
+    assert oc.answer().state == "ready"
+    oc.target["process_generation"]["started_at"] = STAMP.replace(second=1).isoformat()
+    assert oc.start().state == "ready"
+    with transaction(oc.directory, initialize=False, read_only=True) as db:
+        assert not attempt_start_notice.notice_sent(db, oc.attempt)
+
+
+def test_a_different_transport_cannot_confirm_the_challenge(oc: OpenCode) -> None:
+    oc.state = "sent"
+    oc.start()
+    assert oc.answer().state == "waiting"
+    oc.state = "confirmed"
+    oc.transport = "other"
+    assert oc.start().state == "failed"
+    assert oc.answer().brief is None
 
 
 @pytest.mark.parametrize(
@@ -481,6 +594,14 @@ def test_a_caller_outside_the_server_cannot_receive_the_brief(oc: OpenCode) -> N
     oc.table[os.getpid()] = Process(0, STAMP, "slimemold")
     with pytest.raises(ValueError, match="outside"):
         oc.answer()
+
+
+def test_replaced_private_terminal_blocks_a_reply_even_with_the_same_pane(oc: OpenCode) -> None:
+    oc.start()
+    oc.table[10] = Process(1, STAMP.replace(second=1), "tmux")
+    with pytest.raises(ValueError, match="private terminal"):
+        oc.answer()
+    assert not oc.exchange().answered
 
 
 @pytest.mark.parametrize("mode", ["no-root", "silent", "queued"])

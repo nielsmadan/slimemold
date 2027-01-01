@@ -15,6 +15,7 @@ from slimemold.runtime.leftover_sessions import (
     consistent_pair,
     member,
     member_files,
+    opencode_server_of,
     positive_int,
 )
 from slimemold.runtime.self_exit import Process, processes
@@ -70,7 +71,13 @@ class PinnedLaunch:
         for p in self.processes:
             if not Generation(p.pid, p.started_at).live(table):
                 return f"a pinned process exited before {phase}"
-            if p.part == "child" and table[p.pid].parent != owners[p.role]:
+            if p.part != "child":
+                continue
+            owner = owners[p.role]
+            if p.role == Kind.OPENCODE:
+                if not opencode_server_of(owner, p.pid, table):
+                    return "the OpenCode server no longer belongs to the pinned pane"
+            elif table[p.pid].parent != owner:
                 return "a pinned process changed parent"
         return None
 

@@ -46,9 +46,11 @@ corresponds to the native UUID. Their member files have a separate launch ID.
 
 For OpenCode, `attempt_opencode` holds the start and readiness evidence together. The token is the
 full attempt ID, `roots.opencode` identifies the private tmux server, and the `opencode` member
-identifies the pane as owner and the standalone OpenCode server as child. The native root is
-`ses_ATTEMPT`. The optional table keeps `user_version` at `1` so earlier readers can still load
-the store and see the other workers. An earlier reader sees an OpenCode attempt as unobserved.
+identifies the pane as owner and the standalone OpenCode server as child. The server must have
+an OpenCode parent in that pane's process tree. An injector can sit between the pane and the
+OpenCode parent. The native root is `ses_ATTEMPT`. The optional table keeps `user_version` at `1`
+so earlier readers can still load the store and see the other workers. An earlier reader sees an
+OpenCode attempt as unobserved.
 
 The `readiness` field is `unobserved` when no readiness row exists, `pending` while the exchange is
 incomplete, `failed` after a recorded failure, or `verified` after confirmed delivery and answer.

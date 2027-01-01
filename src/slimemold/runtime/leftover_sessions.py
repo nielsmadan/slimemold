@@ -24,7 +24,7 @@ from slimemold.runtime.launch_records import (
     session_id,
 )
 from slimemold.runtime.layout import opencode_session, valid_name
-from slimemold.runtime.self_exit import Process, ancestors
+from slimemold.runtime.self_exit import Process, ancestors, same_program
 
 MEMBER_LIMIT = 4096
 BINDING_LIMIT = 2048
@@ -760,6 +760,19 @@ def _finish_ready(attempt: DispatchAttempt, launch: Launch, now: int) -> bool:
     return now - finished_at >= FINISH_GRACE
 
 
+def opencode_server_of(pane: int, pid: int, table: Mapping[int, Process]) -> bool:
+    server = table[pid]
+    if Path(server.executable).name != "opencode":
+        return False
+    parent = table.get(server.parent)
+    if parent is None or not same_program(server, parent):
+        return False
+    try:
+        return pane in ancestors(server.parent, table)
+    except ValueError:
+        return False
+
+
 def opencode_coverage(
     attempt: DispatchAttempt, table: Mapping[int, Process], now: int
 ) -> str | None:
@@ -772,7 +785,7 @@ def opencode_coverage(
         or not member.owner.live(table)
         or not member.child.live(table)
         or table[member.owner.pid].parent != terminal.pid
-        or table[member.child.pid].parent != member.owner.pid
+        or not opencode_server_of(member.owner.pid, member.child.pid, table)
     ):
         return "dispatch_identity_conflict"
     if (

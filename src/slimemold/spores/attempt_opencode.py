@@ -5,8 +5,8 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from slimemold.runtime.launch_records import note_process_list_error
-from slimemold.runtime.leftover_sessions import Generation, positive_int
-from slimemold.runtime.self_exit import Process, processes, same_program
+from slimemold.runtime.leftover_sessions import Generation, opencode_server_of, positive_int
+from slimemold.runtime.self_exit import Process, processes
 from slimemold.spores.dispatch import table_exists, transaction
 
 # Earlier readers require a known harness and UUID session in the ordinary tables.
@@ -118,16 +118,12 @@ def observe_server(directory: Path, attempt: str) -> None:
         or table[pane.pid].parent != start.terminal.pid
     ):
         raise ValueError("the OpenCode terminal or pane changed before startup")
-    children = [
-        pid
-        for pid, proc in table.items()
-        if proc.parent == pane.pid and same_program(table[pane.pid], proc)
-    ]
-    if not children:
+    servers = [pid for pid in table if opencode_server_of(pane.pid, pid, table)]
+    if not servers:
         return
-    if len(children) != 1:
+    if len(servers) != 1:
         raise ValueError("the OpenCode pane has ambiguous server processes")
-    server = process_generation(table, children[0])
+    server = process_generation(table, servers[0])
     if server.started_at < pane.started_at:
         raise ValueError("the OpenCode server predates the pane")
     with transaction(directory, initialize=False) as db:
