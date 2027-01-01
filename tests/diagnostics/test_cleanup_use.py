@@ -235,6 +235,8 @@ def test_failed_codex_without_a_joined_session_can_have_a_verified_exit(
     "damage",
     [
         pytest.param("UPDATE attempt_retirements SET session='other'", id="wrong-session"),
+        pytest.param("UPDATE attempt_retirements SET requested_at=0", id="invalid-request-time"),
+        pytest.param("UPDATE attempt_retirements SET queued_at=-1", id="invalid-queue-time"),
         pytest.param("UPDATE attempt_retirements SET exited_at=0", id="invalid-time"),
         pytest.param("UPDATE attempt_retirements SET exited_at=1", id="before-launch"),
         pytest.param("UPDATE attempt_readiness SET answered=0", id="starting"),
@@ -273,7 +275,16 @@ def test_pending_retirement_in_another_table_cannot_be_hidden_by_an_exit(
         open_attempts(tmp_path)
 
 
-def test_origin_retirement_requires_verified_exit(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    "damage",
+    [
+        pytest.param("UPDATE attempt_antigravity_retirements SET session='other'", id="session"),
+        pytest.param("UPDATE attempt_origin_starts SET pid=pid+1", id="wrong-process"),
+        pytest.param("DELETE FROM attempt_origin_terminals", id="missing-terminal"),
+        pytest.param("DELETE FROM attempt_origin_shutdowns", id="missing-shutdown"),
+    ],
+)
+def test_origin_retirement_requires_verified_exit(tmp_path: Path, damage: str) -> None:
     attempt_id = seed(tmp_path, tmp_path / "home", PROCESS.started_at + 60)
     with dispatch.transaction(tmp_path, initialize=False) as db:
         db.execute("UPDATE attempt_origin_starts SET native_session_id=?", (SESSION,))
@@ -295,8 +306,8 @@ def test_origin_retirement_requires_verified_exit(tmp_path: Path) -> None:
         )
     assert open_attempts(tmp_path) == ()
     with dispatch.transaction(tmp_path, initialize=False) as db:
-        db.execute("UPDATE attempt_antigravity_retirements SET session='other'")
-    with pytest.raises(Unknown, match="recorded exit"):
+        db.execute(damage)
+    with pytest.raises(Unknown, match="open dispatch attempts"):
         open_attempts(tmp_path)
 
 

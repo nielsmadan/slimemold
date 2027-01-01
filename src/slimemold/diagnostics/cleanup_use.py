@@ -12,8 +12,14 @@ from slimemold.runtime.events import printable
 from slimemold.runtime.leftover_sessions import Generation
 from slimemold.runtime.self_exit import Process, processes
 from slimemold.sessions import attached_records, recorded_sessions, terminal
-from slimemold.spores import attempt_members, attempt_retire, failed_start, retirement_record
-from slimemold.spores.attempt_snapshot import snapshot_query, start_evidence
+from slimemold.spores import (
+    attempt_members,
+    attempt_origin,
+    attempt_retire,
+    failed_start,
+    retirement_record,
+)
+from slimemold.spores.attempt_snapshot import retirement_state, snapshot_query, start_evidence
 from slimemold.spores.dispatch import NAME, checked_id, table_exists
 from slimemold.spores.spore_checkout import opened_directory, recorded
 
@@ -183,11 +189,13 @@ def _retirements(db: sqlite3.Connection) -> dict[str, tuple[str, int | None]]:
     ):
         if not table_exists(db, table):
             continue
-        for attempt, exited in db.execute(
-            f"SELECT attempt_id, exited_at FROM {table}"  # noqa: S608
+        for attempt, receipt, requested, queued, exited in db.execute(
+            f"SELECT attempt_id,receipt,requested_at,queued_at,exited_at FROM {table}"  # noqa: S608
         ):
             if attempt in found:
                 raise ValueError("duplicate retirement for a dispatch attempt")
+            if exited is not None:
+                retirement_state(receipt, requested, queued, exited)
             found[attempt] = (table, exited)
     return found
 
@@ -198,16 +206,16 @@ def _verify_origin_retirement(db: sqlite3.Connection, info: recorded_sessions.At
         "SELECT receipt,session FROM attempt_antigravity_retirements WHERE attempt_id=?",
         (attempt,),
     ).fetchone()
-    checked_id(receipt, "retirement receipt")
     if info.harness != "antigravity" or session != info.session:
         raise ValueError("retirement does not match the original session")
-    if table_exists(db, recorded_sessions.SHUTDOWNS):
-        shutdown = db.execute(
-            "SELECT receipt,kind,exited_at FROM attempt_origin_shutdowns WHERE attempt_id=?",
-            (attempt,),
-        ).fetchone()
-        if shutdown is not None and shutdown != (receipt, "retire", info.ended):
-            raise ValueError("original shutdown disagrees with retirement")
+    if attempt_origin.saved_terminal(db, attempt) is None:
+        raise ValueError("retirement lacks its original terminal")
+    shutdown = db.execute(
+        "SELECT receipt,kind,exited_at FROM attempt_origin_shutdowns WHERE attempt_id=?",
+        (attempt,),
+    ).fetchone()
+    if shutdown != (receipt, "retire", info.ended):
+        raise ValueError("original shutdown disagrees with retirement")
 
 
 def _verify_retirement(
