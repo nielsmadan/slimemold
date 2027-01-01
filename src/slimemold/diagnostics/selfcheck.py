@@ -4,18 +4,26 @@ import stat
 import subprocess
 from collections.abc import Callable, Sequence
 from contextlib import closing
+from dataclasses import dataclass
 from pathlib import Path
 
 from slimemold.config import clock_service, recipient_list, service_policy
 from slimemold.config.sync import load_settings
 from slimemold.runtime._build import Build
-from slimemold.runtime.store import SCHEMA
+from slimemold.runtime.store import SCHEMA, SELECT, decode
 
 DOCUMENT_SCHEMA = 1
 NOT_FOUND = 113
 MAGIC = b"SQLite format 3\x00"
 WAL = b"\x02"
 PROBE_ERRORS = (OSError, ValueError, KeyError, sqlite3.Error, subprocess.SubprocessError)
+
+
+@dataclass(frozen=True)
+class ClockSetup:
+    policy: service_policy.ClockPolicy | OSError | ValueError
+    expected: bool
+    service_config: Path | None
 
 
 def attempt(name: str, probe: Callable[[], str]) -> dict[str, object]:
@@ -25,23 +33,64 @@ def attempt(name: str, probe: Callable[[], str]) -> dict[str, object]:
         return {"name": name, "pass": False, "message": f"{type(exc).__name__}: {exc}"}
 
 
+def policy_observation() -> service_policy.ClockPolicy | OSError | ValueError:
+    try:
+        return service_policy.installed_policy()
+    except (OSError, ValueError) as exc:
+        return exc
+
+
+def _present(path: Path) -> bool:
+    try:
+        path.lstat()
+    except FileNotFoundError:
+        return False
+    return True
+
+
+def clock_setup_evidence(
+    home: Path, store: Path, policy: service_policy.ClockPolicy | OSError | ValueError
+) -> bool:
+    if isinstance(policy, service_policy.ClockPolicy):
+        if policy.administrator_list is not None:
+            return True
+    elif not isinstance(policy, FileNotFoundError):
+        return True
+    try:
+        return (
+            _present(clock_service.SERVICE_CONFIG)
+            or _present(home / clock_service.USER_CONFIG)
+            or _service_history(store)
+        )
+    except PROBE_ERRORS:
+        return True
+
+
 def config_parses(
     config: Path,
     home: Path,
     *,
-    service_config: Path | None = None,
-    uid: int | None = None,
+    setup: ClockSetup,
+    manifest_expects_recipients: Callable[[], bool],
+    uid: int,
 ) -> str:
     settings = load_settings(config, account_home=home)
-    policy = service_policy.installed_policy()
+    policy = setup.policy
+    if isinstance(policy, (OSError, ValueError)):
+        raise policy
     names = recipient_list.installed(config)
+    if (
+        names is None
+        and policy.administrator_list is None
+        and not setup.expected
+        and not settings.config_recipients
+        and not manifest_expects_recipients()
+    ):
+        return "config and service policy loaded; recipients not set up"
     recipient_list.bound(names, policy)
-    if service_config is not None:
+    if setup.service_config is not None:
         clock_service.read_clock_service_config(
-            service_config,
-            home,
-            uid=uid,
-            require_protected=True,
+            setup.service_config, home, uid=uid, require_protected=True
         )
         loaded = "config, service policy, and clock service config loaded"
     else:
@@ -51,15 +100,8 @@ def config_parses(
     return f"{loaded}; {recipient_list.key_note(names, settings.config_recipients)}"
 
 
-def store_opens(path: Path) -> str:
-    try:
-        attrs = path.lstat()
-    except FileNotFoundError:
-        parent = next(p for p in path.parents if p.exists())
-        if not parent.is_dir() or not os.access(parent, os.W_OK | os.X_OK):
-            raise PermissionError(f"run history cannot be created under {parent}") from None
-        return "no run history yet; it can be created"
-    if not stat.S_ISREG(attrs.st_mode):
+def _open_history(path: Path) -> sqlite3.Connection:
+    if not stat.S_ISREG(path.lstat().st_mode):
         raise ValueError(f"run history is not a regular file: {path}")
     if not os.access(path, os.R_OK | os.W_OK) or not os.access(path.parent, os.W_OK | os.X_OK):
         raise PermissionError(f"run history is not writable: {path}")
@@ -68,7 +110,27 @@ def store_opens(path: Path) -> str:
     if header and (not header.startswith(MAGIC) or WAL in header[18:20]):
         raise ValueError("run history is not a rollback-journal SQLite database")
     source = f"{path.absolute().as_uri()}?mode=ro"
-    with closing(sqlite3.connect(source, uri=True, timeout=5)) as connection:
+    return sqlite3.connect(source, uri=True, timeout=5)
+
+
+def _service_history(path: Path) -> bool:
+    if not _present(path):
+        return False
+    with closing(_open_history(path)) as connection:
+        version = connection.execute("PRAGMA user_version").fetchone()[0]
+        if version != SCHEMA:
+            raise ValueError(f"store schema {version} is not supported")
+        rows = connection.execute(f"{SELECT} WHERE kind = 'run-start' ORDER BY seq DESC")
+        return any(decode(row).body["service"] is True for row in rows)
+
+
+def store_opens(path: Path) -> str:
+    if not _present(path):
+        parent = next(p for p in path.parents if p.exists())
+        if not parent.is_dir() or not os.access(parent, os.W_OK | os.X_OK):
+            raise PermissionError(f"run history cannot be created under {parent}") from None
+        return "no run history yet; it can be created"
+    with closing(_open_history(path)) as connection:
         try:
             version = connection.execute("PRAGMA user_version").fetchone()[0]
             connection.execute("SELECT count(*) FROM sqlite_master").fetchone()

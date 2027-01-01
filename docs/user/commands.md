@@ -763,14 +763,17 @@ Show active, rollback and installed versions.
 
 ## `selfcheck`
 
-Check that the binary starts, config parses, the history store opens and jobs load, changing
-nothing.
+Check that the binary starts, config parses, the history store is usable and expected jobs are
+loaded. The command is read-only.
 
 - **Who runs it:** you, or a view (read-only).
 - **Call:** `slimemold selfcheck [--json] [--config FILE] [--state-dir DIR] [--launchd-label LABEL]`
 - **Options:** `--json` (always on), `--config`, `--state-dir`, `--launchd-label`.
 - **Output:** always prints JSON: `schema_version`, `version`, `commit`, `generated_at`, `checks`
   (`binary_starts`, `config_parses`, `store_opens`, `jobs_loaded`).
+- **Optional setup:** the config and job checks can pass as `not set up` when there is no sign that
+  the recipient list or the clock was required. A passing result can describe an install without
+  a clock.
 - **Exit codes:** `0` all checks pass, `1` any check fails.
 - **Guide:** [Health, history and the watchdog](health-history-and-the-watchdog.md#check-the-install-with-selfcheck).
 

@@ -8,7 +8,14 @@ from pathlib import Path
 
 from slimemold.adapters.antigravity import antigravity_ends
 from slimemold.commands import common as _common
-from slimemold.config import clock_install, clock_service, service_policy
+from slimemold.commands import rules
+from slimemold.config import (
+    clock_install,
+    clock_service,
+    recipient_list,
+    rule_store,
+    service_policy,
+)
 from slimemold.diagnostics import (
     queries,
     trace_links,
@@ -26,7 +33,15 @@ from slimemold.diagnostics.health import (
     start_record_warnings,
     unreadable,
 )
-from slimemold.diagnostics.selfcheck import attempt, config_parses, jobs_loaded, store_opens
+from slimemold.diagnostics.selfcheck import (
+    ClockSetup,
+    attempt,
+    clock_setup_evidence,
+    config_parses,
+    jobs_loaded,
+    policy_observation,
+    store_opens,
+)
 from slimemold.diagnostics.selfcheck import document as selfcheck_document
 from slimemold.fleet_cycle.restart_health import HOLD_LOOKBACK, read_restart_evidence
 from slimemold.runtime.bindings import BINDINGS_FILE
@@ -236,6 +251,13 @@ def run_selfcheck(args: argparse.Namespace) -> int:
     uid = os.getuid()
 
     discovered, discovery_error = _discover_installation(args.launchd_label, home, uid)
+    policy = policy_observation()
+    clock_expected = (
+        args.launchd_label is not None
+        or discovered is not None
+        or discovery_error is not None
+        or clock_setup_evidence(home, store, policy)
+    )
     service_config = (
         discovered.service_config or clock_service.SERVICE_CONFIG
         if discovered is not None and discovered.supervised
@@ -249,15 +271,28 @@ def run_selfcheck(args: argparse.Namespace) -> int:
             label = args.launchd_label
         elif discovered is not None:
             label = discovered.label
-        else:
+        elif clock_expected:
             raise ValueError("clock LaunchAgent not configured; pass --launchd-label")
+        else:
+            return "clock not set up"
         return jobs_loaded(label, uid)
+
+    def manifest_expects_recipients() -> bool:
+        manifest = rules.current_manifest(config.absolute().parent / rule_store.STORE)
+        return recipient_list.CONFIG in manifest.files
 
     checks = [
         attempt("binary_starts", lambda: f"slimemold {_common.BUILD.version}"),
         attempt(
             "config_parses",
-            partial(config_parses, config, home, service_config=service_config, uid=uid),
+            partial(
+                config_parses,
+                config,
+                home,
+                setup=ClockSetup(policy, clock_expected, service_config),
+                manifest_expects_recipients=manifest_expects_recipients,
+                uid=uid,
+            ),
         ),
         attempt("store_opens", partial(store_opens, store)),
         attempt("jobs_loaded", loaded),

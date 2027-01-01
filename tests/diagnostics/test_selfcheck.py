@@ -9,15 +9,18 @@ from pathlib import Path
 
 import pytest
 
-from fixtures.rules_fixture import install_list
+from fixtures.rules_fixture import install_list, install_policy
 from slimemold.cli import main
-from slimemold.commands.common import BUILD
+from slimemold.commands.common import BUILD, recorded
 from slimemold.config import clock_install, clock_service, service_policy
 from slimemold.config.clock_install import ClockInstallation
 from slimemold.config.service_policy import ClockPolicy
 from slimemold.runtime.store import NAME, connect
 
 NAMES = ["binary_starts", "config_parses", "store_opens", "jobs_loaded"]
+NOT_CONFIGURED = "ValueError: clock LaunchAgent not configured; pass --launchd-label"
+RECIPIENTS_NOT_SETUP = "config and service policy loaded; recipients not set up"
+MISSING_RECIPIENTS = "Damaged: recipients.toml: missing"
 
 
 class Machine:
@@ -69,6 +72,222 @@ def machine(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Machine:
     return Machine(tmp_path, monkeypatch)
 
 
+@pytest.fixture
+def pause_only_policy(machine: Machine, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    policy = install_policy(monkeypatch, tmp_path / "policy", ["sample"])
+    policy.write_text(f'pause_marker = "{policy.with_name("paused")}"\n')
+    return policy
+
+
+def test_before_clock_setup_both_checks_pass(
+    machine: Machine, pause_only_policy: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    code, checks = machine.check(capsys, label=None)
+    assert code == 0
+    assert checks["config_parses"] == (True, RECIPIENTS_NOT_SETUP)
+    assert checks["jobs_loaded"] == (True, "clock not set up")
+    assert not machine.state.exists()
+
+
+def test_missing_policy_still_fails_config_before_clock_setup(
+    machine: Machine, pause_only_policy: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    pause_only_policy.unlink()
+    code, checks = machine.check(capsys, label=None)
+    assert code == 1
+    assert checks["config_parses"][0] is False
+    assert checks["config_parses"][1].startswith("FileNotFoundError:")
+    assert checks["jobs_loaded"] == (True, "clock not set up")
+
+
+@pytest.mark.parametrize(
+    ("raw", "message"),
+    [
+        ("", "clock policy requires clock_recipients or pause_marker"),
+        ("[", "TOMLDecodeError:"),
+    ],
+)
+def test_damaged_policy_fails_both_checks(
+    machine: Machine,
+    pause_only_policy: Path,
+    capsys: pytest.CaptureFixture[str],
+    raw: str,
+    message: str,
+) -> None:
+    pause_only_policy.write_text(raw)
+    code, checks = machine.check(capsys, label=None)
+    assert code == 1
+    assert checks["config_parses"][0] is False
+    assert message in checks["config_parses"][1]
+    assert checks["jobs_loaded"] == (False, NOT_CONFIGURED)
+
+
+def test_manual_history_does_not_require_clock_or_recipients(
+    machine: Machine, pause_only_policy: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    with recorded(machine.state / NAME, "clock-tick", service=False):
+        pass
+    code, checks = machine.check(capsys, label=None)
+    assert code == 0
+    assert checks["config_parses"] == (True, RECIPIENTS_NOT_SETUP)
+    assert checks["jobs_loaded"] == (True, "clock not set up")
+
+
+def test_history_from_a_deleted_clock_fails_both_checks(
+    machine: Machine, pause_only_policy: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    path = machine.state / NAME
+    with recorded(path, "clock-tick", service=True):
+        pass
+    with recorded(path, "clock-tick", service=False):
+        pass
+    before = path.read_bytes()
+    code, checks = machine.check(capsys, label=None)
+    assert code == 1
+    assert checks["config_parses"][0] is False
+    assert checks["config_parses"][1].startswith(MISSING_RECIPIENTS)
+    assert checks["jobs_loaded"] == (False, NOT_CONFIGURED)
+    assert path.read_bytes() == before
+
+
+@pytest.mark.parametrize(
+    "body", ["{", '{"job":"clock-tick","version":"sample","service":1,"pid":42}']
+)
+def test_unjudgeable_run_start_fails_both_checks(
+    machine: Machine, pause_only_policy: Path, capsys: pytest.CaptureFixture[str], body: str
+) -> None:
+    with closing(connect(machine.state / NAME)) as connection:
+        connection.execute(
+            "INSERT INTO events (at, run_id, kind, body) VALUES (0, 'sample', 'run-start', ?)",
+            (body,),
+        )
+    code, checks = machine.check(capsys, label=None)
+    assert code == 1
+    assert checks["config_parses"][0] is False
+    assert checks["config_parses"][1].startswith(MISSING_RECIPIENTS)
+    assert checks["jobs_loaded"] == (False, NOT_CONFIGURED)
+
+
+def test_an_unreadable_history_format_fails_both_checks(
+    machine: Machine, pause_only_policy: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    machine.state.mkdir()
+    (machine.state / NAME).write_text("not a database")
+    code, checks = machine.check(capsys, label=None)
+    assert code == 1
+    assert checks["config_parses"][0] is False
+    assert checks["config_parses"][1].startswith(MISSING_RECIPIENTS)
+    assert checks["jobs_loaded"] == (False, NOT_CONFIGURED)
+
+
+def test_explicit_clock_label_requires_recipients_and_a_loaded_job(
+    machine: Machine, pause_only_policy: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    machine.loaded = 113
+    code, checks = machine.check(capsys)
+    assert code == 1
+    assert checks["config_parses"][0] is False
+    assert checks["config_parses"][1].startswith(MISSING_RECIPIENTS)
+    assert checks["jobs_loaded"] == (
+        False,
+        "ValueError: launchd has loaded 0 of 1 jobs: sample.clock is not loaded",
+    )
+
+
+def test_a_discovered_clock_requires_recipients_and_a_loaded_job(
+    machine: Machine,
+    pause_only_policy: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        clock_install, "discover", lambda _home, _uid: ClockInstallation("sample.clock")
+    )
+    machine.loaded = 113
+    code, checks = machine.check(capsys, label=None)
+    assert code == 1
+    assert checks["config_parses"][0] is False
+    assert checks["config_parses"][1].startswith(MISSING_RECIPIENTS)
+    assert checks["jobs_loaded"] == (
+        False,
+        "ValueError: launchd has loaded 0 of 1 jobs: sample.clock is not loaded",
+    )
+
+
+def test_a_damaged_clock_plist_fails_both_checks(
+    machine: Machine,
+    pause_only_policy: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    clock_install.SYSTEM_AGENTS.mkdir(parents=True)
+    (clock_install.SYSTEM_AGENTS / "sample.slimemold-clock.plist").symlink_to("missing")
+    code, checks = machine.check(capsys, label=None)
+    assert code == 1
+    assert checks["config_parses"][0] is False
+    assert checks["config_parses"][1].startswith(MISSING_RECIPIENTS)
+    assert checks["jobs_loaded"][0] is False
+    assert "cannot read clock LaunchAgent sample.slimemold-clock.plist" in checks["jobs_loaded"][1]
+
+
+def test_an_unreadable_launchagent_directory_fails_both_checks(
+    machine: Machine,
+    pause_only_policy: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def unreadable(directory: Path) -> list[Path]:
+        raise PermissionError(f"cannot list {directory}")
+
+    monkeypatch.setattr(clock_install, "candidates", unreadable)
+    code, checks = machine.check(capsys, label=None)
+    assert code == 1
+    assert checks["config_parses"][0] is False
+    assert checks["config_parses"][1].startswith(MISSING_RECIPIENTS)
+    assert checks["jobs_loaded"][0] is False
+    assert checks["jobs_loaded"][1].startswith("PermissionError: cannot list")
+
+
+def test_manifest_remembers_a_deleted_recipient_list(
+    machine: Machine,
+    pause_only_policy: Path,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    path = install_list(machine.config.parent, tmp_path, "sample")
+    path.unlink()
+    code, checks = machine.check(capsys, label=None)
+    assert code == 1
+    assert checks["config_parses"][0] is False
+    assert checks["config_parses"][1].startswith(MISSING_RECIPIENTS)
+    assert checks["jobs_loaded"] == (True, "clock not set up")
+
+
+def test_configured_recipient_key_requires_a_recipient_list(
+    machine: Machine,
+    pause_only_policy: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    machine.config.write_text(f'clock_recipients = ["sample"]\n{machine.config.read_text()}')
+    code, checks = machine.check(capsys, label=None)
+    assert code == 1
+    assert checks["config_parses"][0] is False
+    assert checks["config_parses"][1].startswith(MISSING_RECIPIENTS)
+    assert checks["jobs_loaded"] == (True, "clock not set up")
+
+
+def test_a_damaged_recipient_list_fails_even_without_a_clock(
+    machine: Machine,
+    pause_only_policy: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    machine.config.with_name("recipients.toml").write_text("clock_recipients = []\n")
+    code, checks = machine.check(capsys, label=None)
+    assert code == 1
+    assert checks["config_parses"][0] is False
+    assert checks["config_parses"][1].startswith("Damaged: recipients.toml: expected only")
+    assert checks["jobs_loaded"] == (True, "clock not set up")
+
+
 def test_a_working_install_passes_every_check_and_creates_nothing(
     machine: Machine, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -95,15 +314,14 @@ def test_the_installed_label_supplies_jobs_loaded_without_a_flag(
     assert (code, checks["jobs_loaded"]) == (0, (True, "launchd has loaded 1 of 1 jobs"))
 
 
-def test_selfcheck_without_a_provisioned_label_cannot_confirm_the_job(
+def test_admin_recipient_policy_without_a_plist_still_requires_a_clock(
     machine: Machine, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr("slimemold.config.clock_install.discover", lambda home, uid: None)
     code, checks = machine.check(capsys, label=None)
-    assert (code, checks["jobs_loaded"]) == (
-        1,
-        (False, "ValueError: clock LaunchAgent not configured; pass --launchd-label"),
-    )
+    assert code == 1
+    assert checks["config_parses"] == (True, "config and service policy loaded")
+    assert checks["jobs_loaded"] == (False, NOT_CONFIGURED)
 
 
 def test_an_existing_history_is_opened_for_writing_and_left_unchanged(
@@ -513,6 +731,50 @@ def _setup_protected_service_config(tmp_path: Path, monkeypatch: pytest.MonkeyPa
     monkeypatch.setattr(clock_install, "access", lambda path, mode: False)
     monkeypatch.setattr(service_policy, "access", lambda path, mode: False)
     return svc_cfg
+
+
+@pytest.mark.parametrize(
+    ("location", "raw"),
+    [
+        pytest.param("administrator", "", id="administrator"),
+        pytest.param("user", "invalid_setting = true\n", id="damaged-user"),
+    ],
+)
+@pytest.mark.usefixtures("pause_only_policy")
+def test_standalone_service_config_requires_a_clock(
+    machine: Machine,
+    capsys: pytest.CaptureFixture[str],
+    location: str,
+    raw: str,
+) -> None:
+    path = (
+        clock_service.SERVICE_CONFIG
+        if location == "administrator"
+        else Path.home() / clock_service.USER_CONFIG
+    )
+    path.parent.mkdir(parents=True)
+    path.write_text(raw)
+    code, checks = machine.check(capsys, label=None)
+    assert code == 1
+    assert checks["config_parses"][0] is False
+    assert checks["config_parses"][1].startswith(MISSING_RECIPIENTS)
+    assert checks["jobs_loaded"] == (False, NOT_CONFIGURED)
+
+
+def test_an_unsupervised_launchagent_does_not_read_an_unused_service_config(
+    machine: Machine,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    path = clock_service.SERVICE_CONFIG
+    path.parent.mkdir(parents=True)
+    path.write_text("invalid_setting = true\n")
+    monkeypatch.setattr(
+        clock_install, "discover", lambda _home, _uid: ClockInstallation("sample.clock")
+    )
+    code, checks = machine.check(capsys, label=None)
+    assert code == 0
+    assert checks["config_parses"] == (True, "config and service policy loaded")
 
 
 @pytest.mark.parametrize(
