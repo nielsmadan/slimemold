@@ -2917,11 +2917,16 @@ def test_unreadable_schedule_state_fails_closed_without_reset_or_rescan(
     orig_read = files.read_file
 
     def fail_schedule_read(
-        path: Path, limit: int, *, private: bool = False, follow: bool = False
+        path: Path,
+        limit: int,
+        *,
+        private: bool = False,
+        follow: bool = False,
+        dir_fd: int | None = None,
     ) -> bytes | None:
         if path.name == usage_cli.SCHEDULE_STATE_NAME:
             raise OSError("transient read failure")
-        return orig_read(path, limit, private=private, follow=follow)
+        return orig_read(path, limit, private=private, follow=follow, dir_fd=dir_fd)
 
     monkeypatch.setattr(usage_cli, "read_file", fail_schedule_read)
     loop_spawns: list[list[str]] = []

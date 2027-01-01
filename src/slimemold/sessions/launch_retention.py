@@ -1,12 +1,14 @@
 import os
+import re
 import stat
 from collections import defaultdict
 from collections.abc import Iterable, Mapping, Sequence
+from contextlib import suppress
 from itertools import islice
 from pathlib import Path
 
 from slimemold.runtime.child_runs import LogKey, log_key
-from slimemold.runtime.launch_records import check_directory, launch_roles
+from slimemold.runtime.launch_records import check_directory, launch_roles, start_notes
 from slimemold.runtime.leftover_sessions import (
     MEMBER_LIMIT,
     FileVersion,
@@ -60,26 +62,60 @@ def unchanged(paths: Sequence[Path], files: Mapping[Path, FileVersion]) -> bool:
         return False
 
 
+def prune_start_notes(clock: Path, retained_agents: set[str], before: int) -> None:
+    with (
+        suppress(FileNotFoundError),
+        start_notes(clock) as directory,
+        os.scandir(directory) as entries,
+    ):
+        removed = 0
+        for entry in islice(entries, SCAN_LIMIT):
+            if (match := re.fullmatch(r"([0-9a-f]{32})\.txt", entry.name)) is None:
+                continue
+            if f"spore-{match[1]}" in retained_agents:
+                continue
+            with suppress(FileNotFoundError):
+                info = entry.stat(follow_symlinks=False)
+                if (
+                    not stat.S_ISREG(info.st_mode)
+                    or info.st_uid != os.getuid()
+                    or info.st_mode & 0o077
+                    or info.st_nlink != 1
+                    or info.st_mtime >= before
+                ):
+                    continue
+                current = os.stat(entry.name, dir_fd=directory, follow_symlinks=False)
+                if version(current) != version(info):
+                    continue
+                os.unlink(entry.name, dir_fd=directory)
+                removed += 1
+                if removed == PRUNE_LAUNCHES:
+                    break
+
+
 def prune(directory: Path, before: int) -> None:
     try:
         files = member_files(directory, limit=SCAN_LIMIT)
     except FileNotFoundError:
-        return
+        files = {}
     candidates = [
         (paths, pins) for paths in cohorts(files) if (pins := expired(paths, before)) is not None
     ]
-    if not candidates:
-        return
-    table = processes()
-    if os.getpid() not in table:
-        raise ValueError("incomplete process snapshot")
-    if files != member_files(directory, limit=SCAN_LIMIT):
-        return
-    dead = (paths for paths, pins in candidates if not any(pin.live(table) for pin in pins))
-    for paths in islice(dead, PRUNE_LAUNCHES):
-        if unchanged(paths, files):
-            for path in paths:
-                path.unlink()
+    remaining = set(files)
+    if candidates:
+        table = processes()
+        if os.getpid() not in table:
+            raise ValueError("incomplete process snapshot")
+        if files != member_files(directory, limit=SCAN_LIMIT):
+            return
+        dead = (paths for paths, pins in candidates if not any(pin.live(table) for pin in pins))
+        for paths in islice(dead, PRUNE_LAUNCHES):
+            if unchanged(paths, files):
+                for path in paths:
+                    path.unlink()
+                    remaining.remove(path)
+    retained_agents = {path.name.partition(".")[0] for path in remaining}
+    prune_start_notes(directory.parent, retained_agents, before)
 
 
 def old_logs(directory: Path, before: int) -> dict[Path, tuple[LogKey, FileVersion]]:

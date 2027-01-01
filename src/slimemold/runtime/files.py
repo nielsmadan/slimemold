@@ -11,14 +11,19 @@ REOPEN_PAUSES = (0.0, 0.001, 0.005, 0.02, 0.1)
 
 
 def read_file(
-    path: Path, limit: int, *, private: bool = False, follow: bool = False
+    path: Path,
+    limit: int,
+    *,
+    private: bool = False,
+    follow: bool = False,
+    dir_fd: int | None = None,
 ) -> bytes | None:
     # A writer replaces the file by rename, so an open just before it holds an unlinked file.
     for pause in REOPEN_PAUSES:
         if pause:
             time.sleep(pause)
         with contextlib.suppress(Replaced):
-            return read_once(path, limit, private=private, follow=follow)
+            return read_once(path, limit, private=private, follow=follow, dir_fd=dir_fd)
     raise ValueError(f"{path.name} was replaced while it was read")
 
 
@@ -26,9 +31,12 @@ class Replaced(Exception):
     pass
 
 
-def read_once(path: Path, limit: int, *, private: bool, follow: bool) -> bytes | None:
+def read_once(
+    path: Path, limit: int, *, private: bool, follow: bool, dir_fd: int | None = None
+) -> bytes | None:
     try:
-        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | (0 if follow else os.O_NOFOLLOW))
+        flags = os.O_RDONLY | os.O_NONBLOCK | (0 if follow else os.O_NOFOLLOW)
+        fd = os.open(path, flags, dir_fd=dir_fd)
     except FileNotFoundError:
         return None
     with os.fdopen(fd, "rb") as stream:

@@ -438,7 +438,8 @@ Table `events`:
     failure of each service job however old). Errors log `prune-history` without changing exit code.
   - `launches/`: 30 days after `ended_at` with all recorded PID/start pairs gone, up to 200 per
     nudge. Skips the entire directory above **8,192** entries (including non-record files). Errors
-    log `prune-launches`.
+    log `prune-launches`. The same pass removes up to 200 notes in `spore-start-notes/`
+    that are over 30 days old and have no remaining launch records for their attempt.
   - `child-runs/`: 30 days after mtime (if processes gone or no launch record), up to 200 per nudge.
     Errors log `prune-child-runs`.
   - `cleanup-runs/`: 90 days, up to 200 per nudge. Errors log `prune-cleanup-runs`.
