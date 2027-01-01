@@ -507,8 +507,9 @@ Job attempts record `requests.lead = "job-<name>"` and are hidden from lead-faci
 #### Command trigger runtime
 
 - Runs `command` directly (no shell) with closed stdin, only `PATH`, `HOME` and `LANG` in its
-  environment, a 30-second timeout and a 1 MiB stdout cap (stderr tail capped at 512 bytes; up to
-  200 characters appear in the error message).
+  environment, a 30-second timeout and a 1 MiB stdout cap (last 8 KiB of stderr kept; up to
+  200 printable characters from the end appear in the error message, prefixed with `…` when cut,
+  or the beginning of the last line when that line alone exceeds the limit).
 - Must print a UTF-8 JSON array of objects, each with a unique non-empty printable string `"id"`
   (`NaN` and `Infinity` are rejected).
 - Due trigger jobs run after cron schedules within a shared 60-second per-tick budget, ordered
