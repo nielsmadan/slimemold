@@ -23,6 +23,7 @@ from slimemold.diagnostics.health import (
     Observations,
     document,
     launchd_state,
+    start_record_warnings,
     unreadable,
 )
 from slimemold.diagnostics.selfcheck import attempt, config_parses, jobs_loaded, store_opens
@@ -180,6 +181,7 @@ def run_health(args: argparse.Namespace) -> int:
                 config_path, home, uid=uid, require_protected=True
             ).tick_interval_secs
     restarts = read_restart_evidence(path.parent, now)
+    noted.extend(start_record_warnings(path.parent, page.records, now, interval_secs=interval_secs))
     needs_pause_check = (
         launchd.supervised
         and launchd.warning is None

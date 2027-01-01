@@ -436,6 +436,21 @@ def managed_agents(existing: str) -> Mapping[str, object]:
     return {name: entry for name, entry in agents.items() if isinstance(entry, dict)}
 
 
+def rendered_wake_agents(bellhop_config: Path) -> frozenset[str]:
+    try:
+        if bellhop_config.is_symlink():
+            return frozenset()
+        raw = bellhop_config.read_bytes().decode("utf-8")
+        entries = managed_agents(raw)
+    except (OSError, ValueError):
+        return frozenset()
+    return frozenset(
+        name
+        for name, entry in entries.items()
+        if isinstance(entry, dict) and isinstance(entry.get("wake_command"), list)
+    )
+
+
 def gone_folder_name(name: str, now: float) -> str:
     return f"{name}-{time.strftime('%Y%m%dT%H%M%S', time.gmtime(now))}"
 

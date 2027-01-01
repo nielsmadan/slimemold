@@ -31,10 +31,10 @@ from slimemold.runtime.layout import Agent
 from slimemold.runtime.self_exit import Process
 from slimemold.runtime.store import NAME as HISTORY
 from slimemold.runtime.store import events_after
-from slimemold.scheduler.clock_io import Services
+from slimemold.scheduler.clock_io import DeferredStart, Services
 from slimemold.scheduler.journal import Intent, Journal, tick_lock
 from slimemold.scheduler.schedule import Cron, Job, Slot
-from slimemold.scheduler.tick import TickExpired
+from slimemold.scheduler.tick import Dispatch, TickExpired, Work
 from slimemold.sessions import terminal
 
 NOW = int(time.time() // 60)
@@ -1188,3 +1188,51 @@ def test_a_session_that_exits_as_the_pause_comes_is_started_after_it(town: Town)
     town.installed.marker.unlink()
     assert main(["tick", "--as-clock", "--apply"]) == 0
     assert town.agents["alder"][0] == "new-alder" and town.wire.launched() == ["alder"]
+
+
+def test_restart_records_deferred_start_without_counting_as_failure(
+    town: Town, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls: list[int] = []
+    orig_reconcile = Dispatch.reconcile
+
+    def fake_reconcile(self: Dispatch, *args: object, **kwargs: object) -> object:
+        calls.append(1)
+        if len(calls) <= 4:
+            raise DeferredStart("usage limit", reason="usage_limit")
+        return orig_reconcile(self, *args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(Dispatch, "reconcile", fake_reconcile)
+    town.down("alder")
+    assert main(["restart", "alder", "--apply"]) == 0
+    # DeferredStart must not trip START_TRIES (3); all 4 deferred tries run before succeeding.
+    assert len(calls) >= 5
+    assert town.results() == {"alder": "started"}
+
+
+def test_check_once_records_deferred_not_error_on_deferred_start() -> None:
+    logged: list[tuple[Slot, object]] = []
+    finished: list[tuple[str, str, str | None]] = []
+
+    class StubDispatch:
+        def reconcile(self, *_a: object, **_kw: object) -> object:
+            raise DeferredStart("busy", reason="start_in_progress")
+
+    class StubLog:
+        def slot(self, slot: Slot, outcome: object) -> None:
+            logged.append((slot, outcome))
+
+    class StubGroup:
+        dispatch = StubDispatch()
+        desk = SimpleNamespace(console=SimpleNamespace(now=lambda: 100.0))
+        log = StubLog()
+
+        def finish(self, agent: str, status: str, reason: str | None) -> None:
+            finished.append((agent, status, reason))
+
+    slot = Slot(Job("alder", "launch", Cron.parse("* * * * *")), 10)
+    work = Work(slot, Intent("launch", None))
+    restart.check_once(StubGroup(), work)  # type: ignore[arg-type]
+    assert len(logged) == 1
+    assert logged[0][1].status == "deferred"  # type: ignore[attr-defined]
+    assert finished == [("alder", "not back", "busy")]

@@ -20,7 +20,7 @@ from uuid import UUID
 
 from slimemold.config import service_policy
 from slimemold.config.sync import load_settings
-from slimemold.runtime import callboard_routes
+from slimemold.runtime import callboard_routes, start_record
 from slimemold.runtime.bindings import binding_store, require_binding_schema
 from slimemold.runtime.launch_records import Kind, clock_directory, state_home
 from slimemold.runtime.layout import Agent, load_agents, valid_name
@@ -1655,6 +1655,16 @@ def verified_start(
     if running is None:
         return None
     session, reach = tmux_session(binding, {place.socket: listed}, running)
+    if session is not None:
+        config_home = Path(
+            env.get("XDG_CONFIG_HOME") or service_policy.account_home(env) / ".config"
+        )
+        cause = start_record.resolve_cause(
+            service_policy.start_state_dir(config_home / "slimemold/config.toml", env),
+            name,
+            cause,
+            session_id=session,
+        )
     return Verified((place.socket, session), cause) if reach and session else None
 
 

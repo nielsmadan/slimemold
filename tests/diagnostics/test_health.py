@@ -13,7 +13,10 @@ from slimemold.config import clock_service
 from slimemold.config.clock_install import ClockInstallation, MultipleClockAgentsError
 from slimemold.config.service_policy import StartDecision
 from slimemold.diagnostics.health import DAY, JOBS, Launchd, Observations, document, launchd_state
+from slimemold.runtime import start_record
 from slimemold.runtime._build import Build
+from slimemold.runtime.leftover_sessions import Generation
+from slimemold.runtime.start_record import StartRecord
 from slimemold.runtime.store import NAME, Entry, Record, append, connect, window
 from slimemold.scheduler.journal import Intent, Journal
 from slimemold.scheduler.schedule import WINDOW, Cron, Job, Slot, recovery_deadline
@@ -1826,3 +1829,256 @@ def test_supervised_conflict_error_and_held_lanes_surface_in_health() -> None:
     assert tick["healthy"] is False
     assert "supervisor conflict:" in tick["reason"]
     assert nudge["healthy"] is True
+
+
+def test_health_reports_managed_start_warnings_and_clears_resolved_events(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    now = int(time.time())
+    sock_path = str(tmp_path / "claude-stuck.tmux")
+    record_service_runs(tmp_path / NAME)
+    starts = start_record.starts_dir(tmp_path)
+    starts.mkdir(mode=0o700, parents=True)
+    bad = starts / "bad.json"
+    bad.write_text("{corrupt", encoding="utf-8")
+    bad.chmod(0o600)
+    stuck = starts / "stuck.json"
+    start_record.save(
+        tmp_path,
+        StartRecord(
+            agent="stuck",
+            attempt_id="att-stuck",
+            state="opening",
+            source="clock",
+            harness="claude",
+            created_at=now - 300,
+            deadline=now - 60,
+            updated_at=now - 300,
+            socket=sock_path,
+            tmux_server=Generation(200, now - 300),
+        ),
+    )
+    start_record.save(
+        tmp_path,
+        StartRecord(
+            agent="restarted",
+            attempt_id="att-live",
+            state="live",
+            source="manual",
+            harness="claude",
+            created_at=now - 5,
+            deadline=now + 115,
+            updated_at=now - 5,
+            session_id="sess-live",
+        ),
+    )
+    start_record.save(
+        tmp_path,
+        StartRecord(
+            agent="relapsed",
+            attempt_id="att-old",
+            state="live",
+            source="manual",
+            harness="claude",
+            created_at=now - 40,
+            deadline=now + 80,
+            updated_at=now - 40,
+            session_id="sess-old",
+        ),
+    )
+    start_record.save(
+        tmp_path,
+        StartRecord(
+            agent="same_second",
+            attempt_id="att-same",
+            state="live",
+            source="manual",
+            harness="claude",
+            created_at=now - 20,
+            deadline=now + 100,
+            updated_at=now - 20,
+            session_id="sess-same",
+        ),
+    )
+    save(
+        tmp_path / NAME,
+        [
+            Entry(
+                now - 20,
+                "tick-1",
+                None,
+                "event",
+                {
+                    "event": "managed-start",
+                    "at": now - 20,
+                    "agent": "same_second",
+                    "status": "deferred",
+                    "reason": "binding_unclear",
+                    "message": "same second as live record",
+                    "path": str(starts / "same_second.json"),
+                },
+            ),
+            Entry(
+                now - 20,
+                "tick-1",
+                None,
+                "event",
+                {
+                    "event": "managed-start",
+                    "at": now - 20,
+                    "agent": "restarted",
+                    "status": "deferred",
+                    "reason": "binding_unclear",
+                    "message": "cleared by live record",
+                    "path": str(starts / "restarted.json"),
+                },
+            ),
+            Entry(
+                now - 20,
+                "tick-1",
+                None,
+                "event",
+                {
+                    "event": "managed-start",
+                    "at": now - 20,
+                    "agent": "relapsed",
+                    "status": "deferred",
+                    "reason": "binding_unclear",
+                    "message": "newer than live record",
+                    "path": str(starts / "relapsed.json"),
+                },
+            ),
+            Entry(
+                now - 30,
+                "tick-1",
+                None,
+                "event",
+                {
+                    "event": "managed-start",
+                    "at": now - 30,
+                    "agent": "unstopped",
+                    "status": "deferred",
+                    "reason": "terminal_stop_unverified",
+                    "message": "tmux did not exit",
+                    "path": str(starts / "unstopped.json"),
+                },
+            ),
+            Entry(
+                now - 25,
+                "tick-1",
+                None,
+                "event",
+                {
+                    "event": "managed-start",
+                    "at": now - 25,
+                    "agent": "unclear",
+                    "status": "deferred",
+                    "reason": "binding_unclear",
+                    "message": "ambiguous binding",
+                    "path": str(starts / "unclear.json"),
+                },
+            ),
+            Entry(
+                now - 20,
+                "tick-1",
+                None,
+                "event",
+                {
+                    "event": "managed-start",
+                    "at": now - 20,
+                    "agent": "fixed",
+                    "status": "deferred",
+                    "reason": "binding_unclear",
+                    "message": "old issue",
+                },
+            ),
+            Entry(
+                now - 10,
+                "tick-2",
+                None,
+                "event",
+                {
+                    "event": "managed-start",
+                    "at": now - 10,
+                    "agent": "fixed",
+                    "status": "settled",
+                },
+            ),
+        ],
+    )
+
+    code, result = health(tmp_path, capsys)
+    assert code == 0
+    warnings = result["warnings"]
+    assert isinstance(warnings, list)
+    assert any(str(bad) in w and "unreadable" in w for w in warnings)
+    assert any(str(stuck) in w and "tmux_server=200:" in w and sock_path in w for w in warnings)
+    assert any("terminal_stop_unverified" in w and "unstopped.json" in w for w in warnings)
+    assert any("binding_unclear" in w and "unclear.json" in w for w in warnings)
+    assert any("binding_unclear" in w and "relapsed.json" in w for w in warnings)
+    assert any("binding_unclear" in w and "same_second.json" in w for w in warnings)
+    assert all("restarted.json" not in w for w in warnings)
+    assert all("fixed.json" not in w for w in warnings)
+
+
+def test_health_warns_when_starts_dir_is_symlink(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    record_service_runs(tmp_path / NAME)
+    other = tmp_path / "other"
+    other.mkdir()
+    (tmp_path / "starts").symlink_to(other, target_is_directory=True)
+    code, result = health(tmp_path, capsys)
+    assert code == 0
+    warnings = result["warnings"]
+    assert isinstance(warnings, list)
+    assert any("managed start directory is a symlink" in w for w in warnings)
+
+
+def test_health_warns_on_requests_dir_symlink_unreadable_and_stuck(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    now = int(time.time())
+    record_service_runs(tmp_path / NAME)
+    start_record.starts_dir(tmp_path).mkdir(mode=0o700, parents=True)
+    req_dir = start_record.requests_dir(tmp_path)
+    req_dir.mkdir(mode=0o700)
+    bad = req_dir / "bad.json"
+    bad.write_text('{"state": []}', encoding="utf-8")
+    bad.chmod(0o600)
+    start_record.save_request(
+        tmp_path,
+        StartRecord(
+            agent="stuck",
+            attempt_id="req-stuck",
+            state="requested",
+            source="wake",
+            harness="claude",
+            created_at=now - 800,
+            deadline=now - 50,
+            updated_at=now - 800,
+            for_wake=True,
+            sandboxed_request=True,
+        ),
+    )
+    code, result = health(tmp_path, capsys)
+    assert code == 0
+    warnings = result["warnings"]
+    assert isinstance(warnings, list)
+    assert any("managed start request unreadable" in w and "bad.json" in w for w in warnings)
+    assert any(
+        "managed start request stuck past deadline" in w and "stuck.json" in w for w in warnings
+    )
+
+    # Symlinked .requests dir warns without raising.
+    for p in list(req_dir.iterdir()):
+        p.unlink()
+    req_dir.rmdir()
+    other = tmp_path / "other"
+    other.mkdir()
+    req_dir.symlink_to(other, target_is_directory=True)
+    code2, result2 = health(tmp_path, capsys)
+    assert code2 == 0
+    warnings2 = result2["warnings"]
+    assert isinstance(warnings2, list)
+    assert any("managed start requests directory is a symlink" in w for w in warnings2)

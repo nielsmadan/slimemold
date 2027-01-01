@@ -16,7 +16,6 @@ from slimemold.fleet_cycle import (
     cycle_request_start,
     restart_record,
 )
-from slimemold.runtime.bindings import binding_store
 from slimemold.runtime.events import printable
 from slimemold.runtime.layout import load_agents
 from slimemold.runtime.store import (
@@ -79,12 +78,8 @@ def attach_started(agent: str, ready: terminal.Ready) -> terminal.Place:
     gate = _common.hand_gate(paths, policy)
     if reason := gate.refusal(paused=False):
         raise attach_start.Stop(attach_start.gate_code(gate.typed, gate.caller, gate.pause), reason)
-    yours, clocks = binding_store(os.environ), binding_store(paths.env)
-    if yours.resolve() != clocks.resolve():
-        raise _common.Refused(
-            f"this shell reads Bellhop's sessions from {yours}, but the clock starts agents "
-            f"through {clocks}; run attach without a different HOME or XDG_STATE_HOME"
-        )
+    if reason := _common.state_store_mismatch(os.environ, paths.env, command="attach"):
+        raise _common.Refused(reason)
     clock = _common.attach_services(paths, policy, agent)
     with _common.cycle_lock(paths):
         if cycle_request_start.pending(paths.state_dir):

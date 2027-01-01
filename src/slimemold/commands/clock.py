@@ -14,9 +14,10 @@ from slimemold.commands import common as _common
 from slimemold.commands import cycle as _cycle
 from slimemold.commands import poll as _poll
 from slimemold.commands import providers as _providers
+from slimemold.commands import start as _start
 from slimemold.config import recipient_list, service_policy
 from slimemold.config.sync import Settings as SyncSettings
-from slimemold.config.sync import load_settings
+from slimemold.config.sync import load_settings, rendered_wake_agents
 from slimemold.diagnostics import (
     usage_config,
 )
@@ -53,6 +54,26 @@ from slimemold.watches import scheduler as watches_scheduler
 from slimemold.watches import store as watches_store
 
 
+def _run_managed_starts(
+    config: Path,
+    paths: _common.ClockPaths,
+    settings: SyncSettings,
+    *,
+    is_service: bool,
+    sink: Sink,
+) -> None:
+    try:
+        _start.tick_managed_starts(
+            config,
+            paths,
+            settings,
+            is_service=is_service,
+            sink=sink,
+        )
+    except Exception as exc:  # noqa: BLE001
+        _common.to_stderr(json.dumps(_common.error_event("managed-starts", exc)))
+
+
 def _run_attached_idle(config: Path, paths: _common.ClockPaths, *, apply: bool, sink: Sink) -> None:
     try:
         attached_idle.tick_attached_idle(
@@ -64,6 +85,17 @@ def _run_attached_idle(config: Path, paths: _common.ClockPaths, *, apply: bool, 
         )
     except Exception as exc:  # noqa: BLE001
         _common.to_stderr(json.dumps(_common.error_event("attached-idle", exc)))
+
+
+def _check_tick_apply_stores(
+    config: Path, paths: _common.ClockPaths, settings: SyncSettings
+) -> None:
+    if (paths.config_home / "bellhop/config.toml").resolve() != settings.bellhop_config.resolve():
+        raise ValueError("bellhop_config does not match the current bellhop instance")
+    if rendered_wake_agents(settings.bellhop_config) and (
+        reason := _common.config_state_mismatch(config, paths.env, command="tick")
+    ):
+        raise ValueError(reason)
 
 
 def run_tick(
@@ -87,14 +119,21 @@ def run_tick(
             recipients = recipient_list.permitted(config, settings, policy)
             if not recipients:
                 raise ValueError("no configured clock_recipients allowed by installed policy")
-        if (
-            args.apply
-            and (paths.config_home / "bellhop/config.toml").resolve()
-            != settings.bellhop_config.resolve()
-        ):
-            raise ValueError("bellhop_config does not match the current bellhop instance")
-    services = Services(paths.env, recipients, config.parent)
     if args.apply and settings is not None:
+        _check_tick_apply_stores(config, paths, settings)
+    services = Services(
+        paths.env,
+        recipients,
+        config.parent,
+        start_managed=(
+            _start.make_managed_starter(paths, config, is_service=policy is not None)
+            if settings is not None
+            else _start.refuse_managed_schedule(paths.config_home / "bellhop/config.toml")
+        ),
+        state_dir=service_policy.start_state_dir(config, paths.env),
+    )
+    if args.apply and settings is not None:
+        _run_managed_starts(config, paths, settings, is_service=policy is not None, sink=sink)
         returned, automatic = _providers.return_from_outage(
             paths, settings, services, config.parent, sink
         )

@@ -261,3 +261,71 @@ def test_utc_timestamp_formatting_and_parsing() -> None:
     for bad in ("2025-12-31T18:00:30+01:00", "2025-12-31T18:00:30", "nope"):
         with pytest.raises(ValueError):
             start_record.parse_utc(bad)
+
+
+def test_validate_record_rejects_unhashable_field_types() -> None:
+    base = json.loads(start_record.encode(_record()))
+    for field in ("agent", "state", "source", "harness"):
+        with pytest.raises(ValueError):
+            start_record.decode(json.dumps({**base, field: []}))
+
+
+def test_request_storage_and_resolve_cause(tmp_path: Path) -> None:
+    live = _record(
+        state="live", session_id="sess-1", attempt_id="att-live", cause="schedule demo:1"
+    )
+    start_record.save(tmp_path, live)
+    req = _record(
+        state="requested",
+        attempt_id="req-1",
+        sandboxed_request=True,
+        starter=None,
+        cause="wake",
+    )
+    start_record.save_request(tmp_path, req)
+    assert start_record.load(tmp_path, "demo") == live
+    assert start_record.load_request(tmp_path, "demo") == req
+    assert list(start_record.starts_dir(tmp_path).glob("*.json")) == [
+        start_record.record_path(tmp_path, "demo")
+    ]
+    assert (
+        start_record.resolve_cause(tmp_path, "demo", "start att-live", session_id="sess-1")
+        == "schedule demo:1"
+    )
+    assert (
+        start_record.resolve_cause(tmp_path, "demo", "start other", session_id="sess-1")
+        == "start other"
+    )
+    assert (
+        start_record.resolve_cause(tmp_path, "demo", "start att-live", session_id="other")
+        == "start att-live"
+    )
+    assert (
+        start_record.resolve_cause(tmp_path, "demo", "attach abc", session_id="sess-1")
+        == "attach abc"
+    )
+    assert (
+        start_record.resolve_cause(tmp_path, "demo", None, session_id="sess-1") == "schedule demo:1"
+    )
+
+    start_record.save(
+        tmp_path,
+        _record(state="failed", attempt_id="att-fail", reason="crashed", cause="schedule demo:2"),
+    )
+    assert (
+        start_record.resolve_cause(tmp_path, "demo", "start att-fail", failed=True)
+        == "schedule demo:2"
+    )
+    assert start_record.resolve_cause(tmp_path, "demo", "start other", failed=True) == "start other"
+
+    start_record.remove_request(tmp_path, "demo")
+    assert start_record.load_request(tmp_path, "demo") is None
+
+    other = tmp_path / "other"
+    other.mkdir()
+    start_record.requests_dir(tmp_path).rmdir()
+    start_record.requests_dir(tmp_path).symlink_to(other, target_is_directory=True)
+    with pytest.raises(ValueError, match="symlink"):
+        start_record.load_request(tmp_path, "demo")
+    with pytest.raises(ValueError, match="symlink"):
+        start_record.save_request(tmp_path, req)

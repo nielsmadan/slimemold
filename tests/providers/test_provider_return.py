@@ -22,7 +22,7 @@ from slimemold.providers.provider_plan import outage_object, outage_summary
 from slimemold.providers.provider_record import NAME, Record, load, save
 from slimemold.providers.provider_return import Side, Sides, after_return
 from slimemold.runtime.layout import load_agents
-from slimemold.scheduler.clock_io import ServiceError, Services
+from slimemold.scheduler.clock_io import DeferredStart, ServiceError, Services
 
 __all__ = ["switch", "this_minute", "town"]
 
@@ -481,3 +481,17 @@ def test_put_back_refuses_when_wake_command_disagrees_in_either_direction(
         provider_return.put_back(switch.directory, bellhop, lambda: 3000.0, lambda _n: {})
     assert bellhop.read_text(encoding="utf-8") == before_bellhop
     assert (switch.directory / NAME).read_text(encoding="utf-8") == before_record
+
+
+def test_provider_return_logs_deferred_instead_of_starting_on_deferred_start(
+    away: Switch, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def deferred(*_a: object, **_kw: object) -> None:
+        raise DeferredStart("already starting", reason="start_in_progress")
+
+    monkeypatch.setattr(Services, "request_start", deferred)
+    away.town.down("cedar")
+    time_is_over(away, "anthropic")
+    assert main(TICK) == 0
+    assert events(away.town).count(("deferred", "cedar")) == 1
+    assert ("starting", "cedar") not in events(away.town)

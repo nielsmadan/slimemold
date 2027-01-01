@@ -309,6 +309,29 @@ first check), `standards`, `projects`, and `problems`.
 
 See [Housekeeping](housekeeping.md#project-standards-in-full).
 
+## `start --json`
+
+Returns one JSON object describing the outcome of `slimemold start` (`--wake` always prints JSON and
+exits `0`).
+
+| Field | Type | Null / omitted | Meaning |
+| --- | --- | --- | --- |
+| `schema_version` | integer | never | `1` |
+| `outcome` | string | never | `"started"`, `"already_running"`, `"deferred"`, or `"failed"` |
+| `request_id` | string | omitted unless `--wake` | Request ID echoed from Bellhop's wake input |
+| `attempt_id` | string | `started`; optional on non-`--wake` `deferred` | Start attempt identifier |
+| `deadline` | string | `started` only | UTC RFC 3339 startup deadline |
+| `session_id` | string | `already_running`; non-`--wake` `started` with `--wait` | Bound session ID |
+| `retry_at` | string | `deferred` only | UTC RFC 3339 retry time (capped at 15 minutes) |
+| `reason` | string | `failed`, and non-`--wake` `deferred` | Fixed machine-readable reason code (e.g. `start_in_progress`, `sandboxed_queued`, `config_out_of_sync`) |
+| `message` | string | `failed`, and non-`--wake` `deferred` | Short explanation |
+
+If a `started` attempt passes its deadline before the reply is formatted (without `session_id`),
+the output switches `outcome` to `"deferred"` with `retry_at` (and non-`--wake` adds `reason:
+"start_in_progress"`, `message`, and `attempt_id` when present). Direct exit codes: `0`
+(`started` / `already_running`), `75` (`deferred`), `1` (`failed`), `2` (usage error). See
+[Agents](agents.md#managed-start).
+
 ## `waiting`
 
 All `waiting` subcommands emit one JSONL object per event (with `event` set to `"waiting-refresh"`,

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import errno
 import json
 import os
 import secrets
@@ -8,7 +9,7 @@ import subprocess
 import time
 from collections.abc import Callable, Mapping
 from contextlib import suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Literal, Protocol
 from uuid import uuid4
@@ -394,7 +395,11 @@ class StartReply:
         if request_id is not None:
             payload["request_id"] = request_id
         if self.outcome == "started":
-            if now is not None and (self.deadline is None or self.deadline <= now):
+            if (
+                self.session_id is None
+                and now is not None
+                and (self.deadline is None or self.deadline <= now)
+            ):
                 payload["outcome"] = "deferred"
                 payload["retry_at"] = format_utc(capped_retry(None, now, ACTIVE_POLL_RETRY_SECONDS))
                 if not wake:
@@ -405,6 +410,8 @@ class StartReply:
                 return payload
             payload["attempt_id"] = self.attempt_id
             payload["deadline"] = format_utc(self.deadline or 0)
+            if self.session_id is not None and not wake:
+                payload["session_id"] = self.session_id
         elif self.outcome == "already_running":
             payload["session_id"] = self.session_id
         elif self.outcome == "deferred":
@@ -1081,29 +1088,6 @@ def _active_reply(record: StartRecord, effective: int, now: int, *, wake: bool) 
     )
 
 
-def _settle_sandbox_record(
-    target: StartTarget, existing: StartRecord, effective: int, now: int
-) -> tuple[StartRecord, StartReply | None]:
-    if now < effective:
-        until = min(effective, now + max(1, target.tick_interval_secs))
-        return existing, _deferred(
-            capped_retry(until, now),
-            "start_in_progress",
-            f"sandboxed start request {existing.attempt_id} waits for the clock",
-            attempt_id=existing.attempt_id,
-        )
-    saved = _save_settled(
-        target,
-        existing,
-        now,
-        state="failed",
-        reason="request_expired",
-        message="sandboxed request expired",
-        sandboxed_request=True,
-    )
-    return saved, None
-
-
 def _settle_with_process_check(
     ctx: _StartCtx, existing: StartRecord, effective: int, *, wake: bool
 ) -> tuple[StartRecord | None, StartReply | None]:
@@ -1157,9 +1141,18 @@ def settle_existing(
     now = ctx.now()
     if not is_active(existing):
         return existing, None
-    effective = effective_deadline(existing, target.tick_interval_secs, now)
     if existing.state == "requested" and existing.sandboxed_request:
-        return _settle_sandbox_record(target, existing, effective, now)
+        saved = _save_settled(
+            target,
+            existing,
+            now,
+            state="failed",
+            reason="request_expired",
+            message="legacy sandboxed request settled",
+            sandboxed_request=True,
+        )
+        return saved, None
+    effective = effective_deadline(existing, target.tick_interval_secs, now)
     return _settle_with_process_check(ctx, existing, effective, wake=wake)
 
 
@@ -1493,31 +1486,26 @@ def _attach_finisher(
     return reply
 
 
-def _store_sandbox_request(
-    ctx: _StartCtx, existing: StartRecord | None, spec: _StartSpec
-) -> StartReply:
+def _store_sandbox_request(ctx: _StartCtx, spec: _StartSpec) -> StartReply:
     now = ctx.now()
     attempt_id = ctx.deps.new_attempt_id()
     deadline = sandbox_request_deadline(now, ctx.target.tick_interval_secs)
-    record = begin_record(
-        existing,
-        StartRecord(
-            agent=ctx.target.agent,
-            attempt_id=attempt_id,
-            state="requested",
-            source=spec.source,
-            harness=ctx.target.harness,
-            created_at=now,
-            deadline=deadline,
-            updated_at=now,
-            request_id=spec.request_id,
-            cause=spec.cause,
-            for_wake=spec.wake_mode,
-            sandboxed_request=True,
-        ),
+    record = StartRecord(
+        agent=ctx.target.agent,
+        attempt_id=attempt_id,
+        state="requested",
+        source=spec.source,
+        harness=ctx.target.harness,
+        created_at=now,
+        deadline=deadline,
+        updated_at=now,
+        request_id=spec.request_id,
+        cause=spec.cause,
+        for_wake=spec.wake_mode,
+        sandboxed_request=True,
     )
     try:
-        start_record.save(ctx.target.state_dir, record)
+        start_record.save_request(ctx.target.state_dir, record)
     except (OSError, ValueError) as exc:
         return _defer_unavailable(
             ctx.now(), "sandbox_store_unavailable", str(exc) or type(exc).__name__
@@ -1559,7 +1547,7 @@ def _open_after_policy(
         )
         if hold is not None:
             return _policy_reply(hold, ctx.now()), None
-        return _store_sandbox_request(ctx, existing, spec), None
+        return _store_sandbox_request(ctx, spec), None
     view = ctx.deps.bellhop.view(ctx.target.agent, ctx.budget.call_timeout())
     now = ctx.now()
     if (blocked := _view_blocker(view, now)) is not None:
@@ -1616,9 +1604,10 @@ def _run_locked_start(
             exc, permanent_reason="record_unreadable", transient_reason="storage_unavailable"
         )
         msg = f"start record is unreadable: {exc}"
-        return (
-            _failed(reason, msg) if permanent else _defer_unavailable(ctx.now(), reason, msg)
-        ), None
+        if permanent and not spec.wake_mode:
+            return _failed(reason, msg), None
+        retry = DEFAULT_RETRY_SECONDS if permanent else UNAVAILABLE_RETRY_SECONDS
+        return _deferred(capped_retry(None, ctx.now(), retry), reason, msg), None
     if existing is not None and is_active(existing):
         existing, active_reply = settle_existing(
             ctx.target, existing, ctx.deps, ctx.budget, wake=spec.wake_mode
@@ -1626,6 +1615,28 @@ def _run_locked_start(
         if active_reply is not None:
             return active_reply, None
     return _open_after_policy(ctx, existing, spec)
+
+
+def _read_request_id(state_dir: Path, agent: str) -> str | None:
+    with suppress(OSError, ValueError, RecursionError):
+        req = start_record.load_request(state_dir, agent)
+        return req.attempt_id if req is not None else None
+    return None
+
+
+def _remove_request_quietly(state_dir: Path, agent: str) -> None:
+    with suppress(OSError, ValueError):
+        start_record.remove_request(state_dir, agent)
+
+
+def _retire_request_if_same(target: StartTarget, expected_attempt_id: str) -> None:
+    with (
+        suppress(StartBusyError, OSError, ValueError, RecursionError),
+        start_record.start_lock(target.state_dir, target.agent, wait=LOCK_WAIT_SECONDS),
+    ):
+        current = start_record.load_request(target.state_dir, target.agent)
+        if current is not None and current.attempt_id == expected_attempt_id:
+            start_record.remove_request(target.state_dir, target.agent)
 
 
 def start_permanent(  # noqa: PLR0913
@@ -1638,12 +1649,14 @@ def start_permanent(  # noqa: PLR0913
     for_slot: str | None = None,
     cycle_id: str | None = None,
     wait: bool = False,
+    budget_seconds: float = DEFAULT_CALL_BUDGET_SECONDS,
 ) -> StartReply:
     wake_mode = wake_request is not None
+    span = max(0.0, min(DEFAULT_CALL_BUDGET_SECONDS, budget_seconds))
     wall_limit = (
         wake_request.deadline - WAKE_REPLY_RESERVE_SECONDS
         if wake_request is not None
-        else deps.wall() + DEFAULT_CALL_BUDGET_SECONDS
+        else deps.wall() + span
     )
     ctx = _StartCtx(target, deps, _budget(deps, wall_limit))
     effective_source: StartSource = "wake" if wake_mode else source
@@ -1665,15 +1678,22 @@ def start_permanent(  # noqa: PLR0913
     )
     if ctx.budget.remaining() <= 0:
         return _defer_unavailable(ctx.now(), "timeout", "wake request deadline has already passed")
+    prior_request_id: str | None = None
     launched: tuple[StartRecord, OwnedHandle] | None = None
     try:
         lock_wait = min(LOCK_WAIT_SECONDS, ctx.budget.remaining())
         with start_record.start_lock(target.state_dir, target.agent, wait=lock_wait):
             reply, launched = _run_locked_start(ctx, spec)
             if launched is None:
+                if reply.outcome == "already_running":
+                    _remove_request_quietly(target.state_dir, target.agent)
                 return reply
             if not wait:
-                return _attach_finisher(ctx, launched[0], launched[1], reply)
+                final = _attach_finisher(ctx, launched[0], launched[1], reply)
+                if final.outcome in ("started", "already_running"):
+                    _remove_request_quietly(target.state_dir, target.agent)
+                return final
+            prior_request_id = _read_request_id(target.state_dir, target.agent)
     except StartBusyError:
         return _deferred(
             capped_retry(None, ctx.now(), BUSY_RETRY_SECONDS),
@@ -1681,7 +1701,19 @@ def start_permanent(  # noqa: PLR0913
             f"another start holds the lock for {target.agent}",
         )
     opened, handle = launched
-    return finish_attempt(target, opened.attempt_id, handle.pane_pid, handle.server_pid, deps)
+    finished = finish_attempt(target, opened.attempt_id, handle.pane_pid, handle.server_pid, deps)
+    if finished.outcome in ("started", "already_running") and prior_request_id is not None:
+        _retire_request_if_same(target, prior_request_id)
+    return (
+        StartReply(
+            "started",
+            attempt_id=opened.attempt_id,
+            deadline=opened.deadline,
+            session_id=finished.session_id,
+        )
+        if finished.outcome == "already_running" and finished.session_id is not None
+        else finished
+    )
 
 
 def _session_in_terminal(
@@ -1985,28 +2017,36 @@ def finish_attempt(
     return _poll_finish(target, record, pane_pid, server_pid, deps)
 
 
-def _refuse_requested(ctx: _StartCtx, record: StartRecord, reason: str, message: str) -> StartReply:
-    _save_settled(
-        ctx.target,
-        record,
-        ctx.now(),
-        state="failed",
-        reason=reason,
-        message=message,
-        sandboxed_request=True,
-    )
-    return _failed(reason, message)
+def _expire_request(ctx: _StartCtx) -> StartReply:
+    with suppress(OSError, ValueError):
+        start_record.remove_request(ctx.target.state_dir, ctx.target.agent)
+    return _failed("request_expired", "sandboxed request expired")
+
+
+def _touch_request(state_dir: Path, record: StartRecord, now: int) -> None:
+    if now > record.updated_at:
+        with suppress(OSError, ValueError):
+            start_record.save_request(state_dir, replace(record, updated_at=now))
 
 
 def _launch_fulfilled(ctx: _StartCtx, record: StartRecord) -> StartReply:
     starter = _current_generation(ctx.deps, ctx.budget.call_timeout())
     now = ctx.now()
     if starter is None:
+        _touch_request(ctx.target.state_dir, record, now)
         return _defer_unavailable(
             now, "process_table_unavailable", "could not identify the clock process"
         )
     if now >= effective_deadline(record, ctx.target.tick_interval_secs, now):
-        return _refuse_requested(ctx, record, "request_expired", "sandboxed request expired")
+        return _expire_request(ctx)
+    open_timeout = ctx.budget.action_timeout(reserve=CLEANUP_AND_REPLY_RESERVE_SECONDS)
+    if open_timeout < MIN_OPEN_SECONDS:
+        _touch_request(ctx.target.state_dir, record, now)
+        return _defer_unavailable(
+            now,
+            "timeout",
+            "insufficient call budget left to open terminal and reserve cleanup time",
+        )
     session_id = ctx.deps.new_session_id() if ctx.target.harness in ("claude", "pi") else None
     pre = begin_record(
         None,
@@ -2029,69 +2069,117 @@ def _launch_fulfilled(ctx: _StartCtx, record: StartRecord) -> StartReply:
     )
     start_record.save(ctx.target.state_dir, pre)
     reply, launched = _announce_and_launch(ctx, pre, cycle_id=None, wake_mode=True)
-    return reply if launched is None else _attach_finisher(ctx, launched[0], launched[1], reply)
+    final = reply if launched is None else _attach_finisher(ctx, launched[0], launched[1], reply)
+    if final.outcome in ("started", "already_running", "failed"):
+        _remove_request_quietly(ctx.target.state_dir, ctx.target.agent)
+    else:
+        _touch_request(ctx.target.state_dir, record, ctx.now())
+    return final
 
 
-def _fulfill_locked(ctx: _StartCtx, record: StartRecord) -> StartReply:
-    if (changed := _check_target_unchanged(ctx)) is not None:
-        return changed
+def _settle_before_fulfill(ctx: _StartCtx) -> StartReply | None:
+    try:
+        existing = start_record.load(ctx.target.state_dir, ctx.target.agent)
+    except (OSError, ValueError, RecursionError) as exc:
+        permanent, reason = classify_exception(
+            exc, permanent_reason="record_unreadable", transient_reason="storage_unavailable"
+        )
+        msg = f"start record is unreadable: {exc}"
+        return _deferred(
+            capped_retry(
+                None, ctx.now(), DEFAULT_RETRY_SECONDS if permanent else UNAVAILABLE_RETRY_SECONDS
+            ),
+            reason,
+            msg,
+        )
+    if existing is None or not is_active(existing):
+        return None
+    _updated, active_reply = settle_existing(ctx.target, existing, ctx.deps, ctx.budget, wake=False)
+    return active_reply
+
+
+def _fulfill_after_view(
+    ctx: _StartCtx, record: StartRecord, effective: int, view: Snapshot | str
+) -> StartReply:
+    now = ctx.now()
+    if now >= effective:
+        return _expire_request(ctx)
+    if (blocked := _view_blocker(view, now)) is not None:
+        if blocked.outcome == "already_running":
+            _remove_request_quietly(ctx.target.state_dir, ctx.target.agent)
+        else:
+            _touch_request(ctx.target.state_dir, record, now)
+        return blocked
+    assert not isinstance(view, str)  # noqa: S101
+    hold = ctx.deps.policy(
+        PolicyInput(ctx.target, "wake", None, view, now, ctx.budget, require_recipient=True)
+    )
+    now = ctx.now()
+    if now >= effective:
+        return _expire_request(ctx)
+    if hold is not None:
+        if hold.permanent:
+            _remove_request_quietly(ctx.target.state_dir, ctx.target.agent)
+            return _failed(hold.reason, hold.message or hold.reason)
+        _touch_request(ctx.target.state_dir, record, now)
+        return _deferred(capped_retry(hold.retry_at, now), hold.reason, hold.message)
+    return _launch_fulfilled(ctx, record)
+
+
+def _fulfill_locked(ctx: _StartCtx, record: StartRecord) -> StartReply | None:
     now = ctx.now()
     effective = effective_deadline(record, ctx.target.tick_interval_secs, now)
-    result: StartReply | None = None
-    if now < effective:
-        view_timeout = min(ctx.budget.call_timeout(), max(0.0, float(effective - now)))
-        view = ctx.deps.bellhop.view(ctx.target.agent, view_timeout)
-        now = ctx.now()
-        if now < effective:
-            if (blocked := _view_blocker(view, now)) is not None:
-                if blocked.outcome == "already_running" and blocked.session_id is not None:
-                    _save_settled(
-                        ctx.target, record, now, state="live", session_id=blocked.session_id
-                    )
-                result = blocked
-            else:
-                assert not isinstance(view, str)  # noqa: S101
-                hold = ctx.deps.policy(
-                    PolicyInput(
-                        ctx.target, "wake", None, view, now, ctx.budget, require_recipient=True
-                    )
-                )
-                now = ctx.now()
-                if now < effective:
-                    if hold is not None:
-                        result = (
-                            _refuse_requested(ctx, record, hold.reason, hold.message or hold.reason)
-                            if hold.permanent
-                            else _deferred(
-                                capped_retry(hold.retry_at, now), hold.reason, hold.message
-                            )
-                        )
-                    else:
-                        result = _launch_fulfilled(ctx, record)
-    if result is not None:
-        return result
-    return _refuse_requested(ctx, record, "request_expired", "sandboxed request expired")
+    if now >= effective:
+        return _expire_request(ctx)
+    if (changed := _check_target_unchanged(ctx)) is not None:
+        _touch_request(ctx.target.state_dir, record, ctx.now())
+        return changed
+    if (active := _settle_before_fulfill(ctx)) is not None:
+        _touch_request(ctx.target.state_dir, record, ctx.now())
+        return active
+    with suppress(OSError, ValueError, RecursionError):
+        existing = start_record.load(ctx.target.state_dir, ctx.target.agent)
+        if (
+            existing is not None
+            and existing.state == "live"
+            and existing.created_at >= record.created_at
+        ):
+            _remove_request_quietly(ctx.target.state_dir, ctx.target.agent)
+            return None
+    now = ctx.now()
+    if now >= effective:
+        return _expire_request(ctx)
+    view_timeout = min(ctx.budget.call_timeout(), max(0.0, float(effective - now)))
+    view = ctx.deps.bellhop.view(ctx.target.agent, view_timeout)
+    return _fulfill_after_view(ctx, record, effective, view)
 
 
-def fulfill_requested(target: StartTarget, deps: Deps) -> StartReply | None:
-    ctx = _StartCtx(target, deps, _budget(deps, deps.wall() + DEFAULT_CALL_BUDGET_SECONDS))
+def fulfill_requested(
+    target: StartTarget, deps: Deps, *, budget_seconds: float = DEFAULT_CALL_BUDGET_SECONDS
+) -> StartReply | None:
+    span = max(0.0, min(DEFAULT_CALL_BUDGET_SECONDS, budget_seconds))
+    ctx = _StartCtx(target, deps, _budget(deps, deps.wall() + span))
     try:
         with start_record.start_lock(target.state_dir, target.agent, wait=0.0):
             try:
-                record = start_record.load(target.state_dir, target.agent)
+                record = start_record.load_request(target.state_dir, target.agent)
             except (OSError, ValueError, RecursionError) as exc:
-                permanent, reason = classify_exception(
-                    exc,
-                    permanent_reason="record_unreadable",
-                    transient_reason="storage_unavailable",
+                removable = isinstance(exc, (ValueError, RecursionError)) or (
+                    isinstance(exc, OSError) and exc.errno == errno.ELOOP
                 )
-                msg = f"start record is unreadable: {exc}"
-                return (
-                    _failed(reason, msg)
-                    if permanent
-                    else _defer_unavailable(ctx.now(), reason, msg)
+                if (
+                    removable
+                    and not start_record.starts_dir(target.state_dir).is_symlink()
+                    and not start_record.requests_dir(target.state_dir).is_symlink()
+                ):
+                    with suppress(OSError, ValueError):
+                        start_record.remove_request(target.state_dir, target.agent)
+                return _deferred(
+                    capped_retry(None, ctx.now(), DEFAULT_RETRY_SECONDS),
+                    "request_unreadable",
+                    f"start request is unreadable: {exc}",
                 )
-            if record is None or record.state != "requested" or not record.sandboxed_request:
+            if record is None:
                 return None
             return _fulfill_locked(ctx, record)
     except StartBusyError:
@@ -2127,6 +2215,7 @@ def settle_agent(
 __all__ = [
     "ACTIVE_POLL_RETRY_SECONDS",
     "CLEANUP_AND_REPLY_RESERVE_SECONDS",
+    "DEFAULT_CALL_BUDGET_SECONDS",
     "DEFAULT_STARTUP_SECONDS",
     "DROP_CALLER_VARS",
     "MAX_RETRY_SECONDS",

@@ -604,12 +604,22 @@ def test_with_force_nobody_is_ended_once_the_pause_is_lifted_during_the_wait(
     assert forced_entries(installed) == [("alder", "left alone"), ("birch", "left alone")]
 
 
+@pytest.fixture
+def isolated_caller_pid(monkeypatch: pytest.MonkeyPatch) -> int:
+    pid = 900
+    monkeypatch.setattr(os, "getpid", lambda: pid)
+    return pid
+
+
 def test_without_force_the_same_run_ends_nobody(
-    installed: Installed, staying: Panes, capsys: pytest.CaptureFixture[str]
+    isolated_caller_pid: int,
+    installed: Installed,
+    staying: Panes,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
     assert main(["cycle", "shutdown", "--wait", "90"]) == 3
     assert staying.ran == []
-    assert sorted(installed.table) == [1, 50, 60, 100, 200, os.getpid()]
+    assert sorted(installed.table) == [1, 50, 60, 100, 200, isolated_caller_pid]
     assert not (installed.state / FORCED_NAME).exists()
 
 
