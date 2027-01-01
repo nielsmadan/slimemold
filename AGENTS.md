@@ -231,6 +231,9 @@ installed wheel build. `scripts/migrate_layout.py` converts open branches using
   `tests/conftest.py` puts stand-ins for the harnesses and for `stagedoor`, `callboard`, `bellhop`
   and the other tools Slime Mold runs first on PATH, and a test that calls one fails. Give a test
   its own fake instead. `HOME` is an empty directory unless a test sets it.
+  The fixture also models a missing clock policy, cleanup grant and service config. Set
+  `service_policy.installed_policy` in tests that need a policy, or pass a temporary root to
+  `read_policy` and `cleanup_monitor`. Child processes need their own fixtures.
 - The watchdog never imports or links Slime Mold code. [docs/health-contract.md](docs/health-contract.md)
   is the whole interface between them: a compatible addition keeps `schema_version`, anything else
   raises it, and both sides change together.

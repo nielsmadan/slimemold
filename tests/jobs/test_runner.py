@@ -494,6 +494,82 @@ def test_runner_refuses_retry_when_unpinned_roots_still_live(tmp_path: Path) -> 
     assert calls[0] == 1
 
 
+def test_stale_watcher_cannot_requeue_a_paused_slot(tmp_path: Path) -> None:
+    job = _job()
+    slot = NOW // 60
+    with store.job_transaction(tmp_path, initialize=True) as db:
+        run = store.create_run(
+            db, job=job.name, source="schedule", slot_minute=slot, limit_minutes=5, created_at=NOW
+        )
+        store.save_schedule_state(db, store.ScheduleState(job.name, slot, None, slot))
+
+    def lose_ownership(
+        directory: Path, receipt: str, *_a: object, **_kw: object
+    ) -> StartupProgress:
+        attempt = dispatch.begin_attempt(directory, receipt).id
+        with store.job_transaction(directory, initialize=False) as db:
+            assert store.claim_watcher(db, run.run_id, 999, NOW + 1)
+        return StartupProgress(attempt, service_policy.StartDecision("paused", "maintenance"))
+
+    result = runner.resume_run(
+        tmp_path,
+        run.run_id,
+        {},
+        job=job,
+        config=RunnerConfig(
+            clock=lambda: NOW,
+            own_pid=lambda: OWN_PID,
+            processes=lambda: {OWN_PID: Process(1, STAMP, "watcher")},
+            choose_factory=_choose_factory,
+            advance=lose_ownership,
+        ),
+    )
+    assert result is not None and result.state == "starting" and result.watcher_pid == 999
+    with store.job_transaction(tmp_path, initialize=False, read_only=True) as db:
+        assert store.get_run(db, run.run_id) == result
+        assert store.get_schedule_state(db, job.name) == store.ScheduleState(
+            job.name, slot, None, slot
+        )
+
+
+def test_pause_between_real_failures_preserves_one_trigger_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    job = _job()
+    cfg = RunnerConfig(
+        clock=lambda: NOW,
+        own_pid=lambda: OWN_PID,
+        processes=lambda: {OWN_PID: Process(1, STAMP, "watcher")},
+        choose_factory=_choose_factory,
+    )
+
+    def run_with_policy(decision: service_policy.StartDecision) -> JobRun:
+        with store.job_transaction(tmp_path, initialize=True) as db:
+            run = store.create_run(
+                db,
+                job=job.name,
+                source="trigger",
+                input_ids=["one"],
+                limit_minutes=5,
+                created_at=NOW,
+            )
+        monkeypatch.setattr(service_policy, "installed_start_decision", lambda: decision)
+        result = runner.resume_run(tmp_path, run.run_id, {}, job=job, config=cfg)
+        assert result is not None
+        return result
+
+    unavailable = service_policy.StartDecision("unavailable", "cannot read policy")
+    assert run_with_policy(unavailable).state == "failed"
+    assert run_with_policy(service_policy.StartDecision("paused", "maintenance")).state == "skipped"
+    with store.job_transaction(tmp_path, initialize=False, read_only=True) as db:
+        assert store.handed_over_items(db, job.name, ["one"]) == set()
+        assert db.execute("SELECT failures FROM job_trigger_item_failures").fetchall() == [(1,)]
+
+    assert run_with_policy(unavailable).state == "failed"
+    with store.job_transaction(tmp_path, initialize=False, read_only=True) as db:
+        assert store.handed_over_items(db, job.name, ["one"]) == {"one"}
+
+
 def test_runner_handles_start_decision_and_retries_notice(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

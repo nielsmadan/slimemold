@@ -1,13 +1,13 @@
 import os
 import re
 import tomllib
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from datetime import time
 from pathlib import Path
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from slimemold.config import service_policy
+from slimemold.config import service_policy, sync
 from slimemold.diagnostics.usage_attribution import usable_group
 from slimemold.runtime.files import read_file
 from slimemold.runtime.layout import valid_name
@@ -15,7 +15,13 @@ from slimemold.sessions.recorded_sessions import SPORE
 
 CONFIG = "usage.toml"
 MAX_CONFIG_BYTES = 64 * 1024
-HARNESSES = frozenset({"antigravity", "claude", "codex", "pi"})
+SESSION_PATHS = {
+    "antigravity": ".gemini/antigravity-cli",
+    "claude": "projects",
+    "codex": ".",
+    "pi": "sessions",
+}
+HARNESSES = frozenset(SESSION_PATHS)
 DEFAULT_ZONE = "UTC"
 DEFAULT_TIMEOUT_SECONDS = 300
 MIN_TIMEOUT_SECONDS = 1
@@ -147,9 +153,22 @@ def _parse_root(raw: object, home: Path | None) -> Path:
     return Path(os.path.normpath(str(expanded)))
 
 
-def _parse_roots(raw: object, home: Path | None) -> dict[str, tuple[Path, ...]]:
-    if not isinstance(raw, dict) or not raw:
-        raise ConfigError("roots must be a non-empty table keyed by harness")
+def _load_homes(path: Path, account_home: Path | None) -> Mapping[str, Path]:
+    try:
+        return sync.load_settings(path, account_home=account_home).homes
+    except FileNotFoundError as exc:
+        if path.is_symlink():
+            raise ConfigError(f"{path}: config link leads to no file") from exc
+        return {}
+    except (OSError, ValueError, RecursionError) as exc:
+        raise ConfigError(f"{path}: {exc}") from exc
+
+
+def _parse_roots(
+    raw: object, home: Path | None, load_homes: Callable[[], Mapping[str, Path]]
+) -> dict[str, tuple[Path, ...]]:
+    if not isinstance(raw, dict):
+        raise ConfigError("roots must be a table keyed by harness")
     if raw.keys() - HARNESSES:
         raise ConfigError("roots contains an unsupported harness")
     parsed: dict[str, tuple[Path, ...]] = {}
@@ -158,12 +177,19 @@ def _parse_roots(raw: object, home: Path | None) -> dict[str, tuple[Path, ...]]:
         items: list[object]
         if isinstance(value, str):
             items = [value]
-        elif isinstance(value, list) and value:
+        elif isinstance(value, list):
             items = value
         else:
-            raise ConfigError(f"roots.{harness} must be a path or non-empty list of paths")
-        roots = tuple(dict.fromkeys(_parse_root(item, home) for item in items))
-        parsed[harness] = roots
+            raise ConfigError(f"roots.{harness} must be a path or a list of paths")
+        if items:
+            parsed[harness] = tuple(dict.fromkeys(_parse_root(item, home) for item in items))
+    if raw.keys() != HARNESSES:
+        homes = load_homes()
+        for harness, suffix in SESSION_PATHS.items():
+            if harness in homes and harness not in raw:
+                parsed[harness] = (homes[harness] / suffix,)
+    if not parsed:
+        raise ConfigError("usage config requires [roots] or configured [homes]")
     return parsed
 
 
@@ -182,7 +208,15 @@ def _parse_agent_groups(raw: object) -> dict[str, str]:
     return parsed
 
 
-def parse_settings(text: str, *, account_home: Path | None = None) -> Settings:
+def parse_settings(
+    text: str, *, account_home: Path | None = None, homes: Mapping[str, Path] | None = None
+) -> Settings:
+    return _parse_settings(text, account_home, lambda: homes or {})
+
+
+def _parse_settings(
+    text: str, account_home: Path | None, load_homes: Callable[[], Mapping[str, Path]]
+) -> Settings:
     try:
         data = tomllib.loads(text)
     except tomllib.TOMLDecodeError as exc:
@@ -191,14 +225,12 @@ def parse_settings(text: str, *, account_home: Path | None = None) -> Settings:
         raise ConfigError("unknown keys in usage config")
     if "at" not in data:
         raise ConfigError("usage config requires at")
-    if "roots" not in data:
-        raise ConfigError("usage config requires [roots]")
     at = _parse_time(data["at"], "at")
     return Settings(
         at=at,
         recheck_at=_parse_recheck_at(data.get("recheck_at"), at),
         zone=_parse_zone(data.get("zone")),
-        roots=_parse_roots(data["roots"], account_home),
+        roots=_parse_roots(data.get("roots", {}), account_home, load_homes),
         paused=_parse_bool(data.get("paused"), "paused", False),
         timeout_seconds=_parse_bounded_int(
             data.get("timeout_seconds"),
@@ -219,7 +251,9 @@ def parse_settings(text: str, *, account_home: Path | None = None) -> Settings:
     )
 
 
-def load_settings(path: Path, *, account_home: Path | None = None) -> Settings | None:
+def load_settings(
+    path: Path, *, account_home: Path | None = None, homes: Mapping[str, Path] | None = None
+) -> Settings | None:
     try:
         raw = read_file(path, MAX_CONFIG_BYTES, follow=True)
     except (OSError, ValueError) as exc:
@@ -232,4 +266,8 @@ def load_settings(path: Path, *, account_home: Path | None = None) -> Settings |
         text = raw.decode("utf-8")
     except UnicodeDecodeError as exc:
         raise ConfigError("usage config is not valid UTF-8") from exc
-    return parse_settings(text, account_home=account_home)
+    if homes is not None:
+        return parse_settings(text, account_home=account_home, homes=homes)
+    return _parse_settings(
+        text, account_home, lambda: _load_homes(path.with_name("config.toml"), account_home)
+    )

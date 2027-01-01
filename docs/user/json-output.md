@@ -258,8 +258,8 @@ Top-level: `schema_version` (`1`), `sessions` (array), `problems` (array). Each 
 
 | Field | Type | Null / omitted | Meaning |
 | --- | --- | --- | --- |
-| `harness` | string | never | `"claude"`, `"codex"`, `"pi"`, or `"antigravity"` |
-| `session_id` | string | never | Native session ID stored by Slime Mold |
+| `harness` | string | never | `"claude"`, `"codex"`, `"pi"`, `"antigravity"`, or `"opencode"` (spores only) |
+| `session_id` | string | never | Native session ID stored by Slime Mold. For an OpenCode worker, this is `ses_<attempt>` once startup reaches `ready`. |
 | `home` | string | `null` if unrecorded | Harness home variable value at launch (do not assume default home) |
 | `agent` | string | `null` for spores | Owning agent name for permanent agents, side sessions, and forks |
 | `spore` | object | `null` unless worker | `{"attempt", "project", "task", "outcome"}`; `outcome` is `"accepted"`, `"dropped"`, or `"open"` (including retired without accept/drop) |

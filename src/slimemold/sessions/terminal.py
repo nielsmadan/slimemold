@@ -25,6 +25,7 @@ from slimemold.runtime.bindings import binding_store, require_binding_schema
 from slimemold.runtime.launch_records import Kind, clock_directory, state_home
 from slimemold.runtime.layout import Agent, load_agents, valid_name
 from slimemold.runtime.leftover_sessions import (
+    STORE_READ_PAUSES,
     Generation,
     StoreChangedError,
     StoreVersion,
@@ -42,7 +43,7 @@ from slimemold.sessions import (
     recorded_sessions,
     side_records,
 )
-from slimemold.spores.attempt_snapshot import Snapshot, read_snapshot, read_version
+from slimemold.spores.attempt_snapshot import Snapshot, Version, read_snapshot, read_version
 
 PROTOCOL = 1
 STATE_TIMEOUT = 10
@@ -977,39 +978,69 @@ def merge_fork_sessions(
     return [*managed, *sorted([*remaining, *fork_rows], key=row_order)], all_problems
 
 
+def listing_rows(view: Inventory) -> list[Row]:
+    bound = view.seen.bound or {}
+    return [
+        Row(item.name, item.harness, NOT_RUNNING, False)
+        if item.name in bound and process_ended(bound[item.name], view.seen.table, os.getpid())
+        else item
+        for item in view.managed
+    ]
+
+
 def _base_listing(
     agents: Sequence[Agent], env: Mapping[str, str], run: Run
 ) -> tuple[list[Row], list[Row], list[str]]:
     root = state_home(env)
     clock = clock_directory(root) if root is not None else None
-    version = read_version(clock) if clock is not None else None
-    view = observed(agents, env, run, retry=True)
+    view: Inventory
+
+    def read() -> tuple[list[Row], list[str]]:
+        nonlocal view
+        version = read_version(clock) if clock is not None else None
+        view = observed(agents, env, run, retry=True)
+        return dispatch_rows(view, clock, version)
+
+    try:
+        outside, problems = retry_store_read(read, pauses=STORE_READ_PAUSES[:1])
+    except StoreChangedError:
+        outside = [item.row for item in view.unmanaged]
+        problems = [*view.problems, "dispatch session identities unavailable"]
+    return listing_rows(view), outside, problems
+
+
+def dispatch_rows(
+    view: Inventory, clock: Path | None, version: Version | None
+) -> tuple[list[Row], list[str]]:
+    outside = [item.row for item in view.unmanaged]
     if not any(item.unique for item in view.unmanaged):
-        return view.managed, [item.row for item in view.unmanaged], view.problems
+        return outside, view.problems
     snapshot = (
         read_snapshot(clock, include_jobs=True)
         if clock is not None and version is not None
         else None
     )
-    unavailable = [*view.problems, "dispatch session identities unavailable"]
-    if clock is None or snapshot is None or snapshot["version"] != version:
-        return view.managed, [item.row for item in view.unmanaged], unavailable
+    if clock is None or snapshot is None:
+        if clock is not None and read_version(clock) != version:
+            raise StoreChangedError("dispatch database changed while it was read")
+        return outside, [*view.problems, "dispatch session identities unavailable"]
+    if snapshot["version"] != version:
+        raise StoreChangedError("dispatch database changed while it was read")
     labels = dispatch_labels(snapshot, view.seen.table)
     candidates = [(item, spore_label(item, labels)) for item in view.unmanaged]
     if not any(label is not None for _, label in candidates):
-        return view.managed, [item.row for item in view.unmanaged], view.problems
+        return outside, view.problems
     try:
         current = processes()
     except (OSError, ValueError, subprocess.SubprocessError) as exc:
         return (
-            view.managed,
-            [item.row for item in view.unmanaged],
+            outside,
             [*view.problems, f"dispatch process verification unavailable: {exc}"],
         )
     if read_version(clock) != version:
-        return view.managed, [item.row for item in view.unmanaged], unavailable
+        raise StoreChangedError("dispatch database changed while it was read")
     outside = sorted((spore_row(item, label, current) for item, label in candidates), key=row_order)
-    return view.managed, outside, view.problems
+    return outside, view.problems
 
 
 def session_listing(
@@ -1029,7 +1060,7 @@ def add_parsers(commands: "argparse._SubParsersAction[argparse.ArgumentParser]")
     sessions.add_argument(
         "--recorded",
         action="store_true",
-        help="with --json, list every session whose ID Slime Mold recorded, ended ones included",
+        help="with --json, list every session whose ID Slime Mold recorded, ended ones included (refuses --config)",
     )
     attach = commands.add_parser(
         "attach",

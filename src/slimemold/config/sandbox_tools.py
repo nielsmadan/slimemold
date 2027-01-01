@@ -58,8 +58,8 @@ TOOLS: Mapping[str, tuple[ToolFolder, ...]] = {
 # macOS starts no sandbox inside another, so a tool that brings its own has to leave it off.
 TOOL_NOTES: Mapping[str, str] = {
     BROWSER: (
-        "Give `agent-browser` a path under `$TMPDIR` for each screenshot, PDF or other file it saves: "
-        "its default folder is read-only here. "
+        "Give `agent-browser` a path under `${TMPDIR:-/tmp}` for each screenshot, PDF or other "
+        "file it saves: its default folder is read-only here. "
         "Use a path in your clone only for a file that belongs to the result."
     ),
     "swift": (

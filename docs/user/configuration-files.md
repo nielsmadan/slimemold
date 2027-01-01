@@ -131,8 +131,8 @@ commands included.
 | `schedule_file` | no | Path where `sync` writes `jobs.schedule` (JSONL). |
 | `clock_recipients` | no | List of valid agent names the clock may message when `recipients.toml` is absent. Ignored (with a warning) when `recipients.toml` is installed. |
 | `[homes]` | no | Map from agent program (`claude`, `codex`, `pi`, `antigravity`) to its config directory path. Required for every agent program used by a synced agent. |
-| `[nudge]` | no | Keys: `members`, `idle_minutes`, `max_backoff_minutes`. See [Schedules and the clock](schedules-and-the-clock.md#nudge-keys-and-nudge-event-statuses). |
-| `[antigravity_spore]` | no | Native Antigravity worker paths: required `home`, `bootstrap_python`, `native_entry`; optional `python_image` (default `bootstrap_python`), `native_image` (default `native_entry`), `launcher_source`. |
+| `[nudge]` | no | Keys: `members`, `idle_minutes`, `max_backoff_minutes`, `message`. See [Schedules and the clock](schedules-and-the-clock.md#nudge-keys-and-nudge-event-statuses). |
+| `[antigravity_spore]` | no | Enables [Antigravity workers](../origin-handoff.md#configured-startup). Defaults to `[homes].antigravity`, the runtime Python and `agy` on the launch PATH. Optional pins are `home`, `bootstrap_python`, `python_image`, `native_entry`, `native_image` and `launcher_source`. |
 | `[fork]` | no | Fork helper paths: optional `ringleader`, `verified`. |
 
 An older build from before `launcher_file` or `[fork]` refuses the whole `config.toml` if either is
@@ -163,8 +163,9 @@ back.
 non-symlink file writable only by its owner), `forbidden_stores` (list of paths; requires `store`),
 `forbid_caller_store` (boolean, default `false`; requires `store`).
 
-- `[opencode]` is supported only by `slimemold launch` (sessions you start yourself), not by `sync`,
-  `agent.toml`, or `spores/profiles.toml`.
+- `[opencode]` configures manual launches and [OpenCode workers](spores-and-levels.md#opencode-workers).
+  For dispatch, set `launcher_file` in `config.toml` and point `[opencode].home` at an existing
+  directory.
 
 Agent-program table keys (`[claude]`, `[codex]`, `[pi]`, `[antigravity]`, `[opencode]`): `home`
 (required absolute or `~/` path), `required_secrets` (list), `optional_secrets` (list), `env`
@@ -228,7 +229,7 @@ See [Secrets](secrets.md), [Sandboxes and private projects](sandboxes-and-privat
 | `alert_command` | unset | Absolute executable path without `..`, exported as `SLIMEMOLD_ALERT_COMMAND` |
 | `log_dir` | `"~/Library/Logs/slimemold"` | Absolute or `~/` path (baked into plist; reload plist on change) |
 | `session_type` | `"Background"` | `Aqua`, `Background`, `LoginWindow`, `StandardIO`, or `System` (baked into plist) |
-| `drain_limit_secs` | `300` | Integer `>= 1`; plist sets `ExitTimeOut = drain_limit_secs + 30` |
+| `drain_limit_secs` | `300` | Integer `>= 1`. The plist requests `ExitTimeOut = drain_limit_secs + 30` seconds. Check the loaded `exit timeout` with `launchctl print` before a stop. It can be shorter. |
 | `replaces` | `[]` | Extra launchd labels treated as conflicts (no leading `.`, no `..`) |
 | `[injector]` | unset | Same schema as `launcher.toml` `[injector]` |
 | `[jobs.tick]` | `interval_secs = 300`, `timeout_secs = 1800` | Also accepts `required_secrets`, `optional_secrets` (needs `[injector]`) |
@@ -401,9 +402,9 @@ See [Usage and limits](usage-and-limits.md).
 
 | Key | Needed | Rule |
 | --- | --- | --- |
-| `harness` | yes | `claude`, `codex`, `pi`, or `antigravity`. |
-| `model` | yes | Non-empty printable string (`provider/model` for `pi`). |
-| `effort` | yes | Non-empty printable string. |
+| `harness` | yes | `claude`, `codex`, `pi`, `antigravity`, or `opencode`. |
+| `model` | yes | Non-empty printable string (`provider/model` for `pi` and `opencode`). |
+| `effort` | yes | Non-empty printable string. For OpenCode, use `none` or a variant name. |
 | `trains_on_requests` | no | Boolean (default `true`); checked against `spores/projects.toml`. |
 
 Top-level keys are lowercase fleet profile names. See [Spores and levels](spores-and-levels.md).

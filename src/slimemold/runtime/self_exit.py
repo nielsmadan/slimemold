@@ -8,10 +8,11 @@ import subprocess
 import sys
 import tempfile
 import time
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
+from threading import Thread
 
 from slimemold.runtime.bindings import binding_db, binding_store
 
@@ -33,6 +34,7 @@ class Owner:
 
 
 EXIT_TTL_SECONDS = 120
+PROCESS_TIMEOUT = 3
 SESSION_PATTERN = r"[a-zA-Z0-9][a-zA-Z0-9_.-]*"
 SHELLS = {"/bin/bash", "/bin/zsh", "/bin/sh"}
 SIDE_SESSION = "SLIMEMOLD_SIDE_SESSION"
@@ -42,17 +44,34 @@ SIDE_SESSION_REFUSED = (
 )
 
 
-def processes(*, timeout: float = 3) -> dict[int, Process]:
-    report = subprocess.run(
+def processes(*, timeout: float = PROCESS_TIMEOUT) -> dict[int, Process]:
+    child = subprocess.Popen(
         ["/bin/ps", "-axo", "pid=,ppid=,lstart=,comm="],
         env={"LC_ALL": "C", "TZ": "UTC0"},
-        capture_output=True,
-        check=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
         text=True,
-        timeout=timeout,
     )
+    try:
+        stdout, stderr = child.communicate(timeout=timeout)
+    except BaseException:
+        try:
+            child.kill()
+        except PermissionError:
+            # A sandbox can forbid killing its unsandboxed ps. Reap it off the caller's path.
+            Thread(target=child.wait, daemon=True).start()
+        else:
+            child.wait()
+        raise
+    finally:
+        if child.stdout is not None:
+            child.stdout.close()
+        if child.stderr is not None:
+            child.stderr.close()
+    if child.returncode:
+        raise subprocess.CalledProcessError(child.returncode, child.args, stdout, stderr)
     table = {}
-    for line in report.stdout.splitlines():
+    for line in stdout.splitlines():
         pid, parent, *rest = line.split(maxsplit=7)
         # A process without a command still counts: one missing from the table is taken for ended.
         started, exe = rest[:5], "".join(rest[5:])
@@ -64,6 +83,21 @@ def processes(*, timeout: float = 3) -> dict[int, Process]:
 def same_program(first: Process, second: Process) -> bool:
     name = Path(first.executable).name
     return bool(name) and name == Path(second.executable).name
+
+
+def startup_processes(
+    read: Callable[..., dict[int, Process]], deadline: float
+) -> dict[int, Process]:
+    remaining = deadline - time.time()
+    # An answer can still arrive during late delivery recovery.
+    timeout = min(PROCESS_TIMEOUT, remaining) if remaining > 0 else PROCESS_TIMEOUT
+    try:
+        return read(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        remaining = deadline - time.time()
+        if remaining <= 0:
+            raise
+        return read(timeout=min(PROCESS_TIMEOUT, remaining))
 
 
 def ancestors(start: int, table: Mapping[int, Process]) -> list[int]:

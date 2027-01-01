@@ -10,9 +10,10 @@ from typing import TypedDict
 from uuid import UUID
 
 from slimemold.runtime.launch_records import Kind
-from slimemold.runtime.layout import valid_name
+from slimemold.runtime.layout import opencode_session, valid_name
 from slimemold.runtime.leftover_sessions import (
     Generation,
+    StoreChangedError,
     StoreVersion,
     companion,
     copy_snapshot_file,
@@ -21,7 +22,7 @@ from slimemold.runtime.leftover_sessions import (
     store_version,
 )
 from slimemold.scheduler.clock_io import JSON
-from slimemold.spores import failed_start, job_links, retirement_record
+from slimemold.spores import attempt_opencode, failed_start, job_links, retirement_record
 from slimemold.spores.attempt_members import PinnedLaunch, has_ownership_tables, stored
 from slimemold.spores.dispatch import NAME, checked_id
 
@@ -72,6 +73,15 @@ def start_evidence(
     start: tuple[str, str, str] | None,
     launch: PinnedLaunch | None,
 ) -> JSON | None:
+    if (native := attempt_opencode.stored(db, attempt)) is not None:
+        if start is not None or (launch is not None and launch.key[1] != "opencode"):
+            raise ValueError("conflicting dispatch start records")
+        return {
+            "agent": f"spore-{attempt}",
+            "harness": "opencode",
+            "token": attempt,
+            "roots": {"opencode": native.terminal.wire()} if native.terminal is not None else {},
+        }
     if start is None:
         return None
     agent, harness, marker = start
@@ -99,11 +109,22 @@ def start_evidence(
     }
 
 
-def readiness_evidence(db: sqlite3.Connection) -> dict[str, tuple[str, str | None, int]]:
+def readiness_evidence(
+    db: sqlite3.Connection, tables: set[str]
+) -> dict[str, tuple[str, str | None, int]]:
     evidence: dict[str, tuple[str, str | None, int]] = {}
+    sources = [
+        f"SELECT attempt_id,session,delivered,answered,failure,deadline FROM {table}"  # noqa: S608
+        for table in ("attempt_readiness", "attempt_opencode")
+        if table in tables
+    ]
+    if not sources:
+        return evidence
     for attempt, session, delivered, answered, failure, stored_deadline in db.execute(
-        "SELECT attempt_id,session,delivered,answered,failure,deadline FROM attempt_readiness"
+        " UNION ALL ".join(sources)
     ):
+        if attempt in evidence:
+            raise ValueError("conflicting dispatch readiness records")
         deadline = positive_int(stored_deadline)
         if failure is not None:
             if not isinstance(failure, str) or not failure.strip():
@@ -132,7 +153,7 @@ type RetirementEvidence = tuple[object, object, object, object, object, object]
 
 
 def retirement_evidence(db: sqlite3.Connection) -> dict[str, RetirementEvidence]:
-    retirements = {}
+    retirements: dict[str, RetirementEvidence] = {}
     if records := retirement_record.source(db):
         for attempt, receipt, sid, requested, queued, exited, harness in db.execute(
             f"SELECT attempt_id,receipt,session,requested_at,queued_at,exited_at,harness FROM {records}"  # noqa: S608
@@ -140,6 +161,20 @@ def retirement_evidence(db: sqlite3.Connection) -> dict[str, RetirementEvidence]
             if attempt in retirements:
                 raise ValueError("duplicate retirement for a dispatch attempt")
             retirements[attempt] = (receipt, sid, requested, queued, exited, harness)
+    if (
+        db.execute(
+            "SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?",
+            (attempt_opencode.RETIREMENTS_TABLE,),
+        ).fetchone()
+        is not None
+    ):
+        for attempt, receipt, sid, requested, queued, exited in db.execute(
+            "SELECT attempt_id,receipt,session,requested_at,queued_at,exited_at "
+            "FROM attempt_opencode_retirements WHERE failed=0"
+        ):
+            if attempt in retirements:
+                raise ValueError("duplicate retirement for a dispatch attempt")
+            retirements[attempt] = (receipt, sid, requested, queued, exited, "opencode")
     return retirements
 
 
@@ -201,6 +236,94 @@ def failed_projection(
     return {"failed_start_retirement": retirement_state(record[0], record[1], record[2], record[3])}
 
 
+def opencode_failed_evidence(
+    db: sqlite3.Connection, tables: set[str], retirements: dict[str, RetirementEvidence]
+) -> dict[str, tuple[object, ...]]:
+    if attempt_opencode.RETIREMENTS_TABLE not in tables:
+        return {}
+    found = {
+        row[0]: row[1:]
+        for row in db.execute(
+            "SELECT attempt_id,receipt,requested_at,queued_at,exited_at,session,launch "
+            "FROM attempt_opencode_retirements WHERE failed=1"
+        )
+    }
+    if found.keys() & retirements.keys():
+        raise ValueError("duplicate retirement for a dispatch attempt")
+    return found
+
+
+def opencode_failed_projection(
+    db: sqlite3.Connection,
+    attempt: str,
+    record: tuple[object, ...] | None,
+) -> JSON:
+    if record is None:
+        return {}
+    native = attempt_opencode.stored(db, attempt)
+    failed = attempt_opencode.failed_row(db, attempt)
+    if (
+        native is None
+        or failed is None
+        or record[4:] != (failed[1], attempt_opencode.signature(native))
+    ):
+        raise ValueError("failed-start retirement lacks its original launch")
+    return {"failed_start_retirement": retirement_state(record[0], record[1], record[2], record[3])}
+
+
+def _merged_finishes(db: sqlite3.Connection, tables: set[str]) -> dict[str, str]:
+    finishes = (
+        dict(db.execute("SELECT attempt_id,receipt FROM attempt_finishes"))
+        if "attempt_finishes" in tables
+        else {}
+    )
+    if attempt_opencode.FINISHES_TABLE in tables:
+        for attempt, receipt in db.execute(
+            "SELECT attempt_id,receipt FROM attempt_opencode_finishes"
+        ):
+            if attempt in finishes:
+                raise ValueError("conflicting dispatch finish records")
+            finishes[attempt] = receipt
+    return finishes
+
+
+def _merged_acceptances(db: sqlite3.Connection, tables: set[str]) -> dict[str, int]:
+    acceptances = (
+        {
+            attempt: positive_int(accepted_at)
+            for attempt, accepted_at in db.execute(
+                "SELECT attempt_id,accepted_at FROM attempt_acceptances"
+            )
+        }
+        if "attempt_acceptances" in tables
+        else {}
+    )
+    if attempt_opencode.ACCEPTANCES_TABLE in tables:
+        for attempt, accepted_at in db.execute(
+            "SELECT attempt_id,accepted_at FROM attempt_opencode_acceptances"
+        ):
+            if attempt in acceptances:
+                raise ValueError("conflicting dispatch acceptance records")
+            acceptances[attempt] = positive_int(accepted_at)
+    return acceptances
+
+
+def _merged_exits(db: sqlite3.Connection, tables: set[str]) -> set[str]:
+    exits = (
+        {r[0] for r in db.execute("SELECT finish_receipt FROM attempt_exits")}
+        if "attempt_exits" in tables
+        else set()
+    )
+    if attempt_opencode.SHUTDOWNS_TABLE in tables:
+        exits.update(
+            r[0]
+            for r in db.execute(
+                "SELECT finish_receipt FROM attempt_opencode_shutdowns WHERE exited_at IS NOT NULL"
+            )
+        )
+    return exits
+
+
 def origin_pins(db: sqlite3.Connection, tables: set[str]) -> dict[str, JSON]:
     if ORIGINS not in tables:
         return {}
@@ -235,6 +358,18 @@ def _attempt_rows(
     return [row for row in rows if include_jobs or row[0] not in jobs]
 
 
+def verify_session(attempt: str, sid: str | None, launch: PinnedLaunch | None) -> None:
+    if not isinstance(sid, str) or launch is None:
+        raise ValueError("verified readiness lacks a valid launch or native session")
+    if launch.key[1] == "opencode":
+        if sid != opencode_session(attempt):
+            raise ValueError("OpenCode session differs from its attempt")
+    elif str(UUID(sid)) != sid:
+        raise ValueError("verified readiness lacks a valid native session")
+    elif launch.key[1] != "codex" and UUID(sid) != UUID(attempt):
+        raise ValueError("native session differs from its attempt")
+
+
 def inventory(db: sqlite3.Connection, *, include_jobs: bool = False) -> list[JSON]:
     if db.execute("PRAGMA user_version").fetchone() != (1,):
         raise ValueError("unsupported dispatch schema")
@@ -260,29 +395,15 @@ def inventory(db: sqlite3.Connection, *, include_jobs: bool = False) -> list[JSO
         if "attempt_starts" in tables
         else {}
     )
-    readiness = readiness_evidence(db) if "attempt_readiness" in tables else {}
-    finishes = (
-        dict(db.execute("SELECT attempt_id,receipt FROM attempt_finishes"))
-        if "attempt_finishes" in tables
-        else {}
-    )
-    acceptances = (
-        {
-            attempt: positive_int(accepted_at)
-            for attempt, accepted_at in db.execute(
-                "SELECT attempt_id,accepted_at FROM attempt_acceptances"
-            )
-        }
-        if "attempt_acceptances" in tables
-        else {}
-    )
-    exits = (
-        {r[0] for r in db.execute("SELECT finish_receipt FROM attempt_exits")}
-        if "attempt_exits" in tables
-        else set()
-    )
+    readiness = readiness_evidence(db, tables)
+    finishes = _merged_finishes(db, tables)
+    acceptances = _merged_acceptances(db, tables)
+    exits = _merged_exits(db, tables)
     retirements = retirement_evidence(db)
     failed = failed_evidence(db, tables, retirements)
+    oc_failed = opencode_failed_evidence(db, tables, retirements)
+    if failed.keys() & oc_failed.keys():
+        raise ValueError("duplicate retirement for a dispatch attempt")
     pulls = pull_claims(db) if "attempt_pulls" in tables else {}
     drops = (
         {r[0] for r in db.execute("SELECT attempt_id FROM attempt_drops")}
@@ -302,16 +423,24 @@ def inventory(db: sqlite3.Connection, *, include_jobs: bool = False) -> list[JSO
         finish = finishes.get(attempt)
         state = "unknown"
         if outcome == "verified":
-            if not isinstance(sid, str) or str(UUID(sid)) != sid or launch is None:
-                raise ValueError("verified readiness lacks a valid launch or native session")
-            if launch.key[1] != "codex" and UUID(sid) != UUID(attempt):
-                raise ValueError("native session differs from its attempt")
+            verify_session(attempt, sid, launch)
             state = "live"
         if attempt in finishes:
             checked_id(finish, "finish receipt")
             if state != "live":
                 raise ValueError("finished attempt lacks verified readiness")
             state = "verified_exit" if finish in exits else "finish_requested"
+        native_oc = attempt_opencode.stored(db, attempt) if ownership else None
+        oc_pane = (
+            {"opencode_pane": native_oc.pane.wire()}
+            if native_oc is not None and native_oc.pane is not None and native_oc.server is None
+            else {}
+        )
+        failed_info = (
+            opencode_failed_projection(db, attempt, oc_failed.get(attempt))
+            if attempt in oc_failed
+            else failed_projection(db, attempt, launch, failed.get(attempt))
+        )
         row: JSON = {
             "task": f"{project}/{task}",
             "lead": lead,
@@ -327,10 +456,11 @@ def inventory(db: sqlite3.Connection, *, include_jobs: bool = False) -> list[JSO
             "members": members(launch) if launch else {},
             "pulls": pulls.get(attempt, []),
             "dropped": attempt in drops,
+            **oc_pane,
             **({"origin": origins[attempt]} if attempt in origins else {}),
             **({"job": link.job} if link is not None else {}),
             **({"finish_receipt": finish} if finish is not None else {}),
-            **failed_projection(db, attempt, launch, failed.get(attempt)),
+            **failed_info,
             **retirement_projection(retirements.get(attempt), state, launch, sid),
         }
         result.append(row)
@@ -371,7 +501,7 @@ def snapshot_query[T](
                 db.execute("BEGIN")
                 result = read(db)
     if source != source_version(path):
-        raise ValueError("database changed during snapshot")
+        raise StoreChangedError("database changed during snapshot")
     return source, result
 
 

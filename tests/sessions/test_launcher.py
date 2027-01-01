@@ -1068,3 +1068,65 @@ def test_opencode_rejects_symlink_and_invalid_utf8_prompt(tmp_path: Path, check:
         launcher.prepare_launch(
             "opencode", ("provider/model", "high", str(bad), "--", MESSAGE), home=tmp_path
         )
+
+
+def test_opencode_dispatch_pins_the_root_session(tmp_path: Path, check: object) -> None:
+    prompt = prompt_file(tmp_path, dispatched=True)
+    session = f"ses_{UUID(SESSION).hex}"
+    plan = launcher.prepare_launch(
+        "opencode",
+        (
+            "provider/model",
+            "low",
+            str(prompt),
+            "--session",
+            session,
+            "--cwd",
+            str(tmp_path),
+            "--",
+            MESSAGE,
+        ),
+        home=tmp_path,
+    )
+    assert plan.argv == (
+        "opencode",
+        "--standalone",
+        "--prompt",
+        MESSAGE,
+        "--session",
+        session,
+        str(tmp_path),
+    )
+    assert plan.dispatch_handle is None
+
+
+@pytest.mark.parametrize(
+    "role,session",
+    [
+        ("tester.md", f"ses_{UUID(SESSION).hex}"),
+        (f"{HANDLE}.md", "ses_" + "b" * 32),
+        ("spore-bad.md", "ses_bad"),
+        (f"{HANDLE}.txt", f"ses_{UUID(SESSION).hex}"),
+    ],
+)
+def test_opencode_session_must_match_dispatch_role(
+    tmp_path: Path, check: object, role: str, session: str
+) -> None:
+    prompt = tmp_path / role
+    prompt.write_text(PROMPT)
+    with pytest.raises(ValueError, match="dispatch attempt"):
+        launcher.prepare_launch(
+            "opencode",
+            (
+                "provider/model",
+                "low",
+                str(prompt),
+                "--session",
+                session,
+                "--cwd",
+                str(tmp_path),
+                "--",
+                MESSAGE,
+            ),
+            home=tmp_path,
+        )

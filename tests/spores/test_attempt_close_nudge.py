@@ -353,7 +353,7 @@ def test_older_build_still_reads_store_after_nudge(
     owner = next(p for p in launch.processes if p.part == "owner")
     with transaction(tmp_path, initialize=False, read_only=True) as db:
         cols = [row[1] for row in db.execute("PRAGMA table_info(attempt_shutdowns)").fetchall()]
-        assert cols == ["finish_receipt", "accepted"]
+        assert cols == ["finish_receipt", "accepted", "requested_at"]
         assert len(attempt_shutdown.pending(db, owner.pid, owner.started_at)) == 1
     snapshot = read_snapshot(tmp_path)
     assert snapshot is not None

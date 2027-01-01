@@ -66,16 +66,22 @@ def run_query(args: argparse.Namespace) -> int:
     state_home = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state")
     path = (args.state_dir or state_home / "slimemold/clock") / NAME
     try:
-        with queries.history(path) as db:
-            if args.command == "status":
-                report = triggers.status(db, args.limit)
-            elif args.command == "trace":
-                report, observed = triggers.trace(db, args.id)
-            else:
-                report = queries.log_page(db, args.limit, args.since, args.before)
-        if args.command == "trace":
-            data_home = Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local/share")
-            report = trace_links.join(state_home, data_home, observed, report)
+        if args.command == "log":
+            report = queries.log(path, args.limit, args.since, args.before)
+        else:
+            try:
+                with queries.history(path) as db:
+                    if args.command == "status":
+                        report = triggers.status(db, args.limit)
+                    else:
+                        report, observed = triggers.trace(db, args.id)
+            except queries.MissingHistory:
+                if args.command == "trace":
+                    raise queries.QueryError("trigger_not_found", "no run history yet") from None
+                report = triggers.status(None, args.limit)
+            if args.command == "trace":
+                data_home = Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local/share")
+                report = trace_links.join(state_home, data_home, observed, report)
     except STORE_ERRORS as exc:
         code = exc.code if isinstance(exc, queries.QueryError) else "store_unreadable"
         print(

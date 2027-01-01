@@ -15,7 +15,7 @@ from slimemold.spores import attempt_origin, attempt_origin_exchange
 from slimemold.spores.attempt_finish import Task
 from slimemold.spores.attempt_observed import Controller
 from slimemold.spores.attempt_origin_acceptance import prior_acceptance
-from slimemold.spores.attempt_origin_exchange import ObservedReport, Ready, State
+from slimemold.spores.attempt_origin_exchange import ObservedReport, Ready, ReplyState, State
 from slimemold.spores.attempt_pulls import (
     Pull,
     Unavailable,
@@ -75,7 +75,7 @@ def claim_refusal(db: sqlite3.Connection, task: Task) -> str | None:
 
 @dataclass(frozen=True)
 class Result:
-    state: Literal["waiting", "claimed", "failed"]
+    state: ReplyState | Literal["claimed"]
     detail: str
     pulls: tuple[str, ...] | None = None
     challenge: str | None = None
@@ -106,7 +106,7 @@ class ClaimController(attempt_origin_exchange.OriginExchange[Result]):
         urls = decode_report(payload)
         return json.dumps({"pulls": urls})
 
-    def reply(self, state: Literal["waiting", "failed"], detail: str, report: str | None) -> Result:
+    def reply(self, state: ReplyState, detail: str, report: str | None) -> Result:
         return Result(state, detail, decode_report(report) if report else None)
 
     def stamped(self, result: Result, challenge: str) -> Result:
@@ -125,11 +125,8 @@ class ClaimController(attempt_origin_exchange.OriginExchange[Result]):
     def resolve(self, state: State, deadline: int) -> Result:
         return self._record(state)
 
-    def _start(
-        self, db: sqlite3.Connection, original: Ready, now: float, *, previous: str | None = None
-    ) -> State:
+    def require_startable(self, db: sqlite3.Connection, original: Ready) -> None:
         require_claimable(db, original.task)
-        return super()._start(db, original, now, previous=previous)
 
     def _send(
         self,

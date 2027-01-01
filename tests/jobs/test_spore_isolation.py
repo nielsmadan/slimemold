@@ -235,7 +235,7 @@ def test_attempt_start_job_prompt_and_origin_guard(
     assert "Check builds." in msg
     assert "Last result file: /state/jobs/nightly/results/prev.md" in msg
     assert "Trigger input file: /state/jobs/nightly/inputs/in.json" in msg
-    assert "$TMPDIR" in msg
+    assert "${TMPDIR:-/tmp}" in msg
     assert "slimemold job finish --result <file>" in msg
     assert "--failed" in msg
     assert "Task " not in msg

@@ -1235,6 +1235,153 @@ def _write_sync_config(path: Path, agents_dir: Path) -> Path:
     return path
 
 
+def test_invalid_homes_config_blocks_partial_usage_before_scan(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    config = _write_sync_config(tmp_path / "config.toml", tmp_path / "agents")
+    config.write_text("unexpected = 1\n" + config.read_text() + 'codex = "codex"\n')
+    marker = tmp_path / "ran"
+    rl = _write_fake_rl(
+        tmp_path / "fake-rl", f"from pathlib import Path; Path({str(marker)!r}).touch()"
+    )
+    usage = tmp_path / "usage.toml"
+    usage.write_text(
+        f'at = "06:00"\nringleader = "{rl}"\n[roots]\npi = "{tmp_path}/pi"\nclaude = []\n'
+    )
+    options = ["--config", str(usage), "--state-dir", str(tmp_path / "state"), "--json"]
+    assert main(["usage", "refresh", *options]) == 1
+    assert json.loads(capsys.readouterr().out)["reason"] == "config_unreadable"
+    assert main(["usage", "report", *options]) == 0
+    assert json.loads(capsys.readouterr().out)["status"] == "unreadable"
+    assert not marker.exists()
+
+
+def test_usage_schedule_uses_configured_homes(tmp_path: Path) -> None:
+    config = _write_sync_config(tmp_path / "config.toml", tmp_path / "agents")
+    config.write_text(config.read_text() + 'pi = "~/pi"\n')
+    usage = tmp_path / "usage.toml"
+    usage.write_text('at = "06:00"\n')
+    calls: list[Sequence[str]] = []
+    assert (
+        schedule_refresh_with(
+            usage,
+            tmp_path / "state",
+            home=tmp_path,
+            env={},
+            now=datetime(2026, 3, 30, 7, tzinfo=UTC),
+            spawner=lambda argv, env: calls.append(argv),
+        )
+        == "started"
+    )
+    assert calls == [
+        [
+            sys.executable,
+            "-I",
+            "-m",
+            "slimemold",
+            "usage",
+            "refresh",
+            "--as-clock",
+            "--day",
+            "2026-03-29",
+        ]
+    ]
+
+
+@pytest.mark.parametrize(
+    ("roots", "expected"),
+    [
+        pytest.param(
+            "",
+            [
+                ("antigravity", "ag/.gemini/antigravity-cli"),
+                ("claude", "claude/projects"),
+                ("codex", "codex"),
+                ("pi", "pi/sessions"),
+            ],
+            id="derived",
+        ),
+        pytest.param(
+            '[roots]\nclaude = ["{0}/one", "{0}/two", "{0}/one"]\n',
+            [
+                ("antigravity", "ag/.gemini/antigravity-cli"),
+                ("claude", "one"),
+                ("claude", "two"),
+                ("codex", "codex"),
+                ("pi", "pi/sessions"),
+            ],
+            id="partial",
+        ),
+        pytest.param(
+            "[roots]\npi = []\n",
+            [
+                ("antigravity", "ag/.gemini/antigravity-cli"),
+                ("claude", "claude/projects"),
+                ("codex", "codex"),
+            ],
+            id="excluded",
+        ),
+        pytest.param(
+            '[roots]\nantigravity = "{0}/a"\nclaude = "{0}/b"\ncodex = "{0}/c"\npi = "{0}/d"\n',
+            [("antigravity", "a"), ("claude", "b"), ("codex", "c"), ("pi", "d")],
+            id="explicit",
+        ),
+    ],
+)
+def test_usage_sources_from_config_homes(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], roots: str, expected: list[tuple[str, str]]
+) -> None:
+    config = _write_sync_config(tmp_path / "config.toml", tmp_path / "agents")
+    config.write_text(
+        config.read_text() + 'antigravity = "ag"\nclaude = "claude"\ncodex = "codex"\npi = "pi"\n'
+    )
+    args = tmp_path / "args.json"
+    harnesses = sorted({harness for harness, _ in expected})
+    rl = _write_fake_rl(
+        tmp_path / "fake-rl",
+        "import json, sys\n"
+        f"with open({str(args)!r}, 'w') as f: json.dump(sys.argv[1:], f)\n"
+        f"doc = {_sample_daily_export()!r}\n"
+        "doc['day'] = sys.argv[sys.argv.index('--day') + 1]\n"
+        f"doc['coverage'].extend(dict(doc['coverage'][1], harness=h) for h in {harnesses[2:]!r})\n"
+        "print(json.dumps(doc))",
+    )
+    usage = tmp_path / "usage.toml"
+    usage.write_text(
+        f'at = "06:00"\nzone = "Europe/Berlin"\nringleader = "{rl}"\n' + roots.format(tmp_path)
+    )
+    options = ["--config", str(usage), "--state-dir", str(tmp_path / "state"), "--json"]
+    assert main(["usage", "refresh", *options]) == 0
+    refresh = json.loads(capsys.readouterr().out)
+    assert refresh["status"] == "partial"
+    argv = json.loads(args.read_text())
+    assert argv[:7] == [
+        "usage",
+        "daily",
+        "--zone",
+        "Europe/Berlin",
+        "--day",
+        refresh["day"],
+        "--totals",
+    ]
+    sources = [argv[i : i + 4] for i in range(7, len(argv), 4)]
+    assert sources == [
+        ["--source", harness, "exclusive", str(tmp_path / path)] for harness, path in expected
+    ]
+    assert main(["usage", "report", *options]) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report["status"] == "ok"
+    assert [item["harness"] for item in report["coverage"]] == harnesses
+
+
+def _write_explicit_group_roots(path: Path, extra: str = "") -> None:
+    path.write_text(
+        path.read_text().split("[roots]")[0]
+        + '[roots]\nclaude = "/synthetic/claude"\ncodex = "/synthetic/codex"\n'
+        'pi = "/synthetic/pi"\nantigravity = "/synthetic/ag"\n' + extra
+    )
+
+
 def test_report_emits_groups_and_costs_end_to_end(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -1401,6 +1548,7 @@ def test_report_emits_groups_and_costs_end_to_end(
         }
 
     # Unreadable sync config keeps all rows and spores, setting permanent-agent groups to null
+    _write_explicit_group_roots(cfg)
     (cfg_dir / "config.toml").write_text("not = [valid", encoding="utf-8")
     assert main(["usage", "report", "--config", str(cfg), "--state-dir", str(state), "--json"]) == 0
     degraded = json.loads(capsys.readouterr().out)
@@ -1587,7 +1735,7 @@ def test_report_configured_agent_groups_override_folders_end_to_end(
 
     # A configured alias still applies when the agents dir cannot be read
     (cfg_dir / "config.toml").write_text("not = [valid", encoding="utf-8")
-    _write_group_config(cfg, rl, extra='[agent_groups]\ngamma-lead = "alpha group"\n')
+    _write_explicit_group_roots(cfg, '[agent_groups]\ngamma-lead = "alpha group"\n')
     degraded = groups(report())
     assert degraded[("gamma-lead", None, "model-main")] == "alpha group"
     assert degraded[("epsilon-lead", None, "model-main")] is None
@@ -2769,11 +2917,16 @@ def test_unreadable_schedule_state_fails_closed_without_reset_or_rescan(
     orig_read = files.read_file
 
     def fail_schedule_read(
-        path: Path, limit: int, *, private: bool = False, follow: bool = False
+        path: Path,
+        limit: int,
+        *,
+        private: bool = False,
+        follow: bool = False,
+        dir_fd: int | None = None,
     ) -> bytes | None:
         if path.name == usage_cli.SCHEDULE_STATE_NAME:
             raise OSError("transient read failure")
-        return orig_read(path, limit, private=private, follow=follow)
+        return orig_read(path, limit, private=private, follow=follow, dir_fd=dir_fd)
 
     monkeypatch.setattr(usage_cli, "read_file", fail_schedule_read)
     loop_spawns: list[list[str]] = []

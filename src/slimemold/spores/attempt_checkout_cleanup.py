@@ -311,15 +311,6 @@ def _verify_origin_exit(directory: Path, item: PendingCleanup, deadline: Deadlin
     return True
 
 
-def _verify_exit(directory: Path, item: PendingCleanup, deadline: Deadline) -> bool:
-    deadline.left(1.0)
-    if item.already_exited:
-        return True
-    if item.origin:
-        return _verify_origin_exit(directory, item, deadline)
-    return attempt_exit.verify_exit(directory, item.finish_receipt, deadline=deadline).exited
-
-
 def _clear_tracking(directory: Path, attempt_id: str) -> None:
     try:
         with transaction(directory, initialize=False, timeout=1.0) as db:
@@ -492,8 +483,10 @@ def _cleanup_verified(ctx: _CleanupContext, item: PendingCleanup) -> dict[str, o
 
 
 def _check_exited(ctx: _CleanupContext, item: PendingCleanup) -> bool:
+    if item.already_exited or not item.origin:
+        return item.already_exited
     try:
-        return _verify_exit(ctx.directory, item, ctx.deadline)
+        return _verify_origin_exit(ctx.directory, item, ctx.deadline)
     except BudgetExpired:
         raise
     except CLEANUP_ERRORS:
@@ -544,6 +537,7 @@ def cleanup_closed_checkouts(  # noqa: PLR0913
         with _sweep_lock(directory) as acquired:
             if not acquired:
                 return []
+            attempt_exit.verify_pending_closes(directory, limit)
             with transaction(
                 directory, initialize=False, read_only=True, timeout=limit.left(5.0)
             ) as db:

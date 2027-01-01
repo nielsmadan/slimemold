@@ -58,6 +58,7 @@ class BoundedResult:
     returncode: int
     stdout: bytes
     stderr: bytes
+    stderr_truncated: bool = False
 
 
 def _wait_unreaped(child: subprocess.Popen[bytes], until: float) -> bool:
@@ -92,18 +93,41 @@ def _terminate_group(child: subprocess.Popen[bytes]) -> None:
             child.wait(timeout=REAP_SECONDS)
 
 
+def _append_stderr(err: bytearray, part: bytes, limit: int, *, tail: bool) -> bool:
+    if limit == 0:
+        return True
+    if tail:
+        if len(part) >= limit:
+            truncated = bool(err) or len(part) > limit
+            err[:] = part[-limit:]
+            return truncated
+        err.extend(part)
+        if len(err) > limit:
+            del err[: len(err) - limit]
+            return True
+        return False
+    remaining_stderr = limit - len(err)
+    if remaining_stderr <= 0:
+        return True
+    err.extend(part[:remaining_stderr])
+    return len(part) > remaining_stderr
+
+
 def _read_streams(
     child: subprocess.Popen[bytes],
     until: float,
     max_stdout_bytes: int,
     max_stderr_bytes: int,
-) -> tuple[bytes, bytes]:
+    *,
+    stderr_tail: bool = False,
+) -> tuple[bytes, bytes, bool]:
     if child.stdout is None or child.stderr is None:
         raise BoundedRunError("process pipes unavailable")
     stdout_fd = child.stdout.fileno()
     stderr_fd = child.stderr.fileno()
     out = bytearray()
     err = bytearray()
+    stderr_truncated = False
     with child.stdout, child.stderr, selectors.DefaultSelector() as selector:
         selector.register(child.stdout, selectors.EVENT_READ, "stdout")
         selector.register(child.stderr, selectors.EVENT_READ, "stderr")
@@ -130,9 +154,9 @@ def _read_streams(
                     if not part:
                         selector.unregister(key.fileobj)
                         continue
-                    if len(err) < max_stderr_bytes:
-                        err.extend(part[: max_stderr_bytes - len(err)])
-    return bytes(out), bytes(err)
+                    if _append_stderr(err, part, max_stderr_bytes, tail=stderr_tail):
+                        stderr_truncated = True
+    return bytes(out), bytes(err), stderr_truncated
 
 
 def run_bounded(  # noqa: PLR0913
@@ -143,6 +167,7 @@ def run_bounded(  # noqa: PLR0913
     max_stdout_bytes: int,
     max_stderr_bytes: int,
     cwd: Path | None = None,
+    stderr_tail: bool = False,
 ) -> BoundedResult:
     if timeout_seconds <= 0:
         raise BoundedTimeoutError("process timed out")
@@ -164,7 +189,9 @@ def run_bounded(  # noqa: PLR0913
     except OSError as exc:
         raise BoundedUnavailableError(str(exc)) from exc
     try:
-        raw_out, raw_err = _read_streams(child, until, max_stdout_bytes, max_stderr_bytes)
+        raw_out, raw_err, stderr_truncated = _read_streams(
+            child, until, max_stdout_bytes, max_stderr_bytes, stderr_tail=stderr_tail
+        )
         if not _wait_unreaped(child, until):
             raise BoundedTimeoutError("process timed out", stderr=raw_err)
         if child.returncode is None:
@@ -175,4 +202,4 @@ def run_bounded(  # noqa: PLR0913
             raise BoundedTimeoutError("process timed out", stderr=raw_err) from None
     finally:
         _terminate_group(child)
-    return BoundedResult(status, raw_out, raw_err)
+    return BoundedResult(status, raw_out, raw_err, stderr_truncated=stderr_truncated)

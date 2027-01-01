@@ -1,19 +1,23 @@
+import os
 import sqlite3
 import subprocess
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
 from uuid import uuid4
 
+from slimemold.scheduler.clock_io import JSON
 from slimemold.spores import (
     attempt_accept,
     attempt_drop,
     attempt_finish,
+    attempt_opencode,
     attempt_pulls,
     failed_start,
     job_links,
+    opencode_control,
     retirement_record,
 )
 from slimemold.spores.attempt_exit import remaining_processes
@@ -198,9 +202,281 @@ def check_exit(
         raise ExitUnverified(current, exc) from exc
 
 
-def retire(directory: Path, attempt: str, caller: Callable[[], str]) -> Retirement:
+def guard_opencode_writes(db: sqlite3.Connection) -> None:
+    guard_writes(db, attempt_opencode.RETIREMENTS_TABLE, "opencode_retired")
+    for table, schema in (
+        (attempt_opencode.FINISHES_TABLE, attempt_opencode.FINISHES_SCHEMA),
+        (attempt_opencode.ACCEPTANCES_TABLE, attempt_opencode.ACCEPTANCES_SCHEMA),
+    ):
+        db.execute(schema)
+        db.execute(
+            f"CREATE TRIGGER IF NOT EXISTS opencode_retired_{table} BEFORE INSERT ON {table} "  # noqa: S608
+            f"WHEN EXISTS (SELECT 1 FROM {attempt_opencode.RETIREMENTS_TABLE} "
+            "WHERE attempt_id=NEW.attempt_id) "
+            "BEGIN SELECT RAISE(ABORT, 'this attempt has a retirement request'); END"
+        )
+
+
+@dataclass(frozen=True)
+class _OpenCodeTarget:
+    attempt: str
+    start: attempt_opencode.Start
+    session: str | None
+    is_failed: bool
+    witness: attempt_opencode.TerminalWitness | None
+    lead: str
+
+
+def _opencode_target(db: sqlite3.Connection, attempt: str, lead: str) -> _OpenCodeTarget:
+    if job_links.link_for_attempt(db, attempt) is not None:
+        raise ValueError("job attempts cannot be retired with spore retire")
+    start = attempt_opencode.stored(db, attempt)
+    if start is None:
+        raise ValueError("expected an OpenCode dispatch attempt")
+    failed = attempt_opencode.failed_row(db, attempt)
+    if failed is not None:
+        owner, session, _ = failed
+        is_failed = True
+    else:
+        ready = attempt_opencode.ready_row(db, attempt)
+        if ready is None:
+            raise ValueError("expected a ready dispatch attempt")
+        _, _, owner, session = ready
+        is_failed = False
+    if owner != lead:
+        raise ValueError("only the dispatching lead can retire this attempt")
+    return _OpenCodeTarget(
+        attempt, start, session, is_failed, attempt_opencode.stored_witness(db, attempt), lead
+    )
+
+
+def _load_opencode(
+    db: sqlite3.Connection, target: _OpenCodeTarget
+) -> tuple[Retirement, str] | None:
+    if not attempt_pulls.exists(db, attempt_opencode.RETIREMENTS_TABLE):
+        return None
+    row = db.execute(
+        "SELECT receipt,session,failed,launch,queued_at,exited_at,submission "
+        "FROM attempt_opencode_retirements WHERE attempt_id=?",
+        (target.attempt,),
+    ).fetchone()
+    if row is None:
+        return None
+    receipt, saved_session, saved_failed, saved_launch, queued_at, exited_at, submission = row
+    if (saved_session, bool(saved_failed), saved_launch) != (
+        target.session,
+        target.is_failed,
+        attempt_opencode.signature(target.start),
+    ):
+        raise ValueError("the OpenCode retirement target changed")
+    return Retirement(
+        target.attempt, checked_id(receipt, "retirement receipt"), queued_at, exited_at
+    ), str(submission)
+
+
+def _record_opencode_exit(
+    directory: Path,
+    target: _OpenCodeTarget,
+    retirement: Retirement,
+    caller: Callable[[], str],
+) -> Retirement:
+    try:
+        with transaction(directory, initialize=False) as db:
+            if caller() != target.lead:
+                raise ValueError("the calling lead changed while checking retirement")
+            if _opencode_target(db, target.attempt, target.lead) != target:
+                raise ValueError("the retirement target changed during exit verification")
+            latest = _load_opencode(db, target)
+            if latest is None or latest[0].receipt != retirement.receipt:
+                raise ValueError("the retirement request changed during exit verification")
+            current = latest[0]
+            if current.exited_at is not None:
+                return current
+            exited_at = int(time.time())
+            db.execute(
+                "UPDATE attempt_opencode_retirements SET exited_at=? WHERE attempt_id=?",
+                (exited_at, target.attempt),
+            )
+            return Retirement(target.attempt, current.receipt, current.queued_at, exited_at)
+    except (OSError, sqlite3.Error, subprocess.SubprocessError, ValueError) as exc:
+        raise ExitUnverified(retirement, exc) from exc
+
+
+def _create_opencode_retirement(
+    directory: Path, target: _OpenCodeTarget, caller: Callable[[], str]
+) -> tuple[Retirement, str]:
+    verified_exit = (
+        int(time.time()) if not opencode_control.live_generations(target.start) else None
+    )
+    with transaction(directory, initialize=False) as db:
+        if caller() != target.lead or _opencode_target(db, target.attempt, target.lead) != target:
+            raise ValueError(
+                "the calling lead or retirement target changed while recording retirement"
+            )
+        if existing := _load_opencode(db, target):
+            return existing
+        if fin := attempt_opencode.finish_receipt_for_attempt(db, target.attempt):
+            raise ValueError(
+                f"attempt already finished; use spore close with its finish receipt {fin}"
+            )
+        db.execute(attempt_opencode.RETIREMENTS_SCHEMA)
+        guard_opencode_writes(db)
+        receipt = uuid4().hex
+        db.execute(
+            "INSERT INTO attempt_opencode_retirements"
+            "(attempt_id,receipt,session,failed,launch,requested_at,exited_at) "
+            "VALUES (?,?,?,?,?,?,?)",
+            (
+                target.attempt,
+                receipt,
+                target.session,
+                int(target.is_failed),
+                attempt_opencode.signature(target.start),
+                int(time.time()),
+                verified_exit,
+            ),
+        )
+        return Retirement(target.attempt, receipt, None, verified_exit), "pending"
+
+
+def _submit_opencode_quit(  # noqa: PLR0913
+    directory: Path,
+    target: _OpenCodeTarget,
+    retirement: Retirement,
+    caller: Callable[[], str],
+    *,
+    runtime_env: Mapping[str, str],
+    call: Callable[[tuple[str, ...]], JSON] | None,
+    on_refusal: Callable[[str], None] | None,
+) -> tuple[Retirement, bool]:
+    assert target.witness is not None  # noqa: S101
+    claimed = False
+
+    def claim() -> str | None:
+        nonlocal claimed
+        if caller() != target.lead:
+            return "the calling lead changed before retiring the worker"
+        with transaction(directory, initialize=False, timeout=0.5) as db:
+            if _opencode_target(db, target.attempt, target.lead) != target:
+                return "the OpenCode retirement target changed; retry"
+            changed = db.execute(
+                "UPDATE attempt_opencode_retirements "
+                "SET submission='submitting', queued_at=? "
+                "WHERE attempt_id=? AND receipt=? AND submission='pending' "
+                "AND exited_at IS NULL",
+                (int(time.time()), target.attempt, retirement.receipt),
+            ).rowcount
+            if changed == 1:
+                claimed = True
+                return None
+            return "another controller is already retiring this worker"
+
+    def busy() -> str | None:
+        if target.is_failed or target.session is None:
+            return None
+        return opencode_control.opencode_busy_reason(
+            target.attempt, target.start, target.session, runtime_env, call=call
+        )
+
+    outcome = opencode_control.request_quit(
+        target.start,
+        target.witness,
+        runtime_env,
+        time.monotonic() + opencode_control.SEND_SECONDS,
+        mode="failed" if target.is_failed else "idle",
+        busy=busy,
+        claim=claim,
+    )
+    sent_now = False
+    try:
+        with transaction(directory, initialize=False) as db:
+            if claimed and outcome.refused is None:
+                db.execute(
+                    "UPDATE attempt_opencode_retirements SET submission='submitted' "
+                    "WHERE attempt_id=? AND receipt=? AND submission='submitting'",
+                    (target.attempt, retirement.receipt),
+                )
+                sent_now = True
+            elif claimed and not outcome.exit_started:
+                db.execute(
+                    "UPDATE attempt_opencode_retirements "
+                    "SET submission='pending', queued_at=NULL "
+                    "WHERE attempt_id=? AND receipt=? AND submission='submitting'",
+                    (target.attempt, retirement.receipt),
+                )
+            elif claimed:
+                sent_now = True
+            if updated := _load_opencode(db, target):
+                retirement = updated[0]
+    except (OSError, sqlite3.Error, ValueError) as exc:
+        raise ExitUnverified(retirement, exc) from exc
+    if outcome.refused is not None and on_refusal is not None:
+        on_refusal(outcome.refused)
+    return retirement, sent_now
+
+
+def _retire_opencode(  # noqa: PLR0913
+    directory: Path,
+    attempt: str,
+    lead: str,
+    caller: Callable[[], str],
+    *,
+    env: Mapping[str, str] | None,
+    call: Callable[[tuple[str, ...]], JSON] | None,
+    on_refusal: Callable[[str], None] | None,
+) -> Retirement:
+    with transaction(directory, initialize=False, read_only=True) as db:
+        target = _opencode_target(db, attempt, lead)
+        loaded = _load_opencode(db, target)
+    retirement, submission = loaded or _create_opencode_retirement(directory, target, caller)
+    if retirement.exited_at is not None:
+        return retirement
+    if not opencode_control.live_generations(target.start):
+        if target.witness is not None:
+            opencode_control.cleanup_socket(target.witness)
+        return _record_opencode_exit(directory, target, retirement, caller)
+    if target.witness is None:
+        if on_refusal is not None:
+            on_refusal(opencode_control.NO_WITNESS)
+        return retirement
+    sent_now = False
+    if submission == "pending":
+        retirement, sent_now = _submit_opencode_quit(
+            directory,
+            target,
+            retirement,
+            caller,
+            runtime_env=os.environ if env is None else env,
+            call=call,
+            on_refusal=on_refusal,
+        )
+    timeout = opencode_control.EXIT_SECONDS if sent_now else 0.0
+    try:
+        remaining = opencode_control.wait_for_exit(target.start, target.witness, timeout)
+    except (OSError, subprocess.SubprocessError, ValueError) as exc:
+        raise ExitUnverified(retirement, exc) from exc
+    if not remaining:
+        return _record_opencode_exit(directory, target, retirement, caller)
+    return retirement
+
+
+def retire(  # noqa: PLR0913
+    directory: Path,
+    attempt: str,
+    caller: Callable[[], str],
+    *,
+    env: Mapping[str, str] | None = None,
+    call: Callable[[tuple[str, ...]], JSON] | None = None,
+    on_refusal: Callable[[str], None] | None = None,
+) -> Retirement:
     checked_id(attempt, "attempt ID")
     lead = caller()
+    with transaction(directory, initialize=False, read_only=True) as db:
+        is_opencode = attempt_opencode.stored(db, attempt) is not None
+    if is_opencode:
+        return _retire_opencode(
+            directory, attempt, lead, caller, env=env, call=call, on_refusal=on_refusal
+        )
     with transaction(directory, initialize=False, read_only=True) as db:
         target = retirement_target(db, attempt, lead)
         retirement = load(db, attempt, target)

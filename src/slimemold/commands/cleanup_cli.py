@@ -259,7 +259,17 @@ def _run(args: argparse.Namespace, paths: _common.ClockPaths) -> tuple[int, dict
 def _recorded_run(args: argparse.Namespace, paths: _common.ClockPaths) -> int:
     decision = service_policy.installed_start_decision() if args.as_clock else None
     if decision is not None and decision.decision == "paused":
-        _common.report_pause(EVENT, paths.state_dir / HISTORY, decision, apply=True)
+        reason = printable(decision.reason)
+        plain = (
+            None
+            if args.json
+            else (
+                f"slimemold cleanup run: paused ({reason})"
+                if reason
+                else "slimemold cleanup run: paused"
+            )
+        )
+        _common.report_pause(EVENT, paths.state_dir / HISTORY, decision, apply=True, plain=plain)
         return 0
     with _common.recorded(paths.state_dir / HISTORY, EVENT, service=args.as_clock) as run:
         try:

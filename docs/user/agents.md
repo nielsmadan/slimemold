@@ -56,9 +56,8 @@ bellhop send gardener 'Run `slimemold exit` as a command of its own, then end yo
 ```
 
 `slimemold exit` asks Slime Mold to shut down the session cleanly. Wait until `bellhop agents` shows
-`failed` and `slimemold sessions` shows `not running`, in that order (`failed` only means the
-session has ended; until Bellhop has looked, `slimemold sessions` can show `unknown`). Then start
-`gardener` again:
+`failed` and `slimemold sessions` shows `not running`. Here `failed` only means the session has ended.
+Then start `gardener` again:
 
 ```sh
 bellhop launch gardener --start-prompt "Start as your instructions say."
@@ -355,7 +354,8 @@ the Bellhop instance in the same config home (both `sync` and `start` check it b
   `starts/.requests/<agent>.json` (never overwriting `starts/<agent>.json`) and returns `deferred`;
   the clock tick expires old requests first, then fulfills up to 4 active attempts per tick within a
   shared 30 s budget (reserving room when settlements are also running; held requests rotate without
-  counting against the 4).
+  counting against the 4). When a sandboxed worker messages a stopped managed agent, Bellhop's wake
+  call queues the start for the clock. Bellhop keeps the message pending until the agent starts.
 
 `slimemold start --json` returns fixed outcomes (`--wake` always exits `0` and speaks Bellhop's v1
 JSON protocol):

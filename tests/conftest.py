@@ -13,7 +13,7 @@ from fixtures.dispatch_fixture import Worker
 from fixtures.pty_driver import Driver
 from slimemold.adapters.antigravity.antigravity_startup import HOOK_PYTHON, STARTUP_FILE
 from slimemold.commands import poll as _cmd_poll
-from slimemold.config import service_policy
+from slimemold.config import clock_install, clock_service, service_policy
 from slimemold.providers import bellhop_reason
 from slimemold.reviews import github
 from slimemold.runtime.launch_records import AGENT, LAUNCH
@@ -72,6 +72,18 @@ def clear_launch_metadata(no_real_tools: None, monkeypatch: pytest.MonkeyPatch) 
     monkeypatch.delenv(LAUNCH, raising=False)
     monkeypatch.delenv(HOOK_PYTHON, raising=False)
     monkeypatch.delenv(STARTUP_FILE, raising=False)
+
+
+@pytest.fixture(autouse=True)
+def no_installed_policy(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    def missing_policy() -> service_policy.ClockPolicy:
+        raise FileNotFoundError("clock.toml")
+
+    monkeypatch.setattr(service_policy, "installed_policy", missing_policy)
+    monkeypatch.setattr(service_policy, "installed_cleanup_monitor", lambda: None)
+    missing_root = tmp_path / "uninstalled"
+    monkeypatch.setattr(clock_service, "SERVICE_CONFIG", missing_root / "clock-service.toml")
+    monkeypatch.setattr(clock_install, "SYSTEM_AGENTS", missing_root / "LaunchAgents")
 
 
 @pytest.fixture(autouse=True)

@@ -194,22 +194,26 @@ slimemold status --json --state-dir ~/.local/state/slimemold/clock | python3 -m 
   "triggers": [
     { "id": "slot:gardener__20261231-0900", "kind": "schedule", "source": "clock", "target": "gardener", "actions": ["event:6", "event:8"], "…": "…" }
   ],
-  "warnings": ["Live session inventory unavailable from a read-only Bellhop interface"],
+  "warnings": ["Live session state is not part of this report; use `slimemold sessions`"],
   "…": "…"
 }
 ```
 
-Before any triggered event exists (including after a `due: 0` `tick --apply`), `agents`, `triggers`
-and `warnings` are all `[]`. Once a trigger is recorded, `phase` and `session_id` stay `null`
-because `slimemold status` does not yet query Bellhop's read-only inventory (and prints a warning
-saying live session inventory is unavailable); use `bellhop agents` or `slimemold sessions` for live
-state.
+Before the history file exists, `agents` and `triggers` are empty and `warnings` contains
+`no run history yet`. An initialized history with no relevant events (including after a
+`due: 0` `tick --apply`) has empty lists and warnings. Once a trigger is recorded, `phase` and `session_id` stay `null`
+because `slimemold status` reports only recorded history and warns that live session state is not
+part of the report; use `bellhop agents` or `slimemold sessions` for live state.
 
 ## 2. What happened?
 
 Use `slimemold log --json` to read the 50 newest observations, then `slimemold trace` to follow one
 `trigger_id` through every event it caused. (A `due: 0` `tick --apply` logs `trigger_id: null`;
 the example below uses a synthetic failed service run.)
+
+If the history file is absent, `log` exits 0 with empty `entries` and the warning
+`no run history yet`. `trace` exits 2 with `trigger_not_found` and the message `no run history yet`.
+An unreadable history file gives exit 2 and `store_unreadable` for all three commands.
 
 ```sh
 slimemold log --json --state-dir ~/.local/state/slimemold/clock --limit 3 | python3 -m json.tool
@@ -435,7 +439,8 @@ Table `events`:
     failure of each service job however old). Errors log `prune-history` without changing exit code.
   - `launches/`: 30 days after `ended_at` with all recorded PID/start pairs gone, up to 200 per
     nudge. Skips the entire directory above **8,192** entries (including non-record files). Errors
-    log `prune-launches`.
+    log `prune-launches`. The same pass removes up to 200 notes in `spore-start-notes/`
+    that are over 30 days old and have no remaining launch records for their attempt.
   - `child-runs/`: 30 days after mtime (if processes gone or no launch record), up to 200 per nudge.
     Errors log `prune-child-runs`.
   - `cleanup-runs/`: 90 days, up to 200 per nudge. Errors log `prune-cleanup-runs`.

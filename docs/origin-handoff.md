@@ -13,16 +13,37 @@ model = "gemini-3.6-flash-medium"
 effort = "medium"
 ```
 
-In the same `slimemold/config.toml` used by `spore start`, set `launcher_file` and configure:
+In the same `slimemold/config.toml` used by `spore start`, set `launcher_file` and add the
+`antigravity_spore` table. An empty table enables these workers and uses the existing home.
 
 ```toml
+[homes]
+antigravity = "/path/to/private/harness/antigravity"
+
 [antigravity_spore]
-home = "/path/to/private/harness/antigravity"
-bootstrap_python = "/path/to/slimemold/current/bin/python"
-native_entry = "/path/to/agy"
 ```
 
-The home must already exist, be canonical, owned by the caller and have mode 0700. Prepare it with the managed startup hook and the Antigravity spore settings. These settings do not register an Antigravity fleet agent or install a provider. Without `wrapper_dir`, the worker starts through the packaged launcher: `bootstrap_python` must be the Python of a Slime Mold installation that has it, and `launcher_source` is not used. With `wrapper_dir`, `bootstrap_python` runs `fleet-antigravity` from that directory, which must be ack-capable and resolve to the pinned `launcher_source`; that defaults to `../fleet/launch` relative to the wrapper directory for legacy layouts. Set `python_image` or `native_image` explicitly when the respective entry execs into a different executable image. See [Antigravity worker wrappers](launcher.md#antigravity-worker-wrappers) for the installed core and exact inner argv. These pins are chosen by the operator, not inferred from a receipt. The configured `agy` entry must resolve on the launch PATH and the observer checks the actual image separately. Use the same private state and configuration roots for Slime Mold, Bellhop, Callboard and HooklineSinker.
+The home must already exist, be canonical, owned by the caller and have mode 0700. Prepare it
+with the managed startup hook and the Antigravity spore settings. Use the same private state
+and configuration roots for Slime Mold, Bellhop, Callboard and HooklineSinker.
+
+At startup Slime Mold uses its own Python executable for the bootstrap and reads the running
+interpreter's image from macOS. It finds `agy` on the launch PATH and follows symlinks to the
+native image. The observer checks both images against the running process.
+
+You can set any of these paths in `[antigravity_spore]`:
+
+- `home` overrides `[homes].antigravity`.
+- `bootstrap_python` selects a Python installation with Slime Mold. With this pin, the default
+  `python_image` is the resolved bootstrap path. Set `python_image` if it execs another image.
+- `native_entry` must resolve to the same executable as `agy` on the launch PATH. Set
+  `native_image` for a script or an entry that execs another image.
+- With `wrapper_dir`, Python runs the ack-capable `fleet-antigravity` wrapper. It must resolve
+  to `launcher_source`, which defaults to `../fleet/launch` relative to the wrapper directory.
+  For an unsandboxed wrapper, the observer looks up `agy` with `wrapper_dir` first on PATH.
+  If the wrapper calls `slimemold.launch`, make sure its `path_first` and `path_last` select
+  the same `agy`, or pin `native_image` to the final executable. See
+  [Antigravity worker wrappers](launcher.md#antigravity-worker-wrappers).
 
 An Antigravity profile selected for sandboxing uses the managed launcher in the installed runtime.
 The observer still verifies the injected Python stage and the configured native image in the same
@@ -40,7 +61,7 @@ slimemold dispatch --project example --task check-input --profile native-diagnos
 slimemold spore start RECEIPT --wait
 ```
 
-`spore start` reserves exactly one launch after start policy admits it. This uses the private terminal observer and the acknowledgment barrier below. Retrying with the same receipt uses the original deadline and reservation, even when launcher configuration went away. A lost native witness cannot be recovered from a later receipt alone. Once the root is bound, the controller sends a keyed check and verifies the warning-free Bellhop receipt and the exact native reply in the original root's transcript. The worker replies in plain text as instructed; `spore answer` remains the startup path for Pi, Claude and Codex.
+`spore start` reserves exactly one launch after start policy admits it. This uses the private terminal observer and the acknowledgment barrier below. Retrying with the same receipt uses the original deadline and reservation, even when launcher configuration went away. A lost native witness cannot be recovered from a later receipt alone. Once the root is bound, the controller sends a keyed check and verifies the warning-free Bellhop receipt and the exact native reply in the original root's transcript. The worker replies in plain text as instructed. Workers on Pi, Claude, Codex and [OpenCode](user/spores-and-levels.md#opencode-workers) run `spore answer`.
 
 Once `spore start RECEIPT --wait` reports ready, Slime Mold sends the worker one keyed start notice through the same verified native session route, telling it to send its plan to its lead and begin with the brief, along with the model ID and reasoning effort stored when the attempt was started (omitted for older attempts that lack stored values). If `detail` says the worker was not told to begin, retrying `spore start` with the same receipt helps only if Bellhop, Callboard, or Hooklinesinker could not be reached or read; after a Bellhop rejection, the lead writes to the worker directly. Slime Mold also calls `hooklinesinker sessions retain <binding-id> --json` at `ready` (while the attempt has not ended) for that worker's verified Hooklinesinker binding so the idle record survives past 24 hours; if the call is refused, fails, is missing, times out, or runs against an older Hooklinesinker without `sessions retain`, the attempt stays `ready` (exit `0`), `detail` reports the reason, and retrying `spore start` with the same receipt safely tries again.
 
@@ -61,7 +82,7 @@ slimemold spore finish --attempt "$attempt"
 slimemold spore close "$finish_receipt"
 ```
 
-Poll `finish --attempt` until it shows a staged worker report. Check its findings independently before recording acceptance. Poll again to recover the finish receipt; a staged report does not expire while the lead checks it. An expired unanswered exchange can be replaced explicitly using `--retry OLD_CHALLENGE`. See [Observed finish](#observed-finish) for the receipt checks.
+Poll `finish --attempt` until it shows a staged worker report. If the worker is [busy](#busy-workers), repeat the same command once it is idle. Check its findings independently before recording acceptance. Poll again to recover the finish receipt. A staged report does not expire while the lead checks it. An expired unanswered exchange can be replaced explicitly using `--retry OLD_CHALLENGE`. See [Observed finish](#observed-finish) for the receipt checks.
 
 ## Configured code task
 
@@ -74,7 +95,7 @@ A worker on this path does not run `slimemold spore claim` or `spore finish` its
    slimemold spore claim --attempt "$attempt"
    ```
 
-   Repeat it until `state` is `claimed`. `waiting` means the reply or GitHub is not available yet. `failed` names the refusal; correct the cause and run `slimemold spore claim --attempt "$attempt" --retry CHALLENGE` with that result's `challenge`.
+   Repeat it until `state` is `claimed`. `waiting` means the reply or GitHub is not available yet. For a [busy](#busy-workers) worker, repeat the same command once it is idle. For `failed`, correct the reported cause and run `slimemold spore claim --attempt "$attempt" --retry CHALLENGE` with that result's `challenge`.
 3. The lead and the independent reviewer accept the exact head, as for any code task. The worker merges that head with `gh pr merge --match-head-commit`. Slime Mold does not record the reviewed head.
 4. After the merge, the lead accepts every claimed pull request. This reads each merge commit with the lead's `gh` login.
 
@@ -89,7 +110,13 @@ A worker on this path does not run `slimemold spore claim` or `spore finish` its
    slimemold spore close "$finish_receipt"
    ```
 
-Each exchange lasts 60 seconds, so ask when the worker is idle. Messages that were already queued reach the worker before the prompt and use up part of that time, but the reply to the prompt still counts. Every call takes one step: the first sends the prompt, a later one reads the reply. A reply the worker's transcript dates before the deadline still counts when the next call comes later, as long as nothing else was said in that conversation since. An exchange without such a reply expires and is replaced with `--retry`.
+### Busy workers
+
+Before opening or replacing a claim or finish exchange, the command checks the original session's phase in HooklineSinker. If the worker is busy, the command returns JSON with `state: "busy"`, a reason and a null `challenge`, and exits with status 3. The reason includes the phase's last observation time when available. It saves no exchange and sends no prompt. If HooklineSinker cannot confirm the phase, the command warns on stderr and continues with the usual exchange and original-session checks. Polling an open exchange skips the activity check.
+
+A missed Stop hook can leave HooklineSinker reporting `working` after the worker finishes a turn. If the worker is already idle, send it one message asking for a one-line reply to record a fresh Stop. Run the same command once the worker is idle.
+
+Each exchange lasts 60 seconds. If the worker becomes busy after the activity check, the prompt can wait for delivery. Earlier queued messages also use up part of that time, and the reply to the prompt still counts. Every call takes one step, sending the prompt or reading the reply. A reply the worker's transcript dates before the deadline still counts when the next call comes later, as long as nothing else was said in that conversation since. An exchange without such a reply expires and can be replaced with `--retry`.
 
 ### Claim evidence
 

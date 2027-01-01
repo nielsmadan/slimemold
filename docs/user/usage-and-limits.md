@@ -64,13 +64,10 @@ Create `~/.config/slimemold/usage.toml`:
 ```toml
 at = "00:30"
 zone = "UTC"
-
-[roots]
-claude = "~/first-fleet/claude/projects"
 ```
 
-`~/first-fleet/claude/projects` is the `projects/` folder inside Claude Code's home (created on its
-first session). For Codex, pass the Codex home folder itself, not its `sessions/` subdirectory.
+With `claude = "~/first-fleet/claude"` under `[homes]` in `config.toml`, this reads
+`~/first-fleet/claude/projects`. Each configured home supplies a [default root](#daily-usage-in-full).
 
 Refresh one closed day (this example uses `2026-12-30` as yesterday; omit `--day` to refresh
 yesterday in `zone`):
@@ -371,8 +368,32 @@ Optional keys in `usage.toml`:
   and not a worker handle `spore-<32 hex>`) shown in `usage report`'s `group` field in place of
   the agent's folder. Keys cannot be worker handles either.
 
-Supported keys under `[roots]` are `antigravity`, `claude`, `codex` and `pi`, each a single path or
-a non-empty list of paths. Paths starting with `~/` expand against your account's home.
+Slime Mold reads `[homes]` from the `config.toml` beside the usage file, including when you pass
+`--config`. Each configured home supplies one default root.
+
+| Harness | Default root |
+| --- | --- |
+| `antigravity` | `<home>/.gemini/antigravity-cli` |
+| `claude` | `<home>/projects` |
+| `codex` | `<home>` |
+| `pi` | `<home>/sessions` |
+
+An entry under `[roots]` replaces the default for that harness. Use an absolute path, a list of
+paths or `[]` to exclude the harness. Paths starting with `~/` expand against your account's home.
+Slime Mold skips a harness with neither an explicit root nor a configured home. At least one
+root is required.
+
+After upgrading, omitted harnesses with configured homes become usage sources. To preserve an
+exclusion, list the harness under `[roots]` with an empty list. For example, this excludes Pi
+while keeping the other configured homes.
+
+```toml
+[roots]
+pi = []
+```
+
+If `config.toml` is missing, you can use explicit roots alone. If the file exists but cannot be
+read or parsed, name all four harnesses under `[roots]` with a path, a list of paths or `[]`.
 
 `usage refresh --json` prints:
 
@@ -424,7 +445,7 @@ See [Daily token-usage report schema](../usage-report-schema.md) for the full JS
 Before `pace.toml` exists, `slimemold pace` prints:
 
 ```text
-Configure subscriptions in /Users/you/.config/slimemold/pace.toml with provider, account (ID) and weekly or monthly.
+Configure subscriptions in /Users/you/.config/slimemold/pace.toml with provider and account (ID). Supported providers supply window defaults; other providers need weekly or monthly.
 ```
 
 Full three-subscription example matching the worked example above:
@@ -459,6 +480,15 @@ account = "account-3"
 weekly = "gemini-weekly"
 short = "gemini-5h"
 ```
+
+When no window keys are specified, the defaults are `claude`: `weekly = "seven_day"`;
+`codex`: `weekly = "codex:*"`, `short = "codex:*"`; `antigravity`:
+`weekly = "gemini-weekly"`, `short = "gemini-5h"`; and `opencode-go`:
+`weekly = "weekly"`, `monthly = "monthly"`, `short = "rolling"`. Specifying any window
+key uses only the explicitly configured windows, so existing subsets and overrides keep their behavior.
+To customize one window, spell out the entire desired subset: for example, to change Antigravity's
+weekly window while keeping its default short window, specify `weekly = "3p-weekly"` and
+`short = "gemini-5h"` together.
 
 Window and calculation rules:
 
@@ -561,8 +591,10 @@ stay = []
 - Between `at` and `latest` (in `zone`; `at` and `latest` must differ), the first applied tick
   computes **room after the coming day's share** for each subscription (capped at 100% on the last
   day; tighter window wins when both weekly and monthly are set; pins and short windows are ignored).
-- An agent whose home subscription is at `leave` points or less moves to an open provider with
-  positive room (distributed proportionally to room).
+- An agent whose home subscription is at `leave` points or less moves to an open provider. A
+  provider is open when its room is both positive and above `leave`; moves are distributed
+  proportionally to room. An agent already away leaves a place that is no longer open if another
+  eligible provider is open; otherwise it stays. A negative `leave` still requires positive room.
 - It returns home once its home subscription reaches `back` points or more (`back` must be greater
   than both `0` and `leave`).
 - Agents listed in `stay` stay home (or return home if their provider is open).
@@ -764,7 +796,7 @@ Failover state file errors:
 | `at` | yes | — | `HH:MM` in `zone` when yesterday's refresh becomes due |
 | `recheck_at` | no | off | Later `HH:MM` in `zone` (strictly after `at`) for one second refresh of yesterday |
 | `zone` | no | `"UTC"` | IANA time zone for day boundaries |
-| `[roots]` | yes | — | Table mapping `antigravity`, `claude`, `codex` or `pi` to a path or non-empty list of paths (Codex: home folder, not `sessions/`) |
+| `[roots]` | if no homes are configured | From `[homes]` in `config.toml` | One path or a list per harness. Use `[]` to exclude a harness. |
 | `paused` | no | `false` | Stops refreshes and reports `status: "paused"` |
 | `timeout_seconds` | no | `300` | Integer `1`–`1800` limit for `rl` |
 | `max_output_bytes` | no | `268435456` (256 MiB) | Integer `1 MiB`–`512 MiB` limit for `rl` stdout |
@@ -782,8 +814,8 @@ Failover state file errors:
 | `alert_after_minutes` | no | `max_age_minutes` | Integer `>= max_age_minutes` before sending an unknown-figure alert |
 | `[subscriptions.NAME]` | yes (at least one) | — | `NAME` matches `strengths.toml` and `spores/levels.toml` |
 | `provider`, `account` | yes | — | Match `provider` and `account.id` in `rl usage limits --json` |
-| `weekly`, `monthly` | at least one | — | Window key or prefix ending in `*` (weekly: 10080 min; monthly: `null` or 28–31 days); `weekly`, `monthly` and `short` cannot repeat the same exact key unless it ends in `*` |
-| `short` | no | — | Short window key or prefix ending in `*` (`1`–`1439` min, or `null` for exact key) |
+| `weekly`, `monthly` | at least one for custom windows or unsupported providers | provider-dependent | Window key or prefix ending in `*` (weekly: 10080 min; monthly: `null` or 28–31 days); `weekly`, `monthly` and `short` cannot repeat the same exact key unless it ends in `*` |
+| `short` | no | provider-dependent | Short window key or prefix ending in `*` (`1`–`1439` min, or `null` for exact key) |
 | `short_limit` | no | `90` | `0`–`100`; short window counts as full at or above this percent (requires `short`) |
 | `slow`, `stop` | no | `0`, `-14` | Room thresholds in percentage points (`stop <= slow`) |
 | `surplus`, `surplus_end` | no | off, `surplus` | Room thresholds to enter and stay in surplus (`surplus_end <= surplus`; requires `surplus`) |

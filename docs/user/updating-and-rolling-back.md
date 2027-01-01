@@ -116,9 +116,9 @@ downloading and reports:
 slimemold already at main-f45a28525c90
 ```
 
-For `install --main` (and `restore --main`), the installer still fetches `origin/main` first, so
-it needs network access even when that commit is already installed. Use `activate --` (step 3) to
-switch offline to an installed version.
+For `install --main` and `restore --main`, a full 40-character commit ID also works offline
+when the complete installed version records that exact commit. A short ID, a ref, or no target
+still fetches `origin/main`.
 
 If running sessions still depend on an older installed version, append repeatable `--keep=VERSION`
 arguments after `--` (for example `--keep=main-c38ce4d9c92e`) so pruning leaves that version on
@@ -294,8 +294,8 @@ Actions:
 
 | Action | Network | Switches `current` | What it does |
 | --- | --- | --- | --- |
-| `install [--main] [-- [TARGET] [--keep=VER ...]]` | yes for `--main`; releases skip if already complete | yes | Installs release `VERSION` (SHA-256, cross-checked against `SHA256SUMS` when published, plus zero runtime deps) or verified `main` commit (`origin/main` ancestry + `git archive` + hash-pinned `build-requirements.txt` + `ARCHIVED` check), verifies statically without running the target, marks complete, switches `current`, logs, prunes |
-| `restore (--main [-- TARGET] \| -- TARGET)` | yes for `--main`; releases skip if already complete | no | Materializes and verifies a version without changing `current`, `previous`, `bin/slimemold` or `deploy.log`, and without pruning (`TARGET` is required unless `--main` is passed) |
+| `install [--main] [-- [TARGET] [--keep=VER ...]]` | no for an already complete release or matching full commit | yes | Installs release `VERSION` (SHA-256, cross-checked against `SHA256SUMS` when published, plus zero runtime deps) or verified `main` commit (`origin/main` ancestry + `git archive` + hash-pinned `build-requirements.txt` + `ARCHIVED` check), verifies statically without running the target, marks complete, switches `current`, logs, prunes |
+| `restore (--main [-- TARGET] \| -- TARGET)` | no for an already complete release or matching full commit | no | Materializes and verifies a version without changing `current`, `previous`, `bin/slimemold` or `deploy.log`, and without pruning (`TARGET` is required unless `--main` is passed) |
 | `activate [-- VER [--keep=VER ...]]` | no | yes | Switches offline to an already-installed complete version (`VERSION`, `VERSION-pre`, or `main-<12hex>`) |
 | `rollback [-- [--keep=VER ...]]` | no | yes | Switches offline back to `previous` (if complete) |
 | `status [--json]` | no | no | Read-only; creates no directories; prints current, previous and installed versions |
@@ -431,6 +431,8 @@ past the version that added them:
   need `wrapper_dir` and `fleet-<harness>` wrappers and refuse `launcher_file`, `[fork]`, and
   `program` — remove them, restore wrappers, and run `slimemold sync` first. Keep a runtime on disk
   while a session started from it still runs.
+- **`[nudge].message` (after `0.6.2`):** older builds refuse this key; remove it from
+  `config.toml` before rolling back.
 - **Antigravity (`0.6.2`):** older builds refuse `harness = "antigravity"` and `homes.antigravity`.
 - **Antigravity launcher defaults (after `0.6.2`):** before switching to a build that requires
   explicit settings, restore `startup_hook` under `[antigravity]` in `launcher.toml` with the exact
@@ -452,6 +454,11 @@ past the version that added them:
 - **`resources.toml` `[disk]` (`0.6.2`):** older builds refuse `[disk]`; remove the table (and in
   `rules/resources.toml`) before rolling back. Unload any separate 60-second `resources sample` job
   before reverting to a build without `resources sample`.
+- After upgrading, [usage](usage-and-limits.md#daily-usage-in-full) includes configured homes
+  omitted from `[roots]`. To keep a harness out, set its entry to `[]` before the next refresh.
+  Older builds reject `[]`. Before rolling back, remove those entries and add each default root
+  you use to `[roots]` in `usage.toml`.
+  For a managed rule, update `rules/usage.toml` and install the revision with `sync --rules-commit`.
 - **`usage.toml` `[agent_groups]`:** older builds with `usage.toml` refuse the unknown table
   (`usage report` reads `unreadable` while present); remove it (and from `rules/usage.toml` if
   rule-managed) and re-sync before rolling back past it.

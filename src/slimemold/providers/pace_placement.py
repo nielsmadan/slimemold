@@ -70,7 +70,9 @@ def move(
 ) -> dict[str, str]:
     """Return only the agents away from home, using room after the coming day's share."""
     open_ = {
-        p: value for p, value in room.items() if value is not None and value > 0 and p not in out
+        p: value
+        for p, value in room.items()
+        if value is not None and value > max(0, limits.leave) and p not in out
     }
     kept = {
         seat.agent: provider
@@ -93,7 +95,9 @@ def move(
             continue
         if name in kept and home >= limits.back and own not in out:
             del kept[name]
-        elif (name in kept and here > 0) or (name not in kept and home > limits.leave):
+        elif (name in kept and here > max(0, limits.leave)) or (
+            name not in kept and home > limits.leave
+        ):
             continue
         elif open_.keys() & (set(seat.providers) - {own}):
             kept.pop(name, None)

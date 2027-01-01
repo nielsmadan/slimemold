@@ -2,7 +2,7 @@ from pathlib import Path
 
 import pytest
 
-from slimemold.config.sandbox_tools import TOOLS, tool_env, tool_folders
+from slimemold.config.sandbox_tools import TOOLS, tool_env, tool_folders, tool_notes
 
 ACCOUNT = Path("/account")
 
@@ -43,3 +43,8 @@ def test_the_browser_gets_no_sandbox_and_a_socket_folder_of_its_own() -> None:
         "AGENT_BROWSER_ARGS": "--no-sandbox",
         "AGENT_BROWSER_SOCKET_DIR": "/tmp/ab-0123456789ab",  # noqa: S108
     }
+
+
+def test_the_browser_note_falls_back_to_tmp_when_tmpdir_is_unset() -> None:
+    (note,) = tool_notes(["browser"])
+    assert "`${TMPDIR:-/tmp}`" in note

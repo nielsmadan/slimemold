@@ -10,10 +10,11 @@ from slimemold.runtime.layout import valid_name
 from slimemold.scheduler.journal import Journal, issued
 from slimemold.scheduler.schedule import RECOVERY_MINUTES, WINDOW, Job, candidates
 
+MAX_MESSAGE_LENGTH = 2000
+
 BODY = (
-    "Nudge from the clock: every steward has been idle for {minutes} minutes. Check the goal, "
-    "your work in flight, open PRs and CI. If there is work, do it or pull in the others in "
-    "group:stewards; if there is nothing to do, stop without replying."
+    "Nudge from the clock: all members have been idle for {minutes} minutes. "
+    "Please look for open work; if there is none, stop without replying."
 )
 
 
@@ -22,6 +23,7 @@ class NudgeSettings:
     members: tuple[str, ...]
     idle_minutes: int = 15
     max_backoff_minutes: int = 240
+    message: str = BODY
 
 
 def positive_int(data: Mapping[str, object], key: str, default: int) -> int:
@@ -32,9 +34,11 @@ def positive_int(data: Mapping[str, object], key: str, default: int) -> int:
 
 
 def parse_nudge(value: object) -> NudgeSettings:
-    allowed = {"members", "idle_minutes", "max_backoff_minutes"}
+    allowed = {"members", "idle_minutes", "max_backoff_minutes", "message"}
     if not isinstance(value, dict) or value.keys() - allowed:
-        raise ValueError("nudge: expected a table of members, idle_minutes, max_backoff_minutes")
+        raise ValueError(
+            "nudge: expected a table of members, idle_minutes, max_backoff_minutes, message"
+        )
     members = value.get("members")
     if (
         not isinstance(members, list)
@@ -47,7 +51,10 @@ def parse_nudge(value: object) -> NudgeSettings:
     ceiling = positive_int(value, "max_backoff_minutes", 240)
     if ceiling < idle:
         raise ValueError("nudge.max_backoff_minutes must be at least idle_minutes")
-    return NudgeSettings(tuple(members), idle, ceiling)
+    text = value.get("message", BODY)
+    if not isinstance(text, str) or not text.strip() or len(text) > MAX_MESSAGE_LENGTH:
+        raise ValueError("nudge.message: expected non-empty text of at most 2000 characters")
+    return NudgeSettings(tuple(members), idle, ceiling, text)
 
 
 @dataclass(frozen=True)
@@ -207,7 +214,7 @@ def decide(  # noqa: PLR0913
 
 
 def message(settings: NudgeSettings) -> str:
-    return BODY.format(minutes=settings.idle_minutes)
+    return settings.message.replace("{minutes}", str(settings.idle_minutes))
 
 
 def trigger_id(sent: Mapping[str, object], nonce: str) -> str | None:

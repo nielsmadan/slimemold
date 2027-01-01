@@ -7,7 +7,7 @@ from functools import cache
 from pathlib import Path
 
 from slimemold.config import service_policy
-from slimemold.config.launcher_file import NonoWorker, SporeSandbox
+from slimemold.config.launcher_file import LauncherFile, NonoWorker, SporeSandbox
 from slimemold.config.sync import Settings, load_settings
 from slimemold.providers import pace, pace_config, provider_record
 from slimemold.providers.pace import Standing
@@ -23,9 +23,8 @@ class Deferred(ValueError):
 
 
 def _validate_sandbox_profiles(
-    settings: Settings, account: Path, profiles: Mapping[str, object] | None
+    settings: Settings, launcher: LauncherFile | None, profiles: Mapping[str, object] | None
 ) -> Mapping[str, object] | None:
-    _, launcher = spore_sandbox.config_file(settings.launcher_file, account)
     if launcher is None or (sandbox := launcher.spore_sandbox) is None or not sandbox.profiles:
         return profiles
     path = settings.agents_dir / spore_start.PROFILES
@@ -66,8 +65,17 @@ def validate(settings: Settings, account: Path) -> None:
                     spore_start.parse_profile(profiles, name)
             except ValueError as exc:
                 raise ValueError(f"{path}: {exc}") from exc
-    profiles = _validate_sandbox_profiles(settings, account, profiles)
-    load_levels(root, profiles)
+    _, launcher = spore_sandbox.config_file(settings.launcher_file, account)
+    profiles = _validate_sandbox_profiles(settings, launcher, profiles)
+    if profiles is None and (root / LEVELS).exists(follow_symlinks=False):
+        profiles = spore_start.profile_entries(root)
+    levels = load_levels(root, profiles)
+    if profiles is not None and any(
+        spore_start.parse_profile(profiles, name).engine.harness == "opencode"
+        for level in levels.values()
+        for name in level.values()
+    ):
+        spore_start.require_worker_home(settings, launcher, "opencode")
 
 
 def load_levels(

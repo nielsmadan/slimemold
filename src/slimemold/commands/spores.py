@@ -29,6 +29,7 @@ from slimemold.spores import (
     attempt_accept,
     attempt_drop,
     attempt_finish,
+    attempt_opencode,
     attempt_origin,
     attempt_origin_claim,
     attempt_origin_finish,
@@ -126,15 +127,16 @@ def add_dispatch(commands: "argparse._SubParsersAction[argparse.ArgumentParser]"
         "--retry", metavar="CHALLENGE", help="replace a failed Antigravity exchange"
     )
     finish.add_argument(
-        "--summary", help="worker outcome summary including harness, provider and model"
+        "--summary",
+        help="worker outcome summary including harness, provider and model (required for a worker; forbidden with --attempt)",
     )
     close = actions.add_parser(
         "close",
         help="request and verify a spore's graceful exit",
         description=(
-            "Request exit of a finished spore and verify it. For a configured Antigravity "
-            "attempt the command itself sends Ctrl-D twice into the idle worker's terminal. "
-            "Retry with the same receipt to check progress."
+            "Request exit of a finished spore and verify it. For a configured Antigravity or "
+            "OpenCode attempt the command itself sends quit input into the idle worker's private "
+            "terminal. Retry with the same receipt to check progress."
         ),
     )
     close.add_argument(
@@ -144,17 +146,18 @@ def add_dispatch(commands: "argparse._SubParsersAction[argparse.ArgumentParser]"
         "retire",
         help="request and verify exit of an unfinished spore",
         description=(
-            "Record retirement for a pinned Codex, Pi or Claude attempt, or a configured Antigravity attempt, after readiness or terminal startup failure. Recording it blocks new finish, "
-            "drop, acceptance and claim records. The running host or adapter must support "
-            "retirement to queue the close. For a configured Antigravity attempt the command "
-            "itself sends Ctrl-D twice into the idle worker's terminal. Retry with the same attempt "
-            "ID to check progress."
+            "Record retirement for a pinned Codex, Pi or Claude attempt, or a configured "
+            "Antigravity or OpenCode attempt, after readiness or terminal startup failure. "
+            "Recording it blocks new finish, drop, acceptance and claim records. The running host "
+            "or adapter must support retirement to queue the close. For a configured Antigravity "
+            "or OpenCode attempt the command itself sends quit input into the worker's private "
+            "terminal. Retry with the same attempt ID to check progress."
         ),
     )
     retire.add_argument(
         "attempt",
         metavar="ATTEMPT_ID",
-        help="pinned Codex, Pi or Claude, or configured Antigravity, dispatch attempt ID",
+        help="pinned Codex, Pi or Claude, or configured Antigravity or OpenCode, dispatch attempt ID",
     )
     listed = actions.add_parser("list", help="list recorded dispatches and their outcomes")
     listed.add_argument("--json", action="store_true", help="print one JSON document (always on)")
@@ -255,7 +258,10 @@ def run_spore_answer(args: argparse.Namespace) -> int:
     except (*STORE_ERRORS, ServiceError, subprocess.SubprocessError, KeyError, TypeError) as exc:
         print(f"slimemold spore answer: {exc}", file=sys.stderr)
         return 1
-    print(json.dumps({"state": result.state, "detail": result.detail, "session": result.session}))
+    output = {"state": result.state, "detail": result.detail, "session": result.session}
+    if result.brief is not None:
+        output["brief"] = result.brief
+    print(json.dumps(output, ensure_ascii=False))
     return int(result.state == "failed")
 
 
@@ -290,6 +296,9 @@ def claim_settings() -> tuple[PollSettings, Callable[[], bool]]:
     return settings, config_current
 
 
+ORIGIN_BUSY_EXIT = 3
+
+
 def run_origin_claim(args: argparse.Namespace) -> int:
     directory = _common.clock_state_dir(None).resolve()
     try:
@@ -305,11 +314,15 @@ def run_origin_claim(args: argparse.Namespace) -> int:
             settings=settings,
             config_current=config_current,
         )
-        result = controller.step(args.attempt, lead, retry=args.retry)
+        result = controller.step(
+            args.attempt, lead, retry=args.retry, warn=partial(print, file=sys.stderr)
+        )
     except (*STORE_ERRORS, ServiceError, subprocess.SubprocessError, KeyError, TypeError) as exc:
         print(f"slimemold spore claim: {exc}", file=sys.stderr)
         return 1
     print(json.dumps({"attempt": args.attempt, **asdict(result)}))
+    if result.state == "busy":
+        return ORIGIN_BUSY_EXIT
     return int(result.state == "failed")
 
 
@@ -388,11 +401,15 @@ def run_origin_finish(args: argparse.Namespace) -> int:
             raise ValueError("finish --attempt requires a configured Antigravity attempt")
         call = partial(spore_start.native_command, child_environment(os.environ))
         controller = attempt_origin_finish.FinishController(directory, home, call)
-        result = controller.step(args.attempt, lead, retry=args.retry)
+        result = controller.step(
+            args.attempt, lead, retry=args.retry, warn=partial(print, file=sys.stderr)
+        )
     except (*STORE_ERRORS, ServiceError, subprocess.SubprocessError, KeyError, TypeError) as exc:
         print(f"slimemold spore finish: {exc}", file=sys.stderr)
         return 1
     print(json.dumps({"attempt": args.attempt, **asdict(result)}))
+    if result.state == "busy":
+        return ORIGIN_BUSY_EXIT
     return int(result.state == "failed")
 
 
@@ -442,20 +459,39 @@ def run_spore_close(args: argparse.Namespace) -> int:
                 raise ValueError("close requires a configured Antigravity attempt")
             action = attempt_origin_shutdown.Action(attempt, "close", args.receipt)
             return run_managed_shutdown(directory.resolve(), home, action)
-        state = attempt_shutdown.close_spore(directory, args.receipt, _common.calling_agent)
+        refusals: list[str] = []
+        state = attempt_shutdown.close_spore(
+            directory,
+            args.receipt,
+            _common.calling_agent,
+            env=os.environ,
+            on_refusal=refusals.append,
+        )
         document: dict[str, object] = {"receipt": args.receipt, "state": state}
         if state == "exited":
             with transaction(directory, initialize=False, read_only=True) as db:
-                row = db.execute(
-                    "SELECT attempt_id FROM attempt_finishes WHERE receipt=?", (args.receipt,)
-                ).fetchone()
-            if row is not None:
-                document.update(checkout_report(directory, row[0], accepted=True))
+                row = (
+                    db.execute(
+                        "SELECT attempt_id FROM attempt_finishes WHERE receipt=?", (args.receipt,)
+                    ).fetchone()
+                    if attempt_pulls.exists(db, "attempt_finishes")
+                    else None
+                )
+                attempt_id = (
+                    row[0]
+                    if row is not None
+                    else attempt_opencode.finish_attempt_for_receipt(db, args.receipt)
+                )
+            if attempt_id is not None:
+                document.update(checkout_report(directory, attempt_id, accepted=True))
     except (*STORE_ERRORS, subprocess.SubprocessError) as exc:
         print(f"slimemold spore close: {exc}", file=sys.stderr)
         return 1
     print(json.dumps(document))
-    if state == "requested":
+    if refusals:
+        for reason in refusals:
+            print(f"slimemold spore close: {reason}", file=sys.stderr)
+    elif state == "requested":
         print_close_gap("close", directory, args.receipt)
     return 0
 
@@ -549,6 +585,7 @@ def run_managed_shutdown(
 
 def run_spore_retire(args: argparse.Namespace) -> int:
     status = 0
+    refusals: list[str] = []
     try:
         root = _common.clock_state_dir(None).parent.parent.resolve()
         directory = root / "slimemold/clock"
@@ -556,7 +593,13 @@ def run_spore_retire(args: argparse.Namespace) -> int:
             return run_managed_shutdown(
                 directory, home, attempt_origin_shutdown.Action(args.attempt, "retire")
             )
-        retirement = attempt_retire.retire(directory, args.attempt, managed_lead(directory))
+        retirement = attempt_retire.retire(
+            directory,
+            args.attempt,
+            managed_lead(directory),
+            env=os.environ,
+            on_refusal=refusals.append,
+        )
     except attempt_retire.ExitUnverified as exc:
         retirement = exc.retirement
         print(f"slimemold spore retire: {exc}", file=sys.stderr)
@@ -579,14 +622,17 @@ def run_spore_retire(args: argparse.Namespace) -> int:
             }
         )
     )
-    if status == 0 and retirement.state == "requested":
+    if refusals:
+        for reason in refusals:
+            print(f"slimemold spore retire: {reason}", file=sys.stderr)
+    elif status == 0 and retirement.state == "requested":
         print(
             "slimemold spore retire: request saved; no close acknowledged or exit verified. "
             "Retry spore retire with the same attempt ID to check progress. "
             "A host-queued close requires retirement support in the original host or adapter.",
             file=sys.stderr,
         )
-    if retirement.state == "requested":
+    if not refusals and retirement.state == "requested":
         print_close_gap("retire", directory, retirement.attempt)
     return status
 

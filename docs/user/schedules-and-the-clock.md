@@ -283,8 +283,12 @@ when a member is missing, and `sync --rules-commit` refuses to install a list th
 (`recipients.toml: seed-clerk missing but in [nudge] members of the sync config; take it out of
 members first`).
 
-Note that the message text sent by `nudge` is built in and literally says `"every steward"` and
-`group:stewards` regardless of your agents' names. `group:stewards` does not need to exist.
+The default message asks the idle members to look for open work and stop without replying if
+there is none. Set `message` in `[nudge]` to use your own text. The literal `{minutes}` is
+replaced with `idle_minutes`; all other braces stay unchanged. A member missing from the installed
+recipient list, or from `clock_recipients` when there is no installed list, appears in the
+interactive preview's `reason`; interactive runs send nothing until the list is fixed. With
+neither list, interactive runs do not check recipients.
 
 Preview and apply the nudge check:
 
@@ -418,7 +422,9 @@ slimemold clock plist: wrote /Users/you/first-fleet/org.example.slimemold-clock.
 The warning on standard error is expected because your preview files belong to you. Notice
 `ProcessType` is set to `Interactive` (without it, `launchd` throttles CPU and disk I/O for the
 clock and every command it runs, which can cause `list timeout` in run history on a busy machine),
-and `ExitTimeOut` is `drain_limit_secs + 30` (`330`, since `drain_limit_secs` defaults to `300`).
+and the plist requests an `ExitTimeOut` of `drain_limit_secs + 30` seconds (330 by default).
+`launchd` can set a shorter timeout. On macOS 27.3, `launchctl print` reported
+`exit timeout = 60` for this 330-second request. Check the loaded value before planning a stop.
 
 The label must end in `.slimemold-clock` or `.slimemold-tick`. Slime Mold scans
 `~/Library/LaunchAgents` and `/Library/LaunchAgents` for those endings; keeping more than one
@@ -481,7 +487,7 @@ When no supervisor is running (as in this trial), it prints:
 With the service loaded (not run here), also check:
 
 - `launchctl print gui/$(id -u)/org.example.slimemold-clock` for `launchd` state, PID, and
-  `ExitTimeOut`;
+  the effective timeout in seconds (look for `exit timeout`);
 - `slimemold health --json` (adds the `supervisor` object and reports `startup_error`,
   `config_error`, `conflict_error`, and `held_lanes`) and `slimemold selfcheck --json`;
 - logs in `log_dir` (default `~/Library/Logs/slimemold`): rotating logs (1 MiB, keeping `.1`,
@@ -492,28 +498,37 @@ With the service loaded (not run here), also check:
 
 ### Take it away again (not run here)
 
+Before a planned stop or reload, check `active` in `slimemold clock status --json`. If a long
+timed step is running, let it finish first. This check is a snapshot. Another step can start
+before you stop the clock.
+
 ```sh
 launchctl bootout gui/$(id -u)/org.example.slimemold-clock
 sudo rm /Library/LaunchAgents/org.example.slimemold-clock.plist
 ```
 
-Stopping the supervisor with `bootout` enters a clean drain: it stops `waiting` immediately, starts
-nothing new, and lets running timed steps finish within `drain_limit_secs`. It leaves detached
-Bellhop/tmux agent sessions untouched. Remove `/etc/slimemold/clock-service.toml` too if you no
-longer want the config.
+On `SIGTERM` the supervisor stops `waiting`, starts nothing new and gives running timed steps
+up to `drain_limit_secs` to finish, subject to each step’s own timeout. When `launchd` stops the
+clock (for example during `bootout`, logout or shutdown), it can kill the supervisor before
+that time runs out and interrupt a step. An automatic upgrade or runtime configuration change
+starts the drain inside the supervisor, so the `launchd` stop timeout does not apply to it.
+
+The supervisor leaves detached Bellhop/tmux agent sessions untouched. Remove
+`/etc/slimemold/clock-service.toml` too if you no longer want the config.
 
 ## 5. See what the clock did, and when an agent did not start
 
 Applied `tick` and `nudge` runs record events in `history.sqlite3` inside
 `~/.local/state/slimemold/clock` (or the directory passed to `--state-dir`).
 
-Before any applied `tick` or `nudge` run has happened (if you skipped `nudge --apply` in step 3
-and step 8 of Getting started), `slimemold log --json` fails with `store_unreadable` because
-`history.sqlite3` does not exist yet:
+Before the first applied `tick` or `nudge`, `history.sqlite3` may not exist yet. In that case
+`slimemold log --json` exits 0 with an empty list and a warning:
 
-```text
-{"schema_version": 1, "status": "error", "warnings": [], "error": {"code": "store_unreadable", "message": "[Errno 2] No such file or directory: '/Users/you/.local/state/slimemold/clock/history.sqlite3'"}}
+```json
+{"schema_version": 1, "status": "ok", "entries": [], "warnings": ["no run history yet"], "next_before": null}
 ```
+
+If the store exists but cannot be read, the command exits 2 with `store_unreadable`.
 
 Run `slimemold tick --apply` once (even with `due: 0`), then read the log and status:
 
@@ -631,13 +646,14 @@ emits `status: "busy"` (exit `0`) or `status: "overdue"` (exit `1`).
 | `members` | required | Non-empty list of distinct agent names (all must be on `recipients.toml` if installed) |
 | `idle_minutes` | `15` | Positive integer; minutes all members must be idle before nudging |
 | `max_backoff_minutes` | `240` | Positive integer, at least `idle_minutes`; ceiling for doubling backoff |
+| `message` | Neutral built-in text | Non-empty text of at most 2,000 characters; `{minutes}` is replaced by `idle_minutes` |
 
 | `status` | Meaning |
 | --- | --- |
 | `disabled` | No `[nudge]` table in `config.toml` |
 | `restart-window` | A member's restart slot is in its window or recovery time |
 | `busy` | At least one member is `working` |
-| `waiting` | Idle time or backoff interval has not elapsed yet |
+| `waiting` | Idle time or backoff interval has not elapsed yet, or a member is missing from the interactive recipient list (`reason`) |
 | `attached` | Every eligible member has an attached terminal client |
 | `provider-out` | No member left after skipping provider-held (and attached) members |
 | `sent` | Target chosen (preview) or Callboard DM succeeded (`apply: true`) |
@@ -655,7 +671,7 @@ with one hard link, owned by `root` or the protected installation owner). Unknow
 | `alert_command` | unset | Absolute executable path exported as `SLIMEMOLD_ALERT_COMMAND` |
 | `log_dir` | `"~/Library/Logs/slimemold"` | Rotating logs (1 MiB × 3 backups); plist-baked (reload plist on change) |
 | `session_type` | `"Background"` | `Aqua`, `Background`, `LoginWindow`, `StandardIO`, or `System`; plist-baked |
-| `drain_limit_secs` | `300` | Seconds to let active timed steps finish on upgrade, config change, or `SIGTERM`; plist sets `ExitTimeOut = drain_limit_secs + 30` |
+| `drain_limit_secs` | `300` | Maximum seconds for running steps to finish on upgrade, config change or `SIGTERM`. A stop by `launchd` can cut this short. |
 | `replaces` | `[]` | Extra `launchd` labels treated as conflicts if loaded alongside the service |
 | `[injector]` | unset | Optional secret injector (`command`, `store`, `store_variable`, `forbidden_stores`, `forbid_caller_store`, `[injector.env]`) |
 | `[jobs.tick]` | `interval_secs = 300`, `timeout_secs = 1800` | Runs `tick` then `nudge` sequentially; also wakes on pause-marker change |

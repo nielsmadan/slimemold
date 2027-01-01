@@ -13,12 +13,13 @@ from uuid import UUID
 from slimemold.adapters.codex import codex_start_failure
 from slimemold.adapters.codex.codex_transport import control_path, terminal_socket
 from slimemold.config import service_policy
-from slimemold.runtime.launch_records import Kind, dispatch_roles
-from slimemold.runtime.layout import Engine, valid_name
+from slimemold.runtime.launch_records import Kind, dispatch_roles, read_process_list_note
+from slimemold.runtime.layout import Engine, opencode_session, valid_name
 from slimemold.runtime.leftover_sessions import Generation, LaunchKey, member, member_files
 from slimemold.runtime.self_exit import ancestors, processes
 from slimemold.spores import (
     attempt_observed,
+    attempt_opencode,
     attempt_origin,
     attempt_retain,
     attempt_start_notice,
@@ -89,6 +90,7 @@ class FleetLauncher:
     observe_origin: ObserveOrigin | None = None
     origin_app_home: Path | None = None
     sandboxed: bool = False
+    opencode_cwd: Path | None = None
 
 
 type LauncherSource = Callable[[Request, str], FleetLauncher]
@@ -100,6 +102,7 @@ class StartResult:
     launch: PinnedLaunch | None
     held: service_policy.StartDecision | None = None
     origin: attempt_origin.OriginProgress | None = None
+    opencode: bool = False
 
 
 @dataclass(frozen=True)
@@ -139,6 +142,17 @@ def wrapper_args(
     ):
         raise ValueError("invalid dispatch launcher profile")
     args = (f"fleet-{profile.harness}", profile.model, profile.effort, str(role))
+    if profile.harness == "opencode":
+        if job is not None:
+            raise ValueError("job attempts cannot use the opencode harness")
+        return args, (
+            f"Your assigned Callboard handle is {role.stem}. "
+            "The dispatcher joins Callboard for this session. End this turn and wait for "
+            "the startup check from Bellhop. Run the exact slimemold spore answer command "
+            "in that message. If it reports ready, read the brief in its output and begin. "
+            "If it reports waiting, end this turn and repeat the same command when the "
+            "dispatcher confirms startup."
+        )
     if job is not None:
         lines = [
             opening(role.stem),
@@ -150,7 +164,8 @@ def wrapper_args(
         if job.input_path is not None:
             lines.append(f"Trigger input file: {job.input_path}")
         lines.append(
-            "Write your result to a file outside the git checkout (for example under $TMPDIR) "
+            "Write your result to a file outside the git checkout "
+            "(for example under ${TMPDIR:-/tmp}) "
             "and run `slimemold job finish --result <file>` "
             "(or add `--failed` if the job failed)."
         )
@@ -171,10 +186,24 @@ def plan(  # noqa: PLR0913
     *,
     claude_mcp_config: Path | None = None,
     job: JobLink | None = None,
+    opencode_cwd: Path | None = None,
 ) -> LaunchPlan:
-    if profile.harness not in ("codex", "pi", "claude"):
+    if profile.harness not in ("codex", "pi", "claude", "opencode"):
         raise ValueError("invalid dispatch launcher profile")
     args, message = wrapper_args(request, profile, role, job=job)
+    if profile.harness == "opencode":
+        if role.stem != f"spore-{attempt_id}" or opencode_cwd is None:
+            raise ValueError("expected an OpenCode worker role and working directory")
+        terminal = (
+            *args,
+            "--session",
+            opencode_session(attempt_id),
+            "--cwd",
+            str(opencode_cwd),
+            "--",
+            message,
+        )
+        return LaunchPlan((), terminal, None, Kind.OPENCODE)
     if profile.harness == "claude":
         if (
             claude_mcp_config is None
@@ -240,7 +269,10 @@ def record_root(directory: Path, attempt_id: str, role: Kind, root: Generation) 
 def launch_roots(
     directory: Path, attempt_id: str, launcher: FleetLauncher, launch: LaunchPlan
 ) -> dict[Kind, Generation]:
-    roots = {}
+    roots: dict[Kind, Generation] = {}
+    if launch.terminal_role == Kind.OPENCODE:
+        launcher.spawn(launch.terminal)
+        return roots
     if launch.socket is not None:
         server = launcher.spawn(launch.server)
         host = generation(server)
@@ -368,7 +400,12 @@ def advance_startup(  # noqa: PLR0913
     else:
         status = check_readiness(directory, start.attempt_id, deadline, call)
     if status.state == "failed":
-        status = recover_failed_checkout(directory, start.attempt_id, status)
+        if start.launch is None and (start.origin is None or start.origin.process is None):
+            note = read_process_list_note(directory, start.attempt_id)
+            if note is not None:
+                status = replace(status, detail=f"{status.detail}. {note}")
+        if not start.opencode:
+            status = recover_failed_checkout(directory, start.attempt_id, status)
     notice_failed = False
     retain_failed: str | None = None
     if status.state == "ready" and status.session is not None:
@@ -487,7 +524,12 @@ def observed_readiness(
 
 
 def readiness_deadline(
-    db: sqlite3.Connection, attempt: str, deadline: int, *, marked: bool
+    db: sqlite3.Connection,
+    attempt: str,
+    deadline: int,
+    *,
+    marked: bool,
+    opencode_cwd: Path | None = None,
 ) -> int | StartResult:
     if marked:
         return load_exchange(db, attempt, None).deadline
@@ -499,7 +541,9 @@ def readiness_deadline(
     decision = service_policy.installed_start_decision()
     if decision.decision != "allowed":
         return StartResult(attempt, None, decision)
-    exchange = existing or create_exchange(db, attempt, deadline)
+    if existing is not None and opencode_cwd is not None:
+        raise ValueError("the attempt already has a different startup reservation")
+    exchange = existing or create_exchange(db, attempt, deadline, opencode_cwd=opencode_cwd)
     if time.time() >= exchange.deadline:
         return StartResult(attempt, None)
     return exchange.deadline
@@ -596,11 +640,18 @@ def observe_launch(  # noqa: PLR0913
             return None
         try:
             roots = launch_roots(directory, attempt, *launch)
-        except (OSError, ValueError):
-            if not sandboxed:
+        except (OSError, ValueError, subprocess.SubprocessError) as exc:
+            if harness == "opencode":
+                record_start_failure(
+                    directory, attempt, "could not start the private OpenCode terminal"
+                )
+                return None
+            if not sandboxed or isinstance(exc, subprocess.SubprocessError):
                 raise
             record_start_failure(directory, attempt, spore_sandbox.REFUSAL)
             return None
+    if harness == "opencode":
+        return None
     record_refusal(directory, attempt, agent, roots)
     pinned = reconcile(directory, attempt, agent, harness, roots, sandboxed=sandboxed)
     if sandboxed and pinned is None:
@@ -705,11 +756,20 @@ def _try_start(
             )
         if existing:
             load_exchange(db, attempt_id, None)
-            return StartResult(attempt_id, existing)
+            return StartResult(attempt_id, existing, opencode=existing.key[1] == "opencode")
+        if attempt_opencode.stored(db, attempt_id) is not None:
+            load_exchange(db, attempt_id, None)
+            return StartResult(attempt_id, None, opencode=True)
         row = recorded_start(db, attempt_id)
         if row is None and dropped(db, attempt_id):
             raise ValueError("the lead dropped this attempt before startup")
-        saved_deadline = readiness_deadline(db, attempt_id, deadline, marked=row is not None)
+        saved_deadline = readiness_deadline(
+            db,
+            attempt_id,
+            deadline,
+            marked=row is not None,
+            opencode_cwd=launcher.opencode_cwd if launcher is not None else None,
+        )
         if isinstance(saved_deadline, StartResult):
             return saved_deadline
         if row is None:
@@ -729,16 +789,20 @@ def _try_start(
                 launcher.runtime,
                 claude_mcp_config=launcher.claude_mcp_config,
                 job=job_link,
+                opencode_cwd=launcher.opencode_cwd,
             )
             launch = (launcher, launch_plan)
             agent, harness = launcher.role.stem, profile.harness
-            token = attempt_id[:8] if harness == "codex" else attempt_id
-            db.execute(
-                "INSERT INTO attempt_starts VALUES (?,?,?,?)",
-                (attempt_id, agent, harness, token),
-            )
+            if harness != "opencode":
+                if launcher.opencode_cwd is not None:
+                    raise ValueError("unexpected OpenCode working directory for another harness")
+                token = attempt_id[:8] if harness == "codex" else attempt_id
+                db.execute(
+                    "INSERT INTO attempt_starts VALUES (?,?,?,?)",
+                    (attempt_id, agent, harness, token),
+                )
+                failed_start.mark(db, attempt_id, harness)
             attempt_start_notice.record_engine(db, attempt_id, profile.model, profile.effort)
-            failed_start.mark(db, attempt_id, harness)
         else:
             agent, harness = row
             roots = {
@@ -758,4 +822,4 @@ def _try_start(
         deadline=saved_deadline,
         sandboxed=sandboxed,
     )
-    return StartResult(attempt_id, pinned)
+    return StartResult(attempt_id, pinned, opencode=harness == "opencode")

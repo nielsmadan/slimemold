@@ -25,9 +25,10 @@ from sessions.test_terminal import (
 )
 from slimemold.cli import main
 from slimemold.fleet_cycle import cycle
+from slimemold.runtime.leftover_sessions import FileVersion, copy_snapshot_file
 from slimemold.runtime.self_exit import Process
 from slimemold.sessions import terminal
-from slimemold.spores import attempt_origin
+from slimemold.spores import attempt_origin, attempt_snapshot
 from slimemold.spores.attempt_exit import verify_exit
 from slimemold.spores.attempt_snapshot import Snapshot, read_snapshot
 from slimemold.spores.dispatch import NAME, Request, begin_attempt, record_request
@@ -294,38 +295,58 @@ def test_a_managed_only_listing_does_not_copy_the_dispatch_store(
     assert listing(config, capsys) == ([], [])
 
 
-@pytest.mark.parametrize("phase", ["report", "recheck"])
-def test_a_snapshot_change_withholds_names_only_until_the_next_read(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], phase: str
+@pytest.mark.parametrize("phase", ["report", "copy", "recheck"])
+@pytest.mark.parametrize("changes", [1, 2])
+def test_listing_retries_a_changed_dispatch_snapshot_once(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    phase: str,
+    changes: int,
 ) -> None:
     config, worker, run = setup(tmp_path, monkeypatch)
     ready(worker)
     seen_report = False
+    reports = 0
 
     def write_request() -> None:
-        record_request(worker.directory, Request("project", "next", "lead", "profile", "Brief"))
+        if reports <= changes:
+            record_request(
+                worker.directory, Request("project", f"next-{reports}", "lead", "profile", "Brief")
+            )
 
     def changed(argv: Sequence[str]) -> subprocess.CompletedProcess[str]:
-        nonlocal seen_report
+        nonlocal seen_report, reports
         if argv[0] == "hooklinesinker":
+            reports += 1
             seen_report = True
             if phase == "report":
                 write_request()
         return run(argv)
 
+    def changed_copy(source: Path, target: Path, version: FileVersion) -> None:
+        copy_snapshot_file(source, target, version)
+        if phase == "copy":
+            write_request()
+
     def changed_sample() -> dict[int, Process]:
+        nonlocal seen_report
         if seen_report and phase == "recheck":
+            seen_report = False
             write_request()
         return RUNNING | worker.table
 
     with monkeypatch.context() as during:
+        during.setattr(attempt_snapshot, "copy_snapshot_file", changed_copy)
         during.setattr(terminal, "command", changed)
         during.setattr(terminal, "processes", changed_sample)
         ([shown], problems) = listing(config, capsys)
-    assert (shown["name"], shown.get("task")) == (worker.sid, None)
-    assert problems == ["dispatch session identities unavailable"]
-    ([shown], []) = listing(config, capsys)
-    assert (shown["name"], shown.get("task")) == ("project/work", "project/work")
+    assert reports == 2
+    if changes == 1:
+        assert (shown["name"], shown.get("task"), problems) == ("project/work", "project/work", [])
+    else:
+        assert (shown["name"], shown.get("task")) == (worker.sid, None)
+        assert problems == ["dispatch session identities unavailable"]
 
 
 def test_corrupt_dispatch_store_does_not_hide_the_native_session(

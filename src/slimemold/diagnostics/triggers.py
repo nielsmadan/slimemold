@@ -55,9 +55,11 @@ def trace(db: sqlite3.Connection, trigger: str) -> tuple[Document, list[Record]]
     }, observed
 
 
-def status(db: sqlite3.Connection, limit: int) -> Document:
+def status(db: sqlite3.Connection | None, limit: int) -> Document:
     if not 1 <= limit <= MAX_LIMIT:
         raise QueryError("invalid_limit", f"limit must be between 1 and {MAX_LIMIT}")
+    if db is None:
+        return {"agents": [], "triggers": [], "warnings": ["no run history yet"]}
     warnings: list[str] = []
     groups: list[Document] = []
     latest: dict[str, Document] = {}
@@ -82,7 +84,7 @@ def status(db: sqlite3.Connection, limit: int) -> Document:
             seen.add(key)
             groups.append(describe(observations(db, key, [])))
     if latest:
-        warnings.append("Live session inventory unavailable from a read-only Bellhop interface")
+        warnings.append("Live session state is not part of this report; use `slimemold sessions`")
     return {
         "agents": [latest[name] for name in sorted(latest)],
         "triggers": groups,

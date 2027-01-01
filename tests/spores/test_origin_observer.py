@@ -115,20 +115,37 @@ def test_ack_requires_a_directory_that_is_still_private(handoff: observer.Handof
     assert not handoff.path.with_name(handoff.ack_name).exists()
 
 
-def test_failing_stage_probe_returns_no_witness_or_ack(
-    handoff: observer.Handoff, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize(
+    ("error", "reason"),
+    [
+        (subprocess.TimeoutExpired("/bin/ps", 2), "timed out after 2 seconds"),
+        (
+            subprocess.CalledProcessError(7, "/bin/ps", stderr=b"private process information"),
+            "ps exited with status 7",
+        ),
+    ],
+    ids=["late", "error"],
+)
+def test_failing_stage_probe_records_reason_without_witness_or_ack(
+    handoff: observer.Handoff,
+    monkeypatch: pytest.MonkeyPatch,
+    error: subprocess.SubprocessError,
+    reason: str,
 ) -> None:
     def interrupted(*, timeout: float) -> None:
-        raise subprocess.TimeoutExpired("ps", timeout)
+        raise error
 
     monkeypatch.setattr(observer, "processes", interrupted)
     raw = json.dumps(contents(handoff)).encode()
     ready_file(handoff, raw)
     app = observer.OriginObserver.__new__(observer.OriginObserver)
+    app.directory = handoff.path.parent
     pane = Pane(b"$1", b"%1", Identity(711, 710, 1_800_000_000_000_000), "$fixture")
     with handoff.directory() as directory:
         budget = observer.Budget.until(int(time.time()) + 5)
         assert app._observe(handoff, directory, (), budget, lambda: pane) is None
+    note = app.directory / "spore-start-notes" / f"{handoff.start.attempt}.txt"
+    assert note.read_text() == f"could not read the process list: {reason}\n"
     assert not handoff.path.with_name(handoff.ack_name).exists()
 
 

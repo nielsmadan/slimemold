@@ -9,19 +9,31 @@ from dataclasses import replace
 from pathlib import Path
 from threading import Event
 from typing import Literal
+from unittest.mock import Mock
 
 import pytest
 
 from fixtures.dispatch_fixture import Worker
 from fixtures.provider_fixture import record
 from slimemold import cli
+from slimemold.adapters.opencode.opencode_spawn import OpenCodeSpawner
 from slimemold.commands import common as cli_common
 from slimemold.config import service_policy
-from slimemold.runtime.launch_records import Kind
+from slimemold.config.sync import load_settings
+from slimemold.jobs.definitions import EXCLUDED_HARNESSES
+from slimemold.runtime.launch_records import Kind, note_process_list_error
 from slimemold.runtime.layout import Engine
 from slimemold.runtime.leftover_sessions import Generation
 from slimemold.scheduler.clock_io import child_environment
-from slimemold.spores import attempt_drop, attempt_readiness, attempt_start, spore_start
+from slimemold.sessions.private_terminal import OwnedTerminal
+from slimemold.spores import (
+    attempt_drop,
+    attempt_opencode,
+    attempt_readiness,
+    attempt_start,
+    spore_levels,
+    spore_start,
+)
 from slimemold.spores.dispatch import Request, begin_attempt, record_request, transaction
 from slimemold.spores.spore_start import launcher_for, runtime_directory
 
@@ -303,12 +315,21 @@ def prepare_waiting_worker(worker: Worker, monkeypatch: pytest.MonkeyPatch) -> N
     monkeypatch.setattr(cli_common, "clock_state_dir", lambda _: worker.directory)
 
 
+@pytest.mark.parametrize("with_note", [False, True], ids=["plain", "after-process-list-timeout"])
 def test_wait_drives_late_join_and_answer(
-    worker: Worker, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    worker: Worker,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    with_note: bool,
 ) -> None:
     prepare_waiting_worker(worker, monkeypatch)
     monkeypatch.setattr(cli_common, "calling_agent", lambda: "lead")
     monkeypatch.setattr(attempt_readiness, "session_command", worker.call)
+    if with_note:
+        note_process_list_error(
+            worker.directory, f"spore-{worker.attempt}", subprocess.TimeoutExpired("/bin/ps", 3)
+        )
+        assert (worker.directory / "spore-start-notes" / f"{worker.attempt}.txt").is_file()
     people = worker.people.copy()
     worker.people.clear()
     sleeps = 0
@@ -341,6 +362,35 @@ def test_wait_drives_late_join_and_answer(
         f"start-{worker.attempt}",
     ]
     assert sleeps == 2
+
+
+def test_start_reports_same_process_list_note_on_failed_receipt_retry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setattr(cli_common, "clock_state_dir", lambda _: tmp_path)
+    monkeypatch.setattr(cli_common, "calling_agent", lambda: "lead")
+    receipt = record_request(tmp_path, REQUEST)
+    attempt = begin_attempt(tmp_path, receipt, lead="lead").id
+    deadline = int(time.time()) - 1
+    with transaction(tmp_path, initialize=False) as db:
+        attempt_readiness.create_exchange(db, attempt, deadline)
+    note_process_list_error(tmp_path, f"spore-{attempt}", subprocess.TimeoutExpired("/bin/ps", 3))
+
+    assert cli.main(["spore", "start", receipt]) == 1
+    reply = json.loads(capsys.readouterr().out)
+    assert reply == {
+        "attempt": attempt,
+        "state": "failed",
+        "detail": "no verified join by deadline. could not read the process list: "
+        "timed out after 3 seconds",
+        "session": None,
+    }
+    assert cli.main(["spore", "start", receipt]) == 1
+    assert json.loads(capsys.readouterr().out) == reply
+    with transaction(tmp_path, initialize=False, read_only=True) as db:
+        exchange = attempt_readiness.saved_exchange(db, attempt)
+    assert exchange is not None
+    assert exchange.failure == "no verified join by deadline"
 
 
 def test_wait_interrupt_resume_keeps_exchange_and_deadline(
@@ -708,3 +758,122 @@ def test_wait_resume_after_saved_deadline_uses_short_grace_not_new_five_minutes(
     assert cli.main(["spore", "start", "--wait", worker.receipt]) == cli_common.UNREADABLE
     assert sleeps == 1
     assert "same receipt" in capsys.readouterr().err
+
+
+def opencode_config(root: Path, table: str) -> Path:
+    config = root / "slimemold"
+    (config / "agents/spores").mkdir(parents=True)
+    (config / "config.toml").write_text(
+        'agents_dir="agents"\nprompt_dir="prompts"\nlauncher_file="launcher.toml"\n'
+        'wrapper_dir="../bin"\nbellhop_config="../bellhop/config.toml"\ndefault_cwd=".."\n[homes]\n'
+    )
+    for role in ("agents/AGENTS.md", "agents/spores/AGENTS.md"):
+        (config / role).write_text("Worker role.\n")
+    (config / "agents/spores/profiles.toml").write_text(
+        '[normal]\nharness="opencode"\nmodel="example/model"\neffort="low"\n'
+    )
+    launcher = config / "launcher.toml"
+    launcher.write_text(table)
+    launcher.chmod(0o600)
+    return launcher
+
+
+@pytest.mark.parametrize(
+    "model,effort", [("bare", "low"), ("example/model#x", "low"), ("a/b", "a b"), ("a/b", "-high")]
+)
+def test_invalid_opencode_profile(model: str, effort: str) -> None:
+    with pytest.raises(ValueError, match=r"model|effort"):
+        spore_start.parse_profile(
+            {"normal": {"harness": "opencode", "model": model, "effort": effort}}, "normal"
+        )
+
+
+def test_opencode_level_only_usable_for_dispatch(tmp_path: Path) -> None:
+    root = opencode_config(tmp_path, "").parent / "agents"
+    (root / "spores/levels.toml").write_text('[mid]\nexample="normal"\n')
+    assert spore_levels.usable_for_level(root, "mid") == {"example": "normal"}
+    with pytest.raises(ValueError, match="no usable profile"):
+        spore_levels.usable_for_level(root, "mid", EXCLUDED_HARNESSES)
+
+
+@pytest.mark.parametrize("configured", [True, False], ids=["configured", "missing home"])
+def test_sync_checks_open_code_levels(tmp_path: Path, configured: bool) -> None:
+    table = f'[opencode]\nhome="{tmp_path}"\n' if configured else ""
+    launcher = opencode_config(tmp_path, table)
+    (launcher.parent / "agents/spores/levels.toml").write_text('[mid]\nexample="normal"\n')
+    settings = load_settings(launcher.with_name("config.toml"), account_home=tmp_path)
+    if configured:
+        spore_levels.validate(settings, tmp_path)
+    else:
+        with pytest.raises(ValueError, match=r"\[opencode\].home"):
+            spore_levels.validate(settings, tmp_path)
+
+
+@pytest.mark.parametrize("table", ["", "[opencode]", '[opencode]\nhome="missing"'])
+def test_dispatch_requires_opencode_home(tmp_path: Path, table: str) -> None:
+    opencode_config(tmp_path, table)
+    with pytest.raises(ValueError, match="opencode"):
+        launcher_for(tmp_path, {"XDG_CONFIG_HOME": str(tmp_path)}, REQUEST, "a" * 32)
+
+
+def test_opencode_uses_managed_private_terminal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    launcher = opencode_config(tmp_path, f'[opencode]\nhome="{tmp_path}"\n')
+    install_wrapper(tmp_path, monkeypatch)
+    attempt = "a" * 32
+    directory = tmp_path / "slimemold/clock"
+    child = Mock(pid=345)
+    opened = Mock(return_value=OwnedTerminal(child, (10, 20), b"$0", b"%0", 678))
+    recorded = Mock()
+    monkeypatch.setattr(OpenCodeSpawner, "open_terminal", opened)
+    monkeypatch.setattr(attempt_opencode, "record_terminal", recorded)
+    with tempfile.TemporaryDirectory(dir="/tmp") as runtime:
+        env = {
+            "XDG_CONFIG_HOME": str(tmp_path),
+            "XDG_STATE_HOME": str(tmp_path),
+            "BELLHOP_RUNTIME_DIR": runtime,
+            "PATH": str(tmp_path / "bin"),
+        }
+        selected = launcher_for(directory, env, REQUEST, attempt)
+        assert selected.opencode_cwd == tmp_path.resolve()
+        args = (
+            "example/model",
+            "low",
+            str(selected.role),
+            "--session",
+            f"ses_{attempt}",
+            "--cwd",
+            str(tmp_path.resolve()),
+            "--",
+            "Wait for startup",
+        )
+        assert selected.spawn(("fleet-opencode", *args)) is child
+        opened.assert_called_once_with(
+            (
+                sys.executable,
+                "-I",
+                "-m",
+                "slimemold.launch",
+                "--config",
+                str(launcher),
+                "opencode",
+                *args,
+            ),
+            Path(runtime) / f"opencode-{attempt}.tmux",
+            f"spore-{attempt}",
+        )
+        recorded.assert_called_once_with(
+            directory,
+            attempt,
+            tmp_path.resolve(),
+            345,
+            678,
+            witness=attempt_opencode.TerminalRecord(
+                Path(runtime) / f"opencode-{attempt}.tmux",
+                (10, 20),
+                b"$0",
+                b"%0",
+                f"spore-{attempt}",
+            ),
+        )

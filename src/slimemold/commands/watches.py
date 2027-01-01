@@ -261,6 +261,7 @@ def _run_list(args: argparse.Namespace) -> int:
             json.dumps(
                 {
                     "schema_version": SCHEMA_VERSION,
+                    "status": "ok",
                     "owner": verified.agent,
                     "watches": [_watch_payload(item) for item in watches],
                 }
@@ -304,6 +305,7 @@ def _run_show(args: argparse.Namespace) -> int:
             json.dumps(
                 {
                     "schema_version": SCHEMA_VERSION,
+                    "status": "ok",
                     "watch": _watch_payload(watch),
                 }
             )
@@ -325,9 +327,10 @@ def _run_show(args: argparse.Namespace) -> int:
     if watch.delivery_state:
         print(
             f"Delivery: {watch.delivery_state} "
-            f"(attempt={watch.delivery_attempt}, errors={watch.delivery_errors}, "
-            f"message={watch.delivery_message_id or '-'})"
+            f"(attempt={watch.delivery_attempt}, message={watch.delivery_message_id or '-'})"
         )
+        if watch.last_delivery_error is not None:
+            print(f"Delivery error: {watch.last_delivery_error}")
     return 0
 
 

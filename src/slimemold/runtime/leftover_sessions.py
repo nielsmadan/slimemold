@@ -23,8 +23,8 @@ from slimemold.runtime.launch_records import (
     read_member,
     session_id,
 )
-from slimemold.runtime.layout import valid_name
-from slimemold.runtime.self_exit import Process, ancestors
+from slimemold.runtime.layout import opencode_session, valid_name
+from slimemold.runtime.self_exit import Process, ancestors, same_program
 
 MEMBER_LIMIT = 4096
 BINDING_LIMIT = 2048
@@ -541,15 +541,26 @@ class DispatchAttempt:
     lead: str | None = None
     state_at: int | None = None
     finish_receipt: str | None = None
+    opencode_pane: Generation | None = None
+    retirement: str | None = None
+    failed_start_retirement: str | None = None
 
     @property
     def generations(self) -> frozenset[Generation]:
-        return frozenset(
+        pins = {
             pin
             for member in self.members.values()
             for pin in (member.owner, member.child)
             if pin is not None
-        )
+        }
+        if (self.start is not None and self.start.harness == "opencode") or (
+            self.key is not None and self.key[1] == "opencode"
+        ):
+            if self.start is not None and Kind.OPENCODE in self.start.roots:
+                pins.add(self.start.roots[Kind.OPENCODE])
+            if self.opencode_pane is not None:
+                pins.add(self.opencode_pane)
+        return frozenset(pins)
 
 
 def dispatch_member(role: Kind, row: object) -> DispatchMember:
@@ -573,7 +584,7 @@ def dispatch_start(row: object) -> DispatchStart | None:
     if (
         not isinstance(agent, str)
         or not valid_name(agent)
-        or harness not in ("pi", "codex", "claude")
+        or harness not in ("pi", "codex", "claude", "opencode")
         or not isinstance(token, str)
         or not re.fullmatch(rf"[0-9a-f]{{{width}}}", token)
         or not isinstance(roots, dict)
@@ -593,8 +604,25 @@ def dispatch_attempt(row: Mapping[str, object]) -> DispatchAttempt:
     start = dispatch_start(row["start"])
     deadline = row["readiness_deadline"]
     readiness_deadline = None if deadline is None else positive_int(deadline)
-    raw_task, raw_lead, raw_state_at, raw_receipt = (
-        row.get(field) for field in ("task", "lead", "state_at", "finish_receipt")
+    (
+        raw_task,
+        raw_lead,
+        raw_state_at,
+        raw_receipt,
+        raw_oc_pane,
+        raw_retirement,
+        raw_failed_retirement,
+    ) = (
+        row.get(field)
+        for field in (
+            "task",
+            "lead",
+            "state_at",
+            "finish_receipt",
+            "opencode_pane",
+            "retirement",
+            "failed_start_retirement",
+        )
     )
     if raw_task is not None and (not isinstance(raw_task, str) or not raw_task.strip()):
         raise ValueError("invalid dispatch task")
@@ -605,6 +633,15 @@ def dispatch_attempt(row: Mapping[str, object]) -> DispatchAttempt:
         not isinstance(raw_receipt, str) or not re.fullmatch(r"[0-9a-f]{32}", raw_receipt)
     ):
         raise ValueError("invalid dispatch finish receipt")
+    oc_pane = None if raw_oc_pane is None else generation(raw_oc_pane)
+    if raw_retirement is not None and raw_retirement not in {"requested", "accepted", "exited"}:
+        raise ValueError("invalid dispatch retirement state")
+    if raw_failed_retirement is not None and raw_failed_retirement not in {
+        "requested",
+        "accepted",
+        "exited",
+    }:
+        raise ValueError("invalid dispatch failed-start retirement state")
     if (
         not isinstance(state, str)
         or state not in {"unknown", "live", "finish_requested", "verified_exit"}
@@ -619,14 +656,29 @@ def dispatch_attempt(row: Mapping[str, object]) -> DispatchAttempt:
     ):
         raise ValueError("invalid dispatch attempt")
     if key is None and state == "unknown" and not members:
-        return DispatchAttempt(None, state, None, {}, start, readiness, readiness_deadline)
+        return DispatchAttempt(
+            None,
+            state,
+            None,
+            {},
+            start,
+            readiness,
+            readiness_deadline,
+            raw_task,
+            raw_lead,
+            opencode_pane=oc_pane,
+            retirement=raw_retirement if isinstance(raw_retirement, str) else None,
+            failed_start_retirement=(
+                raw_failed_retirement if isinstance(raw_failed_retirement, str) else None
+            ),
+        )
     if not isinstance(key, list):
         raise TypeError("invalid dispatch launch key")
     agent, harness, launch = key
     if (
         not isinstance(agent, str)
         or not isinstance(launch, str)
-        or harness not in ("pi", "codex", "claude")
+        or harness not in ("pi", "codex", "claude", "opencode")
     ):
         raise ValueError("invalid dispatch launch key")
     roles = dispatch_roles(harness)
@@ -637,6 +689,13 @@ def dispatch_attempt(row: Mapping[str, object]) -> DispatchAttempt:
         or (harness == "codex" and start.token != launch)
     ):
         raise ValueError("dispatch start differs from the launch")
+    if harness == "opencode" and (
+        start is None
+        or start.token != launch
+        or agent != f"spore-{launch}"
+        or session not in (None, opencode_session(launch))
+    ):
+        raise ValueError("invalid OpenCode dispatch identity")
     return DispatchAttempt(
         (agent, harness, launch),
         state,
@@ -649,6 +708,9 @@ def dispatch_attempt(row: Mapping[str, object]) -> DispatchAttempt:
         raw_lead,
         state_at,
         raw_receipt,
+        oc_pane,
+        raw_retirement if isinstance(raw_retirement, str) else None,
+        raw_failed_retirement if isinstance(raw_failed_retirement, str) else None,
     )
 
 
@@ -753,13 +815,148 @@ def _finish_ready(attempt: DispatchAttempt, launch: Launch, now: int) -> bool:
     return now - finished_at >= FINISH_GRACE
 
 
+def opencode_server_of(pane: int, pid: int, table: Mapping[int, Process]) -> bool:
+    server = table[pid]
+    if Path(server.executable).name != "opencode":
+        return False
+    parent = table.get(server.parent)
+    if parent is None or not same_program(server, parent):
+        return False
+    try:
+        return pane in ancestors(server.parent, table)
+    except ValueError:
+        return False
+
+
+def opencode_coverage(
+    attempt: DispatchAttempt, table: Mapping[int, Process], now: int
+) -> str | None:
+    terminal = attempt.start.roots.get(Kind.OPENCODE) if attempt.start else None
+    member = attempt.members[Kind.OPENCODE]
+    if (
+        terminal is None
+        or member.child is None
+        or not terminal.live(table)
+        or not member.owner.live(table)
+        or not member.child.live(table)
+        or table[member.owner.pid].parent != terminal.pid
+        or not opencode_server_of(member.owner.pid, member.child.pid, table)
+    ):
+        return "dispatch_identity_conflict"
+    if (
+        attempt.state == "unknown"
+        and attempt.readiness != "failed"
+        and (attempt.readiness_deadline is None or now < attempt.readiness_deadline)
+    ):
+        return "dispatch_start_unverified"
+    return None
+
+
+def dispatch_issue(
+    attempt: DispatchAttempt,
+    launch: Launch | None,
+    binding: Binding | None,
+    table: Mapping[int, Process],
+    now: int,
+) -> str | None:
+    if attempt.key is not None and attempt.key[1] == "opencode" and launch is None:
+        return opencode_coverage(attempt, table, now)
+    if attempt.state == "unknown":
+        return unready_dispatch_issue(attempt, launch, now)
+    if launch is None or not matches_dispatch(launch, attempt, binding):
+        return "dispatch_identity_conflict"
+    return None
+
+
+def _opencode_finding(
+    attempt: DispatchAttempt,
+    live: Sequence[Generation],
+    reason: Reason,
+) -> dict[str, object]:
+    if attempt.start is None:
+        raise ValueError("OpenCode finding lacks start evidence")
+    agent, launch_id = attempt.start.agent, attempt.start.token
+    item: dict[str, object] = {
+        "id": f"{agent}.opencode.{launch_id}",
+        "agent": agent,
+        "harness": "opencode",
+        "launch_id": launch_id,
+        "session_id": attempt.session,
+        "reason": reason,
+        "processes": [pin.wire() for pin in sorted(live)],
+    }
+    if attempt.task is not None:
+        item["task"] = attempt.task
+    if attempt.lead is not None:
+        item["lead"] = attempt.lead
+    if reason == "finished" and attempt.finish_receipt is not None:
+        item["finish_receipt"] = attempt.finish_receipt
+    return item
+
+
+def _check_opencode_attempt(
+    attempt: DispatchAttempt,
+    table: Mapping[int, Process],
+    now: int,
+    issues: set[str],
+    findings: list[dict[str, object]],
+) -> None:
+    pins = attempt.generations
+    live = {pin for pin in pins if pin.live(table)}
+    if (
+        attempt.state == "verified_exit"
+        or attempt.retirement == "exited"
+        or attempt.failed_start_retirement == "exited"
+    ):
+        if live:
+            issues.add("dispatch_exit_conflict")
+        return
+    if not live:
+        return
+    if attempt.readiness == "failed":
+        findings.append(_opencode_finding(attempt, tuple(live), "unbound"))
+        return
+    if attempt.key is None:
+        terminal = attempt.start.roots.get(Kind.OPENCODE) if attempt.start else None
+        if (
+            terminal is None
+            or attempt.opencode_pane is None
+            or not terminal.live(table)
+            or not attempt.opencode_pane.live(table)
+            or table[attempt.opencode_pane.pid].parent != terminal.pid
+        ):
+            issues.add("dispatch_identity_conflict")
+        elif attempt.readiness_deadline is None or now < attempt.readiness_deadline:
+            issues.add("dispatch_start_unverified")
+        else:
+            findings.append(_opencode_finding(attempt, tuple(live), "unbound"))
+        return
+    if issue := opencode_coverage(attempt, table, now):
+        issues.add(issue)
+        return
+    if attempt.state == "finish_requested":
+        finished_at = (
+            attempt.state_at
+            if attempt.state_at is not None
+            else max(*(pin.started_at for pin in pins), attempt.readiness_deadline or 0)
+        )
+        if now - finished_at >= FINISH_GRACE:
+            findings.append(_opencode_finding(attempt, tuple(live), "finished"))
+
+
 def dispatch_coverage(
     rows: Sequence[Mapping[str, object]],
     launches: Sequence[Launch],
     bound_launches: Mapping[LaunchKey, Binding],
     table: Mapping[int, Process],
     now: int,
-) -> tuple[set[LaunchKey], set[LaunchKey], set[str], dict[LaunchKey, DispatchAttempt]]:
+) -> tuple[
+    set[LaunchKey],
+    set[LaunchKey],
+    set[str],
+    dict[LaunchKey, DispatchAttempt],
+    list[dict[str, object]],
+]:
     attempts = [dispatch_attempt(row) for row in rows]
     launch_keys = [attempt.key for attempt in attempts if attempt.key is not None]
     all_pins = [pin for attempt in attempts for pin in attempt.generations]
@@ -767,12 +964,20 @@ def dispatch_coverage(
         raise ValueError("overlapping dispatch attempts")
     by_key = {launch.key: launch for launch in launches}
     starts = [
-        attempt.start for attempt in attempts if attempt.key is None and attempt.start is not None
+        attempt.start
+        for attempt in attempts
+        if attempt.key is None and attempt.start is not None and attempt.start.harness != "opencode"
     ]
     settled_servers, issues = unpinned_start_coverage(starts, by_key, table, now)
     accounted: set[LaunchKey] = set()
     finished: dict[LaunchKey, DispatchAttempt] = {}
+    opencode_findings: list[dict[str, object]] = []
     for attempt in attempts:
+        if (attempt.start is not None and attempt.start.harness == "opencode") or (
+            attempt.key is not None and attempt.key[1] == "opencode"
+        ):
+            _check_opencode_attempt(attempt, table, now, issues, opencode_findings)
+            continue
         key = attempt.key
         if key is None:
             continue
@@ -785,14 +990,10 @@ def dispatch_coverage(
         launch = by_key.get(key)
         if not live and launch is None:
             continue
-        if attempt.state == "unknown":
-            if issue := unready_dispatch_issue(attempt, launch, now):
-                issues.add(issue)
+        if issue := dispatch_issue(attempt, launch, bound_launches.get(key), table, now):
+            issues.add(issue)
             continue
-        if launch is None or not matches_dispatch(launch, attempt, bound_launches.get(key)):
-            issues.add("dispatch_identity_conflict")
-            continue
-        if launch.ended():
+        if attempt.state == "unknown" or launch is None or launch.ended():
             continue
         accounted.add(key)
         if (
@@ -804,7 +1005,7 @@ def dispatch_coverage(
             continue
         if _finish_ready(attempt, launch, now):
             finished[key] = attempt
-    return accounted, settled_servers, issues, finished
+    return accounted, settled_servers, issues, finished, opencode_findings
 
 
 def report(
@@ -828,15 +1029,15 @@ def classify(
     if incomplete:
         issues.add("incomplete_codex_launch")
     try:
-        accounted, settled_servers, dispatch_issues, finished = dispatch_coverage(
-            attempts, launches, bound_launches, table, now
+        accounted, settled_servers, dispatch_issues, finished, opencode_findings = (
+            dispatch_coverage(attempts, launches, bound_launches, table, now)
         )
     except (KeyError, TypeError, ValueError):
         return report("partial", issues | {"dispatch_snapshot_invalid"})
     if incomplete and incomplete <= settled_servers:
         issues.remove("incomplete_codex_launch")
     issues.update(dispatch_issues)
-    findings = []
+    findings = list(opencode_findings)
     for launch in launches:
         if settled := finished.get(launch.key):
             findings.append(

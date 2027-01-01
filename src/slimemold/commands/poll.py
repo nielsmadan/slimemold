@@ -121,7 +121,13 @@ def add_poll(
     )
     for command in (claim, park, unpark):
         command.add_argument("url", help="https://github.com/<owner>/<repo>/pull/<number>")
-    claim.add_argument("--config", type=Path, default=config_home / "slimemold" / "poll.toml")
+    claim.add_argument(
+        "--config",
+        type=Path,
+        default=None,
+        help="poll config (for repositories without a lead)",
+    )
+    claim.set_defaults(default_config=config_home / "slimemold" / "poll.toml")
     park.add_argument(
         "--reason", required=True, help="what it waits for, in one line; cut at 200 characters"
     )
@@ -133,9 +139,25 @@ def run_claim(args: argparse.Namespace) -> int:
     directory = _common.clock_state_dir(args.state_dir)
     try:
         slug, number = pull_claims.parse(args.url)
-        settings = _common.poll_settings(args.config)
+        config = args.config if args.config is not None else args.default_config
+        settings = _common.poll_settings(config)
         lead = next((r.lead for r in settings.repos if r.slug.lower() == slug.lower()), None)
         if lead is not None:
+            if args.config is not None or args.state_dir is not None:
+                flags = " and ".join(
+                    flag
+                    for flag, present in (
+                        ("--config", args.config is not None),
+                        ("--state-dir", args.state_dir is not None),
+                    )
+                    if present
+                )
+                print(
+                    f"slimemold pr claim: {flags} cannot be used for {slug} because it has a lead "
+                    "and worker claims use the installed clock config and state",
+                    file=sys.stderr,
+                )
+                return 2
             owned = f"slimemold pr claim: pull requests in {slug} belong to {lead}"
             return _spores.claim_for_attempt(
                 args.url, f"{owned}; only a dispatched worker can claim one"

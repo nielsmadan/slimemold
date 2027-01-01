@@ -9,7 +9,7 @@ from pathlib import Path
 
 from slimemold.reviews import claims, github
 from slimemold.reviews.poll import Repo, Settings, watched
-from slimemold.spores import job_links, retirement_record
+from slimemold.spores import attempt_opencode, job_links, retirement_record
 from slimemold.spores.attempt_finish import Task, finish_writer, origin_finish_receipt, ready_caller
 from slimemold.spores.attempt_readiness import Call
 from slimemold.spores.dispatch import table_exists, transaction
@@ -86,9 +86,13 @@ DROPPED = "was dropped by its lead"
 
 def closed(db: sqlite3.Connection, task: Task) -> str | None:
     attempt = (task.attempt_id,)
-    if origin_finish_receipt(db, task.attempt_id) is not None or (
-        exists(db, "attempt_finishes")
-        and db.execute("SELECT 1 FROM attempt_finishes WHERE attempt_id=?", attempt).fetchone()
+    if (
+        origin_finish_receipt(db, task.attempt_id) is not None
+        or (attempt_opencode.has_finish(db, task.attempt_id))
+        or (
+            exists(db, "attempt_finishes")
+            and db.execute("SELECT 1 FROM attempt_finishes WHERE attempt_id=?", attempt).fetchone()
+        )
     ):
         return "has finished"
     if retirement_record.requested(db, task.attempt_id):
@@ -107,6 +111,11 @@ def require_claimable(db: sqlite3.Connection, task: Task, refusal: Refusal = clo
 
 
 def start_time(db: sqlite3.Connection, task: Task) -> int:
+    if attempt_opencode.stored(db, task.attempt_id) is not None:
+        started = attempt_opencode.start_timestamp(db, task.attempt_id)
+        if started is None:
+            raise ValueError("attempt start time is unavailable; cannot verify the pull request")
+        return started
     if not exists(db, "attempt_starts") or not exists(db, "attempt_roots"):
         raise ValueError("attempt start time is unavailable; cannot verify the pull request")
     row = db.execute(

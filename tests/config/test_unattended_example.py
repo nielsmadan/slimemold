@@ -84,9 +84,11 @@ def test_slimemold_accepts_the_unattended_example(tmp_path: Path) -> None:
     assert loaded_pace is not None
     assert list(loaded_pace.subscriptions) == ["anthropic"]
 
-    loaded_usage = usage_config.load_settings(EXAMPLE / "config/usage.toml", account_home=home)
+    loaded_usage = usage_config.load_settings(
+        EXAMPLE / "config/usage.toml", account_home=home, homes=settings.homes
+    )
     assert loaded_usage is not None
-    assert loaded_usage.harnesses == ("claude",)
+    assert loaded_usage.roots == {"claude": (home / "first-fleet/claude/projects",)}
 
     service = clock_service.parse_clock_service_config(
         tomllib.loads((EXAMPLE / "etc/clock-service.toml").read_text(encoding="utf-8")),

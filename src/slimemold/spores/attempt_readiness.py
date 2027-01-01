@@ -1,19 +1,30 @@
 import json
 import os
+import re
 import sqlite3
 import subprocess
 import time
 from collections.abc import Callable, Mapping
 from contextlib import suppress
 from dataclasses import dataclass, replace
-from datetime import datetime
+from datetime import UTC, datetime
 from pathlib import Path
 from uuid import UUID, uuid4
 
 from slimemold.runtime.events import printable
 from slimemold.runtime.launch_records import Kind
-from slimemold.runtime.self_exit import Process, ancestors, processes
-from slimemold.scheduler.clock_io import JSON, inventory, message_object, rows
+from slimemold.runtime.layout import opencode_session
+from slimemold.runtime.leftover_sessions import Generation
+from slimemold.runtime.self_exit import Process, ancestors, processes, startup_processes
+from slimemold.scheduler.clock_io import (
+    JSON,
+    ServiceError,
+    child_environment,
+    inventory,
+    message_object,
+    rows,
+)
+from slimemold.spores import attempt_opencode
 from slimemold.spores.attempt_members import (
     PinnedLaunch,
     ProcessPin,
@@ -41,6 +52,7 @@ class Readiness:
     state: str
     detail: str
     session: str | None
+    brief: str | None = None
 
 
 @dataclass(frozen=True)
@@ -51,6 +63,8 @@ class Exchange:
     delivered: bool
     answered: bool
     failure: str | None
+    opencode: bool = False
+    message_id: str | None = None
 
     def result(self) -> Readiness:
         if self.failure:
@@ -64,20 +78,40 @@ class Exchange:
 
 
 def saved_exchange(db: sqlite3.Connection, attempt: str) -> Exchange | None:
-    if not table_exists(db, "attempt_readiness"):
-        return None
-    row = db.execute(
-        "SELECT deadline, challenge, session, delivered, answered, failure "
-        "FROM attempt_readiness WHERE attempt_id=?",
-        (attempt,),
-    ).fetchone()
-    return Exchange(*row) if row is not None else None
+    ordinary = None
+    if table_exists(db, "attempt_readiness"):
+        ordinary = db.execute(
+            "SELECT deadline, challenge, session, delivered, answered, failure "
+            "FROM attempt_readiness WHERE attempt_id=?",
+            (attempt,),
+        ).fetchone()
+    if table_exists(db, "attempt_opencode"):
+        row = db.execute(
+            "SELECT deadline, challenge, session, delivered, answered, failure, message_id "
+            "FROM attempt_opencode WHERE attempt_id=?",
+            (attempt,),
+        ).fetchone()
+        if row is not None:
+            deadline, challenge, session, delivered, answered, failure, mid = row
+            if (
+                ordinary is not None
+                or session not in (None, opencode_session(attempt))
+                or (mid is not None and not MESSAGE_ID.fullmatch(mid))
+            ):
+                raise ValueError("inconsistent OpenCode startup reservation")
+            return Exchange(deadline, challenge, session, delivered, answered, failure, True, mid)
+    return Exchange(*ordinary) if ordinary is not None else None
 
 
-def create_exchange(db: sqlite3.Connection, attempt: str, deadline: int | None) -> Exchange:
+def create_exchange(
+    db: sqlite3.Connection, attempt: str, deadline: int | None, *, opencode_cwd: Path | None = None
+) -> Exchange:
     if type(deadline) is not int or deadline <= 0:
         raise ValueError("expected an initialized startup check and a positive deadline")
     exchange = Exchange(deadline, uuid4().hex, None, False, False, None)
+    if opencode_cwd is not None:
+        attempt_opencode.reserve(db, attempt, opencode_cwd, deadline, exchange.challenge)
+        return replace(exchange, opencode=True)
     db.execute(SCHEMA)
     db.execute(
         "INSERT INTO attempt_readiness VALUES (?,?,?,NULL,0,0,NULL)",
@@ -105,7 +139,7 @@ def update(
         exchange = load_exchange(db, attempt, deadline)
         if exchange.result().state != "waiting":
             return exchange
-        if expire and time.time() >= exchange.deadline:
+        if (expire or exchange.opencode) and time.time() >= exchange.deadline:
             detail = (
                 "startup reply timed out" if exchange.session else "no verified join by deadline"
             )
@@ -116,40 +150,62 @@ def update(
             updated = change(exchange)
         else:
             return exchange
-        db.execute(
-            "UPDATE attempt_readiness SET deadline=?, session=?, delivered=?, answered=?, "
-            "failure=? WHERE attempt_id=?",
-            (
-                updated.deadline,
-                updated.session,
-                updated.delivered,
-                updated.answered,
-                updated.failure,
-                attempt,
-            ),
+        values = (
+            updated.deadline,
+            updated.session,
+            updated.delivered,
+            updated.answered,
+            updated.failure,
         )
+        if exchange.opencode:
+            db.execute(
+                "UPDATE attempt_opencode SET deadline=?, session=?, delivered=?, answered=?, "
+                "failure=?, message_id=? WHERE attempt_id=?",
+                (*values, updated.message_id, attempt),
+            )
+        else:
+            db.execute(
+                "UPDATE attempt_readiness SET deadline=?, session=?, delivered=?, answered=?, "
+                "failure=? WHERE attempt_id=?",
+                (*values, attempt),
+            )
         return updated
 
 
 def record_start_failure(directory: Path, attempt: str, reason: str) -> Exchange:
-    checked_id(attempt, "attempt ID")
-    with transaction(directory, initialize=False) as db:
-        require_attempt(db, attempt)
-        exchange = load_exchange(db, attempt, None)
-        if exchange.result().state != "waiting":
-            return exchange
-        db.execute("UPDATE attempt_readiness SET failure=? WHERE attempt_id=?", (reason, attempt))
-        return replace(exchange, failure=reason)
+    return update(directory, attempt, expire=False, change=lambda e: replace(e, failure=reason))
 
 
 TRANSPORTS = {
     "pi": ("pi-extension",),
     "codex": ("codex-app-server",),
     "claude": ("claude-relay", "claude-socket"),
+    "opencode": ("opencode-plugin",),
 }
 
 
 NOTE_CHARS = 200
+STAMP = re.compile(
+    r"([0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2})(?:\.([0-9]+))?(?:Z|\+00:00)"
+)
+EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
+MESSAGE_ID = re.compile(r"bh_[0-9a-f]{12}")
+
+
+def generation_matches(raw: object, process: Generation) -> bool | None:
+    if not isinstance(raw, dict):
+        return None
+    pid, started = raw.get("pid"), raw.get("started_at")
+    if type(pid) is not int or pid <= 0 or not isinstance(started, str):
+        return None
+    match = STAMP.fullmatch(started)
+    if match is None:
+        return None
+    try:
+        whole = (datetime.fromisoformat(match[1]).replace(tzinfo=UTC) - EPOCH).total_seconds()
+    except ValueError:
+        return None
+    return pid == process.pid and whole == process.started_at and not (match[2] or "").strip("0")
 
 
 class RouteMismatch(ValueError):
@@ -211,10 +267,23 @@ def retain_refusal(reply: JSON) -> bool:
 def session_command(
     args: tuple[str, ...], *, env: Mapping[str, str] | None = None, timeout: float = 12
 ) -> JSON:
+    body = None
+    match args:
+        case ("callboard", "join", _, "--native-session", sid, "--json") if sid.startswith("ses_"):
+            env = {
+                **child_environment(os.environ if env is None else env),
+                "OPENCODE_SESSION_ID": sid,
+            }
+        case ("bellhop", "send", "--key", key, sid, text, "--session-only", "--json") if (
+            sid.startswith("ses_")
+        ):
+            args = ("bellhop", "send", "--key", key, "--session-only", sid, "--json")
+            body = text
     result = subprocess.run(
         args,
         env=env,
-        stdin=subprocess.DEVNULL,
+        input=body,
+        stdin=subprocess.DEVNULL if body is None else None,
         capture_output=True,
         text=True,
         timeout=timeout,
@@ -249,12 +318,15 @@ def harness_process(launch: PinnedLaunch) -> ProcessPin:
     return next(
         p
         for p in launch.processes
-        if p.role == Kind.PI or (p.role in (Kind.CODEX_SERVER, Kind.CLAUDE) and p.part == "child")
+        if p.role == Kind.PI
+        or (p.role in (Kind.CODEX_SERVER, Kind.CLAUDE, Kind.OPENCODE) and p.part == "child")
     )
 
 
-def live(launch: PinnedLaunch, *, phase: str = "readiness") -> dict[int, Process]:
-    table = processes()
+def live(
+    launch: PinnedLaunch, *, phase: str = "readiness", deadline: int | None = None
+) -> dict[int, Process]:
+    table = processes() if deadline is None else startup_processes(processes, deadline)
     if reason := launch.process_mismatch(table, phase=phase):
         raise RouteMismatch(reason)
     return table
@@ -286,8 +358,57 @@ def local_rows(report: JSON, harness: str) -> list[JSON]:
     ]
 
 
-def generation_row(report: JSON, harness: str, sid: str, pin: ProcessPin) -> JSON | None:
+def opencode_row(report: JSON, sid: str, pin: ProcessPin, cwd: Path | None) -> JSON | None:
+    matches = [
+        row
+        for row in _rows(report, "sessions")
+        if isinstance(row.get("session"), dict) and row["session"].get("id") == sid
+    ]
+    if not matches:
+        return None
+    if len(matches) != 1:
+        raise RouteMismatch("ambiguous OpenCode native session")
+    row = matches[0]
+    session, proc = row["session"], row.get("process")
+    if (
+        row.get("agent") != "opencode"
+        or row.get("running") is not True
+        or "remoteHost" not in row
+        or row["remoteHost"] is not None
+        or type(row.get("protocol")) is not int
+        or row["protocol"] != 1
+        or any(
+            part.get(field) is not None
+            for part in (row, session)
+            for field in ("parentID", "parentId", "parent_id")
+        )
+        or any(
+            part.get(field)
+            for part in (row, session)
+            for field in ("isChild", "isSubagent", "subagent")
+        )
+    ):
+        raise RouteMismatch("expected a local running OpenCode root")
+    if cwd is not None and session.get("cwd") != str(cwd):
+        raise RouteMismatch("OpenCode root has a different working directory")
+    if (
+        not isinstance(proc, dict)
+        or generation_matches(
+            {"pid": proc.get("pid"), "started_at": proc.get("startedAt")},
+            Generation(pin.pid, pin.started_at),
+        )
+        is not True
+    ):
+        raise RouteMismatch("OpenCode root has a different server generation")
+    return row
+
+
+def generation_row(
+    report: JSON, harness: str, sid: str, pin: ProcessPin, *, cwd: Path | None = None
+) -> JSON | None:
     require_clean("hooklinesinker sessions", "problems", report_problems(report))
+    if harness == "opencode":
+        return opencode_row(report, sid, pin, cwd)
     candidates = []
     matches = []
     for row in local_rows(report, harness):
@@ -318,6 +439,10 @@ def reports_generation(
     call: Call, harness: str, sid: str, pin: ProcessPin, *, settled: bool = False
 ) -> bool:
     row = generation_row(call(("hooklinesinker", "sessions", "--json")), harness, sid, pin)
+    return reported(row, settled)
+
+
+def reported(row: JSON | None, settled: bool) -> bool:
     if row is None:
         return False
     if not settled:
@@ -343,13 +468,17 @@ def joined_handle(call: Call, launch: PinnedLaunch, attempt: str, *, caller: boo
     sid = handles[0]["route"]
     if sid is None:
         return None
-    try:
-        canonical = str(UUID(sid)) if isinstance(sid, str) else None
-    except ValueError:
-        canonical = None
+    canonical: str | None
+    if harness == "opencode":
+        canonical = opencode_session(attempt)
+    else:
+        try:
+            canonical = str(UUID(sid)) if isinstance(sid, str) else None
+        except ValueError:
+            canonical = None
     if not canonical or sid != canonical or sum(p.get("route") == sid for p in people) != 1:
         raise RouteMismatch("task handle has no unique native route")
-    if harness != "codex" and sid != str(UUID(attempt)):
+    if harness not in ("codex", "opencode") and sid != str(UUID(attempt)):
         raise RouteMismatch(f"task handle routes to a different {harness.capitalize()} session")
     if caller:
         who = service(call, "bellhop", "whoami").get("session")
@@ -360,21 +489,19 @@ def joined_handle(call: Call, launch: PinnedLaunch, attempt: str, *, caller: boo
             or who.get("session_id") != sid
             or who.get("harness") != harness
             or who.get("agent") is not None
+            or (harness == "opencode" and os.environ.get("OPENCODE_SESSION_ID") != sid)
         ):
             raise ValueError("reply did not come from the joined session")
 
     return canonical
 
 
-def joined(
-    call: Call, launch: PinnedLaunch, attempt: str, *, caller: bool, settled: bool = False
-) -> str | None:
+def reachable(call: Call, launch: PinnedLaunch, sid: str, *, settled: bool = False) -> bool:
     agent, harness, _ = launch.key
-    sid = joined_handle(call, launch, attempt, caller=caller)
-    if sid is None or not reports_generation(
-        call, harness, sid, harness_process(launch), settled=settled
-    ):
-        return None
+    report = call(("hooklinesinker", "sessions", "--json"))
+    row = generation_row(report, harness, sid, harness_process(launch), cwd=launch.cwd)
+    if not reported(row, settled):
+        return False
     names = _rows(service(call, "bellhop", "agents"), "agents")
     if any(entry.get("agent") in (agent, sid) for entry in names):
         raise RouteMismatch("a named Bellhop agent overlaps the task handle or native route")
@@ -384,15 +511,47 @@ def joined(
         if r.get("session_id") == sid
     ]
     if not routes:
-        return None
+        return False
     if len(routes) != 1 or (
         routes[0].get("harness") != harness or routes[0].get("agent") is not None
     ):
         raise RouteMismatch("native session has a different Bellhop route")
     if routes[0].get("reachable") is not True:
-        return None
+        return False
     if routes[0].get("route") not in TRANSPORTS[harness]:
         raise RouteMismatch("unexpected Bellhop transport for the native session")
+    if harness == "opencode" and routes[0].get("cwd") != str(launch.cwd):
+        raise RouteMismatch("Bellhop reports a different OpenCode working directory")
+    return True
+
+
+def bind_opencode(call: Call, launch: PinnedLaunch, attempt: str) -> str | None:
+    agent = f"spore-{attempt}"
+    if launch.cwd is None or launch.key != (agent, "opencode", attempt):
+        raise RouteMismatch("incomplete OpenCode launch ownership")
+    sid = opencode_session(attempt)
+    if not reachable(call, launch, sid):
+        return None
+    live(launch)
+    reply = service(call, "callboard", "join", agent, "--native-session", sid)
+    participant = reply.get("participant")
+    if (
+        not isinstance(participant, dict)
+        or participant.get("handle") != agent
+        or participant.get("kind") != "agent"
+        or participant.get("route") != sid
+        or reply.get("displaced")
+    ):
+        raise RouteMismatch("Callboard did not bind the exact OpenCode root")
+    return joined_handle(call, launch, attempt, caller=False)
+
+
+def joined(
+    call: Call, launch: PinnedLaunch, attempt: str, *, caller: bool, settled: bool = False
+) -> str | None:
+    sid = joined_handle(call, launch, attempt, caller=caller)
+    if sid is None or not reachable(call, launch, sid, settled=settled):
+        return None
     return sid
 
 
@@ -423,17 +582,47 @@ def confirm_delivery(exchange: Exchange, *, late_grace: int = 0) -> Exchange:
     return replace(exchange, delivered=True, deadline=deadline)
 
 
-def deliver(attempt: str, call: Call, launch: PinnedLaunch, sid: str, challenge: str) -> bool:
-    key = f"startup-{attempt}-{challenge}"
-    body = (
-        f"Startup check for {launch.key[0]}. Answer attempt {attempt} with challenge {challenge}."
+def opencode_receipt(msg: JSON, launch: PinnedLaunch, previous: str | None) -> str:
+    mid = msg.get("id")
+    if not isinstance(mid, str) or not MESSAGE_ID.fullmatch(mid) or previous not in (None, mid):
+        raise RouteMismatch("unexpected OpenCode startup message ID")
+    target = msg["target"]
+    if target.get("agent") is not None:
+        raise RouteMismatch("OpenCode delivery names a Bellhop agent")
+    pin = harness_process(launch)
+    generation = target.get("process_generation")
+    if generation is None and msg.get("state") == "pending":
+        return mid
+    if generation_matches(generation, Generation(pin.pid, pin.started_at)) is not True:
+        raise RouteMismatch("OpenCode delivery lacks the pinned server generation")
+    if msg.get("state") in ("sent", "confirmed") and msg.get("route") != "opencode-plugin":
+        raise RouteMismatch("OpenCode delivery has a different transport")
+    return mid
+
+
+def deliver(
+    attempt: str, call: Call, launch: PinnedLaunch, sid: str, exchange: Exchange
+) -> tuple[bool, str | None]:
+    key = f"startup-{attempt}-{exchange.challenge}"
+    body = f"Startup check for {launch.key[0]}. Answer attempt {attempt} with challenge {exchange.challenge}."
+    if exchange.opencode:
+        body = f"Startup check for {launch.key[0]}. Run: slimemold spore answer {attempt} {exchange.challenge}"
+    args = (
+        ("bellhop", "status", exchange.message_id, "--json")
+        if exchange.message_id
+        else ("bellhop", "send", "--key", key, sid, body, "--session-only", "--json")
     )
-    args = ("bellhop", "send", "--key", key, sid, body, "--session-only", "--json")
     response = call(args)
-    rejected = rejected_push(response)
+    rejected = exchange.message_id is None and rejected_push(response)
     if not rejected:
         envelope(response, args)
-    msg = message_object(response)
+    if exchange.message_id:
+        messages = _rows(response, "messages")
+        if len(messages) != 1:
+            raise UnreadableReport("expected one startup delivery receipt")
+        msg = messages[0]
+    else:
+        msg = message_object(response)
     target = msg.get("target")
     if not isinstance(target, dict) or (
         target.get("kind") != "session"
@@ -444,39 +633,57 @@ def deliver(attempt: str, call: Call, launch: PinnedLaunch, sid: str, challenge:
         raise RouteMismatch("startup message receipt names a different route")
     if rejected or msg.get("state") == "failed":
         raise RouteMismatch("startup message delivery failed")
+    mid = opencode_receipt(msg, launch, exchange.message_id) if exchange.opencode else None
     if msg.get("state") == "confirmed":
         current = joined(call, launch, attempt, caller=False)
         live(launch)
         if current is None:
-            return False
+            return False, mid
         if current != sid:
             raise RouteMismatch("task handle changed during startup delivery")
-        return True
+        return True, mid
     if msg.get("state") not in ("pending", "sending", "sent"):
         raise UnreadableReport("unexpected startup message state")
-    return False
+    return False, mid
 
 
-def _advance_pinned(directory: Path, attempt: str, launch: PinnedLaunch, call: Call) -> Readiness:
+def record_delivery(exchange: Exchange, confirmed: bool, mid: str | None) -> Exchange:
+    if exchange.message_id not in (None, mid):
+        return replace(exchange, failure="the startup message ID changed")
+    updated = replace(exchange, message_id=mid)
+    if confirmed:
+        return confirm_delivery(updated, late_grace=0 if exchange.opencode else LATE_RECOVERY_GRACE)
+    return updated
+
+
+def _advance_pinned(
+    directory: Path, attempt: str, launch: PinnedLaunch, call: Call, exchange: Exchange
+) -> Readiness:
     live(launch)
-    sid = joined(call, launch, attempt, caller=False)
+    sid = (
+        bind_opencode(call, launch, attempt)
+        if exchange.opencode and exchange.session is None
+        else joined(call, launch, attempt, caller=False)
+    )
     if sid is None:
         return update(directory, attempt, expire=True).result()
     exchange = update(
         directory,
         attempt,
         expire=False,
-        change=lambda e: bind_session(e, sid, late_grace=LATE_RECOVERY_GRACE),
+        change=lambda e: bind_session(e, sid, late_grace=0 if e.opencode else LATE_RECOVERY_GRACE),
     )
     if exchange.result().state != "waiting" or exchange.delivered:
         return update(directory, attempt, expire=True).result()
-    confirmed = deliver(attempt, call, launch, sid, exchange.challenge)
-    if confirmed:
+    if exchange.opencode:
+        live(launch)
+    confirmed, mid = deliver(attempt, call, launch, sid, exchange)
+    if confirmed or mid is not None:
         return update(
             directory,
             attempt,
             expire=False,
-            change=lambda e: confirm_delivery(e, late_grace=LATE_RECOVERY_GRACE),
+            change=lambda e: record_delivery(e, confirmed, mid),
         ).result()
     return update(directory, attempt, expire=True).result()
 
@@ -485,20 +692,37 @@ def check_readiness(directory: Path, attempt: str, deadline: int, call: Call) ->
     exchange = update(directory, attempt, deadline=deadline, expire=False)
     if exchange.result().state != "waiting":
         return exchange.result()
-    launch = recover_launch(directory, attempt)
-    if launch is None:
-        return update(directory, attempt, expire=True).result()
     try:
-        return _advance_pinned(directory, attempt, launch, call)
+        if exchange.opencode:
+            try:
+                attempt_opencode.observe_server(directory, attempt)
+            except ValueError as exc:
+                raise RouteMismatch(str(exc)) from exc
+        launch = recover_launch(directory, attempt)
+        if launch is None:
+            return update(directory, attempt, expire=True).result()
+        if exchange.opencode != (launch.key[1] == "opencode"):
+            raise RouteMismatch("the startup exchange does not match the pinned launch")
+        return _advance_pinned(directory, attempt, launch, call, exchange)
     except RouteMismatch as exc:
-        reason = str(exc)
-        return update(
-            directory, attempt, expire=False, change=lambda e: replace(e, failure=reason)
-        ).result()
+        return record_start_failure(directory, attempt, str(exc)).result()
+    except (
+        ValueError,
+        ServiceError,
+        subprocess.SubprocessError,
+        OSError,
+        KeyError,
+        TypeError,
+    ):
+        if not exchange.opencode:
+            raise
+        return update(directory, attempt).result()
 
 
-def verify_process_caller(launch: PinnedLaunch, *, phase: str = "readiness") -> None:
-    table = live(launch, phase=phase)
+def verify_process_caller(
+    launch: PinnedLaunch, *, phase: str = "readiness", deadline: int | None = None
+) -> None:
+    table = live(launch, phase=phase, deadline=deadline)
     if harness_process(launch).pid not in ancestors(os.getpid(), table):
         raise ValueError("caller is outside the pinned harness process")
 
@@ -508,9 +732,26 @@ def verify_caller_session(call: Call, launch: PinnedLaunch, attempt: str, sessio
         raise ValueError("caller has a different native session")
 
 
+def ready_brief(directory: Path, attempt: str, exchange: Exchange) -> str:
+    with transaction(directory, initialize=False, read_only=True) as db:
+        if saved_exchange(db, attempt) != exchange:
+            raise ValueError("the OpenCode startup exchange changed")
+        if (
+            table_exists(db, "attempt_drops")
+            and db.execute("SELECT 1 FROM attempt_drops WHERE attempt_id=?", (attempt,)).fetchone()
+        ):
+            raise ValueError("the lead dropped this attempt")
+        project, task, lead, brief = db.execute(
+            "SELECT project,task,lead,brief FROM requests JOIN attempts USING(receipt) "
+            "WHERE attempt_id=?",
+            (attempt,),
+        ).fetchone()
+    return f"Task {project}/{task} from {lead}:\n{brief}"
+
+
 def answer_startup(directory: Path, attempt: str, challenge: str, call: Call) -> Readiness:
     exchange = update(directory, attempt, expire=False)
-    if challenge != exchange.challenge or exchange.session is None:
+    if exchange.session is None or (challenge != exchange.challenge and not exchange.opencode):
         raise ValueError("no matching startup challenge")
     if exchange.failure:
         return exchange.result()
@@ -518,7 +759,20 @@ def answer_startup(directory: Path, attempt: str, challenge: str, call: Call) ->
     if launch is None:
         raise ValueError("startup reply has no pinned launch")
     verify_caller_session(call, launch, attempt, exchange.session)
-    verify_process_caller(launch)
-    return update(
-        directory, attempt, expire=False, change=lambda e: replace(e, answered=True)
-    ).result()
+    try:
+        verify_process_caller(launch, deadline=exchange.deadline)
+    except subprocess.TimeoutExpired as exc:
+        raise TimeoutError(f"could not read the process list: {exc}") from exc
+    if challenge != exchange.challenge:
+        failed = record_start_failure(directory, attempt, "incorrect OpenCode startup reply")
+        if failed.failure is None:
+            raise ValueError("no matching startup challenge")
+        return failed.result()
+    exchange = update(directory, attempt, expire=False, change=lambda e: replace(e, answered=True))
+    if exchange.opencode and exchange.message_id is not None and not exchange.delivered:
+        check_readiness(directory, attempt, exchange.deadline, call)
+        exchange = update(directory, attempt)
+    result = exchange.result()
+    if exchange.opencode and result.state == "ready":
+        return replace(result, brief=ready_brief(directory, attempt, exchange))
+    return result

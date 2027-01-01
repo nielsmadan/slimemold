@@ -251,7 +251,7 @@ class Controller:
     call: Call
     clock: Callable[[], float] = time.time
 
-    def request(self, deadline: int, args: tuple[str, ...]) -> JSON | None:
+    def request(self, deadline: float, args: tuple[str, ...]) -> JSON | None:
         remaining = deadline - self.clock()
         return self.call(args, min(4, remaining)) if remaining > 0 else None
 
@@ -265,16 +265,16 @@ class Controller:
         except (OSError, TypeError, ValueError) as exc:
             raise UnreadableReport(str(exc)) from exc
 
+    def original_session(self, origin: OriginStart, path: Path, deadline: float) -> JSON | None:
+        report = self.request(deadline, ("hooklinesinker", "sessions", "--json"))
+        return original_row(origin, report, path, unique_pid=True) if report is not None else None
+
     def bound(self, origin: OriginStart, path: Path, *, finish_deadline: int | None = None) -> bool:
         if finish_deadline is not None:
             board = self.request(finish_deadline, ("callboard", "who", "--json"))
             if not joined(origin, board):
                 return False
-            report = self.request(finish_deadline, ("hooklinesinker", "sessions", "--json"))
-            return (
-                report is not None
-                and original_row(origin, report, path, unique_pid=True) is not None
-            )
+            return self.original_session(origin, path, finish_deadline) is not None
         board = self.request_startup(origin.deadline, ("callboard", "who", "--json"))
         require_board(board)
         if not joined(origin, board):

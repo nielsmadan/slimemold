@@ -91,7 +91,7 @@ Slime Mold.
 | **Callboard** (`callboard`) | Stores conversations between agents (direct messages, groups and mail), participants, away state and read receipts | Start sessions, run models, or deliver directly into a terminal pane without Bellhop |
 | **Hooklinesinker** (`hooklinesinker`) | Receives status hooks from the agent program and reports whether each session is working, idle or waiting for permission | Start or stop sessions, or route messages between agents |
 | **tmux** | Hosts every agent and spore session in a persistent terminal so it keeps running after you detach and so you can attach to watch it | Know about agent names, schedules or message queues |
-| **Agent program** (Claude Code, Codex, Pi, Antigravity; or OpenCode for standalone sessions) | Runs the model, executes tools, reads the prompt file, and stores its own login and settings in its own config folder | Schedule itself, or manage other agents' sessions |
+| **Agent program** (Claude Code, Codex, Pi, Antigravity, or OpenCode for manual launches and [dispatched spores](spores-and-levels.md#opencode-workers)) | Runs the model, executes tools, reads the prompt file, and stores its own login and settings in its own config folder | Schedule itself, or manage other agents' sessions |
 
 A **watchdog** (`watchdog/`) also lives in the Slime Mold repository. It is a separate optional
 Rust service that checks each new Slime Mold version against the health contract, alerts if the

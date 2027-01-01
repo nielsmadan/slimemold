@@ -343,8 +343,8 @@ bellhop send gardener 'Run `slimemold exit` as a command of its own, then end yo
 `--from me` signs the message; the instructions of your agents say who `me` is.
 
 After some seconds `bellhop agents` shows `failed` and `slimemold sessions` shows `not running`.
-`failed` only means that the session is gone. Run the two in this order: until Bellhop has looked,
-`slimemold sessions` can show `unknown`.
+`failed` only means that the session is gone. Slime Mold can show `not running` as soon as it
+verifies the bound process has ended, even before Bellhop updates its record.
 
 Set the wake time to the next minute, and look at what the clock would do:
 
@@ -482,7 +482,7 @@ Each has its own first start and login, and its own settings for what it may do 
   there.
 - **Antigravity** needs much more preparation, which this page leaves out. The
   [launcher file](../launcher.example.toml) and the [page on its spores](../origin-handoff.md) list it.
-- **OpenCode** works only for sessions that you start yourself, not for agents or spores.
+- **OpenCode** supports manual launches and [dispatched spores](spores-and-levels.md#opencode-workers).
 
 ## Where to go next
 

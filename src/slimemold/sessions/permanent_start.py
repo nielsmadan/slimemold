@@ -310,7 +310,8 @@ def default_sandbox_check(runtime_dir: Path, caller_env: Mapping[str, str] | Non
         runtime_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     except PermissionError:
         return True
-    probe = runtime_dir / f".p-{secrets.token_hex(3)}"
+    # Match the sandbox rule for private terminal sockets within the same path limit.
+    probe = runtime_dir / f".p-{secrets.token_hex(5)}.tmux"
     if len(os.fsencode(probe)) >= UNIX_PATH_BYTES:
         return False
     sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -320,10 +321,11 @@ def default_sandbox_check(runtime_dir: Path, caller_env: Mapping[str, str] | Non
         return True
     except OSError:
         return False
-    finally:
-        sock.close()
+    else:
         with suppress(OSError):
             probe.unlink(missing_ok=True)
+    finally:
+        sock.close()
     return False
 
 

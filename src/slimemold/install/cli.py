@@ -48,7 +48,9 @@ def build_fixed_parser(*, prog: str = "slimemold-install") -> argparse.ArgumentP
         allow_abbrev=False,
         description=(
             "Install, switch, restore, and roll back Slime Mold versions. "
-            "Pass fixed site options before the command and caller operands after --."
+            "Pass fixed site options before the command and caller operands after -- "
+            "(install, restore, activate, and rollback also accept --keep=VERSION after -- "
+            "to keep an installed version from being pruned)."
         ),
     )
     parser.add_argument(

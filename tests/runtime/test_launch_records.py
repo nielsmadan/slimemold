@@ -174,10 +174,99 @@ def test_start_records_only_a_valid_member_from_its_owner(
     for key, value in metadata(tmp_path, CODEX_ID).items():
         monkeypatch.setenv(key, value)
     monkeypatch.setattr(os, "getppid", lambda: parent)
-    monkeypatch.setattr(records, "processes", lambda: TABLE)
+    monkeypatch.setattr(records, "processes", lambda **_: TABLE)
     records.main(["start", SERVER.kind, member_id, str(SERVER.owner), str(SERVER.child)])
     launch = workspace(tmp_path)
     assert list(launch.directory.glob("*.json")) == ([launch.file(SERVER)] if written else [])
+
+
+@pytest.mark.parametrize("second_late", [False, True], ids=["recovers", "still-late"])
+def test_pi_launch_writer_rechecks_a_late_process_list_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, second_late: bool
+) -> None:
+    for key, value in metadata(tmp_path, UUID).items():
+        monkeypatch.setenv(key, value)
+    pid = os.getppid()
+    table = {pid: Process(1, STAMP, "pi")}
+    late = subprocess.TimeoutExpired("/bin/ps", 3)
+    read = Mock(side_effect=[late, late if second_late else table])
+    monkeypatch.setattr(records, "processes", read)
+    records.main(["start", "pi", UUID, str(pid), str(pid)])
+    launch = records.identity(os.environ, records.Kind.PI)
+    assert launch is not None
+    member = records.Member(records.Kind.PI, UUID, pid, pid)
+    if second_late:
+        assert not launch.file(member).exists()
+    else:
+        assert records.read_member(launch.file(member))["owner"] == records.process(pid, table)
+    assert read.call_count == 2
+
+
+@pytest.mark.parametrize(
+    ("error", "reason", "reads"),
+    [
+        (subprocess.TimeoutExpired("/bin/ps", 2), "timed out after 2 seconds", 2),
+        (
+            subprocess.CalledProcessError(7, "/bin/ps", stderr=b"private process information"),
+            "ps exited with status 7",
+            1,
+        ),
+    ],
+    ids=["late", "error"],
+)
+def test_worker_launch_writer_records_process_list_failure(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    error: subprocess.SubprocessError,
+    reason: str,
+    reads: int,
+) -> None:
+    for key, value in (metadata(tmp_path, UUID) | {records.AGENT: f"spore-{UUID}"}).items():
+        monkeypatch.setenv(key, value)
+    clock = records.clock_directory(tmp_path)
+    clock.mkdir(parents=True)
+    note = clock / "spore-start-notes" / f"{UUID}.txt"
+    detail = f"could not read the process list: {reason}\n"
+    reads_started = 0
+
+    def read(*, timeout: float) -> None:
+        nonlocal reads_started
+        if reads_started:
+            assert note.read_text() == detail
+        reads_started += 1
+        raise error
+
+    monkeypatch.setattr(records, "processes", read)
+    pid = str(os.getppid())
+    records.main(["start", "pi", UUID, pid, pid])
+    assert note.read_text() == detail
+    assert not list((clock / "launches").glob("*.json"))
+    assert reads_started == reads
+
+
+def test_process_list_note_rejects_text_outside_the_diagnostic_format(tmp_path: Path) -> None:
+    note = tmp_path / "spore-start-notes" / f"{UUID}.txt"
+    replace_file(note, "could not read the process list: ps exited with status 7\nforged text\n")
+    assert records.read_process_list_note(tmp_path, UUID) is None
+
+
+def test_process_list_note_reader_never_follows_a_symlink(tmp_path: Path) -> None:
+    folder = tmp_path / "spore-start-notes"
+    folder.mkdir(mode=0o700)
+    elsewhere = tmp_path / "outside.txt"
+    replace_file(elsewhere, "could not read the process list: ps exited with status 7\n")
+    (folder / f"{UUID}.txt").symlink_to(elsewhere)
+    assert records.read_process_list_note(tmp_path, UUID) is None
+
+
+def test_process_list_note_writer_refuses_a_directory_symlink(tmp_path: Path) -> None:
+    elsewhere = tmp_path / "outside"
+    elsewhere.mkdir(mode=0o700)
+    (tmp_path / "spore-start-notes").symlink_to(elsewhere, target_is_directory=True)
+    records.note_process_list_error(
+        tmp_path, f"spore-{UUID}", subprocess.TimeoutExpired("/bin/ps", 3)
+    )
+    assert list(elsewhere.iterdir()) == []
 
 
 @pytest.mark.parametrize(

@@ -12,15 +12,20 @@ from pathlib import Path
 
 import pytest
 
+from fixtures.dispatch_fixture import Worker, ready_worker
 from slimemold.commands import clock as cmd_clock
 from slimemold.commands import common as cmd_common
 from slimemold.commands import cycle as cmd_cycle
 from slimemold.config import service_policy
-from slimemold.jobs import alerts, definitions, scheduler, store, triggers
+from slimemold.jobs import alerts, definitions, finish, runner, scheduler, store, triggers
 from slimemold.runtime import store as history_store
 from slimemold.runtime.events import Sink
 from slimemold.runtime.self_exit import Process
-from slimemold.spores import dispatch
+from slimemold.spores import attempt_start, dispatch, spore_levels
+from slimemold.spores.attempt_exit import ExitCheck
+from slimemold.spores.attempt_readiness import Readiness
+from slimemold.spores.attempt_start import StartupProgress
+from slimemold.spores.dispatch import Choice
 
 BASE_NOW = int(datetime(2026, 12, 26, 10, 0, tzinfo=UTC).timestamp())
 BASE_MINUTE = BASE_NOW // 60
@@ -482,6 +487,121 @@ def test_late_slot_held_while_paused_or_deferred_then_made_up_once(tmp_path: Pat
         assert sched is not None
         assert sched.pending_slot_minute is None
         assert sched.last_slot_minute == BASE_MINUTE
+
+
+@pytest.mark.parametrize("source", ["schedule", "trigger"])
+@pytest.mark.parametrize("hold", ["paused", "deferred", "retry-deferred"])
+def test_late_start_hold_leaves_work_for_next_tick(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, source: str, hold: str
+) -> None:
+    config_path, state_dir, agents_dir, config_dir = _setup_fleet(tmp_path, with_alerts=True)
+    if source == "schedule":
+        _write_job(agents_dir, "weekly", cron="0 10 * * 6")
+    else:
+        _write_job(agents_dir, "weekly", trigger_every=1)
+    job = definitions.load_jobs(agents_dir).jobs["weekly"]
+    items: list[dict[str, object]] = [{"id": "one"}, {"id": "two"}]
+    log_path = tmp_path / "alerts.jsonl"
+    sender = _write_fake_sender(tmp_path, log_path)
+    on_event, on_terminal = alerts.runner_callbacks(
+        config_dir, state_dir, {}, alert_command=str(sender)
+    )
+
+    def tick(offset: int) -> list[dict[str, object]]:
+        return _tick_jobs(
+            config_path,
+            state_dir,
+            env={},
+            account_home=tmp_path,
+            as_clock=True,
+            apply=True,
+            now=BASE_NOW + offset,
+            availability=lambda *_a: None,
+            start_decision=_allowed,
+            trigger_runner=lambda *_a, **_kw: items,
+            localtime=_utc,
+        )
+
+    def choose(previous: str | None) -> Choice:
+        if hold == "deferred" or (hold == "retry-deferred" and previous is not None):
+            raise spore_levels.Deferred("all subscriptions full")
+        return Choice("oak", "anthropic", "first")
+
+    def failed_start(directory: Path, receipt: str, *_a: object, **_kw: object) -> StartupProgress:
+        attempt = dispatch.begin_attempt(directory, receipt).id
+        return StartupProgress(attempt, Readiness("failed", "worker refused", None))
+
+    def complete(directory: Path, receipt: str, *_a: object, **_kw: object) -> StartupProgress:
+        attempt = dispatch.begin_attempt(directory, receipt).id
+        worker = Worker(directory, "pi", monkeypatch, existing=(receipt, attempt))
+        ready_worker(worker, monkeypatch)
+        result = tmp_path / "result.md"
+        result.write_text("done\n")
+        finish.finish_job(directory, result, call=worker.call, now=BASE_NOW + 60)
+        return StartupProgress(attempt, Readiness("ready", "ready", worker.sid))
+
+    (first,) = tick(0)
+    monkeypatch.setattr(
+        service_policy,
+        "installed_start_decision",
+        lambda: service_policy.StartDecision("paused", "maintenance"),
+    )
+    held = runner.resume_run(
+        state_dir,
+        str(first["run_id"]),
+        {},
+        job=job,
+        config=runner.RunnerConfig(
+            clock=lambda: BASE_NOW,
+            own_pid=_own_pid,
+            processes=_fake_procs(),
+            choose_factory=lambda *_a: choose,
+            on_event=on_event,
+            on_terminal=on_terminal,
+            advance=failed_start if hold == "retry-deferred" else attempt_start.advance_startup,
+        ),
+    )
+    assert held is not None
+    assert held.state == "skipped"
+    assert _read_sent(log_path) == []
+    with store.job_transaction(state_dir, initialize=False, read_only=True) as db:
+        assert store.get_run(db, held.run_id) == held
+        assert store.pending_run_alerts(db) == []
+        schedule = store.get_schedule_state(db, job.name)
+        assert (
+            db.execute("SELECT item_id, failures FROM job_trigger_item_failures").fetchall() == []
+        )
+        assert store.handed_over_items(db, job.name, ["one", "two"]) == set()
+    if source == "schedule":
+        assert schedule is not None and schedule.pending_slot_minute == BASE_MINUTE
+    else:
+        assert held.input_ids == ("one", "two")
+
+    monkeypatch.setattr(service_policy, "installed_start_decision", _allowed)
+    (second,) = tick(60)
+    assert second["status"] == "started"
+    assert second["slot_minute"] == first["slot_minute"]
+    assert second["run_id"] != first["run_id"]
+    finished = runner.resume_run(
+        state_dir,
+        str(second["run_id"]),
+        {},
+        job=job,
+        config=runner.RunnerConfig(
+            clock=lambda: BASE_NOW + 60,
+            own_pid=_own_pid,
+            processes=_fake_procs(),
+            choose_factory=lambda *_a: lambda _prev: Choice("oak", "anthropic", "first"),
+            advance=complete,
+            verify_exit=lambda _d, r: ExitCheck(r, ()),
+            on_event=on_event,
+            on_terminal=on_terminal,
+        ),
+    )
+    assert finished is not None and finished.state == "succeeded"
+    assert finished.input_ids == held.input_ids
+    assert tick(120) == []
+    assert _read_sent(log_path) == []
 
 
 def test_multi_slot_gap_collapses_into_one_missed_and_catches_up_latest(tmp_path: Path) -> None:

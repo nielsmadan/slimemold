@@ -118,7 +118,7 @@ def decode_agent(value: object) -> Sides:
     return Sides(value["agent"], value["row"], found, value["held"], value["scheduled"])
 
 
-def kept(directory: Path) -> tuple[Sides, ...]:
+def kept(directory: Path, *, preview: bool = False) -> tuple[Sides, ...]:
     path = directory / NAME
     try:
         raw = read_file(path, LIMIT, private=True)
@@ -133,6 +133,10 @@ def kept(directory: Path) -> tuple[Sides, ...]:
             raise ValueError("unexpected contents")
         return tuple(map(decode_agent, data["agents"]))
     except (ValueError, OSError, RecursionError) as exc:
+        if preview:
+            raise ValueError(
+                f"cannot preview the nightly move without {path} ({exc}); run `slimemold sync` first"
+            ) from None
         raise ValueError(
             f"agents whose provider is back cannot be put back from {path} ({exc}); "
             "run `slimemold sync`"

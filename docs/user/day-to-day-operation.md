@@ -50,7 +50,7 @@ binding, and the state comes from Hooklinesinker.
 | Column | What it shows |
 | --- | --- |
 | `SESSION` | Agent name, `project/task` for a verified spore, or a Callboard handle / tmux name / session ID for another session |
-| `HARNESS` | The agent program: `claude`, `codex`, `pi` or `antigravity` |
+| `HARNESS` | The agent program (`claude`, `codex`, `pi`, `antigravity` or `opencode`) |
 | `STATE` | Current phase (see the table below), with a problem from the last failed turn in parentheses |
 | `SINCE` | How long ago that state was observed (`s`, `m`, `h` or `d`) |
 | `CONTEXT` | How full the context window is, when the agent program reports it |
@@ -65,12 +65,14 @@ What `STATE` means for you:
 | `idle` | Waiting for input; safe to write to or restart |
 | `working` | In the middle of a turn; messages wait until it is idle unless you send them with `--urgency now` |
 | `permission` | Waiting for an answer at its prompt; attach to it and respond |
-| `not running` | Bellhop's store has no live binding for the agent; start it with `bellhop launch` or `slimemold attach` |
-| `unknown` | Bellhop's store could not be read, or a session is bound with no single verified Hooklinesinker report |
+| `not running` | Bellhop has no live binding for the agent, or Slime Mold verified that the bound process ended |
+| `unknown` | Bellhop's store could not be read, or the bound session has no single verified Hooklinesinker report and Slime Mold could not verify its exit |
 
 Hooklinesinker may also report other phases (such as compacting). A spore shows as `unmanaged` under
 `spore-` and 32 lowercase hex characters during its first seconds, until its startup check settles
-and Slime Mold matches it to the dispatch.
+and Slime Mold can verify that the native session belongs to the task. If the dispatch database
+changes during the listing, Slime Mold tries once more. If it changes again, the listing keeps
+the native names and reports `dispatch session identities unavailable`.
 
 For scripts, add `--json`. It prints one object with `schema_version` 1, `sessions` and `problems`,
 and exits 0 even when a source could not be read. In plain output, problems go to standard error as

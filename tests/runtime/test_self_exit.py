@@ -12,7 +12,7 @@ from datetime import UTC, datetime
 from http.client import HTTPConnection
 from http.server import HTTPServer
 from pathlib import Path
-from unittest.mock import Mock
+from unittest.mock import MagicMock, Mock
 
 import pytest
 
@@ -138,12 +138,45 @@ def test_a_process_without_a_command_stays_in_the_table(monkeypatch: pytest.Monk
         "    2     1 Thu Jan  1 00:00:00 2026     \n"
         "    3     2 Thu Jan  1 00:00:00 2026     /Applications/A B.app/a b\n"
     )
-    monkeypatch.setattr(subprocess, "run", Mock(return_value=Mock(stdout=listing)))
+    child = Mock(returncode=0)
+    child.communicate.return_value = (listing, "")
+    monkeypatch.setattr(subprocess, "Popen", Mock(return_value=child))
     assert processes() == {
         1: Process(0, NOW, "/sbin/launchd"),
         2: Process(1, NOW, ""),
         3: Process(2, NOW, "/Applications/A B.app/a b"),
     }
+
+
+def test_refused_timeout_kill_does_not_wait_for_ps(monkeypatch: pytest.MonkeyPatch) -> None:
+    release = threading.Event()
+    reaped = threading.Event()
+
+    def wait() -> None:
+        if release.wait(5):
+            reaped.set()
+
+    child = MagicMock()
+    child.__enter__.return_value = child
+    child.communicate.side_effect = subprocess.TimeoutExpired("/bin/ps", 3)
+    child.kill.side_effect = PermissionError(1, "Operation not permitted")
+    child.wait.side_effect = wait
+    monkeypatch.setattr(subprocess, "Popen", Mock(return_value=child))
+    try:
+        with pytest.raises(subprocess.TimeoutExpired, match=r"/bin/ps.*3 seconds"):
+            processes()
+        child.stdout.close.assert_called_once()
+        child.stderr.close.assert_called_once()
+    finally:
+        release.set()
+    assert reaped.wait(2)
+
+
+def test_refused_ps_start_is_a_permission_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    refused = PermissionError(1, "Operation not permitted", "/bin/ps")
+    monkeypatch.setattr(subprocess, "Popen", Mock(side_effect=refused))
+    with pytest.raises(PermissionError, match="/bin/ps"):
+        processes()
 
 
 @pytest.mark.skipif(sys.platform != "darwin", reason="Darwin socket ownership")

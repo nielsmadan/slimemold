@@ -68,8 +68,75 @@ def test_run_trigger_times_out_waiting_after_pipes_close() -> None:
 
 def test_run_trigger_fails_on_nonzero_exit_with_stderr_detail() -> None:
     cmd = _py("import sys; sys.stderr.write('boom\\n'); sys.exit(3)")
-    with pytest.raises(TriggerError, match="status 3: boom"):
+    with pytest.raises(TriggerError) as exc_info:
         run_trigger(cmd, env={})
+    assert str(exc_info.value) == "trigger exited with status 3: boom"
+
+
+def test_run_trigger_reports_traceback_tail_beyond_512_bytes() -> None:
+    cmd = _py(
+        "def depth(n):\n"
+        "    if n == 0:\n"
+        "        raise RuntimeError('missing config key')\n"
+        "    depth(n - 1)\n"
+        "depth(20)\n"
+    )
+    with pytest.raises(TriggerError) as exc_info:
+        run_trigger(cmd, env={})
+    message = str(exc_info.value)
+    prefix = "trigger exited with status 1: "
+    assert message.startswith(prefix)
+    detail = message[len(prefix) :]
+    assert detail.startswith("…")
+    assert detail.endswith("RuntimeError: missing config key")
+    assert len(detail) <= 200
+    assert detail.isprintable()
+
+
+def test_run_trigger_reports_beginning_of_oversized_last_line() -> None:
+    long_msg = "x" * 2000
+    single_line = _py(
+        f"import sys; sys.stderr.write('ValueError: bad token {long_msg}\\n'); sys.exit(2)"
+    )
+    with pytest.raises(TriggerError) as exc_info:
+        run_trigger(single_line, env={})
+    detail = str(exc_info.value).removeprefix("trigger exited with status 2: ")
+    assert detail.startswith("ValueError: bad token ")
+    assert detail.endswith("…")
+    assert len(detail) == 200
+    assert detail.isprintable()
+
+    multi_line = _py(
+        "import sys; "
+        "sys.stderr.write('Traceback (most recent call last):\\n' + '  frame\\n' * 10); "
+        f"sys.stderr.write('KeyError: missing_key {long_msg}\\n'); sys.exit(2)"
+    )
+    with pytest.raises(TriggerError) as exc_info:
+        run_trigger(multi_line, env={})
+    detail = str(exc_info.value).removeprefix("trigger exited with status 2: ")
+    assert detail.startswith("…KeyError: missing_key ")
+    assert detail.endswith("…")
+    assert len(detail) == 200
+    assert detail.isprintable()
+
+    huge_line = _py("import sys; sys.stderr.write('Error: ' + 'z' * 10000 + '\\n'); sys.exit(2)")
+    with pytest.raises(TriggerError) as exc_info:
+        run_trigger(huge_line, env={})
+    detail = str(exc_info.value).removeprefix("trigger exited with status 2: ")
+    assert detail.startswith("…")
+    assert len(detail) == 200
+    assert detail.isprintable()
+
+
+def test_run_trigger_keeps_control_chars_on_one_printable_line() -> None:
+    cmd = _py(
+        "import sys; sys.stderr.write('first\\x00\\x1b[31m\\nValueError: oops\\r\\n'); sys.exit(1)"
+    )
+    with pytest.raises(TriggerError) as exc_info:
+        run_trigger(cmd, env={})
+    detail = str(exc_info.value).removeprefix("trigger exited with status 1: ")
+    assert detail.isprintable()
+    assert "ValueError: oops" in detail
 
 
 def test_run_trigger_times_out_and_kills_grandchild_holding_stdout(tmp_path: Path) -> None:

@@ -150,6 +150,7 @@ class _BellhopDouble:
         if args[:2] == ("bellhop", "send"):
             owner, body = args[2], args[3]
             key = args[args.index("--key") + 1]
+            first_send = next((send for send in self.sends if send[1] == key), None)
             self.sends.append((owner, key, body))
             if key not in self.messages:
                 self._counter += 1
@@ -163,7 +164,13 @@ class _BellhopDouble:
             if self.fail_sends > 0:
                 self.fail_sends -= 1
                 raise ServiceError("bellhop send timed out; outcome unknown")
-            return {"status": "ok", "warnings": [], "message": dict(self.messages[key])}
+            warnings = []
+            if first_send is not None and (owner, key, body) != first_send:
+                msg_id = self.messages[key]["id"]
+                warnings.append(
+                    f"key '{key}' is already stored for {msg_id} with another target or text"
+                )
+            return {"status": "ok", "warnings": warnings, "message": dict(self.messages[key])}
         if args[:2] == ("bellhop", "status"):
             msg_id = args[2]
             self.statuses.append(msg_id)
@@ -347,7 +354,7 @@ def test_pause_recipient_and_provider_hold_gates(
 
 
 def test_failed_bellhop_receipt_advances_attempt_key_and_bounds_retries(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     cfg, state, sync_settings, svc_env = _env_setup(
         tmp_path,
@@ -379,6 +386,10 @@ def test_failed_bellhop_receipt_advances_attempt_key_and_bounds_retries(
     )
     mid = _get(state, watch.watch_id)
     assert (mid.state, mid.delivery_attempt) == ("notifying", 2)
+    assert main(["watch", "show", watch.watch_id]) == 0
+    out = capsys.readouterr().out
+    assert "Delivery: pending (attempt=2, message=-)" in out
+    assert "Delivery error: Bellhop delivery failed" in out
 
     scheduler.tick_watches(
         cfg,
@@ -398,6 +409,168 @@ def test_failed_bellhop_receipt_advances_attempt_key_and_bounds_retries(
         f"slimemold-watch-{watch.watch_id}-1",
         f"slimemold-watch-{watch.watch_id}-2",
     ]
+    assert [body.splitlines()[-1] for _, _, body in bh.sends] == [
+        f"Key: slimemold-watch-{watch.watch_id}-1",
+        f"Key: slimemold-watch-{watch.watch_id}-2",
+    ]
+
+
+def test_retry_recovers_receipt_for_notice_sent_before_upgrade(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg, state, sync_settings, svc_env = _env_setup(
+        tmp_path, monkeypatch, watches_toml='allowed_repos = ["acme/widget"]\n'
+    )
+    watch = _create(state)
+    legacy_body = f"Watch passed\nKey: {watch.delivery_key}"
+    with store.write_transaction(state) as db:
+        pending = store.persist_verdict(
+            db,
+            watch,
+            verdict="passed",
+            verdict_at=1000,
+            verdict_detail="merged",
+            notice_body=legacy_body,
+            count_check=True,
+        )
+        assert pending is not None
+        store.reserve_delivery_error(db, watch.watch_id, 1000, 1010)
+        db.execute(
+            "UPDATE watches SET notice_body = ? WHERE watch_id = ?", (legacy_body, watch.watch_id)
+        )
+    bh = _BellhopDouble()
+    key = pending.attempt_key
+    bh.call("bellhop", "send", watch.owner, legacy_body, "--key", key)
+    bh.install(monkeypatch)
+
+    scheduler.tick_watches(
+        cfg,
+        state,
+        services=Services(svc_env, frozenset({"alice"}), cfg.parent),
+        settings=sync_settings,
+        service_env=svc_env,
+        as_clock=False,
+        apply=True,
+        now=1010.0,
+    )
+    delivered = _get(state, watch.watch_id)
+    assert (delivered.delivery_state, delivered.delivery_message_id) == (
+        "delivered",
+        "bh_000000000001",
+    )
+    assert len(bh.messages) == 1
+    assert bh.sends == [(watch.owner, key, legacy_body)] * 2
+    assert delivered.notice_body == legacy_body
+
+
+@pytest.mark.parametrize(
+    ("first_receipt_state", "delivered_attempt"),
+    [
+        pytest.param("confirmed", 1, id="confirmed-first-attempt"),
+        pytest.param("failed", 2, id="failed-first-attempt"),
+    ],
+)
+def test_stored_notice_can_be_replayed_after_rollback(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    first_receipt_state: str,
+    delivered_attempt: int,
+) -> None:
+    cfg, state, sync_settings, svc_env = _env_setup(
+        tmp_path,
+        monkeypatch,
+        watches_toml=(
+            'allowed_repos = ["acme/widget"]\nretry_delay_seconds = 10\nmax_delivery_attempts = 2\n'
+        ),
+    )
+    watch = _create(state)
+    bh = _BellhopDouble(initial_state=first_receipt_state)
+    bh.fail_sends = 1
+    bh.install(monkeypatch)
+    services = Services(svc_env, frozenset({"alice"}), cfg.parent)
+
+    def tick(now: float) -> None:
+        scheduler.tick_watches(
+            cfg,
+            state,
+            services=services,
+            settings=sync_settings,
+            service_env=svc_env,
+            as_clock=False,
+            apply=True,
+            now=now,
+            check_fn=lambda *_a, **_k: checks.CheckResult("passed", "PR merged"),
+        )
+
+    tick(1000.0)
+    pending = _get(state, watch.watch_id)
+    first_key = f"{watch.delivery_key}-1"
+    assert pending.delivery_message_id is None
+    assert pending.notice_body is not None
+    assert pending.notice_body.splitlines()[-1] == f"Key: {first_key}"
+    assert bh.sends == [(watch.owner, first_key, pending.notice_body)]
+    # Older schedulers replay the stored body verbatim under the attempt key.
+    replay = bh.call(
+        "bellhop", "send", watch.owner, pending.notice_body, "--key", pending.attempt_key
+    )
+    assert replay["warnings"] == []
+    assert replay["message"] == bh.messages[first_key]
+
+    bh.initial_state = "confirmed"
+    tick(1010.0)
+    tick(1020.0)
+    delivered = _get(state, watch.watch_id)
+    final_key = f"{watch.delivery_key}-{delivered_attempt}"
+    assert (delivered.delivery_state, delivered.delivery_attempt) == (
+        "delivered",
+        delivered_attempt,
+    )
+    assert delivered.delivery_message_id == bh.messages[final_key]["id"]
+    assert len(bh.messages) == delivered_attempt
+    assert delivered.notice_body is not None
+    assert delivered.notice_body.splitlines()[-1] == f"Key: {final_key}"
+    assert bh.sends[-1] == (watch.owner, final_key, delivered.notice_body)
+
+
+def test_fresh_legacy_notice_is_updated_at_reservation_before_send(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg, state, sync_settings, svc_env = _env_setup(
+        tmp_path, monkeypatch, watches_toml='allowed_repos = ["acme/widget"]\n'
+    )
+    watch = _create(state)
+    with store.write_transaction(state) as db:
+        store.persist_verdict(
+            db,
+            watch,
+            verdict="passed",
+            verdict_at=1000,
+            verdict_detail="merged",
+            notice_body="Watch passed",
+            count_check=True,
+        )
+        db.execute(
+            "UPDATE watches SET notice_body = ? WHERE watch_id = ?",
+            (f"Watch passed\nKey: {watch.delivery_key}", watch.watch_id),
+        )
+        reserved = store.reserve_delivery_error(db, watch.watch_id, 1000, 1010)
+        assert reserved is not None
+    key = f"{watch.delivery_key}-1"
+    assert _get(state, watch.watch_id).notice_body == f"Watch passed\nKey: {key}"
+
+    bh = _BellhopDouble()
+    bh.install(monkeypatch)
+    scheduler.tick_watches(
+        cfg,
+        state,
+        services=Services(svc_env, frozenset({"alice"}), cfg.parent),
+        settings=sync_settings,
+        service_env=svc_env,
+        as_clock=False,
+        apply=True,
+        now=1010.0,
+    )
+    assert bh.sends == [(watch.owner, key, f"Watch passed\nKey: {key}")]
 
 
 def test_multiple_due_watches_fairness_budget_and_fault_isolation(
@@ -761,3 +934,15 @@ def test_tick_cli_runs_watches_with_installed_version_end_to_end(
     assert (done.state, done.verdict, done.delivery_state) == ("settled", "passed", "delivered")
     assert len(bh.sends) == 1
     assert "Installed version tool matched 2.0.0" in bh.sends[0][2]
+    assert bh.sends[0][2].splitlines()[-1] == f"Key: slimemold-watch-{watch_id}-1"
+    assert main(["watch", "show", watch_id]) == 0
+    out = capsys.readouterr().out
+    assert "Delivery: delivered (attempt=1, message=bh_000000000001)" in out
+    assert "Delivery error:" not in out
+
+    assert main(["watch", "show", watch_id, "--json"]) == 0
+    delivery = json.loads(capsys.readouterr().out)["watch"]
+    assert delivery["delivery_state"] == "delivered"
+    assert delivery["delivery_attempt"] == 1
+    assert delivery["delivery_errors"] == 1
+    assert delivery["last_delivery_error"] is None

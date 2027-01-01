@@ -23,7 +23,7 @@ log_dir = "~/Library/Logs/slimemold"
 session_type = "Background"
 
 # Seconds to wait for an active timed step to finish on upgrade, config-change, or SIGTERM.
-# Default: 300. The generated LaunchAgent plist sets ExitTimeOut = drain_limit_secs + 30.
+# The plist requests 30 extra seconds. Check the effective exit timeout with launchctl print.
 drain_limit_secs = 300
 
 # Additional launchd labels that this service replaces (must not be loaded alongside it).

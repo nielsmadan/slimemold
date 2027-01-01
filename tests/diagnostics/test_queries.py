@@ -145,17 +145,83 @@ def test_a_poll_row_says_which_repository_and_pull_request_it_is_about(
 def test_bad_argument(
     tmp_path: Path, capsys: pytest.CaptureFixture[str], args: list[str], code: str
 ) -> None:
+    assert query(tmp_path, capsys, "log", *args, exit_code=2)["error"]["code"] == code
     with closing(connect(tmp_path / NAME)):
         pass
     assert query(tmp_path, capsys, "log", *args, exit_code=2)["error"]["code"] == code
 
 
-def test_unreadable_history_does_not_create_state(
+def test_log_before_the_first_run_warns_without_creating_state(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     missing = tmp_path / "absent"
-    assert query(missing, capsys, "log", exit_code=2)["error"]["code"] == "store_unreadable"
+    assert query(missing, capsys, "log") == {
+        "schema_version": 1,
+        "status": "ok",
+        "warnings": ["no run history yet"],
+        "entries": [],
+        "next_before": None,
+    }
     assert not missing.exists()
+
+
+def test_status_before_the_first_run(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    assert query(tmp_path / "absent", capsys, "status") == {
+        "schema_version": 1,
+        "status": "ok",
+        "warnings": ["no run history yet"],
+        "agents": [],
+        "triggers": [],
+    }
+    assert (
+        query(tmp_path, capsys, "status", "--limit", "0", exit_code=2)["error"]["code"]
+        == "invalid_limit"
+    )
+
+
+def test_trace_before_the_first_run(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    assert query(tmp_path / "absent", capsys, "trace", "example", exit_code=2) == {
+        "schema_version": 1,
+        "status": "error",
+        "warnings": [],
+        "error": {"code": "trigger_not_found", "message": "no run history yet"},
+    }
+
+
+@pytest.mark.parametrize("command", ["status", "trace"])
+@pytest.mark.parametrize("kind", ["damaged", "dangling"])
+def test_queries_reject_unreadable_history(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], command: str, kind: str
+) -> None:
+    path = tmp_path / NAME
+    if kind == "damaged":
+        path.write_bytes(b"damaged")
+    else:
+        path.symlink_to(tmp_path / "missing")
+    args = ["example"] if command == "trace" else []
+    assert (
+        query(tmp_path, capsys, command, *args, exit_code=2)["error"]["code"] == "store_unreadable"
+    )
+
+
+@pytest.mark.parametrize("command", ["log", "status", "trace"])
+def test_queries_reject_dangling_parent(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], command: str
+) -> None:
+    path = tmp_path / "link"
+    path.symlink_to(tmp_path / "missing")
+    args = ["example"] if command == "trace" else []
+    assert query(path, capsys, command, *args, exit_code=2)["error"]["code"] == "store_unreadable"
+
+
+def test_log_rejects_an_unreadable_history(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    (tmp_path / NAME).write_bytes(b"damaged")
+    assert query(tmp_path, capsys, "log", exit_code=2)["error"]["code"] == "store_unreadable"
+
+
+def test_log_rejects_an_unknown_schema(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     with closing(connect(tmp_path / NAME)) as db:
         db.execute("PRAGMA user_version=9")
     assert "schema 9" in query(tmp_path, capsys, "log", exit_code=2)["error"]["message"]
@@ -277,7 +343,9 @@ def test_trace_joins_exact_records_and_matches_status_and_log(
             "last_action_at": 130,
         }
     ]
-    assert "inventory unavailable" in status["warnings"][0]
+    assert status["warnings"] == [
+        "Live session state is not part of this report; use `slimemold sessions`"
+    ]
 
 
 def test_trace_distinguishes_unavailable_and_empty_links(

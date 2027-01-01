@@ -56,8 +56,20 @@ def add_waiting(commands: "argparse._SubParsersAction[argparse.ArgumentParser]")
     answer = actions.add_parser("answer", help="record a trial outcome with optional text on stdin")
     answer.add_argument("key", help="item key from the waiting list")
     outcome = answer.add_mutually_exclusive_group(required=True)
-    outcome.add_argument("--confirm", action="store_const", const="confirm", dest="outcome")
-    outcome.add_argument("--error", action="store_const", const="error", dest="outcome")
+    outcome.add_argument(
+        "--confirm",
+        action="store_const",
+        const="confirm",
+        dest="outcome",
+        help="record that the trial succeeded",
+    )
+    outcome.add_argument(
+        "--error",
+        action="store_const",
+        const="error",
+        dest="outcome",
+        help="record that the trial failed",
+    )
     refresh = actions.add_parser(
         "refresh", help="request a fresh waiting list and wait for the result"
     )
@@ -400,6 +412,12 @@ def run_waiting_serve(args: argparse.Namespace) -> int:
 
 
 def run_waiting(args: argparse.Namespace) -> int:
+    if args.as_clock and (args.config is not None or args.state_dir is not None):
+        print(
+            "slimemold waiting: --as-clock uses installed policy and fixed config/state locations",
+            file=sys.stderr,
+        )
+        return 1
     commands = {
         "snooze": run_waiting_snooze,
         "unsnooze": run_waiting_unsnooze,

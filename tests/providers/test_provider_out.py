@@ -153,8 +153,8 @@ def test_a_record_replaced_while_it_is_opened_is_read_again(
     real = os.open
     opened: list[Path] = []
 
-    def replaced(path: Path, *args: int) -> int:
-        found = real(path, *args)
+    def replaced(path: Path, *args: int, dir_fd: int | None = None) -> int:
+        found = real(path, *args, dir_fd=dir_fd)
         if not opened:
             opened.append(path)
             waits(tmp_path, "cedar")
@@ -171,8 +171,8 @@ def test_a_record_that_is_replaced_every_time_is_given_up(
     waits(tmp_path, "birch")
     real = os.open
 
-    def replaced(path: Path, *args: int) -> int:
-        found = real(path, *args)
+    def replaced(path: Path, *args: int, dir_fd: int | None = None) -> int:
+        found = real(path, *args, dir_fd=dir_fd)
         path.unlink()
         path.write_text("")
         return found

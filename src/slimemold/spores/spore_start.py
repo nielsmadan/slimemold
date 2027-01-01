@@ -16,9 +16,11 @@ from typing import Never
 from slimemold.adapters.claude.claude_spawn import ClaudeSpawner, export_relay
 from slimemold.adapters.claude.claude_spawn import terminal_socket_name as claude_socket_name
 from slimemold.adapters.codex.codex_spawn import CodexSpawner
+from slimemold.adapters.opencode.opencode_spawn import OpenCodeSpawner, opencode_socket_name
 from slimemold.adapters.pi.pi_spawn import PiSpawner, terminal_socket_name
 from slimemold.config import service_policy
-from slimemold.config.sync import Settings, load_settings
+from slimemold.config.launcher_file import LauncherFile
+from slimemold.config.sync import AntigravitySpore, Settings, load_settings
 from slimemold.providers import provider_out, provider_record
 from slimemold.providers.provider_record import Outage
 from slimemold.runtime.bindings import configured_runtime_path
@@ -39,7 +41,7 @@ from slimemold.spores.attempt_readiness import rejected_push, retain_refusal
 from slimemold.spores.attempt_start import FleetLauncher
 from slimemold.spores.dispatch import NAME, Request, transaction
 from slimemold.spores.dispatch_observation import read_report
-from slimemold.spores.origin_observer import OriginObserver, OriginProgram
+from slimemold.spores.origin_observer import OriginObserver, OriginProgram, runtime_python_image
 
 PRIVATE_MODE = 0o700
 UNIX_PATH_BYTES = 104
@@ -80,12 +82,44 @@ def native_spawn(_argv: tuple[str, ...]) -> Never:
     raise ValueError("Antigravity requires an original-session observer")
 
 
-def native_observer(
+def executable_program(path: Path, field: str) -> Path:
+    if not path.is_absolute() or not path.is_file() or not os.access(path, os.X_OK):
+        raise ValueError(f"antigravity_spore: expected an absolute executable {field}: {path}")
+    return path
+
+
+def python_image(config: AntigravitySpore) -> Path:
+    if config.python_image is not None:
+        return executable_program(config.python_image, "python_image").resolve(strict=True)
+    if config.bootstrap_python is not None:
+        return config.bootstrap_python.resolve(strict=True)
+    return executable_program(runtime_python_image(), "python_image").resolve(strict=True)
+
+
+def native_image(config: AntigravitySpore, path: str) -> Path:
+    agy = shutil.which("agy", path=path)
+    if agy is None:
+        raise ValueError("Antigravity launch PATH requires an executable agy")
+    entry = executable_program(Path(agy), "native_entry").resolve(strict=True)
+    if config.native_entry is not None and (
+        executable_program(config.native_entry, "native_entry").resolve(strict=True) != entry
+    ):
+        raise ValueError("Antigravity launch PATH does not resolve the configured agy entry")
+    if config.native_image is not None:
+        return executable_program(config.native_image, "native_image").resolve(strict=True)
+    with entry.open("rb") as program:
+        if program.read(2) == b"#!":
+            raise ValueError("antigravity_spore: set native_image for an agy script")
+    return entry
+
+
+def native_observer(  # noqa: PLR0913, PLR0917
     directory: Path,
     settings: Settings,
     env: Mapping[str, str],
     endpoint: Path,
     worker: spore_sandbox.Worker | None,
+    file: LauncherFile | None,
 ) -> OriginObserver:
     config = settings.antigravity_spore
     if config is None:
@@ -94,14 +128,10 @@ def native_observer(
     if home != config.home or home.name != "antigravity":
         raise ValueError("expected a canonical dedicated antigravity home")
     require_private_directory(home.lstat())
-    for program in (
-        config.bootstrap_python,
-        config.python_image,
-        config.native_entry,
-        config.native_image,
-    ):
-        if not program.is_file() or not os.access(program, os.X_OK):
-            raise ValueError("expected executable Antigravity spore programs")
+    bootstrap = executable_program(
+        config.bootstrap_python or Path(sys.executable), "bootstrap_python"
+    )
+    python = python_image(config)
     wrapper_dir = settings.wrapper_dir and settings.wrapper_dir.resolve(strict=True)
     if worker is not None:
         launcher = Path(__file__).parents[1] / "launch.py"
@@ -109,7 +139,7 @@ def native_observer(
         cwd = worker.checkout.path
     elif wrapper_dir is None:
         launcher = (Path(__file__).parents[1] / "launch.py").resolve(strict=True)
-        command = launch_module(config.bootstrap_python, settings, "antigravity")
+        command = launch_module(bootstrap, settings, "antigravity")
         cwd = settings.default_cwd
     else:
         wrapper = configured_wrapper(wrapper_dir, "antigravity")
@@ -118,14 +148,15 @@ def native_observer(
         )
         if wrapper.resolve(strict=True) != launcher:
             raise ValueError("fleet-antigravity must resolve to the configured launcher source")
-        command = (str(config.bootstrap_python), "-I", str(wrapper))
+        command = (str(bootstrap), "-I", str(wrapper))
         cwd = settings.default_cwd
     path = os.pathsep.join(part for part in env["PATH"].split(os.pathsep) if os.path.isabs(part))
     if wrapper_dir is not None:
         path = os.pathsep.join((str(wrapper_dir), path))
-    agy = shutil.which("agy", path=path)
-    if agy is None or Path(agy).resolve(strict=True) != config.native_entry.resolve(strict=True):
-        raise ValueError("Antigravity launch PATH does not resolve the configured agy entry")
+    search = path
+    if file is not None and (worker is not None or wrapper_dir is None):
+        search = file.search_path(path)
+    native = native_image(config, search)
     return OriginObserver(
         directory,
         cwd,
@@ -134,8 +165,8 @@ def native_observer(
         OriginProgram(
             launcher,
             command,
-            config.python_image,
-            config.native_image,
+            python,
+            native,
             home,
         ),
     )
@@ -151,8 +182,9 @@ def managed_launcher(
 ) -> tuple[str, ...] | None:
     if worker is not None:
         return worker.launcher(sys.executable, harness)
-    if settings.wrapper_dir is None:
+    if settings.wrapper_dir is None or harness == "opencode":
         return launch_module(sys.executable, settings, harness)
+    configured_wrapper(settings.wrapper_dir, harness)
     return None
 
 
@@ -216,7 +248,7 @@ def parse_profile(entries: Mapping[str, object], name: str) -> Profile:
     trains = entry.get("trains_on_requests", True)
     if not isinstance(trains, bool):
         raise ValueError(f"{name}: trains_on_requests must be true or false")  # noqa: TRY004
-    return Profile(parse_engine(entry, (*HOME_KEYS, "antigravity")), trains)
+    return Profile(parse_engine(entry, (*HOME_KEYS, "opencode")), trains)
 
 
 def valid_profiles(entries: Mapping[str, object]) -> dict[str, Engine]:
@@ -251,13 +283,15 @@ def require_native_start(settings: Settings) -> None:
         raise ValueError("unsupported spore start harness: antigravity (requires Darwin)")
 
 
-type Spawner = type[CodexSpawner | PiSpawner | ClaudeSpawner]
+type Spawner = type[CodexSpawner | PiSpawner | ClaudeSpawner | OpenCodeSpawner]
 
 
 def socket_name_for(harness: str, attempt: str, name: str) -> str:
     match harness:
         case "codex":
             return f"codex-{name}-{attempt[:8]}.tmux"
+        case "opencode":
+            return opencode_socket_name(attempt)
         case "pi":
             return terminal_socket_name(name)
         case "claude":
@@ -274,6 +308,8 @@ def terminal_for(
     match harness:
         case "codex":
             return CodexSpawner, socket_name_for(harness, attempt, name)
+        case "opencode":
+            return OpenCodeSpawner, socket_name_for(harness, attempt, name)
         case "pi":
             return PiSpawner, socket_name_for(harness, attempt, name)
         case "claude":
@@ -283,6 +319,16 @@ def terminal_for(
             return None, socket_name_for(harness, attempt, name)
         case _:
             raise ValueError(f"unsupported spore start harness: {harness}")
+
+
+def require_worker_home(settings: Settings, file: LauncherFile | None, harness: str) -> None:
+    if harness == "opencode":
+        if settings.launcher_file is None or file is None or harness not in file.harnesses:
+            raise ValueError("OpenCode dispatch requires launcher_file with [opencode].home")
+        if not file.harnesses[harness].home.is_dir():
+            raise ValueError("opencode.home must name an existing directory")
+    elif (home := settings.homes.get(harness)) is None or not home.is_dir():
+        raise ValueError(f"expected a configured {harness.capitalize()} home")
 
 
 def launcher_for(  # noqa: PLR0913
@@ -323,14 +369,13 @@ def launcher_for(  # noqa: PLR0913
     )
     selected = usable_profile(root, request.profile, out, project)
     profile = selected.engine
-    if is_job and profile.harness == "antigravity":
-        raise ValueError("job attempts cannot use the antigravity harness")
+    if is_job and profile.harness in ("antigravity", "opencode"):
+        raise ValueError(f"job attempts cannot use the {profile.harness} harness")
     harness = profile.harness
     name = f"spore-{attempt}"
     spawner, socket_name = terminal_for(harness, attempt, name, settings)
-    home = settings.homes.get(harness)
-    if spawner is not None and (home is None or not home.is_dir()):
-        raise ValueError(f"expected a configured {harness.capitalize()} home")
+    if spawner is not None:
+        require_worker_home(settings, file, harness)
     origin = (
         project.public_check[0]
         if project is not None and selected.trains_on_requests and project.kind == "open_source"
@@ -357,8 +402,6 @@ def launcher_for(  # noqa: PLR0913
             **({"the wrapper folder": settings.wrapper_dir} if settings.wrapper_dir else {}),
         },
     )
-    if worker is None and spawner is not None and settings.wrapper_dir is not None:
-        configured_wrapper(settings.wrapper_dir, harness)
     endpoint = runtime / socket_name
     if len(os.fsencode(endpoint)) >= UNIX_PATH_BYTES:
         raise ValueError(
@@ -367,14 +410,18 @@ def launcher_for(  # noqa: PLR0913
     if harness != "codex" and os.path.lexists(endpoint):
         raise ValueError(f"dispatch {harness.capitalize()} terminal socket already exists")
     observer = None
+    opencode_cwd = None
     spawn: Callable[[tuple[str, ...]], subprocess.Popen[bytes]]
     if spawner is None:
-        observer = native_observer(directory, settings, launch_env, endpoint, worker)
+        observer = native_observer(directory, settings, launch_env, endpoint, worker, file)
         spawn = native_spawn
     else:
-        launch_env[HOME_KEYS[harness]] = str(home)
         managed = managed_launcher(settings, worker, harness)
         cwd = worker.checkout.path if worker is not None else settings.default_cwd
+        if harness == "opencode":
+            opencode_cwd = cwd.resolve(strict=True)
+        else:
+            launch_env[HOME_KEYS[harness]] = str(settings.homes[harness])
         spawn = spawner(directory, cwd, launch_env, managed=managed)
     role = prepare_role(
         directory,
@@ -394,4 +441,5 @@ def launcher_for(  # noqa: PLR0913
         observe_origin=observer,
         origin_app_home=observer.app_home if observer is not None else None,
         sandboxed=worker is not None,
+        opencode_cwd=opencode_cwd,
     )

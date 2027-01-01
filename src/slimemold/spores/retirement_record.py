@@ -9,6 +9,7 @@ TABLES = {
 }
 
 ORIGIN_TABLE = "attempt_antigravity_retirements"
+OPENCODE_TABLE = "attempt_opencode_retirements"
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS {table} (
@@ -47,7 +48,7 @@ def source(db: sqlite3.Connection) -> str | None:
 
 
 def requested(db: sqlite3.Connection, attempt: str) -> bool:
-    for table in ("attempt_failed_start_retirements", ORIGIN_TABLE):
+    for table in ("attempt_failed_start_retirements", ORIGIN_TABLE, OPENCODE_TABLE):
         if (
             table_exists(db, table)
             and db.execute(

@@ -60,7 +60,7 @@ class _DispatchRecord:
 def _attempt_session(db: sqlite3.Connection, attempt: str, harness: str) -> str | None:
     exchange = saved_exchange(db, attempt)
     joined = exchange.session if exchange is not None else None
-    if harness == "codex":
+    if harness in ("codex", "opencode"):
         ready = exchange is not None and exchange.result().state == "ready"
         return native_session(joined) if ready else None
     assigned = str(UUID(attempt))
@@ -153,7 +153,7 @@ def _apply_spore_member(
         if member.session is not None:
             doubtful.add((harness, member.session))
         return True
-    uses_native = harness in ("codex", "antigravity")
+    uses_native = harness in ("codex", "antigravity", "opencode")
     assigned = record.session if uses_native else str(UUID(record.attempt))
     other_launch = (record.launch is not None and record.launch != member.key) or (
         record.harness is not None and record.harness != harness

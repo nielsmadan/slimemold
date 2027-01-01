@@ -34,7 +34,12 @@ def add_sync(
             "start entries, prompt files and schedule alone."
         ),
     )
-    sync.add_argument("--config", type=Path, default=config_home / "slimemold" / "config.toml")
+    sync.add_argument(
+        "--config",
+        type=Path,
+        default=config_home / "slimemold" / "config.toml",
+        help="sync config to read",
+    )
     sync.add_argument(
         "--rules-commit", metavar="OID", help="install only rules from this full local commit ID"
     )

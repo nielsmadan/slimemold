@@ -105,7 +105,7 @@ List or delete eligible folders according to `cleanup.toml`.
   `"unconfigured"`, `"busy"`, `"paused"`, `"error"`), `schema_version`, `mode`, `started_at`,
   `finished_at`, `disk_before`, `disk_after`, `deleted`, `total_deleted_bytes`, `kept`,
   `absent_targets`, `errors` (`unconfigured`/`busy`/`error` omit run fields). Under `--as-clock`
-  when paused, prints a JSON pause event even without `--json`.
+  when paused, prints a JSON pause event with `--json`, otherwise a plain line.
 - **Exit codes:** `0` ok, `unconfigured`, `busy`, or paused under `--as-clock`; `1` errors in run,
   policy unavailable, invalid flags, or config error.
 - **JSON schema:** [JSON output](json-output.md#cleanup).
@@ -128,6 +128,9 @@ Render a macOS launchd plist for `slimemold clock run`.
   `0644`; refuses to replace a symlink or coexist with another clock plist).
 - **Output:** XML plist to stdout (when `--out` omitted) or written to `--out`; warnings to stderr.
   No `--json`.
+- **Retries:** `--out` preserves the inode and modification time of an identical regular file
+  owned by the writer with one link and mode `0644`. Check the job loaded by `launchd` on every
+  retry. A successful render alone cannot tell you whether an earlier reload succeeded.
 - **Exit codes:** `0` ok, `1` error.
 
 ### `clock run`
@@ -435,7 +438,7 @@ Hold a subscription at `ok`, `slow`, or `stop` until a local timestamp.
 - **Who runs it:** you.
 - **Call:** `slimemold pace pin SUBSCRIPTION {ok,slow,stop} --until 'YYYY-MM-DD HH:MM' [--config FILE] [--state-dir DIR]`
 - **Options:** `--until` (required, local time in `pace.toml`'s `zone`), `--config`, `--state-dir`.
-  (Parent `--json` is ignored.)
+  (Parent `--json` is refused with exit `2`.)
 - **Output:** one-line status for the pinned subscription.
 - **Exit codes:** `0` ok, `1` missing `pace.toml`, unknown subscription, bad `--until`, or error;
   `2` invalid arguments.
@@ -446,7 +449,7 @@ Clear a manual pin on a subscription.
 
 - **Who runs it:** you.
 - **Call:** `slimemold pace unpin SUBSCRIPTION [--config FILE] [--state-dir DIR]`
-- **Options:** `--config`, `--state-dir`. (Parent `--json` is ignored.)
+- **Options:** `--config`, `--state-dir`. (Parent `--json` is refused with exit `2`.)
 - **Output:** one-line status for the subscription.
 - **Exit codes:** `0` ok, `1` error, `2` invalid arguments.
 
@@ -495,12 +498,12 @@ Claim a pull request URL for the calling agent or dispatched worker.
 - **Who runs it:** a live bound agent session (repos without `lead`), or a dispatched worker
   (repos with `lead`).
 - **Call:** `slimemold pr claim URL [--config FILE] [--state-dir DIR]`
-- **Options:** `--config` (read first to check whether the repository has a `lead`), `--state-dir`
-  (when the repository has a `lead`, `claim_for_attempt` uses default config and state paths instead
-  of `--config` and `--state-dir`).
+- **Options:** `--config`, `--state-dir` (for repositories without a `lead`; refused with exit `2`
+  when the repository has a `lead`, where worker claims use the installed clock config and state).
 - **Output:** always JSON (no `--json` flag). Leadless repo: `event` (`"claim"`), `status`, `repo`,
   `number`, `agent`, `at`. Lead-owned repo: `attempt`, `repo`, `number`, `status`.
-- **Exit codes:** `0` claimed or already claimed, `1` refused/error, `2` missing URL.
+- **Exit codes:** `0` claimed or already claimed, `1` refused/error, `2` missing URL or
+  `--config`/`--state-dir` on a lead-owned repository.
 
 ### `pr park`
 
@@ -539,7 +542,7 @@ End a provider outage and optionally restart affected agents back on their own p
   home and clock paths.
 - **Call:** `slimemold provider back PROVIDER [--yes] [--force] [--no-session] [--json]`
 - **Options:** `--yes` (apply; default previews), `--force` (end stubborn sessions), `--no-session`
-  (allow `--force` outside a session; ignored without `--force`), `--json` (progress goes to stderr).
+  (allow `--force` outside a session; requires `--force`), `--json` (progress goes to stderr).
 - **Output:** `--json` preview fields: `schema_version`, `apply`, `refused`, `provider`, `until`,
   `already_out_until`, `changes`, `starts`, `could_end`, `left_alone`, `profiles`. Apply fields:
   `schema_version`, `apply`, `provider`, `until`, `moved`, `waiting`, `agents`, `profiles`,
@@ -703,7 +706,7 @@ Preview or carry out a restart of one agent or all agents on the recipient list.
   agent session, while starts are allowed.
 - **Call:** `slimemold restart (NAME | --all) [--apply] [--force | --force-unseen] [--json]`
 - **Options:** `NAME` or `--all` (required), `--apply` (perform restarts; default previews),
-  `--force` / `--force-unseen` (ignored without `--apply`), `--json` (progress goes to stderr).
+  `--force` / `--force-unseen` (require `--apply`), `--json` (progress goes to stderr).
 - **Output:** `--json` top-level fields: `schema_version`, `apply`, `restart`, `held`, `all`,
   `groups`, `agents`, `finished`. Text prints plan or live progress and verdict.
 - **Exit codes:** `0` ok (or preview ok, even when `held` is set), `1` error, `2` refused/busy or
@@ -721,7 +724,7 @@ Pass fixed options before the action and caller operands after `--`.
   `.slimemold-install-complete`), `--repo OWNER/REPO`, `--github-url URL`, `--github-api-url URL`,
   `--git-url URL`, `--build-find-links DIR`, `--git PATH`.
 - **Caller operand:** `--keep=VERSION` (repeatable, requires `=`) pins an installed version against
-  pruning on `install`, `restore`, `activate`, `rollback` (accepted after `--` and ignored on `status`).
+  pruning on `install`, `restore`, `activate`, `rollback` (refused on `status` with exit `2`).
 - **Who runs it:** you, or a deploy wrapper.
 - **Guide:** [Updating and rolling back](updating-and-rolling-back.md).
 
@@ -763,7 +766,7 @@ Switch offline back to the recorded `previous` version.
 
 Show active, rollback and installed versions.
 
-- **Call:** `slimemold self <fixed options> status [--json] [-- [--keep=VERSION]...]`
+- **Call:** `slimemold self <fixed options> status [--json]`
 - **Options:** `--json`.
 - **Output:** `--json` top-level fields: `schema_version`, `versions_dir`, `bin_dir`, `current`,
   `previous`, `bin_link`, `installed`. Text prints `slimemold: not deployed` or active/rollback
@@ -819,9 +822,14 @@ Accept a finished worker's pull requests or diagnostic findings.
 
 Answer a worker's startup challenge from inside the worker session.
 
+If reading the process list times out, Slime Mold checks it once more while the startup
+deadline still allows it. A timeout on that check leaves the answer unrecorded.
+
 - **Who runs it:** the dispatched worker session.
 - **Call:** `slimemold spore answer ATTEMPT CHALLENGE`
-- **Output:** JSON: `state`, `detail`, `session`.
+- **Output:** JSON: `state`, `detail`, `session`. [OpenCode workers](spores-and-levels.md#opencode-workers)
+  receive a `brief` string only on `ready`. On `waiting`, they repeat the command when the keyed
+  start notice arrives.
 - **Exit codes:** `0` state is not `"failed"`, `1` failed or error.
 
 ### `spore claim`
@@ -841,8 +849,9 @@ Request shutdown of an accepted/finished worker and verify exit (and checkout cl
 
 - **Who runs it:** the request's `lead` agent session.
 - **Call:** `slimemold spore close FINISH_RECEIPT`
-- **Output:** ordinary JSON: `receipt`, `state`, optional `checkout`. Antigravity JSON: `attempt`,
-  `receipt`, `state`, `queued`, `submission`, `processes`, `detail`, optional `checkout`.
+- **Output:** ordinary and OpenCode JSON: `receipt`, `state`, optional `checkout`. Antigravity
+  JSON: `attempt`, `receipt`, `state`, `queued`, `submission`, `processes`, `detail`, optional
+  `checkout`.
 - **Exit codes:** `0` ok, `1` error or post-send failure.
 
 ### `spore drop`
@@ -882,8 +891,8 @@ Retire an unfinished or dropped attempt and verify its worker exited.
 
 - **Who runs it:** the request's `lead` agent session.
 - **Call:** `slimemold spore retire ATTEMPT_ID`
-- **Output:** ordinary JSON: `attempt`, `receipt`, `state`, `queued`, optional `checkout`.
-  Antigravity JSON matches `spore close`.
+- **Output:** ordinary and OpenCode JSON: `attempt`, `receipt`, `state`, `queued`, optional
+  `checkout`. Antigravity JSON matches `spore close`.
 - **Exit codes:** `0` ok, `1` exit unverified, post-send failure, or error.
 
 ### `spore start`
@@ -892,7 +901,8 @@ Start a dispatched worker from its receipt (and optionally wait for readiness).
 
 - **Who runs it:** the request's `lead` agent session.
 - **Call:** `slimemold spore start [--wait] RECEIPT`
-- **Options:** `--wait` (wait until ready or deadline + 15 s grace).
+- **Options:** `--wait` waits for startup. OpenCode uses the original five-minute deadline.
+  For other workers, `--wait` can retry unreadable reports for up to 15 s past the deadline.
 - **Output:** JSON: `attempt`, `state`, `detail`, `session`.
 - **Exit codes:** `0` ready/waiting/paused, `1` failed/unavailable/error, `3` unreadable past
   `--wait` deadline, `130` interrupted.
@@ -915,9 +925,10 @@ Run the command in `standards.toml` and merge automated results into `standards.
 
 - **Who runs it:** you, or a scheduled job.
 - **Call:** `slimemold standards check [--config FILE] [--state-dir DIR]`
-- **Options:** `--config`, `--state-dir`. (Parent `--json` is ignored.)
+- **Options:** `--config`, `--state-dir`. (Parent `--json` is refused with exit `2`.)
 - **Output:** one-line summary of checked projects, standards and problem count.
-- **Exit codes:** `0` ok (even with partial `problems`), `1` config/runner/lock/store error.
+- **Exit codes:** `0` ok (even with partial `problems`), `1` config/runner/lock/store error,
+  `2` invalid arguments.
 
 ### `standards record`
 
@@ -926,7 +937,7 @@ Record a manual judgement (`follows` or `differs`) for a judged standard.
 - **Who runs it:** you, or a lead agent.
 - **Call:** `slimemold standards record --project NAME --standard ID --status {follows,differs} [--detail TEXT] [--config FILE] [--state-dir DIR]`
 - **Options:** `--project`, `--standard`, `--status` (all required), `--detail`, `--config`,
-  `--state-dir`. (Parent `--json` is ignored.)
+  `--state-dir`. (Parent `--json` is refused with exit `2`.)
 - **Output:** confirmation line.
 - **Exit codes:** `0` ok, `1` lock/store/validation error, `2` missing arguments.
 
@@ -966,7 +977,8 @@ Show recent trigger runs and the latest trigger recorded per agent.
 - **Options:** `--json` (always on), `--state-dir`, `--limit` (default `50`, `1`–`200`).
 - **Output:** always prints JSON: `schema_version`, `status` (`"ok"` or `"error"`), `agents`,
   `triggers`, `warnings` (or `error` on failure). Note: live session phase and session ID are not
-  read from Bellhop here.
+  read from Bellhop here. Before history exists, the lists are empty and the warning is
+  `no run history yet`.
 - **Exit codes:** `0` ok, `2` invalid limit or unreadable store.
 - **Guide:** [Health, history and the watchdog](health-history-and-the-watchdog.md#check-recent-triggers-with-status).
 
@@ -1008,7 +1020,8 @@ Follow one trigger ID through its actions and linked Bellhop/Callboard message I
 - **Call:** `slimemold trace ID [--json] [--state-dir DIR]`
 - **Options:** `--json` (always on), `--state-dir`.
 - **Output:** always prints JSON: `schema_version`, `status` (`"ok"` or `"error"`), `warnings`,
-  `trigger`, `actions`, `links` (or `error` on failure).
+  `trigger`, `actions`, `links` (or `error` on failure). Before history exists, the error is
+  `trigger_not_found` with message `no run history yet`.
 - **Exit codes:** `0` ok, `2` not found, invalid ID, or unreadable store.
 - **Guide:** [Health, history and the watchdog](health-history-and-the-watchdog.md#2-what-happened).
 
@@ -1049,7 +1062,7 @@ Print the saved daily token-usage report.
 ## `waiting`
 
 Rebuild, serve, snooze, unsnooze, or answer items waiting for the maintainer. All subcommands forbid
-combining `--as-clock` with `--config` or `--state-dir` (exit `2`).
+combining `--as-clock` with `--config` or `--state-dir` (exit `1`).
 
 - **Guide:** [Tasks and open work](tasks-and-open-work.md#rebuilding-and-snoozing-the-waiting-list).
 
@@ -1159,8 +1172,8 @@ List watches owned by the calling agent.
 
 - **Call:** `slimemold watch list [--all] [--json]`
 - **Options:** `--all` (include settled and cancelled watches), `--json`.
-- **Output:** `--json` top-level fields: `schema_version`, `owner`, `watches` (errors add `status`
-  and `error`). Text prints a table or `No watches found.`
+- **Output:** `--json` top-level fields: `schema_version`, `status` (`"ok"` or `"error"`),
+  `owner`, `watches` (or `error`). Text prints a table or `No watches found.`
 - **Exit codes:** `0` ok, `1` refused or error.
 
 ### `watch show`
@@ -1168,8 +1181,8 @@ List watches owned by the calling agent.
 Show one watch owned by the calling agent.
 
 - **Call:** `slimemold watch show WATCH_ID [--json]`
-- **Output:** `--json` top-level fields: `schema_version`, `watch` (errors add `status` and
-  `error`). Text prints a key-value block.
+- **Output:** `--json` top-level fields: `schema_version`, `status` (`"ok"` or `"error"`), `watch`
+  (or `error`). Text prints a key-value block.
 - **Exit codes:** `0` ok, `1` refused or error.
 
 ## `work`

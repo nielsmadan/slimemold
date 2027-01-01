@@ -20,6 +20,7 @@
     "claude",
     "codex",
     "pi",
+    "opencode",
     "antigravity"
   ],
   "entry_points": [
@@ -142,6 +143,7 @@
     "leftover_inventory": "sessions.leftover_inventory",
     "leftover_sessions": "runtime.leftover_sessions",
     "nudge": "scheduler.nudge",
+    "opencode_control": "spores.opencode_control",
     "origin_control": "spores.origin_control",
     "origin_observer": "spores.origin_observer",
     "origin_terminal": "spores.origin_terminal",
@@ -155,6 +157,7 @@
     "pi_capture": "adapters.pi.pi_capture",
     "pi_confirm": "adapters.pi.pi_confirm",
     "pi_shutdown": "adapters.pi.pi_shutdown",
+    "opencode_spawn": "adapters.opencode.opencode_spawn",
     "pi_spawn": "adapters.pi.pi_spawn",
     "placement": "providers.placement",
     "poll": "reviews.poll",
@@ -766,6 +769,10 @@
       "adapters.codex.codex_host"
     ],
     [
+      "spores.opencode_control",
+      "sessions.private_terminal"
+    ],
+    [
       "spores.origin_control",
       "sessions.private_terminal"
     ],
@@ -828,6 +835,10 @@
     [
       "spores.spore_start",
       "adapters.codex.codex_spawn"
+    ],
+    [
+      "spores.spore_start",
+      "adapters.opencode.opencode_spawn"
     ],
     [
       "spores.spore_start",

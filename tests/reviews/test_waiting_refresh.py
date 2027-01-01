@@ -616,11 +616,12 @@ def test_refresh_pending_refused_error_and_argument_errors(
     for argv in (
         ["waiting", "refresh", "--as-clock", "--state-dir", str(waits.fleet.state)],
         ["waiting", "collect", "--as-clock", "--config", str(waits.fleet.root / "poll.toml")],
-        ["waiting", "refresh", "--bogus"],
     ):
-        with pytest.raises(SystemExit) as exc:
-            main(argv)
-        assert exc.value.code == 2
+        assert main(argv) == 1
+
+    with pytest.raises(SystemExit) as exc:
+        main(["waiting", "refresh", "--bogus"])
+    assert exc.value.code == 2
 
 
 def test_github_failure_during_refresh_still_returns_refreshed_with_problems(

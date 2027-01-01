@@ -1,4 +1,5 @@
 import argparse
+import errno
 import fcntl
 import json
 import os
@@ -15,9 +16,9 @@ from pathlib import Path
 from threading import Thread
 from uuid import uuid4
 
-from slimemold.runtime.files import REOPEN_PAUSES, replace_file
+from slimemold.runtime.files import REOPEN_PAUSES, read_file, replace_file
 from slimemold.runtime.layout import HOME_KEYS, valid_name
-from slimemold.runtime.self_exit import Process, processes
+from slimemold.runtime.self_exit import Process, processes, startup_processes
 
 AGENT = "SLIMEMOLD_LAUNCH_AGENT"
 LAUNCH = "SLIMEMOLD_LAUNCH_ID"
@@ -26,6 +27,15 @@ METADATA = frozenset({AGENT, LAUNCH, CODEX_PERMANENT})
 MAX_RECORD = 4096
 MAX_HOME = 1024
 START_WAIT = 5.0
+START_NOTES = "spore-start-notes"
+PROCESS_LIST_PREFIX = "could not read the process list: "
+PROCESS_LIST_REASON = re.compile(
+    r"timed out after [0-9]+(?:\.[0-9]+)?(?:e[+-][0-9]+)? seconds"
+    r"|ps exited with status -?[0-9]+"
+    r"|could not run ps(?: \([A-Z0-9]+\))?"
+    r"|invalid ps output"
+    r"|ps failed"
+)
 
 
 class Kind(StrEnum):
@@ -34,6 +44,7 @@ class Kind(StrEnum):
     CODEX_TERMINAL = "codex-terminal"
     PI = "pi"
     ANTIGRAVITY = "antigravity"
+    OPENCODE = "opencode"
 
     @property
     def harness(self) -> str:
@@ -43,7 +54,7 @@ class Kind(StrEnum):
 def dispatch_roles(harness: str) -> set[Kind]:
     if harness == "codex":
         return {Kind.CODEX_SERVER, Kind.CODEX_TERMINAL}
-    if harness in ("pi", "claude"):
+    if harness in ("pi", "claude", "opencode"):
         return {Kind(harness)}
     raise ValueError("invalid dispatch harness")
 
@@ -96,7 +107,7 @@ def identity(env: Mapping[str, str], kind: Kind) -> Launch | None:
     state = state_home(env)
     if state is None:
         return None
-    home = harness_home(env.get(HOME_KEYS[kind.harness]))
+    home = harness_home(env.get(HOME_KEYS.get(kind.harness, "OPENCODE_CONFIG_DIR")))
     return Launch(agent, launch, clock_directory(state) / "launches", home)
 
 
@@ -150,9 +161,74 @@ def document(launch: Launch, member: Member, table: Mapping[int, Process]) -> di
 
 
 def check_directory(path: Path) -> None:
-    info = path.lstat()
+    check_directory_info(path.lstat())
+
+
+def check_directory_info(info: os.stat_result) -> None:
     if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
         raise ValueError("launch record directory is not private")
+
+
+@contextmanager
+def start_notes(clock: Path, *, create: bool = False) -> Iterator[int]:
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    parent = os.open(clock, flags)
+    try:
+        if create:
+            with suppress(FileExistsError):
+                os.mkdir(START_NOTES, 0o700, dir_fd=parent)
+        directory = os.open(START_NOTES, flags, dir_fd=parent)
+    finally:
+        os.close(parent)
+    try:
+        check_directory_info(os.fstat(directory))
+        yield directory
+    finally:
+        os.close(directory)
+
+
+def note_process_list_error(
+    clock: Path, agent: str, error: OSError | ValueError | subprocess.SubprocessError
+) -> None:
+    if (match := re.fullmatch(r"spore-([0-9a-f]{32})", agent)) is None:
+        return
+    match error:
+        case subprocess.TimeoutExpired(timeout=limit):
+            reason = f"timed out after {limit:.3g} seconds"
+        case subprocess.CalledProcessError(returncode=status):
+            reason = f"ps exited with status {status}"
+        case OSError(errno=number):
+            code = errno.errorcode.get(number) if number is not None else None
+            reason = f"could not run ps ({code})" if code else "could not run ps"
+        case ValueError():
+            reason = "invalid ps output"
+        case _:
+            reason = "ps failed"
+    with suppress(OSError, ValueError), start_notes(clock, create=True) as directory:
+        temporary = f".note-{uuid4().hex}"
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+        fd = os.open(temporary, flags, 0o600, dir_fd=directory)
+        try:
+            with os.fdopen(fd, "w", encoding="ascii") as stream:
+                stream.write(f"{PROCESS_LIST_PREFIX}{reason}\n")
+            os.replace(temporary, f"{match[1]}.txt", src_dir_fd=directory, dst_dir_fd=directory)
+        finally:
+            with suppress(FileNotFoundError):
+                os.unlink(temporary, dir_fd=directory)
+
+
+def read_process_list_note(clock: Path, attempt: str) -> str | None:
+    if re.fullmatch(r"[0-9a-f]{32}", attempt) is None:
+        return None
+    with suppress(OSError, ValueError), start_notes(clock) as directory:
+        raw = read_file(Path(f"{attempt}.txt"), 128, private=True, dir_fd=directory)
+        if raw is not None:
+            detail = raw.decode("ascii").removesuffix("\n")
+            if detail.startswith(PROCESS_LIST_PREFIX) and PROCESS_LIST_REASON.fullmatch(
+                detail.removeprefix(PROCESS_LIST_PREFIX)
+            ):
+                return detail
+    return None
 
 
 def started(launch: Launch, member: Member, table: Mapping[int, Process]) -> None:
@@ -257,7 +333,7 @@ def ended(launch: Launch, member: Member, at: int) -> None:
 
 def reap(worker: subprocess.Popen[bytes]) -> None:
     try:
-        worker.wait(timeout=5)
+        worker.wait(timeout=START_WAIT)
     except subprocess.TimeoutExpired:
         worker.kill()
         with suppress(subprocess.TimeoutExpired):
@@ -265,7 +341,8 @@ def reap(worker: subprocess.Popen[bytes]) -> None:
 
 
 def notify(action: str, member: Member, env: Mapping[str, str]) -> None:
-    kept = (*METADATA, "HOME", "XDG_STATE_HOME", HOME_KEYS[member.kind.harness])
+    home = HOME_KEYS.get(member.kind.harness, "OPENCODE_CONFIG_DIR")
+    kept = (*METADATA, "HOME", "XDG_STATE_HOME", home)
     scoped = {name: env[name] for name in kept if name in env}
     argv = [
         sys.executable,
@@ -318,6 +395,17 @@ def watch_child(
             notify("end", replace(member, session=session or session_at_end()), env)
 
 
+def start_process_table(launch: Launch) -> dict[int, Process]:
+    def read(*, timeout: float) -> dict[int, Process]:
+        try:
+            return processes(timeout=timeout)
+        except (OSError, ValueError, subprocess.SubprocessError) as error:
+            note_process_list_error(launch.directory.parent, launch.agent, error)
+            raise
+
+    return startup_processes(read, time.time() + START_WAIT)
+
+
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("action", choices=("start", "session", "end"))
@@ -338,7 +426,9 @@ def main(argv: list[str] | None = None) -> None:
         elif args.action == "session":
             record_session(launch, member)
         elif os.getppid() == member.owner:
-            started(launch, member, processes())
+            table = start_process_table(launch)
+            if os.getppid() == member.owner:
+                started(launch, member, table)
 
 
 if __name__ == "__main__":

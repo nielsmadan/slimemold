@@ -4,7 +4,7 @@ import time
 import uuid
 from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 from slimemold.jobs.definitions import validate_job_name
@@ -1222,6 +1222,20 @@ def save_schedule_state(db: sqlite3.Connection, state: ScheduleState) -> None:
     )
 
 
+def requeue_skipped_slot(db: sqlite3.Connection, run: JobRun) -> JobRun:
+    if run.slot_minute is None:
+        return run
+    state = get_schedule_state(db, run.job) or ScheduleState(
+        run.job, run.slot_minute, None, run.slot_minute
+    )
+    if state.pending_slot_minute is not None or state.last_slot_minute != run.slot_minute:
+        return run
+    # Free the unique slot key before the scheduler creates a fresh run for it.
+    db.execute("UPDATE job_runs SET slot_minute = NULL WHERE run_id = ?", (run.run_id,))
+    save_schedule_state(db, replace(state, pending_slot_minute=run.slot_minute))
+    return replace(run, slot_minute=None)
+
+
 def get_trigger_state(db: sqlite3.Connection, job: str) -> TriggerState | None:
     if not table_exists(db, "job_trigger_state"):
         return None
@@ -1231,6 +1245,14 @@ def get_trigger_state(db: sqlite3.Connection, job: str) -> TriggerState | None:
         (job,),
     ).fetchone()
     return TriggerState(row[0], row[1], row[2], row[3]) if row is not None else None
+
+
+def list_trigger_errors(db: sqlite3.Connection) -> dict[str, str]:
+    if not table_exists(db, "job_trigger_state"):
+        return {}
+    return dict(
+        db.execute("SELECT job, last_error FROM job_trigger_state WHERE last_error IS NOT NULL")
+    )
 
 
 def save_trigger_state(db: sqlite3.Connection, state: TriggerState) -> None:
