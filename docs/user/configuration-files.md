@@ -223,7 +223,7 @@ See [Secrets](secrets.md), [Sandboxes and private projects](sandboxes-and-privat
 | `alert_command` | unset | Absolute executable path without `..`, exported as `SLIMEMOLD_ALERT_COMMAND` |
 | `log_dir` | `"~/Library/Logs/slimemold"` | Absolute or `~/` path (baked into plist; reload plist on change) |
 | `session_type` | `"Background"` | `Aqua`, `Background`, `LoginWindow`, `StandardIO`, or `System` (baked into plist) |
-| `drain_limit_secs` | `300` | Integer `>= 1`; plist sets `ExitTimeOut = drain_limit_secs + 30` |
+| `drain_limit_secs` | `300` | Integer `>= 1`. The plist requests `ExitTimeOut = drain_limit_secs + 30` seconds. Check the loaded `exit timeout` with `launchctl print` before a stop. It can be shorter. |
 | `replaces` | `[]` | Extra launchd labels treated as conflicts (no leading `.`, no `..`) |
 | `[injector]` | unset | Same schema as `launcher.toml` `[injector]` |
 | `[jobs.tick]` | `interval_secs = 300`, `timeout_secs = 1800` | Also accepts `required_secrets`, `optional_secrets` (needs `[injector]`) |
