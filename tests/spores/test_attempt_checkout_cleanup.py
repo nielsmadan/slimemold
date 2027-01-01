@@ -333,6 +333,14 @@ def test_tick_keeps_dropped_worker_checkouts_while_cleaning_accepted(
     assert not accepted_dir.exists()
     assert dropped_closed_dir.is_dir()
     assert dropped_retired_dir.is_dir()
+    with transaction(sandbox_env.state, initialize=False, read_only=True) as db:
+        assert (
+            db.execute(
+                "SELECT exited_at FROM attempt_exit_times WHERE finish_receipt=?",
+                (dropped_receipt,),
+            ).fetchone()
+            is not None
+        )
     found = _cleanup_events(events)
     assert len(found) == 1
     assert found[0]["attempt"] == accepted_worker.attempt
@@ -1050,7 +1058,7 @@ def test_one_failure_does_not_block_other_checkouts_and_preserves_store_compatib
         "inode",
         "state",
     ]
-    assert shutdown_cols == ["finish_receipt", "accepted"]
+    assert shutdown_cols == ["finish_receipt", "accepted", "requested_at"]
     assert exit_cols == ["finish_receipt"]
     snapshot = read_snapshot(sandbox_env.state)
     assert snapshot is not None
@@ -1094,6 +1102,15 @@ def test_job_attempts_are_skipped_by_spore_checkout_cleanup(
     assert events[0]["status"] == "removed"
     assert not spore_checkout_dir.exists()
     assert checkout.is_dir()
+    with transaction(sandbox_env.state, initialize=False, read_only=True) as db:
+        assert (
+            db.execute(
+                "SELECT 1 FROM attempt_exits e JOIN attempt_finishes f ON f.receipt=e.finish_receipt "
+                "WHERE f.attempt_id=?",
+                (worker.attempt,),
+            ).fetchone()
+            is None
+        )
 
 
 def test_unexpected_cleanup_error_is_reported_once_without_blocking_others(

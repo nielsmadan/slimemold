@@ -1,15 +1,20 @@
 import os
+import subprocess
 import time
 from dataclasses import replace
 from datetime import timedelta
+from pathlib import Path
 from uuid import uuid4
 
 import pytest
 
 from fixtures.dispatch_fixture import STAMP, Worker, finish_worker, request_shutdown
+from slimemold import cli
+from slimemold.runtime.bounded_run import Deadline
 from slimemold.runtime.self_exit import Process
-from slimemold.spores import attempt_exit
+from slimemold.spores import attempt_exit, attempt_shutdown
 from slimemold.spores.attempt_exit import ExitCheck, verify_exit
+from slimemold.spores.attempt_snapshot import read_snapshot
 from slimemold.spores.dispatch import transaction
 from slimemold.spores.spore_list import list_dispatches
 
@@ -17,6 +22,130 @@ from slimemold.spores.spore_list import list_dispatches
 @pytest.fixture
 def receipt(worker: Worker, monkeypatch: pytest.MonkeyPatch) -> str:
     return finish_worker(worker, monkeypatch)
+
+
+def tick(directory: Path, *, apply: bool = True) -> None:
+    schedule = directory / "empty.schedule"
+    schedule.write_text("# empty\n")
+    args = ["tick", "--schedule", str(schedule), "--state-dir", str(directory)]
+    assert cli.main([*args, "--apply"] if apply else args) == 0
+
+
+def test_tick_records_exit_after_one_close(
+    worker: Worker, receipt: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    assert request_shutdown(worker.directory, receipt) == "requested"
+    tick(worker.directory)
+    assert list_dispatches(worker.directory)["dispatches"][0]["exited_at"] is None
+    worker.table = {os.getpid(): worker.table[os.getpid()]}
+    tick(worker.directory, apply=False)
+    assert list_dispatches(worker.directory)["dispatches"][0]["exited_at"] is None
+    monkeypatch.setattr(time, "time", lambda: 1_800_000_000)
+    tick(worker.directory)
+    monkeypatch.setattr(time, "time", lambda: 1_800_000_300)
+    tick(worker.directory)
+    assert list_dispatches(worker.directory)["dispatches"][0]["exited_at"] == 1_800_000_000
+
+
+def test_tick_uses_one_snapshot_for_all_closes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    first = Worker(tmp_path, "codex", monkeypatch)
+    receipt = finish_worker(first, monkeypatch)
+    assert request_shutdown(tmp_path, receipt) == "requested"
+    second = Worker(tmp_path, "pi", monkeypatch, task="second", first_process=(30, STAMP))
+    other = finish_worker(second, monkeypatch)
+    assert request_shutdown(tmp_path, other) == "requested"
+    with transaction(tmp_path, initialize=False) as db:
+        attempt_shutdown.mark_accepted(db, other)
+    table = {
+        os.getpid(): first.table[os.getpid()],
+        10: replace(first.table[10], start=STAMP + timedelta(seconds=1)),
+        30: second.table[30],
+    }
+    reads = []
+
+    def observe(*, timeout: float) -> dict[int, Process]:
+        reads.append(timeout)
+        return table
+
+    monkeypatch.setattr(attempt_exit, "processes", observe)
+    tick(tmp_path)
+    assert len(reads) == 1
+    assert 0 < reads[0] <= 3
+    rows = list_dispatches(tmp_path)["dispatches"]
+    assert rows[0]["exited_at"] is not None
+    assert rows[1]["exited_at"] is None
+    del table[30]
+    tick(tmp_path)
+    assert list_dispatches(tmp_path)["dispatches"][1]["exited_at"] is not None
+    tick(tmp_path)
+    assert len(reads) == 2
+
+
+@pytest.mark.parametrize("failure", ["timeout", "error", "incomplete"])
+def test_tick_retries_unusable_process_lists(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    failure: str,
+) -> None:
+    worker = Worker(tmp_path, "pi", monkeypatch)
+    receipt = finish_worker(worker, monkeypatch)
+    assert request_shutdown(tmp_path, receipt) == "requested"
+
+    def unavailable(*, timeout: float) -> dict[int, Process]:
+        if failure == "timeout":
+            raise subprocess.TimeoutExpired("ps", timeout)
+        if failure == "error":
+            raise OSError("process table unavailable")
+        return {1: worker.table[1]}
+
+    monkeypatch.setattr(attempt_exit, "processes", unavailable)
+    tick(tmp_path)
+    assert capsys.readouterr().err == ""
+    with transaction(tmp_path, initialize=False, read_only=True) as db:
+        assert db.execute("SELECT * FROM attempt_exits").fetchall() == []
+    monkeypatch.setattr(
+        attempt_exit, "processes", lambda *, timeout: {os.getpid(): worker.table[os.getpid()]}
+    )
+    tick(tmp_path)
+    assert list_dispatches(tmp_path)["dispatches"][0]["exited_at"] is not None
+
+
+def test_tick_records_legacy_exit_without_inventing_a_time(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    worker = Worker(tmp_path, "pi", monkeypatch)
+    receipt = finish_worker(worker, monkeypatch)
+    with transaction(tmp_path, initialize=False) as db:
+        db.execute(attempt_shutdown.SCHEMA)
+        db.execute(attempt_exit.SCHEMA)
+        db.execute("INSERT INTO attempt_shutdowns(finish_receipt) VALUES (?)", (receipt,))
+    worker.table = {os.getpid(): worker.table[os.getpid()]}
+    tick(tmp_path)
+    snapshot = read_snapshot(tmp_path)
+    assert snapshot is not None
+    assert snapshot["attempts"][0]["state"] == "verified_exit"
+    assert list_dispatches(tmp_path)["dispatches"][0]["exited_at"] is None
+
+
+def test_tick_discards_a_late_process_list(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    worker = Worker(tmp_path, "pi", monkeypatch)
+    receipt = finish_worker(worker, monkeypatch)
+    assert request_shutdown(tmp_path, receipt) == "requested"
+    clock = 0.0
+
+    def late(*, timeout: float) -> dict[int, Process]:
+        nonlocal clock
+        assert timeout == 0.25
+        clock += timeout
+        return {os.getpid(): worker.table[os.getpid()]}
+
+    monkeypatch.setattr(attempt_exit, "processes", late)
+    attempt_exit.verify_pending_closes(tmp_path, Deadline(0.25, lambda: clock))
+    with transaction(tmp_path, initialize=False, read_only=True) as db:
+        assert db.execute("SELECT * FROM attempt_exits").fetchall() == []
 
 
 def test_one_exit_preserves_the_other_finished_workers_pins(
