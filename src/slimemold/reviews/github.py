@@ -53,6 +53,7 @@ query($owner: String!, $name: String!) {
       nodes {
         number isDraft headRefOid mergeable
         author { login }
+        autoMergeRequest { enabledAt }
         reviewRequests(first: 20) {
           pageInfo { hasNextPage }
           nodes { requestedReviewer { ... on User { login } } }
@@ -76,7 +77,6 @@ fragment Suite on CheckSuite { status conclusion branch { prefix } workflowRun {
 """
 UPDATE_FIELDS = """
         title
-        autoMergeRequest { enabledAt }
         files(first: 100) {
           pageInfo { hasNextPage }
           nodes { path }
@@ -542,6 +542,11 @@ def pull(
     if head["oid"] != node["headRefOid"]:
         raise Unexpected("checks are for another commit")
     commit_list, commits_cut = recent_commits(node) if commits else ((), False)
+    extra = (
+        update_fields(node, notify)
+        if updates
+        else {"auto_merge": node.get("autoMergeRequest") is not None}
+    )
     return Pull(
         number=int(node["number"]),  # type: ignore[call-overload]
         author=login(node),
@@ -563,7 +568,7 @@ def pull(
         listed=listed(node) if listing else None,
         commits=commit_list,
         commits_cut=commits_cut,
-        **(update_fields(node, notify) if updates else {}),  # type: ignore[arg-type]
+        **extra,
     )
 
 

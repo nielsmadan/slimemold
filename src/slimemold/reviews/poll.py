@@ -416,6 +416,7 @@ class PullState:
     seen: Seen
     finding_to: str | None
     identity_told: frozenset[str] = frozenset()
+    approved_head: str | None = None
 
 
 @dataclass(frozen=True)
@@ -428,12 +429,14 @@ class RepoMemory:
     finding_targets: Mapping[int, str] | None = field(default_factory=dict)
     cancelled: frozenset[str] = frozenset()
     identity_told: Mapping[int, frozenset[str]] = field(default_factory=dict)
+    approved_heads: Mapping[int, str] = field(default_factory=dict)
 
     def pull_state(self, number: int) -> PullState:
         return PullState(
             self.pulls.get(number, Seen()),
             (self.finding_targets or {}).get(number),
             self.identity_told.get(number, frozenset()),
+            self.approved_heads.get(number),
         )
 
 
@@ -524,6 +527,21 @@ def changes_on_head(settings: Settings, pull: Pull) -> bool:
     return any(
         review is not None and review.state == CHANGES and review.commit == pull.head
         for review in (review_by(pull, settings.review), review_by(pull, settings.maintainer))
+    )
+
+
+def approved_to_merge(settings: Settings, repo: Repo, pull: Pull) -> bool:
+    maintainer = review_by(pull, settings.maintainer)
+    return (
+        repo.review != MAINTAINER
+        and not pull.draft
+        and not pull.auto_merge
+        and pull.mergeable == "MERGEABLE"
+        and pull.checks in ("SUCCESS", None)
+        and settings.maintainer not in pull.requested
+        and decided_on_head(pull, maintainer)
+        and maintainer is not None
+        and maintainer.state == APPROVED
     )
 
 
@@ -686,6 +704,8 @@ def observe_pull(
         if pull.mergeable == "CONFLICTING" and not seen.conflicted:
             event("conflict", pull.head, [finding_agent])
             seen = replace(seen, conflicted=True)
+        if approved_to_merge(settings, repo, pull) and state.approved_head != pull.head:
+            event("approved", pull.head, [finding_agent])
     events.extend(_identity_events(settings, repo, pull, state.identity_told, finding_agent))
     if agent is None and seen.unclaimed < UNCLAIMED_RUNS:
         runs = seen.unclaimed + 1
@@ -731,6 +751,18 @@ def told_of(memory: RepoMemory, event: Event) -> RepoMemory:
     return replace(memory, red_main_told=tuple(dict.fromkeys([*memory.red_main_told, *event.to])))
 
 
+def _updated_approved(
+    known: Mapping[int, str],
+    current: dict[int, str],
+    pull: Pull,
+    found: Sequence[Event],
+) -> None:
+    if any(ev.kind == "approved" for ev in found) or known.get(pull.number) == pull.head:
+        current[pull.number] = pull.head
+    else:
+        current.pop(pull.number, None)
+
+
 def observe(
     settings: Settings,
     repo: Repo,
@@ -745,6 +777,7 @@ def observe(
     identity_told: dict[int, frozenset[str]] = (
         dict(known.identity_told) if settings.commit_emails and snapshot.truncated else {}
     )
+    approved_heads: dict[int, str] = dict(known.approved_heads) if snapshot.truncated else {}
     mine = [pull for pull in snapshot.pulls if pull.author == settings.dev]
     unread = tuple(pull.number for pull in mine if not pull.complete)
     for pull in mine:
@@ -752,11 +785,14 @@ def observe(
             pulls[pull.number] = known.pulls.get(pull.number, Seen())
             if settings.commit_emails and pull.number in known.identity_told:
                 identity_told[pull.number] = known.identity_told[pull.number]
+            if pull.number in known.approved_heads:
+                approved_heads[pull.number] = known.approved_heads[pull.number]
             continue
         found, pulls[pull.number], turns = observe_pull(
             settings, repo, pull, known.pull_state(pull.number), turns
         )
         events.extend(found)
+        _updated_approved(known.approved_heads, approved_heads, pull, found)
         if settings.commit_emails:
             current = {commit.oid for commit, _ in foreign_commits(settings, pull)}
             kept_told = known.identity_told.get(pull.number, frozenset()) & current
@@ -789,6 +825,7 @@ def observe(
         told,
         cancelled=cancelled,
         identity_told=identity_told,
+        approved_heads=approved_heads,
     )
     return Outcome(() if memory is None else tuple(events), remembered, turns, unread)
 
@@ -808,6 +845,7 @@ def pull_stands(settings: Settings, repo: Repo, pull: Pull, state: PullState, ev
         and event.to == ((seen.reviewer,) if seen.reviewer else ())
         and seen.reviewer in settings.reviewers.get(agent or "", ()),
         "changes": changes_on_head(settings, pull),
+        "approved": approved_to_merge(settings, repo, pull),
         "red": pull.checks in FAILED,
         "conflict": pull.mergeable == "CONFLICTING",
         "commit-identity": bool(settings.commit_emails)
@@ -824,6 +862,13 @@ def routed(repo: Repo, event: Event, claimant: str | None = None) -> bool:
 
 
 def forgotten(memory: RepoMemory, event: Event) -> RepoMemory:
+    if event.kind == "approved" and event.number is not None:
+        if memory.approved_heads.get(event.number) != event.mark:
+            return memory
+        return replace(
+            memory,
+            approved_heads={n: h for n, h in memory.approved_heads.items() if n != event.number},
+        )
     seen = memory.pulls.get(event.number) if event.number is not None else None
     if seen is None or event.number is None:
         return memory
@@ -862,6 +907,7 @@ def stands(
         "red": pull.checks in UNKNOWN,
         "maintainer": pull.checks in UNKNOWN,
         "review": pull.checks == UNREAD,
+        "approved": pull.checks in UNKNOWN or pull.mergeable == "UNKNOWN",
     }
     if not pull.complete or undecided.get(event.kind, False):
         return None
