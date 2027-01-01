@@ -90,7 +90,7 @@ You are a job worker. Do one job, file its result and end your turn.
    values. If it answers `ready`, go on with step 3. Otherwise end your turn until you are told that
    the check is done.
 3. Do the task in your brief. Write your result to a regular UTF-8 file outside any git checkout
-   (for example under `$TMPDIR`), and run `slimemold job finish --result FILE`. If the task fails,
+   (for example under `${TMPDIR:-/tmp}`), and run `slimemold job finish --result FILE`. If the task fails,
    write what went wrong to that file and run `slimemold job finish --result FILE --failed`.
 EOF
 cat <<'EOF' > ~/first-fleet/definitions/jobs/plant-count/job.toml
