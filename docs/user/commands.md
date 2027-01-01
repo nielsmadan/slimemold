@@ -960,7 +960,8 @@ Show recent trigger runs and the latest trigger recorded per agent.
 - **Options:** `--json` (always on), `--state-dir`, `--limit` (default `50`, `1`–`200`).
 - **Output:** always prints JSON: `schema_version`, `status` (`"ok"` or `"error"`), `agents`,
   `triggers`, `warnings` (or `error` on failure). Note: live session phase and session ID are not
-  read from Bellhop here.
+  read from Bellhop here. Before history exists, the lists are empty and the warning is
+  `no run history yet`.
 - **Exit codes:** `0` ok, `2` invalid limit or unreadable store.
 - **Guide:** [Health, history and the watchdog](health-history-and-the-watchdog.md#check-recent-triggers-with-status).
 
@@ -1002,7 +1003,8 @@ Follow one trigger ID through its actions and linked Bellhop/Callboard message I
 - **Call:** `slimemold trace ID [--json] [--state-dir DIR]`
 - **Options:** `--json` (always on), `--state-dir`.
 - **Output:** always prints JSON: `schema_version`, `status` (`"ok"` or `"error"`), `warnings`,
-  `trigger`, `actions`, `links` (or `error` on failure).
+  `trigger`, `actions`, `links` (or `error` on failure). Before history exists, the error is
+  `trigger_not_found` with message `no run history yet`.
 - **Exit codes:** `0` ok, `2` not found, invalid ID, or unreadable store.
 - **Guide:** [Health, history and the watchdog](health-history-and-the-watchdog.md#2-what-happened).
 

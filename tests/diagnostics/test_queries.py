@@ -165,6 +165,55 @@ def test_log_before_the_first_run_warns_without_creating_state(
     assert not missing.exists()
 
 
+def test_status_before_the_first_run(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    assert query(tmp_path / "absent", capsys, "status") == {
+        "schema_version": 1,
+        "status": "ok",
+        "warnings": ["no run history yet"],
+        "agents": [],
+        "triggers": [],
+    }
+    assert (
+        query(tmp_path, capsys, "status", "--limit", "0", exit_code=2)["error"]["code"]
+        == "invalid_limit"
+    )
+
+
+def test_trace_before_the_first_run(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    assert query(tmp_path / "absent", capsys, "trace", "example", exit_code=2) == {
+        "schema_version": 1,
+        "status": "error",
+        "warnings": [],
+        "error": {"code": "trigger_not_found", "message": "no run history yet"},
+    }
+
+
+@pytest.mark.parametrize("command", ["status", "trace"])
+@pytest.mark.parametrize("kind", ["damaged", "dangling"])
+def test_queries_reject_unreadable_history(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], command: str, kind: str
+) -> None:
+    path = tmp_path / NAME
+    if kind == "damaged":
+        path.write_bytes(b"damaged")
+    else:
+        path.symlink_to(tmp_path / "missing")
+    args = ["example"] if command == "trace" else []
+    assert (
+        query(tmp_path, capsys, command, *args, exit_code=2)["error"]["code"] == "store_unreadable"
+    )
+
+
+@pytest.mark.parametrize("command", ["log", "status", "trace"])
+def test_queries_reject_dangling_parent(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], command: str
+) -> None:
+    path = tmp_path / "link"
+    path.symlink_to(tmp_path / "missing")
+    args = ["example"] if command == "trace" else []
+    assert query(path, capsys, command, *args, exit_code=2)["error"]["code"] == "store_unreadable"
+
+
 def test_log_rejects_an_unreadable_history(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:

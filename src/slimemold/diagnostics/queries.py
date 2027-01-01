@@ -40,6 +40,13 @@ def history(path: Path) -> Iterator[sqlite3.Connection]:
     try:
         mode = path.lstat().st_mode
     except FileNotFoundError as exc:
+        for parent in path.parents:
+            try:
+                mode = parent.lstat().st_mode
+            except FileNotFoundError:
+                continue
+            if stat.S_ISLNK(mode):
+                parent.stat()
         raise MissingHistory(*exc.args) from exc
     if not stat.S_ISREG(mode):
         raise ValueError("history is not a regular file")
