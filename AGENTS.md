@@ -154,7 +154,7 @@ installed wheel build. `scripts/migrate_layout.py` converts open branches using
   route worker PR findings; `poll_delivery.py`, `poll_idle.py`, `poll_silent.py`, `poll_ready.py`, `poll_red_reminders.py`, `poll_stalled.py`, `poll_tasks.py`,
   `poll_updates.py`, `poll_workflows.py`, `stalled_probe.py`, `reviewed_merges.py`, `task_list.py` and `updates.py`
   handle the remaining poll rounds. `work.py` builds read-only `slimemold work`; `waiting.py` holds
-  what waits for the maintainer (`waiting.json`), read by both `work` and the digest.
+  what waits for the maintainer (`waiting.json`), read by `work`.
   `waiting_pushed.py` records which of those pushes are on GitHub and whether the task's owner was
   told (`waiting-pushed.json`), apart from `waiting.json` so that an older build cannot drop it;
   `commands/waiting_push.py` reads the branches and sends, through `commands/waiting_message.py`,

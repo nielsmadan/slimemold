@@ -23,8 +23,8 @@ the key names and links to that table. For commands, see [Commands](commands.md)
 | [`cleanup.toml`](#cleanuptoml) | `~/.config/slimemold/` or `rules/` | Daily cleanup mode, schedule, roots and exact targets |
 | [`clock-service.toml`](#clock-servicetoml) | `/etc/slimemold/` or `~/.config/slimemold/` | Clock service path, log dir, jobs, secrets and timed jobs |
 | [`config.toml`](#configtoml) | `~/.config/slimemold/` | Core paths, launcher, homes, schedule file, recipients and nudge |
-| [`digest-tasks.toml`](#digest-taskstoml) | `~/.config/slimemold/` | Hand-written digest task lists (ignored when `digest.toml` has `[tasks]`) |
-| [`digest.toml`](#digesttoml) | `~/.config/slimemold/` or `rules/` | Daily digest room, time, notes, rate-limit list and task lists |
+| [`digest-tasks.toml`](#digest-taskstoml) | `~/.config/slimemold/` | Hand-written digest task counts (ignored when `digest.toml` has `[tasks]`) |
+| [`digest.toml`](#digesttoml) | `~/.config/slimemold/` or `rules/` | Daily digest room, time, formatting, text job and task counts |
 | [`job.toml`](#jobtoml) | definitions repo (`jobs/<name>/`) | Scheduled or triggered autonomous job definition |
 | [`jobs.schedule`](#jobsschedule) | set by `schedule_file` | Generated JSONL schedule written by `slimemold sync` |
 | [`launcher.toml`](#launchertoml) | set by `launcher_file` | Agent-program homes, `PATH`, env, secrets injector and sandboxes |
@@ -526,10 +526,12 @@ Keys: `mode`, `at`, `zone`, `work_roots`, `clone_roots`, `scratch_roots`, `workt
 - **Who may write:** you (or `sync --rules-commit`).
 - **Symlink / `rules/`:** accepts symlinks; allowed in `rules/`.
 - **Without it:** no daily digest is sent.
-- **Unknown key:** refused, except `backlog` and `watch`, which are ignored with an `old-key-ignored` log event.
+- **Unknown key:** refused, except old keys `backlog`, `watch`, `next`, `rate_limit_sessions` (and
+  inside `[tasks]`: `plan_command`, `surplus_command`, `owner_field`, `order_field`), which are
+  ignored with an `old-key-ignored` log event.
 
-Keys: `room`, `at`, `[next]`, `rate_limit_sessions`, `[tasks]` (`finished_command`, `plan_command`,
-`owner_field`, `order_field`, optional `surplus_command`). See
+Keys: `room`, `at`, `markdown`, `text_job`, `[tasks]` (`finished_command`, optional `asked_field`,
+`asked_value`). See
 [Alerts and the daily digest](alerts-and-the-daily-digest.md#daily-digest-in-full).
 
 ### `digest-tasks.toml`
@@ -537,12 +539,13 @@ Keys: `room`, `at`, `[next]`, `rate_limit_sessions`, `[tasks]` (`finished_comman
 - **Where:** `~/.config/slimemold/digest-tasks.toml`.
 - **Who may write:** you (hand-written only).
 - **Symlink / `rules/`:** regular file only (`follow=False`, max 48 KiB); **refused** in `rules/`.
-- **Without it:** only `[tasks]` in `digest.toml` supplies digest task lists.
-- **Unknown key:** refused.
+- **Without it:** only `[tasks]` in `digest.toml` supplies digest task counts.
+- **Unknown key:** refused, except old keys `plan_command`, `surplus_command`, `owner_field` and
+  `order_field`, which are ignored with an `old-key-ignored` log event.
 
 Read only when `digest.toml` has no `[tasks]` table; otherwise ignored with `old-task-file-ignored`.
-Keys (same as `[tasks]` without the table header): `finished_command`, `plan_command`,
-`owner_field`, `order_field`, optional `surplus_command`. See
+Keys (same as `[tasks]` without the table header): `finished_command`, optional `asked_field`,
+`asked_value`. See
 [Alerts and the daily digest](alerts-and-the-daily-digest.md#daily-digest-in-full).
 
 ### `leftover-alerts.toml`

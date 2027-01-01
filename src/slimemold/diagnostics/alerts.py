@@ -352,16 +352,20 @@ def sender_executable(command: object) -> str:
     )
 
 
-def send(
+def send(  # noqa: PLR0913
     room: str,
     alert: Alert,
     env: Mapping[str, str],
     *,
     timeout: float | None = None,
     command: object = None,
+    markdown: bool = False,
 ) -> None:
     sender = sender_executable(command)
-    argv = [sender, "send", room, "--from", LABEL, "--key", alert.key, "--json"]
+    argv = [sender, "send", room, "--from", LABEL, "--key", alert.key]
+    if markdown:
+        argv.append("--markdown")
+    argv.append("--json")
     wait = SEND_TIMEOUT if timeout is None else min(SEND_TIMEOUT, timeout)
     try:
         code, printed, problem = exchange(argv, env, alert.text, wait)

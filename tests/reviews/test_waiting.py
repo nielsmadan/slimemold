@@ -13,24 +13,13 @@ from reviews.test_work import NOW, Fleet, pull
 from reviews.test_work import fleet as fleet  # noqa: PLC0414
 from reviews.test_work import task as row
 from slimemold.cli import main
-from slimemold.commands import clock_jobs as _cmd_clock_jobs
 from slimemold.commands import common as _cmd_common
 from slimemold.commands import poll as _cmd_poll
 from slimemold.commands import waiting_push as _cmd_waiting_push
-from slimemold.diagnostics.digest import (
-    MESSAGE_LIMIT,
-    Sources,
-    TaskBoard,
-    done_part,
-    draft,
-    load_settings,
-    waiting_part,
-)
 from slimemold.reviews import github, poll, pull_list, waiting, work
 from slimemold.reviews.github import Requested, Requests, Unreachable
 from slimemold.reviews.poll import Snapshot
 from slimemold.reviews.poll import load_settings as load_poll
-from slimemold.reviews.updates import Entry, Leftover
 from slimemold.runtime.events import STDOUT
 from slimemold.scheduler.clock_io import Services
 
@@ -122,22 +111,6 @@ def waits(fleet: Fleet, monkeypatch: pytest.MonkeyPatch) -> Waits:
 
 def keys(found: dict[str, Any]) -> list[str]:
     return [item["key"] for item in found["items"]]
-
-
-def digest_pending(waits: Waits, sources: Sources | None = None) -> Any:
-    config = waits.fleet.root / "digest.toml"
-    config.write_text('room = "digest"\nat = "00:00"\n')
-    settings = load_settings(config, waits.fleet.root)
-    assert settings is not None
-    now = datetime.fromtimestamp(waits.clock)
-    listed = waiting.current(waits.fleet.root / "poll.toml", waits.fleet.state, waits.clock)
-    progress = draft(settings, None, sources or Sources({}, waiting=listed), now)
-    assert progress.pending is not None
-    return progress.pending
-
-
-def digest_of(waits: Waits, sources: Sources | None = None) -> str:
-    return str(digest_pending(waits, sources).text)
 
 
 def test_each_kind_of_item_is_listed_oldest_first(
@@ -351,8 +324,6 @@ def test_a_failed_search_is_not_an_empty_list(
         "items": [],
         "snoozed": [],
     }
-    text = digest_of(waits)
-    assert f"Waiting for you:\nThis may not be the whole list: {waiting.SEARCH_FAILED}" in text
 
 
 def test_a_failed_search_keeps_what_the_last_one_found(
@@ -419,6 +390,7 @@ def test_a_collection_starts_only_with_time_for_the_search_and_the_tasks(
     root, state = waits.fleet.root, waits.fleet.state
     settings = load_poll(root / "poll.toml")
     assert settings is not None
+
     env = {"HOME": str(root), "PATH": os.defpath}
     paths = _cmd_common.ClockPaths(root, root, state, env, None)
     delivery = _cmd_common.PollDelivery(
@@ -440,83 +412,6 @@ def test_each_distinct_token_is_searched_once(
     assert waits.asked == [("keeper", "general"), ("keeper", "secret")]
 
 
-def test_an_empty_list_is_one_line_in_the_digest(waits: Waits) -> None:
-    waits.poll()
-
-    assert digest_of(waits).split("\n\n")[1:] == ["Nothing is waiting for you."]
-
-
-def test_the_digest_opens_with_the_list_work_shows(waits: Waits) -> None:
-    waits.fleet.tasks(task(1, tags=("for-keeper",)))
-    waits.answer = Requests((requested(30, ago=3 * DAY + HOUR),))
-    waits.poll(NOW - 5 * HOUR)
-    waits.clock = NOW
-    waits.poll()
-
-    assert digest_of(waits).split("\n\n")[1] == (
-        "Waiting for you:\n"
-        "- 3 days: o/project#30 Change 30 https://github.com/o/project/pull/30\n"
-        "- 5 hours: P-1 Task 1"
-    )
-
-
-@pytest.mark.parametrize(
-    ("offset", "age"),
-    [
-        (None, "age unknown"),
-        (-59 * 60, "under 1 hour"),
-        (-HOUR, "1 hour"),
-        (-DAY, "1 day"),
-        (DAY, "under 1 hour"),
-    ],
-)
-def test_the_age_of_a_line(offset: int | None, age: str) -> None:
-    since = None if offset is None else utc(NOW + offset)
-    item = waiting.Item("task", "P-1", "Task 1", since=since)
-    listed = waiting.listing(True, [], [item])
-
-    lines = waiting_part(listed, datetime.fromtimestamp(NOW), 500)
-
-    assert lines == ["Waiting for you:", f"- {age}: P-1 Task 1"]
-
-
-def test_a_list_too_long_for_the_message_is_cut_and_counted(waits: Waits) -> None:
-    waits.answer = Requests(tuple(requested(n, ago=DAY + 100 - n) for n in range(1, 61)))
-    waits.poll()
-    backlog = waiting.current(waits.fleet.root / "poll.toml", waits.fleet.state, waits.clock)
-    updates = {"o/project": Entry(NOW, (Leftover("o/project", 99, "major"),))}
-    crowded = Sources(
-        {f"agent-{n}": "## Next\n" + "work " * 80 for n in range(9)},
-        updates=updates,
-        waiting=backlog,
-    )
-
-    pending = digest_pending(waits, crowded)
-
-    assert len(pending.text) <= MESSAGE_LIMIT
-    assert pending.follow_up is not None
-    assert len(pending.follow_up) <= MESSAGE_LIMIT
-    part = pending.text.split("\n\n")[1].splitlines()
-    shown = len(part) - 2
-    assert part[1].startswith("- 1 day: o/project#1 Change 1 ")
-    assert part[-1] == f"and {60 - shown} more waiting"
-    assert shown >= 15
-    assert "\nNext:\n" in pending.follow_up
-    assert "Dependency updates waiting for you:\nproject: #99 (major version)" in pending.follow_up
-
-
-def test_a_short_list_leaves_the_other_parts_whole(waits: Waits) -> None:
-    waits.answer = Requests((requested(30),))
-    waits.poll()
-    notes = {"sample": "## Next\n" + "work " * 80}
-    listed = waiting.current(waits.fleet.root / "poll.toml", waits.fleet.state, waits.clock)
-
-    with_list = digest_of(waits, Sources(notes, waiting=listed))
-    without = digest_of(waits, Sources(notes))
-
-    assert with_list.split("\n\n")[2] == without.split("\n\n")[1]
-
-
 def test_a_list_collected_for_another_maintainer_is_not_shown(waits: Waits) -> None:
     waits.answer = Requests((requested(30),))
     waits.poll()
@@ -529,28 +424,12 @@ def test_a_list_collected_for_another_maintainer_is_not_shown(waits: Waits) -> N
     assert listed == waiting.incomplete(waiting.NOT_COLLECTED)
 
 
-def test_an_update_in_the_list_is_not_repeated_under_updates(waits: Waits) -> None:
-    waits.answer = Requests((requested(99),))
-    waits.poll()
-    listed = waiting.current(waits.fleet.root / "poll.toml", waits.fleet.state, waits.clock)
-    updates = {
-        "o/project": Entry(
-            NOW, (Leftover("o/project", 99, "major"), Leftover("o/project", 98, "major"))
-        )
-    }
-
-    text = digest_of(waits, Sources({}, updates=updates, waiting=listed))
-
-    assert "Dependency updates waiting for you:\nproject: #98 (major version)" in text
-
-
-def test_without_a_poll_the_digest_has_no_such_part(
+def test_without_a_poll_the_waiting_list_is_not_configured(
     waits: Waits, capsys: pytest.CaptureFixture[str]
 ) -> None:
     (waits.fleet.root / "poll.toml").unlink()
 
     assert waits.shown(capsys) == waiting.incomplete(waiting.NOT_CONFIGURED)
-    assert "waiting" not in digest_of(waits).lower()
 
 
 BAD_SINCE = json.dumps(
@@ -629,24 +508,6 @@ def test_a_damaged_store_is_said_and_then_replaced(
     assert waits.shown(capsys)["complete"] is True
 
 
-def test_the_digest_the_clock_sends_carries_the_list(waits: Waits, tmp_path: Path) -> None:
-    config = tmp_path / "sent/slimemold"
-    config.mkdir(parents=True)
-    (config / "poll.toml").write_text((waits.fleet.root / "poll.toml").read_text())
-    (config / "digest.toml").write_text('room = "digest"\nat = "00:00"\n')
-    sender = tmp_path / "sender"
-    sender.write_text('#!/bin/sh\ncat > "$HOME/attempt"\necho \'{"ok": true}\'\n')
-    sender.chmod(0o700)
-    waits.answer = Requests((requested(30),))
-    waits.poll()
-    env = {"HOME": str(tmp_path), "PATH": os.defpath}
-    paths = _cmd_common.ClockPaths(tmp_path, config.parent, waits.fleet.state, env, str(sender))
-
-    _cmd_clock_jobs.send_digest(paths, datetime.fromtimestamp(NOW))
-
-    assert "- 1 day: o/project#30 Change 30" in (tmp_path / "attempt").read_text()
-
-
 def test_a_broken_collection_does_not_stop_the_poll(
     waits: Waits, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -658,30 +519,6 @@ def test_a_broken_collection_does_not_stop_the_poll(
     waits.poll(code=1)
 
     assert '"status": "waiting-error"' in capsys.readouterr().out
-
-
-@pytest.mark.parametrize("count", [0, 8, 10, 16, 26, 39, 60])
-def test_wake_problems_stay_whole_beside_any_list(waits: Waits, count: int) -> None:
-    items = [
-        waiting.Item("pull", f"o/project#{n}", "Change " * 9, since=utc(NOW)) for n in range(count)
-    ]
-    notices = tuple(f"Wake of agent-{n} failed. {'x' * 85}" for n in range(2))
-    tasks = TaskBoard(
-        done_part(tuple(f"Done {n}" for n in range(30))), tuple(["1. Open task"] * 40)
-    )
-    sources = Sources(
-        {f"agent-{n}": "## Next\n" + "work " * 80 for n in range(6)},
-        tasks=tasks,
-        recovery_notices=notices,
-        waiting=waiting.listing(True, [], items),
-    )
-
-    pending = digest_pending(waits, sources)
-
-    assert len(pending.text) <= MESSAGE_LIMIT
-    last = pending.follow_up or pending.text
-    assert len(last) <= MESSAGE_LIMIT
-    assert last.endswith("\n\n" + "\n".join(notices))
 
 
 @pytest.mark.parametrize(
@@ -727,14 +564,6 @@ def test_one_token_that_fails_does_not_keep_reviewed_pull_requests(
 
     found = waits.shown(capsys)
     assert (found["items"], found["problems"]) == ([], [waiting.SEARCH_FAILED])
-
-
-def test_backticks_stay_out_of_the_message_only() -> None:
-    item = waiting.Item("task", "P-1", "Fix `run`")
-
-    lines = waiting_part(waiting.listing(True, [], [item]), datetime.fromtimestamp(NOW), 500)
-
-    assert lines[1] == "- age unknown: P-1 Fix run"
 
 
 def node(
@@ -1109,30 +938,6 @@ def test_needs_marks_tasks_and_waits_with_both_tags_and_keeps_pulls_null(
     for owner in report["owners"]:
         for entry in owner["tasks"]:
             assert "needs" not in entry
-
-    with_tags = waiting_part(shown, datetime.fromtimestamp(waits.clock, UTC), MESSAGE_LIMIT)
-    waits.fleet.tasks(
-        task(
-            1,
-            who="lead",
-            tags=("for-keeper", "needs-choice"),
-            where="https://github.com/o/project/pull/20",
-        ),
-        task(2, who="lead", tags=("for-keeper", "needs-choice", "on-hold")),
-        task(3, who="lead", tags=("for-keeper",)),
-        task(4, state="blocked", why="waits for Ada", tags=("needs-choice",)),
-        task(5, state="blocked", why="waits for Ada", tags=("needs-choice", "on-hold")),
-        task(6, state="blocked", why="waits for Ada"),
-    )
-    waits.poll(at=NOW + 10)
-    without_tags = waiting_part(
-        waits.shown(capsys), datetime.fromtimestamp(waits.clock, UTC), MESSAGE_LIMIT
-    )
-    assert with_tags == without_tags
-    text = "\n".join(with_tags)
-    assert "P-1" in text and "P-2" in text and "P-3" in text
-    for label in ("decision", "action", "parked"):
-        assert label not in text
 
 
 def test_needs_with_one_or_neither_tag_configured(

@@ -22,9 +22,6 @@ from slimemold.diagnostics.alerts import (
     Alert,
 )
 from slimemold.diagnostics.alerts import lock as alerts_lock
-from slimemold.diagnostics.digest import (
-    load_progress,
-)
 from slimemold.reviews import claims as pull_claims
 from slimemold.reviews import (
     github,
@@ -1910,25 +1907,6 @@ def poll_once(
     poll_memory.save(
         state / poll_memory.NAME, _strip_identity(memory, bool(delivery.settings.commit_emails))
     )
-    path = state / reviewed_merges.LIST
-    try:
-        if not review_failed:
-            if label != reviewed_merges.load_label(review_config):
-                raise ValueError("reviewed merge settings changed during the poll")
-            if label is None:
-                path.unlink(missing_ok=True)
-            else:
-                progress = load_progress(state / "digest.json")
-                reported = progress.seen.get(reviewed_merges.SEEN, ()) if progress else ()
-                previous = (
-                    {name: entry.merged_at for name, entry in known.repos.items()} if known else {}
-                )
-                reviewed_merges.refresh(
-                    path, delivery.settings, found.snapshots, previous, reported, label=label
-                )
-    except (OSError, ValueError) as exc:
-        _poll_rounds.update_error(sink, "reviewed-merges-error", exc)
-        review_failed = True
     reading = pull_list.Reading(
         settings=delivery.settings,
         seen={slug: repo.pulls for slug, repo in memory.repos.items()},

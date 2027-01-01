@@ -24,17 +24,13 @@ from slimemold.config.clock_install import ClockInstallation
 from slimemold.diagnostics import (
     alert_copies,
     cleanup_store,
-    digest_rate_limits,
     leftover_alerts,
     leftover_coverage,
     resource_history,
 )
+from slimemold.jobs import store as job_store
 from slimemold.providers import pace, pace_config
 from slimemold.reviews import task_list
-from slimemold.reviews.updates import Entry as Waiting
-from slimemold.reviews.updates import Leftover
-from slimemold.reviews.updates import Settings as UpdateSettings
-from slimemold.reviews.updates import save as save_updates
 from slimemold.runtime.resource_sample import Sample
 from slimemold.runtime.self_exit import Process
 from slimemold.runtime.store import (
@@ -51,7 +47,6 @@ from slimemold.runtime.store import (
 from slimemold.scheduler.clock_io import BOARD_SECONDS, JSON, Services, request
 from slimemold.scheduler.journal import Intent
 from slimemold.scheduler.nudge import State
-from slimemold.sessions import terminal
 
 RECIPIENTS = 'clock_recipients = ["sample"]\n'
 START = ["policy", "start-check", "--json"]
@@ -650,7 +645,7 @@ class Alerting:
         return self.sent.read_text().splitlines() if self.sent.exists() else []
 
     def keys(self) -> list[str]:
-        return [line.split()[-2] for line in self.messages()[::3]]
+        return [line.split()[-2] for line in self.messages() if line.startswith("send ")]
 
 
 @pytest.fixture
@@ -1797,11 +1792,26 @@ class Digesting(Alerting):
         state_dir = self.config.parents[1] / "state"
         state_dir.mkdir(parents=True, exist_ok=True)
         (self.config / "digest.toml").write_text(
-            'room = "sample-room"\nat = "08:00"\n[next]\nsample = "~/state/sample.md"\n'
+            'room = "sample-room"\nat = "08:00"\ntext_job = "digest"\n'
         )
-        self.notes = state_dir / "sample.md"
-        self.notes.write_text("## Next\n\nTake the second item.\n")
         self.progress = self.position.with_name("digest.json")
+
+    def write_job(self, text: str, ended_at: int) -> None:
+        with job_store.job_transaction(self.progress.parent, initialize=True) as db:
+            created = job_store.create_run(
+                db,
+                job="digest",
+                source="schedule",
+                limit_minutes=30,
+                created_at=ended_at - 10,
+                state="succeeded",
+                ended_at=ended_at,
+            )
+            db.execute(
+                "UPDATE job_runs SET finish_outcome = 'succeeded', result_text = ?, "
+                "started_at = ? WHERE run_id = ?",
+                (text, ended_at - 10, created.run_id),
+            )
 
     def keys(self) -> list[str]:
         return [line.split()[-2] for line in self.messages() if line.startswith("send ")]
@@ -1815,6 +1825,7 @@ class Digesting(Alerting):
                 return cls.fromtimestamp(moment.timestamp())
 
         monkeypatch.setattr("slimemold.commands.common.datetime", Fixed)
+        self.moment = moment
         return f"{moment:%Y-%m-%d}"
 
 
@@ -1839,58 +1850,21 @@ def test_the_digest_goes_out_once_a_day_after_its_time(
         "seen": {},
         "pending": None,
     }
-    digesting.notes.write_text("## Next\n\nTake the third item.\n")
     today = digesting.at(monkeypatch, 9)
+    digesting.write_job("Take the third item.", int(digesting.moment.timestamp()) - 60)
     assert (main(NUDGE), main(NUDGE)) == (0, 0)
     sent = digesting.messages()
     assert sent[0] == f"send sample-room --from slimemold --key slimemold-digest-{today} --json"
     assert sent[1].startswith("Slime Mold, ") and sent[1].endswith(today)
-    assert sent[2:-1] == [
-        "",
-        "Next:",
-        "sample: Take the third item.",
-    ]
+    assert "Take the third item." in sent
     assert len(digesting.keys()) == 1
-    assert json.loads(digesting.progress.read_text()) == {
-        "sent": today,
-        "seen": {},
-        "pending": None,
-    }
-    tomorrow = digesting.at(monkeypatch, 9, day=1)
+    saved = json.loads(digesting.progress.read_text())
+    assert (saved["sent"], saved["seen"], saved["pending"]) == (today, {}, None)
+    assert saved["last_at"] == int(digesting.moment.timestamp())
+    tomorrow = digesting.at(monkeypatch, 8, day=1)
     assert main(NUDGE) == 0
     assert digesting.keys() == [f"slimemold-digest-{today}", f"slimemold-digest-{tomorrow}"]
-
-
-def test_the_digest_carries_the_updates_the_poll_listed(
-    digesting: Digesting, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    digesting.at(monkeypatch, 7)
-    assert main(NUDGE) == 0
-    at = int(time.time())
-    waiting = {"o/web": Waiting(at, (Leftover("o/web", 9, "major"),)), "o/quiet": Waiting(at, ())}
-    listed = digesting.progress.with_name("updates.json")
-    save_updates(listed, waiting, UpdateSettings(("dependabot",)))
-    switch = digesting.config / "updates.toml"
-    switch.write_text('bots = ["dependabot"]\n')
-    digesting.at(monkeypatch, 9)
-    assert main(NUDGE) == 0
-    sent = digesting.messages()
-    place = sent.index("Dependency updates waiting for you:")
-    assert sent[place : place + 2] == [
-        "Dependency updates waiting for you:",
-        "web: #9 (major version)",
-    ]
-    listed.write_bytes(b"\xff\xfe{")
-    digesting.at(monkeypatch, 9, day=1)
-    assert main(NUDGE) == 0
-    assert len(digesting.keys()) == 2
-    assert digesting.messages().count("Dependency updates waiting for you:") == 1
-    save_updates(listed, waiting, UpdateSettings(("dependabot",)))
-    switch.unlink()
-    digesting.at(monkeypatch, 9, day=2)
-    assert main(NUDGE) == 0
-    assert len(digesting.keys()) == 3
-    assert digesting.messages().count("Dependency updates waiting for you:") == 1
+    assert digesting.messages().count("Take the third item.") == 1
 
 
 def test_a_digest_that_cannot_be_sent_is_reported_and_tried_again_with_the_same_news(
@@ -1898,8 +1872,8 @@ def test_a_digest_that_cannot_be_sent_is_reported_and_tried_again_with_the_same_
 ) -> None:
     digesting.at(monkeypatch, 7)
     assert main(NUDGE) == 0
-    digesting.notes.write_text("## Next\n\nFirst attempt.\n")
     today = digesting.at(monkeypatch, 9)
+    digesting.write_job("First attempt.", int(digesting.moment.timestamp()) - 60)
     digesting.sender("echo no route >&2; exit 3")
     capsys.readouterr()
     assert main(NUDGE) == 0
@@ -1908,48 +1882,65 @@ def test_a_digest_that_cannot_be_sent_is_reported_and_tried_again_with_the_same_
     assert json.loads(digesting.progress.read_text())["sent"] is None
     digesting.sender(f"{digesting.record.splitlines()[0]}\necho no route >&2; exit 3")
     assert main(NUDGE) == 0
-    digesting.notes.write_text("## Next\n\nAfter attempt.\n")
+    digesting.at(monkeypatch, 10)
+    digesting.write_job("After attempt.", int(digesting.moment.timestamp()) - 30)
     digesting.sender(digesting.record)
     assert main(NUDGE) == 0
     lines = digesting.messages()
     half = len(lines) // 2
-    assert lines[:half] == lines[half:] and "sample: First attempt." in lines
+    assert lines[:half] == lines[half:] and "First attempt." in lines
     assert digesting.keys() == [f"slimemold-digest-{today}"] * 2
-    digesting.at(monkeypatch, 9, day=1)
+    digesting.at(monkeypatch, 8, day=1)
     assert main(NUDGE) == 0
-    assert digesting.messages()[-2] == "sample: After attempt."
+    tomorrow_lines = digesting.messages()[len(lines) :]
+    assert "After attempt." in tomorrow_lines
+    assert "First attempt." not in tomorrow_lines
 
 
-def test_a_saved_digest_is_sent_again_even_when_notes_can_no_longer_be_read(
+def test_a_saved_digest_is_sent_again_even_when_job_db_can_no_longer_be_read(
     digesting: Digesting, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     digesting.at(monkeypatch, 7)
     assert main(NUDGE) == 0
     today = digesting.at(monkeypatch, 9)
+    digesting.write_job("Saved summary.", int(digesting.moment.timestamp()) - 60)
     digesting.sender("echo no route >&2; exit 3")
     assert main(NUDGE) == 0
     pending = json.loads(digesting.progress.read_text())["pending"]
-    digesting.notes.write_bytes(b"\xff\n")
+    (digesting.progress.parent / "dispatch.sqlite3").write_bytes(b"\xff\n")
     digesting.sender(digesting.record)
+    digesting.at(monkeypatch, 10)
     capsys.readouterr()
     assert main(NUDGE) == 0
-    assert capsys.readouterr().err == ""
+    errors = [json.loads(line) for line in capsys.readouterr().err.splitlines()]
+    assert [event for event in errors if event.get("event") == "digest"] == []
     assert digesting.keys() == [f"slimemold-digest-{today}"]
     assert "\n".join(digesting.messages()[1:-1]) == pending["text"]
-    assert json.loads(digesting.progress.read_text()) == {
-        "sent": today,
-        "seen": pending["seen"],
-        "pending": None,
-    }
+    saved = json.loads(digesting.progress.read_text())
+    assert (saved["sent"], saved["seen"], saved["pending"]) == (today, pending["seen"], None)
+    assert saved["last_at"] == pending["drafted_at"]
+    assert saved["last_at"] < int(digesting.moment.timestamp())
 
 
 def test_news_in_a_digest_stagedoor_could_not_deliver_is_carried_to_the_next_day(
     digesting: Digesting, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
+    yesterday = digesting.at(monkeypatch, 9, day=-1)
+    digesting.progress.parent.mkdir(parents=True, exist_ok=True)
+    digesting.progress.write_text(
+        json.dumps(
+            {
+                "sent": yesterday,
+                "seen": {},
+                "pending": None,
+                "last_at": int(digesting.moment.timestamp()),
+            }
+        )
+    )
     digesting.at(monkeypatch, 7)
     assert main(NUDGE) == 0
-    digesting.notes.write_text("## Next\n\nCarried to next day.\n")
     today = digesting.at(monkeypatch, 9)
+    digesting.write_job("Carried to next day.", int(digesting.moment.timestamp()) - 60)
     refusal = {"code": "send_failed", "message": "rejected", "permanent": True}
     digesting.sender(f"echo '{json.dumps({'ok': False, 'error': refusal})}'\nexit 3")
     capsys.readouterr()
@@ -1962,7 +1953,7 @@ def test_news_in_a_digest_stagedoor_could_not_deliver_is_carried_to_the_next_day
     tomorrow = digesting.at(monkeypatch, 9, day=1)
     assert main(NUDGE) == 0
     assert digesting.keys() == [f"slimemold-digest-{tomorrow}"]
-    assert digesting.messages()[-2] == "sample: Carried to next day."
+    assert "Carried to next day." in digesting.messages()
 
 
 def test_a_digest_delivered_late_on_the_next_morning_is_that_day_s_only_digest(
@@ -1984,23 +1975,17 @@ def test_a_digest_delivered_late_on_the_next_morning_is_that_day_s_only_digest(
     assert digesting.keys() == [f"slimemold-digest-{yesterday}", f"slimemold-digest-{day_after}"]
 
 
-@pytest.mark.parametrize(
-    ("extra", "expected_keys"),
-    [
-        ('backlog = "~/state/backlog.md"\nwatch = ["~/state/incidents"]\n', ["backlog", "watch"]),
-        ('backlog = 42\nwatch = "not-a-list"\n', ["backlog", "watch"]),
-    ],
-)
 def test_old_digest_keys_are_ignored_and_reported_once_per_digest_built(
     digesting: Digesting,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
-    extra: str,
-    expected_keys: list[str],
 ) -> None:
-    (digesting.config / "digest.toml").write_text(
-        'room = "sample-room"\nat = "08:00"\n' + extra + '[next]\nsample = "~/state/sample.md"\n'
+    extra = (
+        'backlog = "~/state/backlog.md"\nwatch = ["~/state/incidents"]\n'
+        'rate_limit_sessions = ["sample"]\n[next]\nsample = "~/state/sample.md"\n'
     )
+    expected_keys = ["backlog", "watch", "next", "rate_limit_sessions"]
+    (digesting.config / "digest.toml").write_text('room = "sample-room"\nat = "08:00"\n' + extra)
     digesting.at(monkeypatch, 7)
     capsys.readouterr()
     assert main(NUDGE) == 0
@@ -2020,7 +2005,7 @@ def test_old_digest_keys_are_ignored_and_reported_once_per_digest_built(
     assert capsys.readouterr().err == ""
 
 
-def test_old_digest_json_without_pending_drops_old_paths_and_keeps_merges_and_recovery(
+def test_old_digest_json_without_pending_drops_old_seen_keys(
     digesting: Digesting, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     yesterday = digesting.at(monkeypatch, 9, day=-1)
@@ -2042,14 +2027,11 @@ def test_old_digest_json_without_pending_drops_old_paths_and_keeps_merges_and_re
     today = digesting.at(monkeypatch, 9)
     assert main(NUDGE) == 0
     assert digesting.keys() == [f"slimemold-digest-{today}"]
-    assert json.loads(digesting.progress.read_text()) == {
-        "sent": today,
-        "seen": {"reviewed-merges": ["o/r#1"], "dm-recovery-events": ["cb_1"]},
-        "pending": None,
-    }
+    saved = json.loads(digesting.progress.read_text())
+    assert (saved["sent"], saved["seen"], saved["pending"]) == (today, {}, None)
 
 
-def test_old_digest_json_with_pending_sends_it_as_is_then_drops_old_paths(
+def test_old_digest_json_with_pending_sends_it_as_is_then_drops_old_seen_keys(
     digesting: Digesting, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     yesterday = digesting.at(monkeypatch, 9, day=-1)
@@ -2080,11 +2062,9 @@ def test_old_digest_json_with_pending_sends_it_as_is_then_drops_old_paths(
     assert main(NUDGE) == 0
     assert digesting.keys() == [f"slimemold-digest-{yesterday}"]
     assert digesting.messages()[1:-1] == ["Saved old digest text"]
+    digesting.at(monkeypatch, 9, day=1)
     assert main(NUDGE) == 0
-    assert json.loads(digesting.progress.read_text())["seen"] == {
-        "reviewed-merges": ["o/r#1"],
-        "dm-recovery-events": ["cb_1"],
-    }
+    assert json.loads(digesting.progress.read_text())["seen"] == {}
 
 
 def test_no_digest_goes_out_while_the_installed_policy_cannot_be_read(
@@ -2108,269 +2088,6 @@ def test_without_a_digest_file_nothing_is_sent_or_remembered(
     digesting.at(monkeypatch, 9, day=1)
     assert main(NUDGE) == 0
     assert len(digesting.keys()) == 1 and not digesting.progress.exists()
-
-
-@pytest.mark.parametrize(
-    ("case", "notice"),
-    [
-        ("matching", True),
-        ("old", False),
-        ("replaced", False),
-        ("mismatch", False),
-        ("unavailable", False),
-        ("codex", False),
-        ("cleared", False),
-        ("unconfigured", False),
-    ],
-)
-def test_digest_rate_limit_observation(
-    digesting: Digesting, monkeypatch: pytest.MonkeyPatch, case: str, notice: bool
-) -> None:
-    config = digesting.config / "digest.toml"
-    config.write_text(
-        config.read_text().replace("[next]", 'rate_limit_sessions = ["sample"]\n[next]')
-    )
-    started = datetime(2020, 1, 1, tzinfo=UTC)
-    binding = terminal.Binding(
-        "codex" if case == "codex" else "claude", "s1", None, 100, started.isoformat()
-    )
-    record = {
-        "protocol": 1,
-        "agent": "claude",
-        "running": True,
-        "remoteHost": None,
-        "process": {"pid": 101 if case == "old" else 100, "startedAt": started.isoformat()},
-        "session": {"id": "other" if case == "mismatch" else "s1"},
-        "observedAt": "2020-01-02T00:00:00Z",
-        "activity": {"problem": None if case == "cleared" else "rate_limit"},
-    }
-    rows = {("claude", "other" if case == "mismatch" else "s1"): [record]}
-    monkeypatch.setattr(
-        terminal, "binding_snapshot", lambda path, *, retry=False: (None, {"sample": binding})
-    )
-    monkeypatch.setattr(terminal, "bindings_unchanged", lambda *args: case != "replaced")
-    monkeypatch.setattr(
-        digest_rate_limits, "processes", lambda: {100: Process(1, started, "claude")}
-    )
-    if case == "unavailable":
-
-        def timeout_report(argv: object, **kwargs: object) -> subprocess.CompletedProcess[str]:
-            raise subprocess.TimeoutExpired("hooklinesinker", 5)
-
-        monkeypatch.setattr(subprocess, "run", timeout_report)
-    else:
-        monkeypatch.setattr(terminal, "reported_sessions", lambda *args, **kwargs: (rows, []))
-    monkeypatch.setattr(
-        Services,
-        "call",
-        lambda *args, **kwargs: {
-            "schema_version": 1,
-            "status": "ok",
-            "agents": [
-                {
-                    "agent": "sample",
-                    "configured": case != "unconfigured",
-                    "harness": "claude",
-                    "binding": {"state": "live", "session_id": "s1"},
-                }
-            ],
-        },
-    )
-    digesting.at(monkeypatch, 9)
-    assert main(NUDGE) == 0
-    text = "\n".join(digesting.messages())
-    assert ("sample: Last Claude turn was rate-limited" in text) is notice
-    assert "Next:" in text
-
-
-def test_digest_observes_only_a_new_due_digest_and_retries_saved_text(
-    digesting: Digesting, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    calls: list[int] = []
-
-    def observe(*args: object) -> tuple[str, ...]:
-        calls.append(1)
-        return ("sample",)
-
-    monkeypatch.setattr(digest_rate_limits, "observe", observe)
-    digesting.at(monkeypatch, 7)
-    assert main(NUDGE) == 0 and calls == []
-    config = digesting.config / "digest.toml"
-    config.write_text(
-        config.read_text().replace("[next]", 'rate_limit_sessions = ["sample"]\n[next]')
-    )
-    assert main(NUDGE) == 0 and calls == []
-    digesting.at(monkeypatch, 9)
-    digesting.sender("echo unavailable >&2; exit 3")
-    assert main(NUDGE) == 0 and calls == [1]
-    pending = json.loads(digesting.progress.read_text())["pending"]["text"]
-    digesting.sender(digesting.record)
-    assert main(NUDGE) == 0 and calls == [1]
-    assert "\n".join(digesting.messages()[1:-1]) == pending
-    assert main(NUDGE) == 0 and calls == [1]
-
-
-def digest_report_rows(
-    case: str, started: datetime, socket: str, session: str
-) -> list[dict[str, object]]:
-    record: dict[str, object] = {
-        "protocol": 1,
-        "agent": "claude",
-        "running": True,
-        "remoteHost": None,
-        "process": {"pid": 100, "startedAt": started.isoformat()},
-        "session": {"id": "s1"},
-        "observedAt": "2020-01-02T00:00:00Z",
-        "activity": {"problem": "rate_limit"},
-    }
-    tmux = {
-        "matching_pane": {"socket": socket, "pane": "%3"},
-        "wrong_pane": {"socket": socket, "pane": "%4"},
-        "wrong_session": {"socket": socket, "pane": "%3", "sessionName": "other"},
-        "unprintable_session": {"socket": socket, "pane": "%3", "sessionName": session},
-        "empty_tmux": {},
-    }.get(case)
-    if tmux is not None:
-        record["tmux"] = tmux
-    if case == "duplicate":
-        return [record, record]
-    if case == "malformed":
-        return [record, {"protocol": 2}]
-    if case not in (
-        "competing_pid",
-        "unknown_running",
-        "malformed_running",
-        "unknown_host",
-        "other_generation",
-        "stopped_claim",
-    ):
-        return [record]
-    process: dict[str, object] = {"pid": 100}
-    if case == "other_generation":
-        process["startedAt"] = (started - timedelta(minutes=1)).isoformat()
-    other = {**record, "process": process, "session": {"id": "s2"}}
-    if case == "unknown_running":
-        del other["running"]
-    elif case == "malformed_running":
-        other["running"] = 0
-    elif case == "unknown_host":
-        del other["remoteHost"]
-    elif case == "stopped_claim":
-        other["running"] = False
-    return [record, other]
-
-
-@pytest.mark.parametrize(
-    ("case", "notice"),
-    [
-        ("matching", True),
-        ("duplicate", False),
-        ("malformed", False),
-        ("timeout", False),
-        ("missing_start", False),
-        ("competing_pid", False),
-        ("unknown_running", False),
-        ("malformed_running", False),
-        ("unknown_host", False),
-        ("other_generation", True),
-        ("stopped_claim", True),
-        ("matching_pane", True),
-        ("wrong_pane", False),
-        ("wrong_session", False),
-        ("unprintable_session", False),
-        ("empty_tmux", False),
-    ],
-)
-def test_digest_with_raw_service_and_binding_fixtures(
-    digesting: Digesting, monkeypatch: pytest.MonkeyPatch, case: str, notice: bool
-) -> None:
-    config = digesting.config / "digest.toml"
-    config.write_text(
-        config.read_text().replace("[next]", 'rate_limit_sessions = ["sample"]\n[next]')
-    )
-    home = digesting.config.parents[1]
-    database = home / ".local/state/bellhop/bellhop.sqlite"
-    database.parent.mkdir(parents=True, exist_ok=True)
-    started = datetime(2020, 1, 1, tzinfo=UTC)
-    socket = str(home / "fixture.tmux")
-    session = "sam\tple" if case == "unprintable_session" else "sample"
-    with closing(sqlite3.connect(database)) as db, db:
-        db.execute("CREATE TABLE meta (key TEXT, value TEXT)")
-        db.execute("INSERT INTO meta VALUES ('schema_version', '3')")
-        db.execute(
-            "CREATE TABLE bindings (agent TEXT, harness TEXT, session_id TEXT, state TEXT, tmux_target TEXT, pid INTEGER, app_server_pid INTEGER, process_started_at TEXT)"
-        )
-        db.execute(
-            "INSERT INTO bindings VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-            (
-                "sample",
-                "claude",
-                "s1",
-                "live",
-                shlex.join(("-S", socket, f"{session}:%3")),
-                100,
-                None,
-                started.isoformat(),
-            ),
-        )
-        if case == "missing_start":
-            db.execute(
-                "INSERT INTO bindings VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-                ("other", "claude", "s2", "live", None, 100, None, None),
-            )
-    database.chmod(0o600)
-    reports = digest_report_rows(case, started, socket, session)
-    calls: list[list[str]] = []
-
-    def run(argv: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
-        calls.append(argv)
-        assert isinstance(kwargs.get("env"), Mapping) and kwargs["env"]["HOME"] == str(home)  # type: ignore[index]
-        if argv == ["bellhop", "agents", "--read-only", "--json"]:
-            body = {
-                "schema_version": 1,
-                "status": "ok",
-                "warnings": [],
-                "agents": [
-                    {
-                        "agent": "sample",
-                        "configured": True,
-                        "harness": "claude",
-                        "binding": {"state": "live", "session_id": "s1"},
-                    }
-                ],
-            }
-        else:
-            assert argv == ["hooklinesinker", "sessions", "--json"]
-            if case == "timeout":
-                raise subprocess.TimeoutExpired(argv, 5)
-            body = {"protocol": 1, "sessions": reports, "problems": []}
-        return subprocess.CompletedProcess(argv, 0, json.dumps(body), "")
-
-    monkeypatch.setattr(subprocess, "run", run)
-    monkeypatch.setattr(
-        digest_rate_limits, "processes", lambda: {100: Process(1, started, "claude")}
-    )
-    digesting.at(monkeypatch, 9)
-    assert main(NUDGE) == 0
-    text = "\n".join(digesting.messages())
-    assert ("sample: Last Claude turn was rate-limited" in text) is notice
-    assert "Next:" in text
-    assert calls == [
-        ["bellhop", "agents", "--read-only", "--json"],
-        ["hooklinesinker", "sessions", "--json"],
-    ]
-
-
-def test_due_digest_default_off_skips_observation(
-    digesting: Digesting, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    def unexpected(*args: object) -> tuple[str, ...]:
-        pytest.fail("default-off digest called observation")
-
-    monkeypatch.setattr(digest_rate_limits, "observe", unexpected)
-    digesting.at(monkeypatch, 9)
-    assert main(NUDGE) == 0
-    assert "Next:" in digesting.messages()
 
 
 @pytest.mark.parametrize("listed", ["other", "sample"])

@@ -5,13 +5,13 @@
 > notice. Follow this page to try it out, not to depend on it.
 
 At the end of this page you have a working alert sender script, `alerts.toml` for failure notices,
-`digest.toml` for one daily summary, and a list of every other notice the clock can send. The
+`digest.toml` for one short daily digest, and a list of every other notice the clock can send. The
 configuration files stay in `~/.config/slimemold/` and your sender script stays in
 `~/first-fleet/bin/` until you remove them in [Undo](#undo). You run every command on this page
 yourself; no agent runs them.
 
 The first half is the shortest path to a working alert and daily digest. Details, edge cases, task
-lists, copies for agents, leftover-session alerts, unreached direct messages and rollback rules are
+counts, copies for agents, leftover-session alerts, unreached direct messages and rollback rules are
 in [In full](#in-full).
 
 1. [Send your first alert](#1-send-your-first-alert)
@@ -50,7 +50,7 @@ changes where messages go immediately.
 >   real home);
 > - `alert-copies.toml` Callboard delivery, `leftover-alerts.toml`,
 >   `leftover-coverage-alerts.toml`, `[tasks]` / `digest-tasks.toml` list commands,
->   `rate_limit_sessions`, and `dm-recovery` wakes (all described from the code and
+>   `text_job` results, `usage-report.json` summaries, and `dm-recovery` wakes (all described from the code and
 >   [alerts.toml](configuration-files.md#alertstoml)).
 
 ## 1. Send your first alert
@@ -76,7 +76,7 @@ the clock sends through `stagedoor` on its `PATH`.
 If you do not have `stagedoor`, write your own sender script. Slime Mold calls it as:
 
 ```text
-COMMAND send <room> --from slimemold --key <key> --json
+COMMAND send <room> --from slimemold --key <key> [--markdown] --json
 ```
 
 The message text arrives on standard input. Your script must:
@@ -103,6 +103,7 @@ send = sub.add_parser("send")
 send.add_argument("room")
 send.add_argument("--from", dest="sender", required=True)
 send.add_argument("--key", required=True)
+send.add_argument("--markdown", action="store_true")
 send.add_argument("--json", action="store_true")
 args = parser.parse_args()
 
@@ -200,8 +201,8 @@ failed run may be hidden behind it.
 
 To preview team idleness without touching anything, run `slimemold nudge`. Interactive
 `slimemold nudge --apply` (without `--as-clock`) checks team idleness only; it never runs the alert
-or digest step. There is currently no standalone preview command for `alerts.toml` or `digest.toml`;
-both run only when the clock service runs `nudge --as-clock --apply`.
+or digest step. Run `slimemold digest` to preview the next daily digest without sending or storing
+anything; `alerts.toml` has no standalone preview command.
 
 **If no alert arrives after a real failure,** check that:
 
@@ -232,35 +233,54 @@ EOF
 out. It uses the same sender as alerts (`stagedoor` or `SLIMEMOLD_ALERT_COMMAND`) with key
 `slimemold-digest-<YYYY-MM-DD>`.
 
-To include a short "Next" note per agent, add a `[next]` table after the top-level keys:
+The digest is one short message with five parts in order:
 
-```toml
-room = "digest"
-at = "08:00"
+1. **Numbers:** tasks done since the last digest (and how many the operator asked for when
+   `asked_field` and `asked_value` are set), plus up to 5 repositories with the most merged pull
+   requests by the agents and their counts.
+2. **Major features delivered**, if any (from `text_job`).
+3. **Major features likely to be picked up next** (from `text_job`).
+4. **Decisions that hold up further development**, if any (from `text_job`).
+5. **Usage** of the last closed day: tokens and list price in total and by group (`spore`, `leads`,
+   `stewards` and any other group in `usage-report.json`).
 
-[next]
-gardener = "~/first-fleet/work/memory/gardener.md"
-```
+No links and no task or pull request numbers are included. Set `markdown = true` to pass
+`--markdown` to the alert command for rich Markdown headings and bold text (external names and
+HTML/links/images in the job text are escaped or removed).
 
-Create `~/first-fleet/work/memory/gardener.md` with a `## Next` heading:
+Preview the next digest at any time without sending or writing state:
 
 ```sh
-mkdir -p ~/first-fleet/work/memory
-cat <<'EOF' > ~/first-fleet/work/memory/gardener.md
-## Next
-Check the raised beds.
-EOF
+slimemold digest
 ```
 
-At the first `nudge --as-clock --apply` at or after `08:00`, the clock writes a digest like this:
+At the first `nudge --as-clock --apply` at or after `08:00`, the clock sends a digest like this:
 
-```json
-{"room": "digest", "from": "slimemold", "key": "slimemold-digest-2026-12-31", "text": "Slime Mold, Thursday 2026-12-31\n\nNext:\ngardener: Check the raised beds."}
+```text
+Slime Mold, Thursday 2026-12-31
+
+Numbers
+Tasks done: 4 (2 asked for by the operator)
+Merged pull requests by the agents: 6
+- widgets: 4
+- gadgets: 2
+
+Major features delivered
+- Replaced the long daily digest with a five-part summary.
+
+Major features likely to be picked up next
+- Waiting pull-request notices.
+
+Decisions that hold up further development
+- None.
+
+Usage (2026-12-30)
+Total: 1.5M tokens, $12.34
+- spore: 1.0M tokens, $8.00
+- leads: 500.0k tokens, $4.34
 ```
 
-If the clock was stopped at `08:00`, it sends the digest on its first run after coming back. When
-the waiting list makes the message too long for one 3,500-character message, the clock splits it
-into two messages: `slimemold-digest-<date>` and `slimemold-digest-<date>-report`.
+If the clock was stopped at `08:00`, it sends the digest on its first run after coming back.
 
 **If no digest arrives,** check that `digest.toml` has valid `room` and `at` keys, that
 `digest.json` in `~/.local/state/slimemold/clock/` does not already record today's date in `"sent"`,
@@ -280,23 +300,20 @@ Each item below is optional and uses the same alert sender or daily digest:
   scans stay partial or unavailable for four hours; see
   [Leftover-session coverage in full](#leftover-session-coverage-in-full).
 - **Unreached direct messages:** automatically wakes stopped agents on the recipient list whose
-  Callboard direct messages never rang them, and logs failures in the daily digest; see
+  Callboard direct messages never rang them, and records failures in the clock log; see
   [Unreached direct messages in full](#unreached-direct-messages-in-full).
-- **Task lists in the digest (`[tasks]` or `digest-tasks.toml`):** adds recently closed tasks,
-  surplus-started tasks, and the ordered plan from your own read-only JSON commands; see
+- **Task counts in the digest (`[tasks]` or `digest-tasks.toml`):** counts tasks finished since
+  the last digest and optionally how many matched `asked_field` / `asked_value`; see
   [Daily digest in full](#daily-digest-in-full).
-- **Subscription pacing notices and unknown-figure alerts:** alerts when a subscription's usage
-  figure stays unknown past `alert_after_minutes`, and notes outages in the digest; see
-  [Usage and limits](usage-and-limits.md).
-- **Pull requests, dependency updates, stale PRs, stalled tasks, and reviewed merges:** added to
-  the digest automatically when the matching poll rules are enabled (see [All guides](README.md) and
-  [GitHub poll](github-poll.md)).
+- **Summary text in the digest (`text_job`):** inserts the newest successful shared result of a
+  named job (cut at the last whole line within 2,000 characters with `…` if longer) as parts 2 to 4;
+  see [Daily digest in full](#daily-digest-in-full).
+- **Usage in the digest (`usage.toml`):** summarizes the last closed day's tokens and list price
+  in total and by group; see [Usage and limits](usage-and-limits.md).
+- **Merged pull requests in the digest (`poll.toml`):** counts merged pull requests by the agents
+  from `pulls.json` for up to 5 repositories; see [GitHub poll](github-poll.md).
 - **Forced session ends and idle side sessions:** forced ends during shutdown or restart and stuck
-  idle side sessions raise alerts, while ordinary ended or unclear idle side sessions appear only
-  in the daily digest (see [Pausing and stopping](pausing-and-stopping.md)).
-- **Last Claude turns that were rate-limited (`rate_limit_sessions`):** optionally lists named
-  Claude agents whose last recorded turn hit a rate limit; see
-  [Daily digest in full](#daily-digest-in-full).
+  idle side sessions raise alerts (see [Pausing and stopping](pausing-and-stopping.md)).
 
 For the example combining `alerts.toml`, `digest.toml`, `pace.toml`, `usage.toml`, the clock
 service and the watchdog, see [`examples/unattended`](../../examples/unattended).
@@ -325,8 +342,7 @@ If you used `[tasks]` or `digest-tasks.toml`, keep `digest-tasks.json` and `dige
 keys. As an administrator (`sudo`), remove `alert_command` from `/etc/slimemold/clock-service.toml`
 (or `SLIMEMOLD_ALERT_COMMAND` from a legacy plist) if you added it there. To remove your test files
 (only if you created them yourself and they hold nothing else), delete
-`~/first-fleet/alerts/alerts.jsonl`, `~/first-fleet/alerts/.lock`, and
-`~/first-fleet/work/memory/gardener.md`.
+`~/first-fleet/alerts/alerts.jsonl` and `~/first-fleet/alerts/.lock`.
 
 ---
 
@@ -338,7 +354,7 @@ config key across Slime Mold, see [Commands](commands.md) and
 
 ### Alert sender contract and failure handling
 
-- **Invocation:** `[sender, "send", room, "--from", "slimemold", "--key", key, "--json"]`, message
+- **Invocation:** `[sender, "send", room, "--from", "slimemold", "--key", key, ("--markdown",) "--json"]`, message
   text on stdin, `start_new_session=True`, no shell.
 - **Timeout:** 10 seconds per send (`SEND_TIMEOUT = 10`, with a 2-second cleanup timeout). On
   timeout, Slime Mold sends `SIGKILL` to the sender's process group.
@@ -373,7 +389,7 @@ config key across Slime Mold, see [Commands](commands.md) and
     `unseen`), notice duration, and unsaved worktree lines.
   - `attached-idle` events with status `stuck` produce `slimemold-attached-idle-stuck-<id>-<seq>`,
     and `ledger-unreadable` produces `slimemold-attached-idle-ledger-<seq>`. Ordinary `ended` and
-    `unclear` notices go only into the daily digest.
+    `unclear` notices are recorded only in the clock log.
   - Unreadable forced-end or idle-session history rows fall back to `slimemold-history-row-<seq>`.
 - **Why `alerts.toml` is separate:** keeping it out of `config.toml` lets an older build (which
   rejects unknown keys in `config.toml`) keep working after a rollback. Older builds ignore
@@ -498,7 +514,7 @@ On each `nudge --as-clock --apply` run, the clock checks Callboard for direct me
   original text. Multiple waiting messages share one wake.
 - **No retries:** records IDs in `dm-recovery.json` (capped at 4,096 entries) before asking Bellhop,
   so a failed start, lost reply or crash never retries. Refusals and unknown replies appear in the
-  clock log and (if enabled) the daily digest. No separate alert is sent.
+  clock log. No separate alert is sent.
 - **Limits:** reads up to 4 pages within a 45-second budget per pass. An unavailable Callboard (or
   older Callboard without the command) stops further wakes in that pass and logs it without
   stopping the clock.
@@ -510,102 +526,95 @@ See [Schedules and the clock](schedules-and-the-clock.md#unread-messages).
 
 ### Daily digest in full
 
-`digest.toml` keys (only these are accepted; `backlog` and `watch` are ignored with an
-`old-key-ignored` log event):
+`digest.toml` keys (old keys `backlog`, `watch`, `next`, `rate_limit_sessions`, and inside
+`[tasks]` or `digest-tasks.toml`, `plan_command`, `surplus_command`, `owner_field` and
+`order_field`, are ignored with an `old-key-ignored` log event):
 
 | Key | Needed | What it sets |
 | --- | --- | --- |
 | `room` | yes | Destination name (valid name) |
 | `at` | yes | Local time `HH:MM` from which the digest may go out |
-| `[next]` | no | Map of agent name to markdown notes path (absolute or `~/...`) |
-| `rate_limit_sessions` | no | Up to 50 distinct agent names (placed before table headers) |
-| `[tasks]` | no | Task-list command table (`finished_command`, `plan_command`, `owner_field`, `order_field`, optional `surplus_command`) |
+| `markdown` | no | Boolean (default `false`); when `true`, passes `--markdown` to the alert command and formats headings/bold text |
+| `text_job` | no | Valid job name whose newest successful shared result since the last digest supplies parts 2 to 4 |
+| `[tasks]` | no | Task-count table (`finished_command`, optional `asked_field` and `asked_value`) |
 
-**The eleven sections** (in order; each has its own share so one long part cannot crowd out the
-rest, staying within 3,500 characters per message, 200 characters per line):
+**The five parts** (in order, in one message capped at 3,500 characters):
 
-1. **What waits for you** (while `poll.toml` exists; lines read
-   `- 3 days: owner/project#12 Add the list https://github.com/owner/project/pull/12`; bot PRs
-   summarized as `2 updates by dependabot` or `3 updates: 2 by dependabot, 1 by renovate`; empty
-   complete list reads `Nothing is waiting for you.`; links over 150 chars dropped; snoozed items
-   summarized as `2 snoozed: owner/project#12, P-12`).
-2. **Which tasks were closed** (from `[tasks]` or `digest-tasks.toml`; 700-char base share).
-3. **Tasks started because of a surplus** (optional `surplus_command`; heading
-   `Tasks started because of a surplus:`, omitted when empty; 300-char base share).
-4. **The plan** (open tasks sorted by `order_field` ascending, then key number, e.g.
-   `- P-35 Fix the timer (ann)` and `and N more`; 1,000-char base share).
-5. **What comes next** (text under `## Next` in each `[next]` file up to 400 chars; fences respected;
-   fallback lines for nothing written yet or unreadable notes; 1,200-char base share).
-6. **Dependency updates waiting** (while `updates.toml` exists; max 2 updates per line, 80 chars per
-   line, flags repos older than 26 hours or incomplete; 250-char base share).
-7. **Open without progress** (stale/parked PRs and overdue stalled tasks; 300-char total share; when
-   both are present, PRs get 165 chars including the heading and stalled tasks get the remaining
-   135).
-8. **Merged without review by the maintainer** (when reviewed merge summaries are enabled, e.g.
-   `project: #129, #131`; 450-char share plus leftover space up to 3,500 after rate-limit lines).
-9. **Direct-message wake problems** (failed or unknown `dm-recovery` wakes within retention;
-   250-char base share).
-10. **Idle side sessions and forks** (ended, stuck, or unclear since last delivered digest; 700-char
-    base share).
-11. **Last Claude turns that were rate-limited** (optional `rate_limit_sessions = ["sample"]`; up
-    to 250 chars from remaining space, dropped first on a full day).
+1. **Numbers:**
+   - **Tasks done:** count of newly finished UIDs from `finished_command` since the last delivered
+     digest. When both `asked_field` and `asked_value` are set, prints
+     `N (M asked for by the operator)` for exact string matches in each row's `fields`; rows without the
+     field count as unknown, and the parenthetical is omitted if none of the newly finished tasks has
+     the field set. Prints `unavailable` when the task source fails or is unreadable.
+   - **Merged pull requests by the agents:** counts PRs in `pulls.json` with `state == "merged"`
+     and `merges_since < merged_at <= through`, where `through` is the earliest `read_at` across
+     configured repositories present in `pulls.json` (so merges after the last poll carry into the
+     next digest instead of being skipped; marks the line `(incomplete)` if any configured
+     repository is missing, stale, or incomplete). Note: `pulls.json` records PRs authored by
+     `settings.dev` within the last 14 days; no new GitHub query is made. Shows total count and up
+     to 5 repositories with the most merges sorted by `(-count, name)`, using the short repository
+     name unless two configured repositories share it (then `owner/repo`).
+2. **Major features delivered**, **3. Major features likely to be picked up next**, and
+   **4. Decisions that hold up further development:**
+   - Supplied by `text_job`'s newest terminal shared run (`item_key = ''`) in `dispatch.sqlite3`
+     with `since < ended_at <= now`. If the sanitized text exceeds 2,000 characters (or makes the
+     message exceed 3,500 characters), it is cut at the end of the last whole line that fits and
+     ends with `…`.
+   - If the run is missing, failed/forced/missed, unreadable, or empty (or if there is no room left
+     in the 3,500-character message limit), the digest still goes out on time with one line
+     explaining that the summary text is missing.
+5. **Usage:**
+   - Reads the saved report behind `slimemold usage report` for the last closed calendar day in
+     `usage.toml`'s `zone`. Set `usage.toml`'s `at` earlier than `digest.toml`'s `at` so yesterday
+     is refreshed before the digest runs; otherwise this section reports `missing (not refreshed
+     yet)`.
+   - Prints total tokens (`k`, `M`, `B` rounded to one decimal) and list price in USD (`unpriced`
+     when tokens have no cost, `<$0.01` below one cent), followed by up to 10 groups sorted by
+     highest cost then tokens (`unattributed` when `group` is `null`). Marks the heading
+     `incomplete` when coverage is partial, attribution for that day is incomplete, or any row for
+     that day has partial or missing cost.
 
-When a provider outage is active, an outage summary line (400-char share) is also included. When
-"What waits for you" would shrink the rest below 60% of its shares, the clock sends two messages:
-`slimemold-digest-<date>` (waiting list) and `slimemold-digest-<date>-report` (the rest).
+**Formatting and escaping:** when `markdown = false` (default), headings and labels are plain text,
+inline links and images keep only their label, and bare `http://`, `https://`, and `www.` addresses
+are removed. When `markdown = true`, Slime Mold passes `--markdown` to the alert command, formats
+headings with `#` / `##` and labels with `**bold**`, collapses whitespace and escapes `\`, `&`, `<`,
+`>`, `*`, `_`, `[`, `]`, `(`, `)`, `` ` ``, `~`, `#`, `|`, and `!` in repository and group names,
+drops code-fence lines, and escapes `&`, `<`, `>`, and `[` as `\[` in the job text so remaining link
+forms are inert.
 
-**Task lists (`[tasks]` or `digest-tasks.toml`):**
+**Task counts (`[tasks]` or `digest-tasks.toml`):**
 
 ```toml
 [tasks]
 finished_command = ["/usr/local/bin/team-list", "completed"]
-plan_command = ["/usr/local/bin/team-list", "planned"]
-surplus_command = ["/usr/local/bin/team-list", "surplus"]
-owner_field = "assignee"
-order_field = "rank"
+asked_field = "requested_by"
+asked_value = "operator"
 ```
 
 - `digest-tasks.toml` (same keys without `[tasks]`) is read only when `digest.toml` has no
   `[tasks]` table; if both exist, `digest-tasks.toml` is ignored and logged as
   `old-task-file-ignored`.
-- Each command runs directly as trusted code under the clock account with closed stdin, only
-  `PATH`, `HOME` and `LANG`, a 5-second timeout (adding up to 10 seconds to a nudge, or 15 with
-  `surplus_command`), max 1 MiB stdout, max 5,000 rows, returning `{"schema_version": 1, "tasks": [...]}`
-  where each item has string `uid`, `key` (`[A-Z][A-Z0-9]{0,15}-[0-9]{1,10}`), `title` (cleaned, max
-  140 chars), `fields` object, and optional `updated`. Owners match `[a-z][a-z0-9_-]{0,23}`.
-- Failure or limit overrun prints "The task lists could not be read, so what was finished and the
-  plan are missing." and still sends the other sections.
-- `digest-tasks.json` (max 64 MiB) stores SHA-256 digests of reported finished UIDs (and optional
-  `surplus_seen` / `surplus_staged`, which are capped at 5,000 entries). `digest-tasks-day` reserves
-  the day (`YYYY-MM-DD`) so removing and re-adding `digest.toml` cannot reuse the same day's key.
-  If `digest-tasks-day` is damaged, saved messages can still go out, but no new digest is built until
-  it is restored (logging `task-memory-unreadable` if unreadable after a saved batch). Keep both
-  files on backup; if `digest-tasks.json` is lost, restore
-  `{"seen":[],"batch":null,"staged":[]}` (earlier finished tasks may reappear).
+- `finished_command` runs directly as trusted code under the clock account with closed stdin, only
+  `PATH`, `HOME` and `LANG`, a 5-second timeout, max 1 MiB stdout, max 5,000 rows, returning
+  `{"schema_version": 1, "tasks": [...]}` where each item has string `uid`, `key`, `title` and
+  `fields` object.
+- `asked_field` and `asked_value` must be set together; without them, or when none of the newly
+  finished tasks has `asked_field` set, the asked-for count is omitted.
+- `digest-tasks.json` (max 64 MiB) stores SHA-256 digests of reported finished UIDs (`seen`, `batch`,
+  `staged`). Legacy `surplus_seen` and `surplus_staged` keys are tolerated on load and omitted on
+  save. `digest-tasks-day` reserves the day (`YYYY-MM-DD`) so removing and re-adding `digest.toml`
+  cannot reuse the same day's key.
 
-**`rate_limit_sessions` caveat:** uses Hooklinesinker status records (requires `hooklinesinker` on
-the clock's `PATH`). Bellhop's agent inventory can also read `session_index.jsonl` in Codex homes
-for untitled sessions, even when only Claude agents are named; leave `rate_limit_sessions` unset
-unless those reads are permitted.
+**Previewing (`slimemold digest`):** prints the next digest to stdout without sending or writing any
+state. If an undelivered digest is saved in `digest.json`, it prints that message; otherwise it
+drafts a preview using `last_at` from `digest.json` (or 24 hours ago when absent) and does not
+update `digest-tasks.json`.
 
 **Saved digest and rollback:** before sending, the digest text, key and state are saved in
 `digest.json` and retried unchanged until delivered, marked `send_uncertain` (which also counts as
-reported), or marked `undeliverable`. The day a digest finally goes through counts as that day's
-digest (a late-morning delivery is not followed by a second at `at`). Let a split two-message digest
-finish sending before rolling back, and remove `rate_limit_sessions` or `surplus_command` before
-rolling back to a build that predates them.
-
-**Moving `digest-tasks.toml` into `rules/digest.toml`:**
-
-1. Deploy a build that accepts `rules/digest.toml`.
-2. Commit as `rules/digest.toml` the `digest.toml` in use, followed by a `[tasks]` header and the
-   lines of `digest-tasks.toml`.
-3. Run `slimemold sync --rules-commit FULL_COMMIT_ID`. It refuses with
-   `digest.toml: unmanaged file differs`; verify no other file is named.
-4. Run it again with `--overwrite-rules` (which applies to every file in the set).
-5. Once a digest has gone out, delete `digest-tasks.toml`.
-
-To undo the move by committing a `digest.toml` without `[tasks]`, restore `digest-tasks.toml`
-first. Keep `digest-tasks.json` and `digest-tasks-day` in place. For rolling back past an installed
-`digest.toml`, see
-[Updating and rolling back](updating-and-rolling-back.md#rolling-back-past-digesttoml).
+reported), or marked `undeliverable`. `digest.json` adds optional top-level `last_at` and `merges_at` (Unix epoch seconds of the last
+delivered digest's draft time and poll `read_at` cutoff), optional `pending.drafted_at`, optional
+`pending.merges_at`, and optional `pending.markdown` (omitted when `false`); older builds ignore
+these extra keys and still read and deliver saved digests (including any legacy `follow_up` split
+message) unchanged. An undelivered saved digest always goes out first, unchanged, and only one
+digest is sent per day.

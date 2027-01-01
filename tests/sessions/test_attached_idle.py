@@ -19,7 +19,6 @@ import pytest
 from slimemold.commands import clock_jobs as _clock_jobs
 from slimemold.commands import common as _common
 from slimemold.diagnostics import alerts as diag_alerts
-from slimemold.diagnostics import digest as diag_digest
 from slimemold.runtime import bindings as rt_bindings
 from slimemold.runtime import self_exit, store
 from slimemold.runtime.events import ATTACHED_IDLE, Sink
@@ -40,7 +39,6 @@ from slimemold.sessions.attached_idle import (
     Snapshot,
     VerifiedCandidate,
     assess_candidate,
-    digest_notices,
     empty_prompt_cursor,
     format_event_line,
     load_ledger,
@@ -1277,7 +1275,7 @@ def test_isolation_and_step_budget(tmp_path: Path, monkeypatch: pytest.MonkeyPat
     assert "hung probe" in str(sink.items[0]["reason"])
 
 
-def test_alerts_and_digest_pickup_attached_idle_events_and_budget(tmp_path: Path) -> None:
+def test_alerts_pickup_stuck_and_ledger_attached_idle_events() -> None:
     reopen = reopen_command("codex", SID_1, "/homes/example/very/long/path/harness/codex")
     ended_body: dict[str, object] = {
         "event": ATTACHED_IDLE,
@@ -1329,44 +1327,13 @@ def test_alerts_and_digest_pickup_attached_idle_events_and_budget(tmp_path: Path
         Record(12, Entry(BASE_TIME + 2, "run_3", None, "event", unclear_body)),
         Record(13, Entry(BASE_TIME + 3, "run_4", None, "event", ledger_body)),
     ]
-    # Only stuck, ledger-unreadable, and corrupt rows alert the room/agents; ended and unclear go only to digest.
+    # Only stuck, ledger-unreadable, and corrupt rows alert the room/agents.
     found_alerts = diag_alerts.attached_idle_alerts(Page(records, [Problem(14, "corrupt")], 14))
     assert [a.key for a in found_alerts] == [
         f"slimemold-attached-idle-stuck-{'b' * 32}-11",
         "slimemold-attached-idle-ledger-13",
         "slimemold-history-row-14",
     ]
-
-    # Realistic long notices (ended, stuck, unclear, ledger-unreadable) all appear in the daily digest.
-    store_path = tmp_path / "clock.sqlite3"
-    conn = store.connect(store_path)
-    try:
-        for idx, body in enumerate((ended_body, stuck_body, unclear_body, ledger_body)):
-            store.append(conn, Entry(BASE_TIME + idx, "run_x", None, "event", body))
-    finally:
-        conn.close()
-    notices, seen = digest_notices(store_path, BASE_TIME - 3600, BASE_TIME + 3600, ())
-    assert len(notices) == 4
-    assert any("background tasks in progress" in line for line in notices)
-
-    settings = diag_digest.DigestSettings("digest", datetime(2027, 1, 15, 8, 0).time())
-    now_dt = datetime(2027, 1, 15, 8, 5)
-    busy = diag_digest.Sources(
-        notes={f"agent-{i:02}": "## Next\n" + "w" * 400 for i in range(15)},
-        attached_notices=notices,
-        attached_seen=seen,
-    )
-    drafted = diag_digest.draft(settings, diag_digest.Progress(None, {}), busy, now_dt)
-    assert drafted.pending is not None
-    assert reopen in drafted.pending.text
-    assert tuple(drafted.pending.seen[attached_idle.DIGEST_SEEN]) == seen
-
-    # Singular grammar when 1 notice overflows, and zero room returns "" without advancing cursor.
-    overflow = diag_digest.attached_part(notices, 700)
-    assert "1 more idle side-session notice (see clock log)." in overflow
-    assert diag_digest.attached_part(notices, 10) == ""
-    again_notices, again_seen = digest_notices(store_path, BASE_TIME - 3600, BASE_TIME + 3600, seen)
-    assert again_notices == () and again_seen == seen
 
 
 def test_deliver_alerts_deduplicates_corrupt_history_row_key(
@@ -1408,7 +1375,7 @@ def test_deliver_alerts_deduplicates_corrupt_history_row_key(
     assert [f.key for f in faults].count("slimemold-history-row-2") == 1
 
 
-def test_format_event_line_rejects_malformed() -> None:
+def test_format_event_line_rejects_non_alert_and_malformed_events() -> None:
     assert (
         format_event_line({"status": "ended", "kind": "agent", "agent": "a", "name": "n"}) is None
     )
@@ -1420,7 +1387,19 @@ def test_format_event_line_rejects_malformed() -> None:
                 "agent": "lead-a",
                 "name": "s1",
                 "reopen": "claude --resume x",
-                "idle_hours": 0,
+                "idle_hours": 24,
+            }
+        )
+        is None
+    )
+    assert (
+        format_event_line(
+            {
+                "status": "unclear",
+                "kind": "side",
+                "agent": "lead-a",
+                "name": "s1",
+                "reason": "busy",
             }
         )
         is None
@@ -2198,7 +2177,7 @@ def test_exclusion_command_allows_excludes_and_blocks_pane_capture(
 
     monkeypatch.setattr(attached_idle, "_tmux_call", recording_tmux)
 
-    # 1. Excluded: leaves alone, ZERO pane capture or send-keys, ONE excluded event (not repeated, not in digest/alerts).
+    # 1. Excluded: leaves alone, ZERO pane capture or send-keys, ONE excluded event (not alerted).
     excl_prog = _write_exclusion_script(
         tmp_path / "check_excluded.py",
         f"import json, sys; open({str(args_log)!r}, 'a').write(sys.argv[1] + '\\n'); "
@@ -2240,7 +2219,7 @@ def test_exclusion_command_allows_excludes_and_blocks_pane_capture(
     assert first_sink.items[0]["session_id"] == SID_1
     assert args_log.read_text().splitlines()[-1] == f"claude:{SID_1}"
     assert tmux_calls == []
-    # Excluded event is NOT shown in digest and NOT alerted to room/agents.
+    # Excluded event is NOT alerted to room/agents.
     assert format_event_line(first_sink.items[0]) is None
     assert (
         diag_alerts.attached_idle_alerts(
@@ -2391,9 +2370,8 @@ def test_exclusion_command_unknown_outcomes_hold_without_capture_and_retry(
     assert tmux_calls == []
     assert [e["status"] for e in first_sink.items] == ["unclear"]
     assert expected_fragment in str(first_sink.items[0]["reason"])
-    # Reported in digest, NOT in room alerts.
-    line = format_event_line(first_sink.items[0])
-    assert line is not None and expected_fragment in line
+    # Recorded in clock history only, NOT in room alerts.
+    assert format_event_line(first_sink.items[0]) is None
     assert (
         diag_alerts.attached_idle_alerts(
             Page([Record(1, Entry(BASE_TIME, "run_1", None, "event", first_sink.items[0]))], [], 1)

@@ -943,7 +943,7 @@ def test_a_failed_listing_falls_back_to_the_ordinary_read_inside_the_deadline() 
 
     found = github.fetch("o/n", "secret", send, label="Pat", listing=True)
     assert ["closed:" in q for q in queries] == [True, False]
-    assert "number body mergedAt" in queries[1]
+    assert "number body mergedAt" not in queries[1]
     assert not found.has_listing
     assert found.pulls[0].listed is None
     queries.clear()
@@ -990,10 +990,10 @@ def test_an_unreachable_listing_costs_no_more_attempts_than_before() -> None:
 
     with pytest.raises(github.Unreachable):
         github.fetch("o/n", "secret", send, label="Pat", listing=True)
-    assert [("closed:" in q, " body " in q) for q in queries] == [(True, True), (False, False)]
+    assert [("closed:" in q, " body " in q) for q in queries] == [(True, True)]
 
 
-@pytest.mark.parametrize(("label", "attempts"), [(None, 1), ("Pat", 2)])
+@pytest.mark.parametrize(("label", "attempts"), [(None, 1), ("Pat", 1)])
 def test_an_outage_costs_the_attempts_it_cost_before(label: str | None, attempts: int) -> None:
     def send(body: bytes, token: str) -> bytes:
         raise github.Unreachable("GitHub is unreachable: TimeoutError")

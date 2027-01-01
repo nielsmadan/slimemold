@@ -13,12 +13,9 @@ from fixtures.provider_fixture import SHOWN, UNTIL, outages, strengths
 from fleet_cycle.test_restart import Town, this_minute, town
 from providers.test_provider_command import BACK, OUT, OWN, Switch, switch
 from slimemold.cli import main
-from slimemold.commands import clock_jobs as _cmd_clock_jobs
-from slimemold.commands import common as _cmd_common
 from slimemold.config.sync import Rendering, load_settings
-from slimemold.diagnostics import alerts
 from slimemold.providers import provider_record, provider_return, provider_started
-from slimemold.providers.provider_plan import outage_object, outage_summary
+from slimemold.providers.provider_plan import outage_object
 from slimemold.providers.provider_record import NAME, Record, load, save
 from slimemold.providers.provider_return import Side, Sides, after_return
 from slimemold.runtime.layout import load_agents
@@ -222,16 +219,6 @@ def test_a_preview_of_the_tick_puts_nobody_back(away: Switch) -> None:
     assert away.entry("alder")["harness"] == "pi"
 
 
-def test_the_digest_names_the_provider_its_time_and_its_agents(away: Switch) -> None:
-    record = load(away.directory)
-    until = datetime.fromtimestamp(UNTIL).strftime("%Y-%m-%d %H:%M")
-    assert outage_summary(record, 3000) == (
-        f"anthropic is out until {until}. Agents on another provider: alder (router), birch (router); "
-        "waiting: cedar, dusk."
-    )
-    assert outage_summary(record, UNTIL) is None
-
-
 def test_work_shows_what_is_out(away: Switch) -> None:
     since = load(away.directory).out["anthropic"].since
     by = load(away.directory).out["anthropic"].by
@@ -265,28 +252,6 @@ def test_a_provider_that_returns_by_itself_gets_half_of_those_still_away(
     assert main(TICK) == 0
     assert not (switch.directory / NAME).exists()
     assert switch.entry("alder")["harness"] == "claude"
-
-
-@pytest.mark.parametrize("readable", [True, False])
-def test_the_daily_digest_opens_with_the_outage(
-    away: Switch, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, readable: bool
-) -> None:
-    (away.directory / "digest.toml").write_text('room = "daily"\nat = "00:00"\n')
-    if not readable:
-        (away.directory / NAME).write_text("{")
-    sent: list[str] = []
-
-    def deliver(room: str, alert: alerts.Alert, *args: object, **kwargs: object) -> None:
-        sent.append(alert.text)
-
-    monkeypatch.setattr(_cmd_common, "send", deliver)
-    home = away.town.installed.home
-    paths = _cmd_common.ClockPaths(home, home / ".config", away.town.state, {})
-    _cmd_clock_jobs.send_digest(paths, datetime(2026, 12, 26, 9))
-    [text] = sent
-    assert text.split("\n\n")[1].startswith(
-        "anthropic is out until" if readable else "provider-out.json is unreadable"
-    )
 
 
 def side_file(agent: str) -> Sides:

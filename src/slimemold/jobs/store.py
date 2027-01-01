@@ -1572,3 +1572,28 @@ def write_input_file(
     target = _job_subdir(directory, job, "inputs") / f"{run_id}.json"
     replace_file(target, json.dumps(list(items), indent=2, sort_keys=True) + "\n", durable=True)
     return target
+
+
+def latest_shared_run_summary(
+    directory: Path, job: str, since: int, now_ts: int
+) -> tuple[str, str | None, str | None] | None:
+    with job_transaction(directory, initialize=False, read_only=True, timeout=5.0) as db:
+        if not table_exists(db, "job_runs"):
+            return None
+        row = db.execute(
+            "SELECT state, finish_outcome, result_text FROM job_runs "
+            "WHERE job = ? "
+            "AND state IN ('succeeded', 'failed', 'forced', 'missed') "
+            "AND ended_at IS NOT NULL AND ended_at > ? AND ended_at <= ? "
+            "AND item_key = '' "
+            "ORDER BY ended_at DESC, created_at DESC, rowid DESC LIMIT 1",
+            (job, since, now_ts),
+        ).fetchone()
+    if row is None:
+        return None
+    state, outcome, result_text = row
+    return (
+        str(state),
+        str(outcome) if outcome is not None else None,
+        str(result_text) if result_text is not None else None,
+    )

@@ -307,8 +307,7 @@ expecting `{"excluded": true|false}`; failure treats the session as `unclear` wi
 pane). Only sessions carrying the `@slimemold_fork` pane mark are eligible. Missing `lastPromptAt`
 fields, `awaitingUser = true`, or active `backgroundTasks`/`scheduledWakeups` hold closure, and
 Claude dim suggestions (SGR 2) are ignored with an `if-shell` guard. Ordinary `ended` and `unclear`
-notices are recorded under `attached-idle-events` in `digest.json` (state in
-`attached-idle.json` under `attached-idle.lock`).
+notices are recorded in clock history (state in `attached-idle.json` under `attached-idle.lock`).
 
 ## 6. Restart one agent
 

@@ -1,941 +1,1204 @@
-import subprocess
-from collections.abc import Mapping, Sequence
-from dataclasses import replace
-from datetime import datetime, time
+import json
+import os
+from datetime import UTC, datetime, time
 from pathlib import Path
 
 import pytest
 
+from slimemold import cli
 from slimemold.commands import clock_jobs as _cmd_clock_jobs
 from slimemold.commands import common as _cmd_common
-from slimemold.diagnostics.alerts import Alert, Retained
+from slimemold.config import clock_install, service_policy
+from slimemold.diagnostics.alerts import Alert, Retained, send
 from slimemold.diagnostics.digest import (
-    LINE,
+    DAY_SECONDS,
+    JOB_TEXT_LIMIT,
+    MESSAGE_LIMIT,
     DigestSettings,
+    GroupUsage,
+    JobText,
+    MergedRepos,
     Pending,
     Progress,
     Sources,
-    TaskBoard,
+    TaskCounts,
     TaskSettings,
-    done_part,
+    UsageSummary,
+    compose,
     draft,
     due,
+    escape_field,
+    format_cost,
+    format_tokens,
+    job_text_section,
     load_progress,
     load_settings,
-    next_steps,
-    part,
-    read,
+    merged_repos,
+    sanitize_job_text,
     save_progress,
-    section,
-    waiting_line,
-    waiting_part,
+    summarize_usage,
+    truncate_lines,
 )
-from slimemold.reviews import reviewed_merges
-from slimemold.reviews.stale_pulls import Standing
-from slimemold.reviews.updates import Entry, Leftover
+from slimemold.jobs import store as job_store
+from slimemold.reviews import pull_list
+from slimemold.spores import dispatch
 
-NOW = datetime(2027, 1, 15, 8, 5)
+NOW = datetime(2027, 1, 15, 8, 5, tzinfo=UTC)
+NOW_TS = int(NOW.timestamp())
+SINCE_TS = NOW_TS - DAY_SECONDS
 SETTINGS = DigestSettings("digest", time(8, 0))
+BATCH_HEX = "a" * 64
 
 
-def test_a_digest_is_due_once_a_day_from_its_time_on() -> None:
+def make_pull(
+    number: int, state: str, merged_at: int | None, *, repo: str = "o/r"
+) -> pull_list.Item:
+    return pull_list.Item(
+        number=number,
+        url=f"https://github.com/{repo}/pull/{number}",
+        title="t",
+        state=state,
+        agent=None,
+        head=None,
+        checks="none",
+        conflict=None,
+        created_at=0,
+        updated_at=0,
+        closed_at=None,
+        closed_by=None,
+        closing_comment=None,
+        merged_at=merged_at,
+        merged_by=None,
+        answers=pull_list.Answers(None, None),
+        maintainer_text=None,
+        look_closer_text=None,
+        waiting_for=pull_list.Waiting("nothing", None),
+    )
+
+
+def make_job_db(
+    state_dir: Path,
+    runs: list[tuple[str, str, str | None, str | None, int | None, int, str]],
+) -> None:
+    with job_store.job_transaction(state_dir, initialize=True) as db:
+        for job, state, outcome, text, ended_at, created_at, item_key in runs:
+            created = job_store.create_run(
+                db,
+                job=job,
+                source="schedule",
+                limit_minutes=30,
+                created_at=created_at,
+                state=state,
+                ended_at=ended_at,
+                item_key=item_key,
+            )
+            db.execute(
+                "UPDATE job_runs SET finish_outcome = ?, result_text = ?, started_at = ? "
+                "WHERE run_id = ?",
+                (outcome, text, created_at, created.run_id),
+            )
+
+
+def usage_doc(  # noqa: PLR0913
+    *,
+    status: str = "ok",
+    day: str = "2027-01-14",
+    rows: list[dict[str, object]] | None = None,
+    coverage: list[dict[str, object]] | None = None,
+    zone: str | None = "UTC",
+    days: list[str] | None = None,
+) -> dict[str, object]:
+    return {
+        "schema_version": 1,
+        "status": status,
+        "generated_at": NOW_TS - 3600,
+        "zone": zone,
+        "days": [day] if days is None else days,
+        "warnings": [],
+        "rows": [] if rows is None else rows,
+        "coverage": [{"day": day, "harness": "claude", "complete": True, "reason": None}]
+        if coverage is None
+        else coverage,
+    }
+
+
+def usage_row(
+    group: str | None,
+    tokens: int,
+    cost: float | None,
+    *,
+    day: str = "2027-01-14",
+    cost_partial: bool = False,
+) -> dict[str, object]:
+    return {
+        "day": day,
+        "agent": None,
+        "group": group,
+        "project": None,
+        "harness": "claude",
+        "model": "m",
+        "input": tokens,
+        "output": 0,
+        "cache_read": 0,
+        "cache_write": 0,
+        "cost": cost,
+        "cost_partial": cost_partial,
+    }
+
+
+def test_due_once_a_day_from_configured_time() -> None:
     fresh = Progress(None, {})
     assert not due(SETTINGS, fresh, datetime(2027, 1, 15, 7, 59))
-    assert due(SETTINGS, fresh, NOW)
+    assert due(SETTINGS, fresh, datetime(2027, 1, 15, 8, 0))
     assert not due(SETTINGS, Progress("2027-01-15", {}), datetime(2027, 1, 15, 23, 0))
-    assert due(SETTINGS, Progress("2027-01-14", {}), NOW)
+    assert due(SETTINGS, Progress("2027-01-14", {}), datetime(2027, 1, 15, 8, 5))
 
 
-def test_a_section_ends_at_the_next_heading_and_ignores_fenced_examples() -> None:
-    notes = (
-        "# Work\n\n```markdown\n## Next\n\nExample text.\n```\n\n## Next\n\nWrite the guide.\n\n"
-        "### Detail\n\n~~~\n## Later\n~~~\n- Then ask.\n\n  ## Later\n\nDiscuss dates.\n"
-    )
-    assert section(notes, "Next") == ["Write the guide.", "### Detail", "## Later", "- Then ask."]
-    assert section("## Next\n\nOne.\n\n# Other\n\nTwo.\n", "Next") == ["One."]
-    nested = "```markdown\n~~~\n## Next\n\nExample.\n~~~\n```\n````\n```\n## Next\n````\n\n## Next\n\nReal.\n"
-    assert section(nested, "Next") == ["Real."]
-    assert section("```\n``` python\n## Next\n```\n## Next\nReal.\n", "Next") == ["Real."]
-    assert section("# Next\n\nOne.\n", "Next") is None
-
-
-def test_next_steps_say_when_nothing_is_written_or_readable_and_are_cut_when_long() -> None:
-    assert next_steps("## Next\n\nFinish the review.\n\n- Then ask.\n", 400) == (
-        "Finish the review.\n- Then ask."
-    )
-    assert next_steps("# Work\n\n## Waiting\n\nnothing\n", 400) == "nothing written yet"
-    assert next_steps("## Next\n\n## Other\n", 400) == "nothing written yet"
-    assert next_steps(None, 400) == "the notes could not be read"
-    long = next_steps("## Next\n" + "word " * 200, 400)
-    assert (len(long), long[-1]) == (400, "…")
-
-
-def test_a_file_that_cannot_be_read_is_told_apart_from_an_empty_one(tmp_path: Path) -> None:
-    (tmp_path / "notes.md").write_text("")
-    (tmp_path / "broken.md").write_bytes(b"\xff\n")
-    assert read(tmp_path / "notes.md") == ""
-    assert read(tmp_path / "missing.md") is None
-    assert read(tmp_path / "broken.md") is None
-
-
-def test_the_digest_says_what_was_finished_the_plan_and_what_comes_next() -> None:
-    done = done_part(["First lead, start and pause"])
-    drafted = draft(
-        SETTINGS,
-        Progress("2027-01-14", {}),
-        Sources(
-            {"sample": "## Next\n\nFinish the review.\n", "other": "", "gone": None},
-            tasks=TaskBoard(done, ("1. Watchdog", "7. Alerts (S)")),
-        ),
-        NOW,
-    )
-    assert drafted.pending is not None
-    assert drafted.pending.text.splitlines() == [
-        "Slime Mold, Friday 2027-01-15",
-        "",
-        "Tasks closed since the last digest:",
-        "- First lead, start and pause",
-        "",
-        "The plan, in order:",
-        "1. Watchdog",
-        "7. Alerts (S)",
-        "",
-        "Next:",
-        "sample: Finish the review.",
-        "other: nothing written yet",
-        "gone: the notes could not be read",
-    ]
-    assert drafted.pending.seen == {}
-    assert (drafted.sent, drafted.seen) == ("2027-01-14", {})
-
-
-def test_a_quiet_day_still_says_so_and_a_bare_digest_has_no_plan() -> None:
-    quiet = draft(
-        SETTINGS,
-        Progress(None, {}),
-        Sources(tasks=TaskBoard(["No task was closed since the last digest."], ())),
-        NOW,
-    ).pending
-    assert quiet is not None and quiet.text.splitlines()[2:] == [
-        "No task was closed since the last digest.",
-        "",
-        "Nothing is open in the plan.",
-    ]
-    bare = draft(SETTINGS, Progress(None, {}), Sources(), NOW).pending
-    assert bare is not None and bare.text == "Slime Mold, Friday 2027-01-15"
-
-
-def test_old_seen_entries_are_dropped_while_merges_and_recovery_survive() -> None:
-    old = Progress(
-        "2027-01-14",
-        {
-            "/s/backlog.md": ["Old item"],
-            "/s/incidents": ["a.md"],
-            "reviewed-merges": ["o/r#1"],
-            "dm-recovery-events": ["cb_1"],
-        },
-    )
-    drafted = draft(SETTINGS, old, Sources(), datetime(2027, 1, 15, 7, 0))
-    assert drafted == Progress(
-        "2027-01-14",
-        {"reviewed-merges": ["o/r#1"], "dm-recovery-events": ["cb_1"]},
-    )
-
-
-def test_done_part_counts_items_that_do_not_fit() -> None:
-    done = [f"Finished item {n:02} " + "with a long description " * 4 for n in range(1, 12)]
-    done.insert(0, "y" * 500)
-    lines = done_part(done)
-    shown = [line[2:] for line in lines if line.startswith("- ")]
-    assert shown == ["y" * 199 + "…", *done[1 : len(shown)]] and 1 < len(shown) < len(done)
-    assert lines[1 + len(shown)] == f"and {len(done) - len(shown)} more"
-
-
-def test_every_part_keeps_its_place_however_long_the_others_are() -> None:
-    done = done_part([f"Done {n} " + "d" * 300 for n in range(40)])
-    all_sources = Sources(
-        {f"agent-{n:02}-{'a' * 55}": "## Next\n" + "w" * 900 for n in range(20)},
-        {
-            f"o/{'r' * 90}{n:02}": Entry(
-                int(NOW.timestamp()),
-                tuple(Leftover("o/r", m, "major", True) for m in range(1, 30)),
-            )
-            for n in range(20)
-        },
-        tasks=TaskBoard(done, tuple(f"{n}. " + "o" * 300 for n in range(40))),
-    )
-    drafted = draft(SETTINGS, Progress(None, {}), all_sources, NOW)
-    assert drafted.pending is not None
-    parts = [part.splitlines() for part in drafted.pending.text.split("\n\n")]
-    assert [(part[0][:12], len(part), part[-1]) for part in parts[1:]] == [
-        ("Tasks closed", 5, "and 37 more"),
-        ("The plan, in", 6, "and 36 more open items"),
-        ("Next:", 14, "and 8 more"),
-        ("Dependency u", 4, "and 18 more repositories"),
-    ]
-    assert [len("\n".join(part)) for part in parts[1:]] == [656, 846, 1156, 194]
-    assert parts[3][1] == f"agent-00-{'a' * 55}: {'w' * 27}…"
-    assert len(drafted.pending.text) < 3500
-
-    queues = {
-        f"o/project-{n:02}": reviewed_merges.Repository(
-            "Pat",
-            "2027-01-01T00:00:00Z",
-            tuple(reviewed_merges.Item(n * 100 + i, "2027-01-01", False) for i in range(1, 21)),
-        )
-        for n in range(12)
-    }
-    sources_with_merges = replace(all_sources, maintainer_label="Pat", merges=queues)
-    pending = draft(SETTINGS, Progress(None, {}), sources_with_merges, NOW).pending
-    assert pending is not None
-    sections = pending.text.split("\n\n")
-    assert len(sections) == 6 and len(pending.text) < 3500
-    merges = sections[5].splitlines()
-    ids = pending.seen[reviewed_merges.SEEN]
-    total = sum(len(q.waiting) for q in queues.values())
-    assert len(sections[5]) > 450 and all(len(line) <= 200 for line in merges)
-    assert 0 < len(ids) < total
-    assert merges[-1] == f"{total - len(ids)} more follow in the next digest."
-    following = draft(
-        SETTINGS, Progress("2027-01-15", pending.seen), sources_with_merges, NOW.replace(day=16)
-    ).pending
-    assert following is not None
-    assert set(ids) < set(following.seen[reviewed_merges.SEEN])
-
-
-def test_normal_day_shows_sixty_merges_across_five_repositories() -> None:
-    queues = {
-        f"o/repo-{n}": reviewed_merges.Repository(
-            "Pat",
-            "2027-01-15T00:00:00Z",
-            tuple(reviewed_merges.Item(100 + i, "2027-01-14", False) for i in range(1, 13)),
-        )
-        for n in range(1, 6)
-    }
-    sources = Sources(
-        notes={
-            "agent-1": "## Next\nWatch CI and triage open tasks.\n",
-            "agent-2": "## Next\nFinish the release notes.\n",
-            "agent-3": "## Next\nReview pending PRs.\n",
-        },
-        updates={"o/repo-1": Entry(AT, (Leftover("o/repo-1", 9, "major"),))},
-        maintainer_label="Pat",
-        merges=queues,
-        tasks=TaskBoard(
-            done_part([f"P-{n} Close task {n} (ann)" for n in range(1, 15)]),
-            tuple(f"P-{n} Open task {n} (lee)" for n in range(20, 30)),
-        ),
-    )
-    pending = draft(SETTINGS, Progress(None, {}), sources, NOW).pending
-    assert pending is not None
-    assert len(pending.text) < 3500
-    assert len(pending.seen[reviewed_merges.SEEN]) == 60
-    assert "more follow in the next digest." not in pending.text
-
-
-def test_backlog_of_171_merges_drains_without_losing_or_repeating_one() -> None:
-    counts = (45, 38, 34, 30, 24)
-    assert sum(counts) == 171
-    queues = {
-        f"o/project-{idx}": reviewed_merges.Repository(
-            "Pat",
-            "2027-01-15T00:00:00Z",
-            tuple(
-                reviewed_merges.Item(100 + i, f"2027-01-{10 + (i % 5):02}", False)
-                for i in range(1, count + 1)
-            ),
-        )
-        for idx, count in enumerate(counts, 1)
-    }
-    expected = {f"{repo}#{item.number}" for repo, rec in queues.items() for item in rec.waiting}
-    sources = Sources(
-        notes={f"agent-{n}": "## Next\n" + "status update " * 20 for n in range(3)},
-        updates={
-            f"o/project-{n}": Entry(AT, (Leftover(f"o/project-{n}", 1, "major"),))
-            for n in range(1, 4)
-        },
-        maintainer_label="Pat",
-        merges=queues,
-        tasks=TaskBoard(
-            done_part([f"P-{n} Closed task {n} " + "x" * 90 for n in range(1, 20)]),
-            tuple(f"P-{n} Open task {n} " + "y" * 70 for n in range(1, 12)),
-        ),
-    )
-    progress = Progress(None, {})
-    collected: list[str] = []
-    days = 0
-    for day in range(15, 22):
-        pending = draft(SETTINGS, progress, sources, NOW.replace(day=day)).pending
-        assert pending is not None
-        assert len(pending.text) < 3500
-        previously_seen = set(progress.seen.get(reviewed_merges.SEEN, ()))
-        now_seen = pending.seen.get(reviewed_merges.SEEN, ())
-        newly_shown = [ref for ref in now_seen if ref not in previously_seen]
-        if not newly_shown:
-            break
-        days += 1
-        assert len(newly_shown) == len(set(newly_shown))
-        collected.extend(newly_shown)
-        progress = Progress(f"2027-01-{day:02}", pending.seen)
-    assert days <= 3
-    assert len(collected) == 171 and set(collected) == expected
-
-
-def test_full_day_with_no_free_space_keeps_merges_at_its_450_share() -> None:
-    queues = {
-        f"o/project-{n:02}": reviewed_merges.Repository(
-            "Pat",
-            "2027-01-01T00:00:00Z",
-            tuple(reviewed_merges.Item(n * 100 + i, "2027-01-01", False) for i in range(1, 41)),
-        )
-        for n in range(10)
-    }
-    sources = Sources(
-        notes={f"agent-{n:02}": "## Next\n" + "w" * 500 for n in range(20)},
-        updates={
-            f"o/repo-{n:02}": Entry(AT, (Leftover(f"o/repo-{n:02}", 1, "major"),))
-            for n in range(20)
-        },
-        maintainer_label="Pat",
-        merges=queues,
-        tasks=TaskBoard(
-            done_part(tuple(f"{n:03}" for n in range(400))),
-            tuple(f"{n:03}." for n in range(400)),
-        ),
-        rate_limited=tuple(f"{'agent-' * 9}{n:02}" for n in range(9)),
-        standing=tuple(Standing("o/gadgets", n, 4, "alder", AT, None) for n in range(100, 140)),
-        outage="Outage notice: " + "z" * 390,
-        recovery_notices=(
-            "Wake of agent-1 failed. " + "r" * 95,
-            "Wake of agent-2 failed. " + "r" * 95,
-        ),
-    )
-    pending = draft(SETTINGS, Progress(None, {}), sources, NOW).pending
-    assert pending is not None
-    assert len(pending.text) <= 3500
-    merges_section = next(
-        s for s in pending.text.split("\n\n") if s.startswith("Merged without review")
-    )
-    assert len(merges_section) <= 450
-    assert merges_section.splitlines()[-1].endswith("more follow in the next digest.")
-
-
-def test_merges_expand_into_free_space_in_one_and_two_message_waiting_modes() -> None:
-    queues = {
-        f"o/repo-{n}": reviewed_merges.Repository(
-            "Pat",
-            "2027-01-15T00:00:00Z",
-            tuple(reviewed_merges.Item(100 + i, "2027-01-14", False) for i in range(1, 21)),
-        )
-        for n in range(1, 6)
-    }
-
-    def waiting_items(count: int) -> dict[str, object]:
-        return {
-            "complete": True,
-            "problems": [],
-            "items": [
-                {
-                    "kind": "pull",
-                    "key": f"owner/project-{n}#1",
-                    "title": f"Update dependency {n} to latest major version",
-                    "url": f"https://github.com/owner/project-{n}/pull/1",
-                    "owner": "lead-a",
-                    "since": "2026-12-20T08:00:00Z",
-                    "reason": None,
-                }
-                for n in range(1, count + 1)
-            ],
-        }
-
-    base = Sources(
-        notes={"agent-1": "## Next\nKeep builds green.\n"},
-        maintainer_label="Pat",
-        merges=queues,
-        tasks=TaskBoard(
-            done_part(["P-1 Ship it"]),
-            ("P-2 Next task",),
-        ),
-    )
-
-    one_msg = draft(
-        SETTINGS, Progress(None, {}), replace(base, waiting=waiting_items(3)), NOW
-    ).pending
-    assert one_msg is not None and one_msg.follow_up is None
-    assert len(one_msg.text) < 3500
-    assert len(one_msg.seen[reviewed_merges.SEEN]) == 100
-    assert "Waiting for you:" in one_msg.text
-    assert "more follow in the next digest." not in one_msg.text
-
-    two_msg = draft(
-        SETTINGS, Progress(None, {}), replace(base, waiting=waiting_items(35)), NOW
-    ).pending
-    assert two_msg is not None and two_msg.follow_up is not None
-    assert len(two_msg.text) <= 3500 and len(two_msg.follow_up) < 3500
-    assert len(two_msg.seen[reviewed_merges.SEEN]) == 100
-    assert "more follow in the next digest." not in two_msg.follow_up
-
-
-def test_a_part_keeps_room_for_its_heading_and_its_count_of_what_is_left_out() -> None:
-    lines = ["x" * 9] * 20
-    assert part("H:", lines, 100, "and {count} more") == (["H:", *lines[:4], "and 16 more"], 4)
-    assert part("", lines[:4], 91, "and {count} more") == (lines[:4], 4)
-    assert part("", lines[:4], 90, "{count} more") == ([*lines[:3], "1 more"], 3)
-
-
-def test_settings_are_read_with_home_relative_directories(tmp_path: Path) -> None:
+def test_load_settings_minimal_full_and_ignored_old_keys(tmp_path: Path) -> None:
     path = tmp_path / "digest.toml"
-    assert load_settings(path, tmp_path) is None
+    assert load_settings(path) is None
+
+    path.write_text('room = "daily"\nat = "08:00"\n')
+    assert load_settings(path) == DigestSettings("daily", time(8, 0))
+
     path.write_text(
-        'room = "digest"\nat = "08:00"\n'
-        '[next]\nsample = "~/state/sample/current.md"\nother = "/var/other.md"\n'
+        'room = "daily"\n'
+        'at = "08:30"\n'
+        "markdown = true\n"
+        'text_job = "digest"\n'
+        'backlog = "anything"\n'
+        "watch = 123\n"
+        'rate_limit_sessions = ["invalid name!"]\n'
+        "[next]\n"
+        'alpha = "relative/path"\n'
+        "[tasks]\n"
+        'finished_command = ["/bin/true"]\n'
+        'asked_field = "requested_by"\n'
+        'asked_value = "operator"\n'
+        'plan_command = ["old"]\n'
+        'surplus_command = "bad"\n'
+        "owner_field = 123\n"
+        "order_field = 9\n"
     )
-    assert load_settings(path, tmp_path) == DigestSettings(
-        "digest",
-        time(8, 0),
-        (("sample", tmp_path / "state/sample/current.md"), ("other", Path("/var/other.md"))),
+    loaded = load_settings(path)
+    assert loaded == DigestSettings(
+        room="daily",
+        at=time(8, 30),
+        markdown=True,
+        text_job="digest",
+        tasks=TaskSettings(
+            finished=("/bin/true",),
+            asked_field="requested_by",
+            asked_value="operator",
+            ignored_keys=("plan_command", "surplus_command", "owner_field", "order_field"),
+        ),
+        ignored_keys=(
+            "backlog",
+            "watch",
+            "next",
+            "rate_limit_sessions",
+            "plan_command",
+            "surplus_command",
+            "owner_field",
+            "order_field",
+        ),
     )
 
 
 @pytest.mark.parametrize(
-    ("extra", "expected"),
+    ("body", "match"),
     [
-        ('backlog = "~/b.md"\n', ("backlog",)),
-        ('watch = ["~/w"]\n', ("watch",)),
-        ('backlog = 42\nwatch = "not-a-list"\n', ("backlog", "watch")),
+        pytest.param('room = "Bad"\nat = "08:00"\n', "expected room", id="bad-room"),
+        pytest.param('room = "daily"\n', "expected room", id="missing-at"),
+        pytest.param('at = "08:00"\n', "expected room", id="missing-room"),
+        pytest.param('room = "daily"\nat = "25:00"\n', "expected room", id="bad-time"),
+        pytest.param(
+            'room = "daily"\nat = "08:00"\nmarkdown = "yes"\n', "expected room", id="md-str"
+        ),
+        pytest.param('room = "daily"\nat = "08:00"\nmarkdown = 1\n', "expected room", id="md-int"),
+        pytest.param(
+            'room = "daily"\nat = "08:00"\ntext_job = "Bad Name"\n', "text_job", id="bad-job"
+        ),
+        pytest.param('room = "daily"\nat = "08:00"\ntext_job = 1\n', "text_job", id="job-int"),
+        pytest.param(
+            'room = "daily"\nat = "08:00"\nextra = true\n', "expected room", id="extra-key"
+        ),
+        pytest.param('room = "daily"\nat = "08:00"\ntasks = 1\n', "tasks:", id="tasks-int"),
+        pytest.param(
+            'room = "daily"\nat = "08:00"\n[tasks]\n',
+            "missing",
+            id="tasks-missing-finished",
+        ),
+        pytest.param(
+            'room = "daily"\nat = "08:00"\n[tasks]\nfinished_command = []\n',
+            "tasks:",
+            id="empty-finished",
+        ),
+        pytest.param(
+            'room = "daily"\nat = "08:00"\n[tasks]\nfinished_command = ["/bin/true"]\nasked_field = "by"\n',
+            "together",
+            id="asked-field-only",
+        ),
+        pytest.param(
+            'room = "daily"\nat = "08:00"\n[tasks]\nfinished_command = ["/bin/true"]\nasked_value = "op"\n',
+            "together",
+            id="asked-value-only",
+        ),
+        pytest.param(
+            'room = "daily"\nat = "08:00"\n[tasks]\nfinished_command = ["/bin/true"]\n'
+            'asked_field = "  "\nasked_value = "op"\n',
+            "asked_field",
+            id="blank-asked-field",
+        ),
+        pytest.param(
+            'room = "daily"\nat = "08:00"\n[tasks]\nfinished_command = ["/bin/true"]\nunknown = "x"\n',
+            "unexpected",
+            id="tasks-unknown",
+        ),
     ],
 )
-def test_old_options_are_accepted_without_checking_values(
-    tmp_path: Path, extra: str, expected: tuple[str, ...]
-) -> None:
+def test_load_settings_rejects_invalid_configs(tmp_path: Path, body: str, match: str) -> None:
     path = tmp_path / "digest.toml"
-    path.write_text('room = "digest"\nat = "08:00"\n' + extra)
-    assert load_settings(path, tmp_path) == DigestSettings(
-        "digest", time(8, 0), ignored_keys=expected
+    path.write_text(body)
+    with pytest.raises(ValueError, match=match):
+        load_settings(path)
+
+
+def test_merged_repos_counts_window_ties_short_list_collisions_and_read_cutoff() -> None:
+    poll_ts = NOW_TS - 300
+    stored = {
+        "org/alpha": pull_list.Entry(
+            poll_ts,
+            True,
+            (
+                make_pull(1, "merged", SINCE_TS),
+                make_pull(2, "merged", SINCE_TS + 1),
+                make_pull(3, "merged", poll_ts),
+                make_pull(4, "merged", poll_ts + 1),
+                make_pull(5, "open", poll_ts - 10),
+            ),
+        ),
+        "org/beta": pull_list.Entry(NOW_TS, True, (make_pull(1, "merged", NOW_TS - 10),)),
+        "org/gamma": pull_list.Entry(NOW_TS, True, (make_pull(1, "merged", NOW_TS - 10),)),
+        "org/delta": pull_list.Entry(NOW_TS, True, (make_pull(1, "merged", NOW_TS - 10),)),
+        "org/epsilon": pull_list.Entry(NOW_TS, True, (make_pull(1, "merged", NOW_TS - 10),)),
+        "org/zeta": pull_list.Entry(NOW_TS, True, (make_pull(1, "merged", NOW_TS - 10),)),
+        "other/alpha": pull_list.Entry(NOW_TS, True, (make_pull(1, "merged", NOW_TS - 10),)),
+    }
+    found = merged_repos(stored, SINCE_TS, NOW_TS)
+    assert found.total == 2
+    assert found.repos == (("org/alpha", 2),)
+    assert found.through == poll_ts
+    assert found.incomplete is False
+
+    synced = {
+        "org/alpha": pull_list.Entry(
+            NOW_TS,
+            True,
+            (
+                make_pull(1, "merged", SINCE_TS),
+                make_pull(2, "merged", SINCE_TS + 1),
+                make_pull(3, "merged", NOW_TS),
+                make_pull(4, "merged", NOW_TS + 1),
+            ),
+        ),
+        "org/beta": pull_list.Entry(NOW_TS, True, (make_pull(1, "merged", NOW_TS - 10),)),
+        "org/gamma": pull_list.Entry(NOW_TS, True, (make_pull(1, "merged", NOW_TS - 10),)),
+        "org/delta": pull_list.Entry(NOW_TS, True, (make_pull(1, "merged", NOW_TS - 10),)),
+        "org/epsilon": pull_list.Entry(NOW_TS, True, (make_pull(1, "merged", NOW_TS - 10),)),
+        "org/zeta": pull_list.Entry(NOW_TS, True, (make_pull(1, "merged", NOW_TS - 10),)),
+        "other/alpha": pull_list.Entry(NOW_TS, True, (make_pull(1, "merged", NOW_TS - 10),)),
+    }
+    ranked = merged_repos(synced, SINCE_TS, NOW_TS)
+    assert ranked.total == 8
+    assert ranked.repos == (
+        ("org/alpha", 2),
+        ("beta", 1),
+        ("delta", 1),
+        ("epsilon", 1),
+        ("gamma", 1),
+    )
+
+    configured = merged_repos(
+        {
+            "org/one": pull_list.Entry(NOW_TS, True, (make_pull(1, "merged", NOW_TS),)),
+            "org/extra": pull_list.Entry(NOW_TS, True, (make_pull(2, "merged", NOW_TS),)),
+        },
+        SINCE_TS,
+        NOW_TS,
+        configured=["org/one", "other/one", "org/missing"],
+    )
+    assert configured == MergedRepos(
+        total=1, repos=(("org/one", 1),), readable=True, incomplete=True, through=NOW_TS
+    )
+
+    stale = merged_repos(
+        {"org/one": pull_list.Entry(SINCE_TS - 10, True, (make_pull(1, "merged", SINCE_TS - 20),))},
+        SINCE_TS,
+        NOW_TS,
+    )
+    assert stale == MergedRepos(total=0, repos=(), incomplete=True, through=SINCE_TS)
+
+    empty = merged_repos({}, SINCE_TS, NOW_TS, configured=["org/one"])
+    assert empty == MergedRepos(total=0, repos=(), incomplete=True, through=SINCE_TS)
+
+
+def test_listed_merges_reads_poll_toml_and_handles_missing_or_bad_files(tmp_path: Path) -> None:
+    cfg = tmp_path / "cfg"
+    state = tmp_path / "state"
+    cfg.mkdir()
+    state.mkdir()
+    assert _cmd_clock_jobs.listed_merges(cfg, state, SINCE_TS, NOW_TS) is None
+
+    (cfg / "poll.toml").write_text(
+        'dev = "dev"\nmaintainer = "pat"\nalerts_room = "alerts"\n'
+        '[repo."org/one"]\nowners = ["a"]\nreview = "author"\n'
+        '[repo."org/two"]\nowners = ["a"]\nreview = "author"\n'
+    )
+    assert _cmd_clock_jobs.listed_merges(cfg, state, SINCE_TS, NOW_TS) == MergedRepos(
+        0, (), readable=False
+    )
+
+    pull_list.save(
+        state / pull_list.NAME,
+        {
+            "org/one": pull_list.Entry(
+                NOW_TS - 60, True, (make_pull(1, "merged", NOW_TS - 120, repo="org/one"),)
+            )
+        },
+        "dev",
+        None,
+    )
+    found = _cmd_clock_jobs.listed_merges(cfg, state, SINCE_TS, NOW_TS)
+    assert found == MergedRepos(
+        total=1, repos=(("one", 1),), readable=True, incomplete=True, through=NOW_TS - 60
+    )
+
+    assert _cmd_clock_jobs.listed_merges(cfg, tmp_path / "wrong-dev", SINCE_TS, NOW_TS) == (
+        MergedRepos(0, (), readable=False)
+    )
+    (state / pull_list.NAME).write_text("{corrupt")
+    assert _cmd_clock_jobs.listed_merges(cfg, state, SINCE_TS, NOW_TS) == MergedRepos(
+        0, (), readable=False
+    )
+    pull_list.save(state / pull_list.NAME, {}, "other-dev", None)
+    assert _cmd_clock_jobs.listed_merges(cfg, state, SINCE_TS, NOW_TS) == MergedRepos(
+        0, (), readable=False
+    )
+    (cfg / "poll.toml").write_text("[broken")
+    assert _cmd_clock_jobs.listed_merges(cfg, state, SINCE_TS, NOW_TS) == MergedRepos(
+        0, (), readable=False
+    )
+
+
+def test_latest_job_text_handles_all_run_outcomes_and_legacy_schema(tmp_path: Path) -> None:
+    missing_dir = tmp_path / "no-db"
+    missing_dir.mkdir()
+    assert _cmd_clock_jobs.latest_job_text(missing_dir, "digest", SINCE_TS, NOW_TS).problem == (
+        "no successful run since the last digest"
+    )
+
+    no_table = tmp_path / "no-table"
+    with dispatch.transaction(no_table, initialize=True):
+        pass
+    assert _cmd_clock_jobs.latest_job_text(no_table, "digest", SINCE_TS, NOW_TS).problem == (
+        "no successful run since the last digest"
+    )
+
+    corrupt_dir = tmp_path / "corrupt"
+    corrupt_dir.mkdir()
+    (corrupt_dir / "dispatch.sqlite3").write_text("not sqlite")
+    assert _cmd_clock_jobs.latest_job_text(corrupt_dir, "digest", SINCE_TS, NOW_TS).problem == (
+        "the job result could not be read"
+    )
+
+    ok_dir = tmp_path / "ok"
+    make_job_db(
+        ok_dir,
+        [
+            ("digest", "succeeded", "succeeded", "old text", SINCE_TS, SINCE_TS - 10, ""),
+            ("digest", "succeeded", "succeeded", "item run", NOW_TS - 10, NOW_TS - 20, "k"),
+            ("digest", "succeeded", "succeeded", "fresh summary", NOW_TS - 50, NOW_TS - 60, ""),
+            ("other", "succeeded", "succeeded", "wrong job", NOW_TS - 5, NOW_TS - 10, ""),
+        ],
+    )
+    assert _cmd_clock_jobs.latest_job_text(ok_dir, "digest", SINCE_TS, NOW_TS) == JobText(
+        text="fresh summary"
+    )
+
+    legacy_dir = tmp_path / "legacy"
+    with dispatch.transaction(legacy_dir, initialize=True) as db:
+        db.execute(
+            "CREATE TABLE job_runs ("
+            "run_id TEXT PRIMARY KEY, job TEXT, state TEXT, finish_outcome TEXT, "
+            "result_text TEXT, ended_at INTEGER, created_at INTEGER)"
+        )
+        db.execute(
+            "INSERT INTO job_runs VALUES (?, ?, ?, ?, ?, ?, ?)",
+            ("r1", "digest", "succeeded", "succeeded", "legacy ok", NOW_TS - 5, NOW_TS - 10),
+        )
+    assert _cmd_clock_jobs.latest_job_text(legacy_dir, "digest", SINCE_TS, NOW_TS).problem == (
+        "the job result could not be read"
+    )
+
+    failed_dir = tmp_path / "failed"
+    make_job_db(
+        failed_dir,
+        [
+            ("digest", "succeeded", "succeeded", "earlier good", NOW_TS - 100, NOW_TS - 110, ""),
+            ("digest", "failed", "failed", "boom", NOW_TS - 10, NOW_TS - 20, ""),
+        ],
+    )
+    assert (
+        _cmd_clock_jobs.latest_job_text(failed_dir, "digest", SINCE_TS, NOW_TS).problem
+        == "the latest run failed"
+    )
+
+    forced_dir = tmp_path / "forced"
+    make_job_db(
+        forced_dir,
+        [("digest", "forced", None, None, NOW_TS - 10, NOW_TS - 20, "")],
+    )
+    assert (
+        _cmd_clock_jobs.latest_job_text(forced_dir, "digest", SINCE_TS, NOW_TS).problem
+        == "the latest run failed"
+    )
+
+    null_dir = tmp_path / "null"
+    make_job_db(
+        null_dir,
+        [("digest", "succeeded", "succeeded", None, NOW_TS - 10, NOW_TS - 20, "")],
+    )
+    assert (
+        _cmd_clock_jobs.latest_job_text(null_dir, "digest", SINCE_TS, NOW_TS).problem
+        == "the job result could not be read"
+    )
+
+    long_text = "x" * (JOB_TEXT_LIMIT + 1)
+    long_dir = tmp_path / "long"
+    make_job_db(
+        long_dir,
+        [("digest", "succeeded", "succeeded", long_text, NOW_TS - 10, NOW_TS - 20, "")],
+    )
+    assert _cmd_clock_jobs.latest_job_text(long_dir, "digest", SINCE_TS, NOW_TS) == JobText(
+        text=long_text
+    )
+
+    empty_dir = tmp_path / "empty"
+    make_job_db(
+        empty_dir,
+        [("digest", "succeeded", "succeeded", "   \n  ", NOW_TS - 10, NOW_TS - 20, "")],
+    )
+    assert (
+        _cmd_clock_jobs.latest_job_text(empty_dir, "digest", SINCE_TS, NOW_TS).problem
+        == "the job result is empty"
+    )
+    assert job_text_section(JobText(text="   \n"), markdown=True) == [
+        "Summary text missing (the job result is empty)."
+    ]
+
+
+def test_summarize_usage_covers_complete_incomplete_partial_stale_and_missing() -> None:
+    doc = usage_doc(
+        rows=[
+            usage_row("spore", 5_000_000, 12.5, cost_partial=True),
+            usage_row("leads", 2_000_000, 4.25),
+            usage_row(None, 500, None),
+            usage_row("stewards", 9_000_000, 99.0, day="2027-01-13"),
+        ],
+        coverage=[
+            {"day": "2027-01-13", "harness": "claude", "complete": False, "reason": "source_gap"},
+            {"day": "2027-01-14", "harness": "claude", "complete": True, "reason": None},
+        ],
+    )
+    summary = summarize_usage(doc, now=NOW, incomplete_days=frozenset({"2027-01-13"}))
+    assert summary.status == "ok"
+    assert summary.day == "2027-01-14"
+    assert summary.incomplete is True
+    assert summary.total_tokens == 7_000_500
+    assert summary.total_cost == pytest.approx(16.75)
+    assert summary.groups == (
+        GroupUsage("spore", 5_000_000, 12.5),
+        GroupUsage("leads", 2_000_000, 4.25),
+        GroupUsage("unattributed", 500, None),
+    )
+
+    clean = summarize_usage(
+        usage_doc(rows=[usage_row("spore", 1000, 0.5)]),
+        now=NOW,
+        incomplete_days=frozenset({"2027-01-13"}),
+    )
+    assert clean.incomplete is False
+
+    attr_bad = summarize_usage(
+        usage_doc(rows=[usage_row("spore", 1000, 0.5)]),
+        now=NOW,
+        incomplete_days=frozenset({"2027-01-14"}),
+    )
+    assert attr_bad.incomplete is True
+
+    cov_bad = summarize_usage(
+        usage_doc(
+            rows=[usage_row("spore", 1000, 0.5)],
+            coverage=[
+                {
+                    "day": "2027-01-14",
+                    "harness": "claude",
+                    "complete": False,
+                    "reason": "missing_usage",
+                }
+            ],
+        ),
+        now=NOW,
+    )
+    assert cov_bad.incomplete is True
+
+    assert summarize_usage(usage_doc(status="stale", days=["2027-01-13"]), now=NOW) == UsageSummary(
+        "stale", day="2027-01-14"
+    )
+    assert summarize_usage(usage_doc(status="missing", days=[]), now=NOW) == UsageSummary(
+        "missing", day="2027-01-14"
+    )
+    assert summarize_usage(
+        usage_doc(status="unconfigured", zone=None, days=[]), now=NOW
+    ) == UsageSummary("unconfigured", day=None)
+    assert summarize_usage(usage_doc(status="paused", days=[]), now=NOW) == UsageSummary(
+        "paused", day="2027-01-14"
+    )
+    assert summarize_usage(usage_doc(status="unreadable", days=[]), now=NOW) == UsageSummary(
+        "unreadable", day="2027-01-14"
     )
 
 
 @pytest.mark.parametrize(
-    "text",
+    ("count", "expected"),
     [
-        'at = "08:00"\n',
-        'room = "--help"\nat = "08:00"\n',
-        'room = "digest"\nat = "8 o\'clock"\n',
-        'room = "digest"\nat = 8\n',
-        'room = "digest"\nat = "08:00"\ncommand = ["/bin/sh"]\n',
-        'room = "digest"\nat = "08:00"\nbacklog = 42\nunknown_key = 1\n',
-        'room = "digest"\nat = "08:00"\nnext = ["~/a.md"]\n',
-        'room = "digest"\nat = "08:00"\n[next]\nsample = "a.md"\n',
-        'room = "digest"\nat = "08:00"\n[next]\n"--help" = "~/a.md"\n',
+        (0, "0"),
+        (999, "999"),
+        (1_000, "1.0k"),
+        (999_949, "999.9k"),
+        (999_950, "1.0M"),
+        (999_949_999, "999.9M"),
+        (999_950_000, "1.0B"),
     ],
 )
-def test_malformed_settings_are_refused(text: str, tmp_path: Path) -> None:
-    path = tmp_path / "digest.toml"
-    path.write_text(text)
-    with pytest.raises(ValueError, match="expected room"):
-        load_settings(path, tmp_path)
-
-
-LISTS = (
-    '[tasks]\nfinished_command = ["list", "done"]\nplan_command = ["list", "planned"]\n'
-    'owner_field = "assignee"\norder_field = "rank"\n'
-)
-
-
-def test_settings_carry_the_task_lists(tmp_path: Path) -> None:
-    path = tmp_path / "digest.toml"
-    path.write_text('room = "digest"\nat = "08:00"\n' + LISTS)
-    settings = load_settings(path, tmp_path)
-    assert settings is not None
-    assert settings.tasks == TaskSettings(("list", "done"), ("list", "planned"), "assignee", "rank")
+def test_format_tokens_boundaries(count: int, expected: str) -> None:
+    assert format_tokens(count) == expected
 
 
 @pytest.mark.parametrize(
-    "text",
+    ("cost", "tokens", "expected"),
     [
-        "tasks = 1\n",
-        "[tasks]\n",
-        LISTS.replace('order_field = "rank"\n', ""),
-        LISTS + 'extra = "x"\n',
-        LISTS.replace('["list", "done"]', "[]"),
-        LISTS.replace('["list", "planned"]', '"list planned"'),
-        LISTS.replace('"assignee"', '""'),
-        LISTS.replace('"rank"', '""'),
+        (None, 0, "$0.00"),
+        (None, 100, "unpriced"),
+        (0.0, 100, "$0.00"),
+        (0.004, 100, "<$0.01"),
+        (12.345, 100, "$12.35"),
     ],
 )
-def test_incomplete_or_malformed_task_lists_are_refused(text: str, tmp_path: Path) -> None:
-    path = tmp_path / "digest.toml"
-    path.write_text('room = "digest"\nat = "08:00"\n' + text)
-    with pytest.raises(ValueError, match=r"digest\.toml: tasks: "):
-        load_settings(path, tmp_path)
+def test_format_cost(cost: float | None, tokens: int, expected: str) -> None:
+    assert format_cost(cost, tokens) == expected
 
 
-def test_a_key_written_after_the_task_table_is_named(tmp_path: Path) -> None:
-    path = tmp_path / "digest.toml"
-    path.write_text('room = "digest"\nat = "08:00"\n' + LISTS + 'backlog = "/b"\n')
-    with pytest.raises(ValueError, match=r"unexpected \['backlog'\], missing \[\]"):
-        load_settings(path, tmp_path)
-
-
-def test_progress_is_read_back_and_damaged_progress_is_left_alone(tmp_path: Path) -> None:
-    path = tmp_path / "digest.json"
-    assert load_progress(path) is None
-    waiting = Progress("2027-01-14", {"/s": ["a.md"]}, Pending("2027-01-15", "room", "text", {}))
-    for progress in (Progress("2027-01-15", {"/s": ["a.md"]}), waiting):
-        save_progress(path, progress)
-        assert load_progress(path) == progress
-    damaged = [
-        "",
-        "[]",
-        '{"sent": 5, "seen": {}}',
-        '{"sent": null, "seen": {"/s": "a"}}',
-        '{"sent": null, "seen": {}, "pending": {"date": "2027-01-15"}}',
-    ]
-    for text in damaged:
-        path.write_text(text)
-        with pytest.raises(ValueError, match="unreadable digest state"):
-            load_progress(path)
-        assert path.read_text() == text
-
-
-AT = int(NOW.timestamp()) - 600
-
-
-def updates_text(listing: dict[str, Entry]) -> list[str]:
-    drafted = draft(SETTINGS, Progress("2027-01-14", {}), Sources({}, listing), NOW)
-    assert drafted.pending is not None
-    return drafted.pending.text.splitlines()[2:]
-
-
-def waiting(slug: str, *numbers: int, reason: str = "major") -> tuple[Leftover, ...]:
-    return tuple(Leftover(slug, number, reason) for number in numbers)
-
-
-def test_the_digest_lists_the_updates_that_wait_by_repository() -> None:
-    web = (Leftover("o/web", 9, "maintainer path"), Leftover("o/web", 11, "major", True))
-    cli = (Leftover("o/cli", 3, "no auto-merge"), Leftover("o/cli", 4, "no checks"))
-    listing = {
-        "o/web": Entry(AT, web),
-        "o/quiet": Entry(AT, ()),
-        "o/cli": Entry(AT, cli),
-        "o/broken": Entry(AT, None),
-    }
-    assert updates_text(listing) == [
-        "Dependency updates waiting for you:",
-        "broken: could not be read",
-        "cli: #3 (not auto-merged), #4 (no checks ran)",
-        "web: #9 (your path), #11 (major version, partly read)",
-    ]
-
-
-def test_a_digest_with_nothing_waiting_has_no_updates_part() -> None:
-    assert updates_text({}) == []
-    assert updates_text({"o/quiet": Entry(AT, ())}) == []
-
-
-def test_a_repository_with_many_updates_names_the_first_and_counts_the_rest() -> None:
-    listing = {
-        "o/a": Entry(AT, waiting("o/a", *range(1, 21))),
-        "o/b": Entry(AT, waiting("o/b", 7)),
-    }
-    assert updates_text(listing) == [
-        "Dependency updates waiting for you:",
-        "a: #1 (major version), #2 (major version), and 18 more",
-        "b: #7 (major version)",
-    ]
-
-
-def test_a_repository_with_more_open_pull_requests_than_were_read_says_so() -> None:
-    listing = {
-        "o/full": Entry(AT, (), cut=True),
-        "o/some": Entry(AT, waiting("o/some", 5), cut=True),
-    }
-    assert updates_text(listing) == [
-        "Dependency updates waiting for you:",
-        "full: more are open than were read",
-        "some: #5 (major version), more are open than were read",
-    ]
-
-
-def test_a_repository_read_long_ago_says_how_long() -> None:
-    recent = Entry(int(NOW.timestamp()) - 26 * 3600 + 1, waiting("o/web", 9))
-    assert updates_text({"o/web": recent})[1] == "web: #9 (major version)"
-    old = Entry(int(NOW.timestamp()) - 30 * 3600, waiting("o/web", 9))
-    assert updates_text({"o/web": old})[1] == "web: #9 (major version), read 30h ago"
-
-
-def test_a_crowded_row_keeps_its_count_and_its_notes_and_drops_names_first() -> None:
-    stale = int(NOW.timestamp()) - 30 * 3600
-    partly = tuple(Leftover("o/web", n, "no auto-merge", True) for n in range(1, 21))
-    one = updates_text({"o/web": Entry(stale, partly, cut=True)})[1]
-    assert one == "web: 20 waiting, more are open than were read, read 30h ago"
-    plain = tuple(Leftover("o/web", n, "major") for n in range(1, 21))
-    two = updates_text({"o/web": Entry(stale, plain)})[1]
-    assert two == "web: #1 (major version), #2 (major version), and 18 more, read 30h ago"
-    long_name = "o/" + "r" * 60
-    named = updates_text({long_name: Entry(stale, partly, cut=True)})[1]
-    assert named == f"{'r' * 19}…: 20 waiting, more are open than were read, read 30h ago"
-    assert max(len(one), len(two), len(named)) <= 80
-
-
-def test_the_updates_part_keeps_to_its_share_and_counts_the_repositories_left_out() -> None:
-    listing = {f"o/repo-{n:02}": Entry(AT, waiting(f"o/repo-{n:02}", 1, 2, 3)) for n in range(12)}
-    lines = updates_text(listing)
-    assert lines[0] == "Dependency updates waiting for you:"
-    assert lines[1] == "repo-00: #1 (major version), #2 (major version), and 1 more"
-    assert lines[-1] == f"and {12 - (len(lines) - 2)} more repositories"
-    assert 2 < len(lines) < 14
-    assert len("\n".join(lines)) <= 250
-
-
-def test_rate_limit_sessions_are_optional_and_validated(tmp_path: Path) -> None:
-    path = tmp_path / "digest.toml"
-    path.write_text('room = "digest"\nat = "08:00"\nrate_limit_sessions = ["alder"]\n')
-    assert load_settings(path, tmp_path).rate_limit_sessions == ("alder",)  # type: ignore[union-attr]
-    path.write_text('room = "digest"\nat = "08:00"\nrate_limit_sessions = ["alder", "alder"]\n')
-    with pytest.raises(ValueError):
-        load_settings(path, tmp_path)
-
-
-def test_rate_limit_notices_fit_without_changing_busy_digest() -> None:
-    done = done_part([f"finished {n} " + "x" * 180 for n in range(50)])
-    busy = Sources(
-        {f"agent{n}": "## Next\n" + "z" * 500 for n in range(20)},
-        tasks=TaskBoard(done, tuple(f"{n} " + "y" * 180 for n in range(50))),
+def test_escaping_and_truncation_cases() -> None:
+    raw_field = "my_repo\\a|b  c\t<script>*!#`~"
+    assert escape_field(raw_field, markdown=True) == (
+        "my\\_repo\\\\a\\|b c &lt;script&gt;\\*\\!\\#\\`\\~"
     )
-    base = draft(SETTINGS, Progress(None, {}), busy, NOW).pending
-    with_notice = draft(
-        SETTINGS,
-        Progress(None, {}),
-        replace(busy, rate_limited=tuple(f"agent{n}" for n in range(100))),
+    assert escape_field(raw_field, markdown=False) == "my_repo\\a|b c <script>*!#`~"
+
+    assert sanitize_job_text("See [parser](https://example.com/pr/1).", markdown=True) == (
+        "See parser."
+    )
+    assert sanitize_job_text("Note [1: see [docs](https://example.com)", markdown=True) == (
+        "Note \\[1: see docs"
+    )
+    assert sanitize_job_text("Pic ![alt](https://example.com/a.png).", markdown=True) == "Pic alt."
+    assert sanitize_job_text("Raw https://example.org/x and www.example.net.", markdown=True) == (
+        "Raw  and"
+    )
+    assert sanitize_job_text('<a href="https://evil.test">click</a> & x', markdown=True) == (
+        '&lt;a href=""&gt;click&lt;/a&gt; &amp; x'
+    )
+    assert sanitize_job_text(
+        "Ref [item][r].\n\\[keep\nhere](/path)\n\\\\[esc\nhere](/p)", markdown=True
+    ) == ("Ref \\[item]\\[r].\n\\[keep\nhere](/path)\n\\\\\\[esc\nhere](/p)")
+    assert sanitize_job_text("```python\nx = 1\n  ~~~\ny = 2", markdown=True) == "x = 1\ny = 2"
+    assert sanitize_job_text("a\n\nb\nc", markdown=False) == "a\n\nb\nc"
+    assert truncate_lines("a\n\nb\nc", 4) == "a\n…"
+    assert truncate_lines("a" * 10 + "&lt;" + "b" * 10, 13) == "a" * 10 + "…"
+    assert sanitize_job_text("x" * (JOB_TEXT_LIMIT + 10), markdown=False) == (
+        "x" * (JOB_TEXT_LIMIT - 1) + "…"
+    )
+
+
+def test_compose_plain_markdown_incomplete_overflow_and_message_limit() -> None:
+    sources = Sources(
+        tasks=TaskCounts(done=4, asked=2),
+        merges=MergedRepos(total=6, repos=(("alpha", 4), ("beta", 2))),
+        job_text=JobText(
+            text="## Major features delivered\n- Short digest.\n\n## Decisions\n- None."
+        ),
+        usage=UsageSummary(
+            status="ok",
+            day="2027-01-14",
+            incomplete=False,
+            total_tokens=1_500_000,
+            total_cost=12.34,
+            groups=(GroupUsage("spore", 1_000_000, 8.0), GroupUsage("leads", 500_000, 4.34)),
+        ),
+    )
+    assert compose(sources, NOW, markdown=False) == (
+        "Slime Mold, Friday 2027-01-15\n\n"
+        "Numbers\n"
+        "Tasks done: 4 (2 asked for by the operator)\n"
+        "Merged pull requests by the agents: 6\n"
+        "- alpha: 4\n"
+        "- beta: 2\n\n"
+        "## Major features delivered\n"
+        "- Short digest.\n\n"
+        "## Decisions\n"
+        "- None.\n\n"
+        "Usage (2027-01-14)\n"
+        "Total: 1.5M tokens, $12.34\n"
+        "- spore: 1.0M tokens, $8.00\n"
+        "- leads: 500.0k tokens, $4.34"
+    )
+    md = compose(sources, NOW, markdown=True)
+    assert md.startswith("# Slime Mold, Friday 2027-01-15\n\n## Numbers\n- **Tasks done:** 4")
+    assert "## Usage (2027-01-14)\n**Total:** 1.5M tokens, $12.34" in md
+
+    unreadable = compose(
+        Sources(
+            merges=MergedRepos(0, (), readable=False),
+            usage=UsageSummary(status="unconfigured"),
+        ),
         NOW,
-    ).pending
-    assert base is not None and with_notice is not None
-    assert with_notice.text.startswith(base.text)
-    assert len(with_notice.text) < 3500
-
-
-def test_long_waiting_list_splits_into_two_messages_keeping_report_whole() -> None:
-    items = [
-        {
-            "kind": "pull",
-            "key": f"owner/project-{n}#1",
-            "title": f"Update dependency {n} to latest major version",
-            "url": f"https://github.com/owner/project-{n}/pull/1",
-            "owner": "lead-a",
-            "since": "2026-12-20T08:00:00Z",
-            "reason": None,
-        }
-        for n in range(1, 35)
-    ]
-    sources = Sources(
-        {f"agent-{n}": "## Next\n" + "ship feature " * 15 for n in range(1, 6)},
-        updates={f"o/repo-{n}": Entry(AT, waiting(f"o/repo-{n}", 1, 2)) for n in range(1, 5)},
-        tasks=TaskBoard(
-            ["Tasks closed since the last digest:", "- P-1 Ship it"],
-            ["P-2 Next task", "P-3 After that"],
-        ),
-        waiting={"complete": True, "problems": [], "items": items},
     )
-    pending = draft(SETTINGS, Progress(None, {}), sources, NOW).pending
-    assert pending is not None
-    assert pending.follow_up is not None
-    assert len(pending.text) <= 3500
-    assert len(pending.follow_up) <= 3500
-    assert "Waiting for you:" in pending.text
-    assert "and " in pending.text and "more waiting" in pending.text
-    assert "Tasks closed since the last digest:" in pending.follow_up
-    assert "The plan, in order:" in pending.follow_up
-    assert "P-2 Next task" in pending.follow_up
-    assert "repo-1: #1 (major version), #2 (major version)" in pending.follow_up
+    assert "Merged pull requests by the agents: unavailable" in unreadable
+    assert "Usage: not configured" in unreadable
+    assert "Usage (2027-01-14): unavailable (paused)" in compose(
+        Sources(usage=UsageSummary(status="paused", day="2027-01-14")), NOW
+    )
+    assert "Usage (2027-01-14): unavailable (unreadable)" in compose(
+        Sources(usage=UsageSummary(status="unreadable", day="2027-01-14")), NOW
+    )
+
+    partial = compose(
+        Sources(
+            merges=MergedRepos(1, (("alpha", 1),), incomplete=True),
+            usage=UsageSummary(
+                status="ok",
+                day="2027-01-14",
+                incomplete=True,
+                total_tokens=1_100,
+                total_cost=2.0,
+                groups=tuple(GroupUsage(f"g{i}", 100, 0.2 if i == 0 else None) for i in range(11)),
+            ),
+        ),
+        NOW,
+    )
+    assert "Merged pull requests by the agents: 1 (incomplete)" in partial
+    assert "Usage (2027-01-14, incomplete)" in partial
+    assert "Total: 1.1k tokens, $2.00\n" in partial
+    assert "- g0: 100 tokens, $0.20\n" in partial
+    assert "(partial)" not in partial
+    assert "and 1 more group" in partial
+
+    expanding = Sources(
+        tasks=TaskCounts(done=0),
+        merges=MergedRepos(total=0, repos=()),
+        job_text=JobText(text="<" * 1200),
+        usage=UsageSummary(status="ok", day="2027-01-14", total_tokens=0),
+    )
+    guarded = compose(expanding, NOW, markdown=True)
+    assert len(guarded) <= MESSAGE_LIMIT
+    assert "&amp;lt;" not in guarded
+    assert guarded.endswith("…\n\n## Usage (2027-01-14)\n**Total:** 0 tokens, $0.00")
+
+    crowded = Sources(
+        tasks=TaskCounts(done=0),
+        merges=MergedRepos(total=0, repos=()),
+        job_text=JobText(text="line one\n" + ("y" * 900) + "\n" + ("z" * 900)),
+        usage=UsageSummary(
+            status="ok",
+            day="2027-01-14",
+            total_tokens=100,
+            total_cost=1.0,
+            groups=tuple(GroupUsage(f"g{i}_" + "a" * 300, 10, 0.1) for i in range(10)),
+        ),
+    )
+    trimmed = compose(crowded, NOW, markdown=True)
+    assert len(trimmed) <= MESSAGE_LIMIT
+    assert "…" in trimmed
+    assert "&amp;" not in trimmed
+
+    assert (
+        len(
+            compose(
+                Sources(
+                    usage=UsageSummary(
+                        status="ok",
+                        day="2027-01-14",
+                        total_tokens=100,
+                        total_cost=1.0,
+                        groups=tuple(GroupUsage("g_" + "a" * 400, 10, 0.1) for _ in range(10)),
+                    )
+                ),
+                NOW,
+                markdown=True,
+            )
+        )
+        <= MESSAGE_LIMIT
+    )
 
 
-def test_two_message_digest_retries_only_follow_up_after_first_succeeds(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    state = tmp_path / "state"
-    config = tmp_path / "config"
-    (config / "slimemold").mkdir(parents=True)
-    state.mkdir()
-    (config / "slimemold" / "digest.toml").write_text('room = "digest"\nat = "08:00"\n')
+def test_day_without_tasks_or_merges_and_missing_job_text() -> None:
+    text = compose(
+        Sources(
+            tasks=TaskCounts(done=0, asked=0),
+            merges=MergedRepos(total=0, repos=()),
+            job_text=JobText(problem="no successful run since the last digest"),
+            usage=UsageSummary(status="stale", day="2027-01-14"),
+        ),
+        NOW,
+    )
+    assert "Tasks done: 0 (0 asked for by the operator)" in text
+    assert "Merged pull requests by the agents: 0" in text
+    assert "Summary text missing (no successful run since the last digest)." in text
+    assert "Usage (2027-01-14): missing (not refreshed yet)" in text
+
+
+def test_progress_round_trip_and_older_build_compatibility(tmp_path: Path) -> None:
+    path = tmp_path / "digest.json"
+    plain_pending = Pending("2027-01-15", "digest", "hello", {"reviewed-merges": ["o/r#1"]})
+    save_progress(path, Progress("2027-01-14", {}, plain_pending))
+    raw = json.loads(path.read_text())
+    assert "last_at" not in raw
+    assert "merges_at" not in raw
+    assert "markdown" not in raw["pending"]
+    assert "drafted_at" not in raw["pending"]
+    assert "merges_at" not in raw["pending"]
+    assert load_progress(path) == Progress("2027-01-14", {}, plain_pending)
+
+    full_pending = Pending(
+        "2027-01-15",
+        "digest",
+        "# Hello",
+        {"k": ["v"]},
+        task_batch=BATCH_HEX,
+        markdown=True,
+        drafted_at=NOW_TS,
+        merges_at=SINCE_TS + 10,
+    )
     save_progress(
-        state / "digest.json",
-        Progress(None, {}, Pending("2027-01-15", "digest", "first", {}, follow_up="second")),
+        path,
+        Progress("2027-01-14", {"k": ["v"]}, full_pending, last_at=SINCE_TS, merges_at=SINCE_TS),
     )
-    sent: list[tuple[str, str]] = []
-
-    def fake_send(room: str, alert: Alert, env: object, *, command: object = None) -> None:
-        sent.append((alert.key, alert.text))
-        if alert.key.endswith("-report") and len(sent) == 2:
-            raise subprocess.SubprocessError("transient")
-
-    monkeypatch.setattr(_cmd_common, "send", fake_send)
-    paths = _cmd_common.ClockPaths(
-        config_home=config,
-        state_dir=state,
-        home=tmp_path,
-        env={},
-        alert_command=("stagedoor", "send"),
+    raw_full = json.loads(path.read_text())
+    assert raw_full["last_at"] == SINCE_TS
+    assert raw_full["merges_at"] == SINCE_TS
+    assert raw_full["pending"]["markdown"] is True
+    assert raw_full["pending"]["drafted_at"] == NOW_TS
+    assert raw_full["pending"]["merges_at"] == SINCE_TS + 10
+    assert raw_full["pending"]["task_batch"] == BATCH_HEX
+    assert load_progress(path) == Progress(
+        "2027-01-14", {"k": ["v"]}, full_pending, last_at=SINCE_TS, merges_at=SINCE_TS
     )
-    with pytest.raises(subprocess.SubprocessError):
-        _cmd_clock_jobs.deliver_digest(paths, NOW)
-    saved = load_progress(state / "digest.json")
-    assert saved is not None and saved.pending is not None
-    assert saved.pending.text == "second"
-    assert saved.pending.key_suffix == "-report"
-
-    _cmd_clock_jobs.deliver_digest(paths, NOW)
-    assert sent == [
-        ("slimemold-digest-2027-01-15", "first"),
-        ("slimemold-digest-2027-01-15-report", "second"),
-        ("slimemold-digest-2027-01-15-report", "second"),
-    ]
-    done = load_progress(state / "digest.json")
-    assert done is not None and done.pending is None and done.sent == "2027-01-15"
 
 
-def test_digest_splits_when_report_would_shrink_below_sixty_percent() -> None:
-    items = [
-        {
-            "kind": "pull",
-            "key": f"owner/project-{n}#1",
-            "title": f"Update dependency {n} " + "x" * 60,
-            "url": f"https://github.com/owner/project-{n}/pull/1",
-            "owner": "lead-a",
-            "since": "2026-12-20T08:00:00Z",
-            "reason": None,
-        }
-        for n in range(1, 16)
-    ]
-    sources = Sources(
-        {f"agent-{n}": "## Next\n" + "ship feature " * 25 for n in range(1, 10)},
-        updates={f"o/repo-{n}": Entry(AT, waiting(f"o/repo-{n}", 1, 2)) for n in range(1, 5)},
-        tasks=TaskBoard(
-            ["Tasks closed since the last digest:", "- P-1 Ship it"],
-            [f"P-{n} Open task " + "x" * 100 for n in range(2, 20)],
+@pytest.mark.parametrize(
+    "payload",
+    [
+        "{not-json",
+        json.dumps({"sent": 1, "seen": {}}),
+        json.dumps({"sent": None, "seen": "bad"}),
+        json.dumps({"sent": None, "seen": {}, "last_at": True}),
+        json.dumps({"sent": None, "seen": {}, "last_at": -1}),
+        json.dumps({"sent": None, "seen": {}, "merges_at": "1"}),
+        json.dumps({"sent": None, "seen": {}, "pending": {"date": "2027-01-15"}}),
+        json.dumps(
+            {
+                "sent": None,
+                "seen": {},
+                "pending": {
+                    "date": "2027-01-15",
+                    "room": "d",
+                    "text": "x",
+                    "seen": {},
+                    "task_batch": "not-hex",
+                },
+            }
         ),
-        waiting={"complete": True, "problems": [], "items": items},
+        json.dumps(
+            {
+                "sent": None,
+                "seen": {},
+                "pending": {
+                    "date": "2027-01-15",
+                    "room": "d",
+                    "text": "x",
+                    "seen": {},
+                    "markdown": "yes",
+                },
+            }
+        ),
+        json.dumps(
+            {
+                "sent": None,
+                "seen": {},
+                "pending": {
+                    "date": "2027-01-15",
+                    "room": "d",
+                    "text": "x",
+                    "seen": {},
+                    "drafted_at": False,
+                },
+            }
+        ),
+    ],
+)
+def test_load_progress_rejects_corrupt_state_and_leaves_file_alone(
+    tmp_path: Path, payload: str
+) -> None:
+    path = tmp_path / "digest.json"
+    path.write_text(payload)
+    with pytest.raises(ValueError, match="unreadable digest state"):
+        load_progress(path)
+    assert path.read_text() == payload
+
+
+def test_draft_clears_old_seen_keys_and_records_merges_at() -> None:
+    existing = Progress("2027-01-14", {"reviewed-merges": ["o/r#1"]}, last_at=SINCE_TS)
+    settings = DigestSettings("daily", time(8, 0), markdown=True)
+    drafted = draft(
+        settings,
+        existing,
+        Sources(
+            tasks=TaskCounts(done=1),
+            merges=MergedRepos(2, (("alpha", 2),), through=NOW_TS - 300),
+        ),
+        NOW,
     )
-    pending = draft(SETTINGS, Progress(None, {}), sources, NOW).pending
-    assert pending is not None
-    assert pending.follow_up is not None
+    assert drafted.pending is not None
+    assert drafted.pending.seen == {}
+    assert drafted.pending.markdown is True
+    assert drafted.pending.drafted_at == NOW_TS
+    assert drafted.pending.merges_at == NOW_TS - 300
+    assert drafted.last_at == SINCE_TS
+
+    anchored = draft(
+        settings,
+        Progress(None, {}),
+        Sources(merges=MergedRepos(0, (), readable=False)),
+        NOW,
+    )
+    assert anchored.pending is not None
+    assert anchored.pending.merges_at == SINCE_TS
 
 
-def test_two_message_digest_settles_report_when_only_first_message_is_undeliverable(
+def test_send_passes_markdown_flag_only_when_enabled(tmp_path: Path) -> None:
+    log = tmp_path / "argv.jsonl"
+    sender = tmp_path / "sender"
+    sender.write_text(
+        "#!/usr/bin/env python3\n"
+        "import json, sys\n"
+        f"open({str(log)!r}, 'a').write(json.dumps(sys.argv[1:]) + '\\n')\n"
+        "print(json.dumps({'ok': True}))\n"
+    )
+    sender.chmod(0o700)
+    send("daily", Alert("k1", "plain", 0), {}, command=str(sender), markdown=False)
+    send("daily", Alert("k2", "# md", 0), {}, command=str(sender), markdown=True)
+    first, second = [json.loads(line) for line in log.read_text().splitlines()]
+    assert first == ["send", "daily", "--from", "slimemold", "--key", "k1", "--json"]
+    assert second == ["send", "daily", "--from", "slimemold", "--key", "k2", "--markdown", "--json"]
+
+
+def test_undelivered_old_digest_goes_first_and_only_one_digest_per_day(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    config = tmp_path / "cfg/slimemold"
     state = tmp_path / "state"
-    config = tmp_path / "config"
-    (config / "slimemold").mkdir(parents=True)
+    config.mkdir(parents=True)
     state.mkdir()
-    (config / "slimemold" / "digest.toml").write_text('room = "digest"\nat = "08:00"\n')
-    seen_data = {"reviewed_merges": ["o/r#1"]}
+    (config / "digest.toml").write_text('room = "daily"\nat = "08:00"\nmarkdown = true\n')
+    legacy = Pending(
+        "2027-01-14",
+        "daily",
+        "old part 1",
+        {"reviewed-merges": ["o/r#1"]},
+        follow_up="old part 2",
+    )
+    save_progress(state / "digest.json", Progress("2027-01-13", {}, legacy))
+    sent: list[tuple[str, str, str, bool]] = []
+
+    def record(
+        room: str, alert: Alert, *args: object, markdown: bool = False, **kwargs: object
+    ) -> None:
+        sent.append((room, alert.key, alert.text, markdown))
+
+    monkeypatch.setattr(_cmd_common, "send", record)
+    paths = _cmd_common.ClockPaths(tmp_path, config.parent, state, {"PATH": os.defpath})
+    _cmd_clock_jobs.deliver_digest(paths, datetime(2027, 1, 15, 8, 5))
+    _cmd_clock_jobs.deliver_digest(paths, datetime(2027, 1, 15, 9, 5))
+    assert sent == [
+        ("daily", "slimemold-digest-2027-01-14", "old part 1", False),
+        ("daily", "slimemold-digest-2027-01-14-report", "old part 2", False),
+    ]
+    saved = load_progress(state / "digest.json")
+    assert saved is not None
+    assert saved.sent == "2027-01-15"
+    assert saved.pending is None
+    assert saved.seen == {"reviewed-merges": ["o/r#1"]}
+    assert saved.last_at is not None
+
+
+def test_undeliverable_digest_keeps_prior_cursors(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config = tmp_path / "cfg/slimemold"
+    state = tmp_path / "state"
+    config.mkdir(parents=True)
+    state.mkdir()
+    (config / "digest.toml").write_text('room = "daily"\nat = "08:00"\n')
     save_progress(
         state / "digest.json",
         Progress(
-            None,
-            {},
-            Pending("2027-01-15", "digest", "first", seen_data, follow_up="second"),
+            "2027-01-14",
+            {"reviewed-merges": ["o/r#1"]},
+            last_at=SINCE_TS,
+            merges_at=SINCE_TS - 60,
         ),
     )
 
-    def fake_send(room: str, alert: Alert, env: object, *, command: object = None) -> None:
-        if not alert.key.endswith("-report"):
-            raise Retained("undeliverable", "too long")
+    def refuse(*args: object, **kwargs: object) -> None:
+        raise Retained("undeliverable", "nope")
 
-    monkeypatch.setattr(_cmd_common, "send", fake_send)
-    paths = _cmd_common.ClockPaths(
-        config_home=config,
-        state_dir=state,
-        home=tmp_path,
-        env={},
-        alert_command=("stagedoor", "send"),
+    monkeypatch.setattr(_cmd_common, "send", refuse)
+    paths = _cmd_common.ClockPaths(tmp_path, config.parent, state, {"PATH": os.defpath})
+    _cmd_clock_jobs.deliver_digest(paths, datetime(2027, 1, 15, 8, 5))
+    saved = load_progress(state / "digest.json")
+    assert saved is not None
+    assert saved.last_at == SINCE_TS
+    assert saved.merges_at == SINCE_TS - 60
+    assert saved.seen == {}
+
+
+def test_digest_sources_reads_real_usage_report_and_legacy_attribution_warning(
+    tmp_path: Path,
+) -> None:
+    config = tmp_path / "cfg/slimemold"
+    state = tmp_path / "state"
+    config.mkdir(parents=True, mode=0o700)
+    state.mkdir(mode=0o700)
+    (config / "digest.toml").write_text('room = "daily"\nat = "08:00"\n')
+    (config / "usage.toml").write_text(
+        f'zone = "UTC"\nat = "07:00"\n[roots]\nclaude = {json.dumps(str(tmp_path / "claude"))}\n'
     )
-    _cmd_clock_jobs.deliver_digest(paths, NOW)
-    done = load_progress(state / "digest.json")
-    assert done is not None and done.pending is None
-    assert done.seen == seen_data
-
-
-def test_waiting_line_shows_reason_for_pull_within_line_limit() -> None:
-    item = {
-        "kind": "pull",
-        "key": "owner/unwatched#7",
-        "title": "Update dependency " + "x" * 180,
-        "url": "https://github.com/owner/unwatched/pull/7",
-        "owner": None,
-        "since": "2026-12-20T08:00:00Z",
-        "reason": "checks fail; nobody is assigned",
+    report = {
+        "schema_version": 1,
+        "status": "ok",
+        "generated_at": NOW_TS - 3600,
+        "zone": "UTC",
+        "days": ["2027-01-14"],
+        "warnings": ["attribution_incomplete"],
+        "rows": [
+            {
+                "day": "2027-01-14",
+                "agent": "lead-a",
+                "project": "p",
+                "harness": "claude",
+                "model": "m",
+                "input": 2000,
+                "output": 500,
+                "cache_read": 0,
+                "cache_write": 0,
+                "cost": 1.25,
+                "cost_partial": False,
+            }
+        ],
+        "coverage": [
+            {
+                "day": "2027-01-14",
+                "harness": "claude",
+                "complete": True,
+                "reason": None,
+                "excluded_sessions": 0,
+            }
+        ],
     }
-    line = waiting_line(item, NOW)
-    assert len(line) <= LINE
-    assert "(checks fail; nobody is assigned)" in line
-    assert "https://github.com/owner/unwatched/pull/7" in line
-
-
-def plain_item(key: str, since: str = "2027-01-10T08:00:00Z") -> dict[str, object]:
-    slug, _, number = key.partition("#")
-    return {
-        "kind": "pull",
-        "key": key,
-        "title": f"Change {number}",
-        "url": f"https://github.com/{slug}/pull/{number}",
-        "owner": None,
-        "since": since,
-        "reason": None,
-    }
-
-
-def bot_item(key: str, login: str, since: str = "2027-01-10T08:00:00Z") -> dict[str, object]:
-    return {**plain_item(key, since), "bot": login}
-
-
-def waiting_doc(items: Sequence[Mapping[str, object]]) -> dict[str, object]:
-    return {"complete": True, "problems": [], "items": list(items), "snoozed": []}
-
-
-def test_bot_updates_are_summed_up_in_one_line_at_the_end() -> None:
-    listing = waiting_doc(
-        (
-            plain_item("owner/project#12", "2027-01-09T08:00:00Z"),
-            bot_item("owner/project#13", "dependabot", "2027-01-10T08:00:00Z"),
-            bot_item("owner/project#14", "dependabot", "2027-01-11T08:00:00Z"),
-            plain_item("owner/project#15", "2027-01-12T08:00:00Z"),
-        )
+    report_path = state / "usage-report.json"
+    report_path.write_text(json.dumps(report))
+    report_path.chmod(0o600)
+    paths = _cmd_common.ClockPaths(tmp_path, config.parent, state, {"PATH": os.defpath})
+    settings = load_settings(config / "digest.toml")
+    assert settings is not None
+    sources = _cmd_clock_jobs.digest_sources(
+        paths, config / "digest.toml", settings, None, NOW, reserved=None, write_tasks=False
     )
+    assert sources.usage is not None
+    assert sources.usage.status == "ok"
+    assert sources.usage.incomplete is True
+    assert sources.usage.groups == (GroupUsage("spore", 2500, 1.25),)
 
-    lines = waiting_part(listing, NOW, 2000)
-
-    assert lines[0] == "Waiting for you:"
-    assert lines[-1] == (
-        "2 updates by dependabot:"
-        " https://github.com/owner/project/pull/13 https://github.com/owner/project/pull/14"
+    (config / "digest-tasks.toml").write_text("[broken")
+    bad_tasks = _cmd_clock_jobs.digest_sources(
+        paths, config / "digest.toml", settings, None, NOW, reserved=None, write_tasks=False
     )
-    assert len([line for line in lines if line.startswith("- ")]) == 2
+    assert bad_tasks.tasks == TaskCounts(0, readable=False)
 
 
-def test_one_bot_update_and_updates_by_several_bots_each_get_one_line() -> None:
-    alone = waiting_part(waiting_doc((bot_item("owner/project#13", "renovate"),)), NOW, 1000)
-    assert alone[-1] == "1 update by renovate: https://github.com/owner/project/pull/13"
-
-    several = waiting_part(
-        waiting_doc(
-            (
-                bot_item("owner/project#13", "renovate", "2027-01-11T08:00:00Z"),
-                bot_item("owner/project#14", "dependabot", "2027-01-12T08:00:00Z"),
-                bot_item("owner/project#15", "dependabot", "2027-01-13T08:00:00Z"),
-            )
-        ),
-        NOW,
-        1000,
+def test_deliver_digest_hands_off_merges_at_and_keeps_it_when_unreadable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config = tmp_path / "cfg/slimemold"
+    state = tmp_path / "state"
+    config.mkdir(parents=True)
+    state.mkdir()
+    (config / "digest.toml").write_text('room = "daily"\nat = "08:00"\n')
+    (config / "poll.toml").write_text(
+        'dev = "dev"\nmaintainer = "pat"\nalerts_room = "alerts"\n'
+        '[repo."org/one"]\nowners = ["a"]\nreview = "author"\n'
     )
-    assert several[-1] == (
-        "3 updates: 2 by dependabot, 1 by renovate:"
-        " https://github.com/owner/project/pull/13"
-        " https://github.com/owner/project/pull/14"
-        " https://github.com/owner/project/pull/15"
+    day1 = datetime(2027, 1, 14, 8, 5, tzinfo=UTC)
+    day1_ts = int(day1.timestamp())
+    t1 = day1_ts - 600
+    pull_list.save(state / pull_list.NAME, {"org/one": pull_list.Entry(t1, True, ())}, "dev", None)
+    sent: list[str] = []
+    monkeypatch.setattr(
+        _cmd_common,
+        "send",
+        lambda room, alert, *a, **k: sent.append(alert.text),
     )
+    paths = _cmd_common.ClockPaths(tmp_path, config.parent, state, {"PATH": os.defpath})
+    _cmd_clock_jobs.deliver_digest(paths, day1)
+    saved1 = load_progress(state / "digest.json")
+    assert saved1 is not None
+    assert saved1.merges_at == t1
+    assert saved1.last_at == day1_ts
 
-
-def test_bot_links_that_do_not_fit_are_left_out_whole() -> None:
-    listing = waiting_doc(
-        tuple(bot_item(f"owner/project#{number}", "dependabot") for number in range(13, 18))
+    day2 = datetime(2027, 1, 15, 8, 5, tzinfo=UTC)
+    day2_ts = int(day2.timestamp())
+    (state / pull_list.NAME).write_text("{corrupt")
+    drafted_unreadable = draft(
+        DigestSettings("daily", time(8, 0)),
+        saved1,
+        Sources(merges=MergedRepos(0, (), readable=False)),
+        day2,
     )
+    assert drafted_unreadable.pending is not None
+    assert drafted_unreadable.pending.merges_at == t1
 
-    lines = waiting_part(listing, NOW, 1000)
-
-    assert lines[-1] == (
-        "5 updates by dependabot:"
-        " https://github.com/owner/project/pull/13"
-        " https://github.com/owner/project/pull/14"
-        " https://github.com/owner/project/pull/15"
-        " https://github.com/owner/project/pull/16"
-    )
-
-
-def test_the_bot_line_stays_when_the_waiting_list_is_cut() -> None:
-    items: list[dict[str, object]] = [
-        plain_item(f"owner/project#{number}", "2027-01-10T08:00:00Z") for number in range(20, 32)
-    ]
-    items.append(bot_item("owner/project#13", "dependabot", "2027-01-09T08:00:00Z"))
-
-    lines = waiting_part(waiting_doc(items), NOW, 400)
-
-    assert "and 9 more waiting" in lines
-    assert lines[-1] == ("1 update by dependabot: https://github.com/owner/project/pull/13")
-    assert not any(line.startswith("- ") and "owner/project#13" in line for line in lines)
-
-
-def test_a_waiting_list_without_bots_gets_no_bot_line() -> None:
-    listing = waiting_doc(
-        (plain_item("owner/project#12"), plain_item("owner/project#15", "2027-01-12T08:00:00Z"))
-    )
-
-    lines = waiting_part(listing, NOW, 1000)
-
-    assert lines[0] == "Waiting for you:"
-    assert all(line.startswith("- ") for line in lines[1:])
-    assert len(lines) == 3
-
-
-def test_surplus_part_stays_within_budget_alongside_all_other_sections() -> None:
-    done = done_part([f"Done {n} " + "d" * 300 for n in range(40)])
-    surplus = tuple(f"P-{n} Surplus task {n} " + "s" * 100 for n in range(1, 20))
-    queues = {
-        f"o/project-{n:02}": reviewed_merges.Repository(
-            "Pat",
-            "2027-01-01T00:00:00Z",
-            tuple(reviewed_merges.Item(n * 100 + i, "2027-01-01", False) for i in range(1, 15)),
-        )
-        for n in range(6)
-    }
-    sources = Sources(
-        {f"agent-{n:02}": "## Next\n" + "w" * 400 for n in range(10)},
+    pull_list.save(
+        state / pull_list.NAME,
         {
-            f"o/repo-{n:02}": Entry(
-                int(NOW.timestamp()),
-                tuple(Leftover("o/repo", m, "major", True) for m in range(1, 10)),
+            "org/one": pull_list.Entry(
+                day2_ts - 60, True, (make_pull(1, "merged", t1 + 10, repo="org/one"),)
             )
-            for n in range(6)
         },
-        maintainer_label="Pat",
-        merges=queues,
-        tasks=TaskBoard(done, tuple(f"{n}. " + "o" * 300 for n in range(40)), surplus=surplus),
+        "dev",
+        None,
     )
-    pending = draft(SETTINGS, Progress(None, {}), sources, NOW).pending
-    assert pending is not None
-    assert len(pending.text) < 3500
-    sections = pending.text.split("\n\n")
-    surplus_section = [
-        sec for sec in sections if sec.startswith("Tasks started because of a surplus:")
-    ]
-    assert len(surplus_section) == 1
-    lines = surplus_section[0].splitlines()
-    assert lines[1].startswith("- P-1 Surplus task 1")
-    assert lines[-1].startswith("and ") and lines[-1].endswith(" more")
+    _cmd_clock_jobs.deliver_digest(paths, day2)
+    assert "Merged pull requests by the agents: 1" in sent[-1]
+    assert "- one: 1" in sent[-1]
+    saved2 = load_progress(state / "digest.json")
+    assert saved2 is not None
+    assert saved2.merges_at == day2_ts - 60
 
 
-def test_load_settings_accepts_optional_surplus_command(tmp_path: Path) -> None:
-    path = tmp_path / "digest.toml"
-    path.write_text(
-        'room = "digest"\nat = "08:00"\n\n[tasks]\n'
-        'finished_command = ["cmd", "done"]\n'
-        'plan_command = ["cmd", "plan"]\n'
-        'surplus_command = ["cmd", "surplus"]\n'
-        'owner_field = "assignee"\n'
-        'order_field = "rank"\n'
+def test_cli_digest_prints_without_sending_or_storing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    class Fixed(datetime):
+        @classmethod
+        def now(cls, tz: object = None) -> "Fixed":
+            return cls.fromtimestamp(NOW_TS, UTC)
+
+    monkeypatch.setattr(_cmd_common, "datetime", Fixed)
+    config = tmp_path / "cfg/slimemold"
+    state = tmp_path / "state"
+    config.mkdir(parents=True)
+    state.mkdir()
+    (config / "digest.toml").write_text(
+        'room = "daily"\nat = "23:59"\ntext_job = "digest"\nrate_limit_sessions = ["sample"]\n'
     )
-    loaded = load_settings(path, tmp_path)
-    assert loaded is not None and loaded.tasks == TaskSettings(
-        ("cmd", "done"), ("cmd", "plan"), "assignee", "rank", ("cmd", "surplus")
+    make_job_db(
+        state,
+        [
+            (
+                "digest",
+                "succeeded",
+                "succeeded",
+                "Major features delivered\n- Added.",
+                NOW_TS - 60,
+                NOW_TS - 120,
+                "",
+            )
+        ],
     )
-    path.write_text(
-        'room = "digest"\nat = "08:00"\n\n[tasks]\n'
-        'finished_command = ["cmd", "done"]\n'
-        'plan_command = ["cmd", "plan"]\n'
-        "surplus_command = []\n"
-        'owner_field = "assignee"\n'
-        'order_field = "rank"\n'
+    monkeypatch.setattr(_cmd_common, "send", lambda *a, **k: pytest.fail("must not send"))
+    code = cli.main(["digest", "--config", str(config / "digest.toml"), "--state-dir", str(state)])
+    assert code == 0
+    captured = capsys.readouterr()
+    assert "Major features delivered" in captured.out
+    assert "old-key-ignored" in captured.err
+    assert "rate_limit_sessions" in captured.err
+    assert not (state / "digest.json").exists()
+    assert not (state / "digest-tasks.json").exists()
+    assert not (state / "digest-tasks-day").exists()
+
+    pending = Pending("2027-01-15", "daily", "part 1", {}, follow_up="part 2")
+    save_progress(state / "digest.json", Progress(None, {}, pending))
+    assert (
+        cli.main(["digest", "--config", str(config / "digest.toml"), "--state-dir", str(state)])
+        == 0
     )
-    with pytest.raises(ValueError, match="surplus_command"):
-        load_settings(path, tmp_path)
+    assert capsys.readouterr().out.strip() == "part 1\n\npart 2"
+
+
+def test_cli_digest_errors_on_missing_config_bad_flags_and_corrupt_fence(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    missing = tmp_path / "missing.toml"
+    state = tmp_path / "state"
+    state.mkdir()
+    assert cli.main(["digest", "--config", str(missing), "--state-dir", str(state)]) == 1
+    assert "slimemold digest:" in capsys.readouterr().err
+
+    assert cli.main(["digest", "--as-clock", "--state-dir", str(state)]) == 1
+    assert "--as-clock" in capsys.readouterr().err
+
+    cfg = tmp_path / "digest.toml"
+    cfg.write_text('room = "daily"\nat = "08:00"\n')
+    (state / "digest-tasks-day").write_text("bad-date\n")
+    assert cli.main(["digest", "--config", str(cfg), "--state-dir", str(state)]) == 1
+    assert "unreadable digest task day" in capsys.readouterr().err
+
+
+def test_cli_digest_as_clock_reads_service_paths(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    service_home = tmp_path / "svc"
+    config = service_home / ".config/slimemold"
+    state = service_home / ".local/state/slimemold/clock"
+    config.mkdir(parents=True, mode=0o700)
+    state.mkdir(parents=True, mode=0o700)
+    (config / "digest.toml").write_text('room = "daily"\nat = "08:00"\n')
+    (config / "usage.toml").write_text(
+        f'zone = "UTC"\nat = "07:00"\n[roots]\nclaude = {json.dumps(str(tmp_path / "claude"))}\n'
+    )
+    monkeypatch.setattr(service_policy, "service_home", lambda: service_home)
+    monkeypatch.setattr(clock_install, "SYSTEM_AGENTS", tmp_path / "system-agents")
+    monkeypatch.setattr(
+        service_policy,
+        "installed_start_decision",
+        lambda: service_policy.StartDecision("paused", "test pause"),
+    )
+    monkeypatch.setenv("HOME", str(tmp_path / "alt-home"))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "alt-config"))
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "alt-state"))
+    assert cli.main(["digest", "--as-clock"]) == 0
+    out = capsys.readouterr().out
+    assert "Slime Mold," in out
+    assert ": unavailable (paused)" in out

@@ -13,7 +13,6 @@ from slimemold.diagnostics.alerts import lock
 from slimemold.runtime.events import Sink, stamp
 from slimemold.runtime.files import replace_file
 from slimemold.runtime.layout import HOME_KEYS, valid_name
-from slimemold.runtime.store import STORE_ERRORS, named_since
 from slimemold.scheduler.clock_io import (
     CLOCK,
     JSON,
@@ -463,34 +462,3 @@ def recover(
         recovery.note("skipped", reason=str(exc))
     except OSError:
         recovery.note("skipped", reason="recovery lock unavailable")
-
-
-DIGEST_SEEN = "dm-recovery-events"
-
-
-def digest_notices(
-    store: Path, since: int, until: int, seen: Sequence[str]
-) -> tuple[tuple[str, ...], tuple[str, ...]]:
-    after = int(seen[0]) if len(seen) == 1 and re.fullmatch(r"[0-9]{1,18}", seen[0]) else 0
-    try:
-        try:
-            store.stat()
-        except FileNotFoundError:
-            return (), tuple(seen)
-        page = named_since(store, EVENT, since, after=after, until=until)
-    except STORE_ERRORS:
-        return ("Direct-message recovery history unavailable.",), tuple(seen)
-    notices: list[str] = ["Direct-message recovery history is incomplete."] if page.problems else []
-    for row in page.records:
-        body = row.entry.body
-        status, agent, ids = body.get("status"), body.get("target"), body.get("messages")
-        if status not in ("failed", UNKNOWN) or not isinstance(ids, list) or not ids:
-            continue
-        try:
-            message = message_id(ids[0])
-            recipient = name(agent)
-        except ValueError:
-            continue
-        suffix = f" (+{len(ids) - 1} more)" if len(ids) > 1 else ""
-        notices.append(f"Direct-message wake {status}: {recipient}, {message}{suffix}")
-    return tuple(notices), (str(page.last),) if page.last else ()

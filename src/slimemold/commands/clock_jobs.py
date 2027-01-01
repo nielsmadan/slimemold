@@ -1,6 +1,8 @@
+import argparse
 import json
 import sqlite3
 import subprocess
+import sys
 import time
 from collections.abc import Callable, Sequence
 from contextlib import closing
@@ -13,20 +15,19 @@ from uuid import uuid4
 from slimemold.adapters.antigravity import antigravity_ends
 from slimemold.commands import common as _common
 from slimemold.commands import poll_rounds as _poll_rounds
-from slimemold.commands import resource_cli
+from slimemold.commands import resource_cli, usage_cli
 from slimemold.config import recipient_list, service_policy
 from slimemold.config.sync import Settings as SyncSettings
 from slimemold.config.sync import load_settings, parse_settings, rendered_wake_agents
 from slimemold.diagnostics import (
     alert_copies,
     cleanup_store,
-    digest_rate_limits,
-    digest_stalled,
     digest_tasks,
     leftover_alerts,
     leftover_coverage,
     resource_delivery,
     resource_policy,
+    usage_config,
 )
 from slimemold.diagnostics.alerts import (
     BATCH,
@@ -45,17 +46,26 @@ from slimemold.diagnostics.alerts import (
 )
 from slimemold.diagnostics.alerts import lock as alerts_lock
 from slimemold.diagnostics.digest import (
+    MISSING_REASON_NONE,
+    MISSING_REASON_UNREADABLE,
     DigestSettings,
+    JobText,
+    MergedRepos,
     Pending,
     Progress,
     Sources,
+    TaskCounts,
+    TaskSettings,
+    digest_since,
     draft,
     due,
+    job_text_from_row,
     load_progress,
+    merged_repos,
     save_progress,
+    summarize_usage,
 )
 from slimemold.diagnostics.digest import load_settings as load_digest
-from slimemold.diagnostics.digest import read as read_notes
 from slimemold.diagnostics.health import (
     JOBS,
 )
@@ -63,26 +73,22 @@ from slimemold.fleet_cycle import (
     cycle_record,
 )
 from slimemold.jobs import alerts as jobs_alerts
+from slimemold.jobs import store as job_store
 from slimemold.providers import (
     pace,
     pace_config,
-    pace_move,
-    provider_plan,
     provider_record,
 )
 from slimemold.reviews import (
-    reviewed_merges,
-    stale_pulls,
-    updates,
-    waiting,
+    pull_list,
 )
+from slimemold.reviews.poll import load_settings as load_poll
 from slimemold.runtime import child_runs
 from slimemold.runtime.bindings import binding_store
-from slimemold.runtime.events import ATTACHED_IDLE, CYCLE_FORCED, Sink, render, stamp
+from slimemold.runtime.events import ATTACHED_IDLE, CYCLE_FORCED, Sink, printable, render, stamp
 from slimemold.runtime.files import replace_file
 from slimemold.runtime.leftover_sessions import Generation
 from slimemold.runtime.store import (
-    NAME,
     STORE_ERRORS,
     connect,
     contended,
@@ -99,7 +105,6 @@ from slimemold.scheduler.clock_io import (
 )
 from slimemold.scheduler.journal import Journal
 from slimemold.sessions import (
-    attached_idle,
     attached_records,
     launch_retention,
     recorded_sessions,
@@ -194,58 +199,34 @@ def send_digest(paths: _common.ClockPaths, now: datetime) -> None:
         _common.to_stderr(json.dumps(_common.error_event("digest", exc)))
 
 
-def listed_updates(paths: _common.ClockPaths) -> dict[str, updates.Entry]:
+def listed_merges(config_dir: Path, state_dir: Path, since: int, now_ts: int) -> MergedRepos | None:
+    poll_path = config_dir / "poll.toml"
     try:
-        enabled = updates.load_settings(paths.config_home / "slimemold" / updates.NAME)
+        poll_settings = load_poll(poll_path)
     except (OSError, ValueError):
-        return {}
-    return updates.load(paths.state_dir / updates.LIST, enabled) if enabled else {}
-
-
-def listed_merges(
-    paths: _common.ClockPaths,
-) -> tuple[str | None, dict[str, reviewed_merges.Repository]]:
-    try:
-        label = reviewed_merges.load_label(paths.config_home / "slimemold" / reviewed_merges.CONFIG)
-        return label, reviewed_merges.load(paths.state_dir / reviewed_merges.LIST) if label else {}
-    except (OSError, ValueError) as exc:
-        _common.to_stderr(json.dumps(_common.error_event("reviewed-merges", exc)))
-        return None, {}
-
-
-def listed_standing(paths: _common.ClockPaths) -> tuple[stale_pulls.Standing, ...] | None:
-    try:
-        found = _poll_rounds.stale_inputs(
-            paths.config_home / "slimemold/poll.toml", paths.state_dir
-        )
-    except (OSError, ValueError) as exc:
-        _common.to_stderr(json.dumps(_common.error_event("stale-pulls", exc)))
+        return MergedRepos(0, (), readable=False)
+    if poll_settings is None:
         return None
-    if found is None:
-        return ()
-    return stale_pulls.standing(found.settings, found.stored, found.parked, found.quiet_days)
-
-
-def listed_waiting(paths: _common.ClockPaths, now: datetime) -> dict[str, object] | None:
-    config = paths.config_home / "slimemold/poll.toml"
-    return waiting.current(config, paths.state_dir, int(now.timestamp()))
-
-
-def outage_line(paths: _common.ClockPaths, now: datetime) -> str | None:
-    directory = paths.config_home / "slimemold"
     try:
-        record = provider_record.load(directory)
-    except ValueError:
-        return "provider-out.json is unreadable, so no agent can start."
-    outage = provider_plan.outage_summary(record, now.timestamp())
-    try:
-        nightly = pace_move.load(directory).summary()
-    except ValueError:
-        nightly = "The nightly move record is unreadable."
-    return "\n".join(line for line in (outage, nightly) if line) or None
+        stored = pull_list.load(state_dir / pull_list.NAME, poll_settings.dev)
+    except (OSError, ValueError):
+        return MergedRepos(0, (), readable=False)
+    if stored is None:
+        return MergedRepos(0, (), readable=False)
+    return merged_repos(
+        stored,
+        since,
+        now_ts,
+        configured=[repo.slug for repo in poll_settings.repos],
+    )
 
 
-def warn_ignored_digest(config_path: Path, settings: DigestSettings, old: Path) -> None:
+def warn_ignored_digest(
+    config_path: Path,
+    settings: DigestSettings,
+    old: Path,
+    old_tasks: TaskSettings | None = None,
+) -> None:
     if settings.ignored_keys:
         ignored_keys = {
             "event": "digest",
@@ -257,11 +238,23 @@ def warn_ignored_digest(config_path: Path, settings: DigestSettings, old: Path) 
     if settings.tasks and old.exists(follow_symlinks=False):
         ignored = {"event": "digest", "status": "old-task-file-ignored", "file": old.name}
         _common.to_stderr(render(ignored, time.time()))
+    elif old_tasks is not None and old_tasks.ignored_keys:
+        ignored_old = {
+            "event": "digest",
+            "status": "old-key-ignored",
+            "file": old.name,
+            "keys": list(old_tasks.ignored_keys),
+        }
+        _common.to_stderr(render(ignored_old, time.time()))
 
 
-def send_digest_part(paths: _common.ClockPaths, room: str, key: str, text: str) -> bool:
+def send_digest_part(
+    paths: _common.ClockPaths, room: str, key: str, text: str, *, markdown: bool = False
+) -> bool:
     try:
-        _common.send(room, Alert(key, text, 0), paths.env, command=paths.alert_command)
+        _common.send(
+            room, Alert(key, text, 0), paths.env, command=paths.alert_command, markdown=markdown
+        )
     except Retained as exc:
         kept = {"event": "digest", "status": exc.status, "key": key, "error": str(exc)}
         _common.to_stderr(render(kept, time.time()))
@@ -269,33 +262,89 @@ def send_digest_part(paths: _common.ClockPaths, room: str, key: str, text: str) 
     return True
 
 
-def _digest_history_notices(
-    paths: _common.ClockPaths, progress: Progress | None, now: datetime
-) -> tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...], tuple[str, ...]]:
-    now_seconds = int(now.timestamp())
-    since = now_seconds - _common.RETENTION
-    seen = progress.seen.get(dm_recovery.DIGEST_SEEN, ()) if progress else ()
-    recovery_notices, recovery_seen = dm_recovery.digest_notices(
-        paths.state_dir / NAME, since, now_seconds, seen
+def latest_job_text(state_dir: Path, job: str, since: int, now_ts: int) -> JobText:
+    try:
+        row = job_store.latest_shared_run_summary(state_dir, job, since, now_ts)
+    except FileNotFoundError:
+        return JobText(problem=MISSING_REASON_NONE)
+    except (OSError, ValueError, sqlite3.Error):
+        return JobText(problem=MISSING_REASON_UNREADABLE)
+    return job_text_from_row(row)
+
+
+def digest_sources(  # noqa: PLR0913
+    paths: _common.ClockPaths,
+    config_path: Path,
+    settings: DigestSettings,
+    progress: Progress | None,
+    now: datetime,
+    *,
+    reserved: str | None,
+    write_tasks: bool,
+    as_clock: bool = False,
+) -> Sources:
+    config_dir = config_path.parent
+    today = f"{now:%Y-%m-%d}"
+    now_ts = int(now.timestamp())
+    since = digest_since(progress, now)
+    merges_since = (
+        progress.merges_at if progress is not None and progress.merges_at is not None else since
     )
-    att_seen = progress.seen.get(attached_idle.DIGEST_SEEN, ()) if progress else ()
-    attached_notices, attached_seen = attached_idle.digest_notices(
-        paths.state_dir / NAME, since, now_seconds, att_seen
+    memory = paths.state_dir / digest_tasks.STATE
+    old = config_dir / digest_tasks.CONFIG
+    old_tasks: TaskSettings | None = None
+    task_source: TaskSettings | None = settings.tasks
+    tasks_unreadable = False
+    if task_source is None:
+        try:
+            old_tasks = digest_tasks.settings(old)
+        except (OSError, ValueError, UnicodeDecodeError, RecursionError):
+            tasks_unreadable = True
+        else:
+            task_source = old_tasks
+    if tasks_unreadable:
+        tasks: TaskCounts | None = TaskCounts(0, readable=False)
+    elif task_source is None:
+        tasks = None
+    else:
+        tasks = digest_tasks.prepare(
+            task_source,
+            memory,
+            paths.env,
+            today,
+            initialized=reserved is not None,
+            write=write_tasks,
+        )
+    warn_ignored_digest(config_path, settings, old, old_tasks)
+    merges = listed_merges(config_dir, paths.state_dir, merges_since, now_ts)
+    job_text = (
+        latest_job_text(paths.state_dir, settings.text_job, since, now_ts)
+        if settings.text_job is not None
+        else None
     )
-    return recovery_notices, recovery_seen, attached_notices, attached_seen
+    usage_doc, incomplete_days = usage_cli.read_report(
+        config_dir / usage_config.CONFIG,
+        paths.state_dir,
+        home=paths.home,
+        now=now,
+        as_clock=as_clock,
+    )
+    usage = summarize_usage(usage_doc, now=now, incomplete_days=incomplete_days)
+    return Sources(tasks=tasks, merges=merges, job_text=job_text, usage=usage)
 
 
 def deliver_digest(paths: _common.ClockPaths, now: datetime) -> None:
+    aware_now = now if now.tzinfo is not None else now.astimezone()
     state = paths.state_dir / "digest.json"
     config_path = paths.config_home / "slimemold/digest.toml"
-    settings = load_digest(config_path, paths.home)
+    settings = load_digest(config_path)
     if settings is None:
         state.unlink(missing_ok=True)
         return
     progress = load_progress(state)
     memory = paths.state_dir / digest_tasks.STATE
     fence = paths.state_dir / digest_tasks.DAY
-    today = f"{now:%Y-%m-%d}"
+    today = f"{aware_now:%Y-%m-%d}"
     try:
         reserved = digest_tasks.reserved_day(fence)
     except (OSError, ValueError):
@@ -307,55 +356,20 @@ def deliver_digest(paths: _common.ClockPaths, now: datetime) -> None:
     if progress is None or progress.pending is None:
         if reserved and reserved >= today and (progress is None or progress.sent != today):
             return
-        building = due(settings, progress or Progress(None, {}), now)
-        old = paths.config_home / "slimemold" / digest_tasks.CONFIG
-        if building:
-            warn_ignored_digest(config_path, settings, old)
-        tasks = digest_tasks.prepare(
-            settings.tasks or old,
-            memory,
-            paths.env,
-            today if building else None,
-            initialized=reserved is not None,
-        )
-        label, merges = listed_merges(paths) if building else (None, {})
-        recovery_notices, recovery_seen, attached_notices, attached_seen = (
-            _digest_history_notices(paths, progress, now) if building else ((), (), (), ())
-        )
-        drafted = draft(
-            settings,
-            progress,
-            Sources(
-                {name: read_notes(file) for name, file in settings.next},
-                listed_updates(paths),
-                label,
-                merges,
-                tasks,
-                rate_limited=(
-                    digest_rate_limits.observe(settings.rate_limit_sessions, paths.env)
-                    if building and settings.rate_limit_sessions
-                    else ()
-                ),
-                standing=listed_standing(paths) if building else (),
-                waiting=listed_waiting(paths, now) if building else None,
-                outage=outage_line(paths, now) if building else None,
-                recovery_notices=recovery_notices,
-                recovery_seen=recovery_seen,
-                attached_notices=attached_notices,
-                attached_seen=attached_seen,
-                stalled=(
-                    digest_stalled.listed(
-                        paths.config_home / "slimemold",
-                        paths.state_dir,
-                        paths.env,
-                        now,
-                    )
-                    if building
-                    else ()
-                ),
-            ),
-            now,
-        )
+        if due(settings, progress or Progress(None, {}), aware_now):
+            sources = digest_sources(
+                paths,
+                config_path,
+                settings,
+                progress,
+                aware_now,
+                reserved=reserved,
+                write_tasks=True,
+                as_clock=True,
+            )
+            drafted = draft(settings, progress, sources, aware_now)
+        else:
+            drafted = progress or Progress(None, {})
         if drafted != progress:
             save_progress(state, drafted)
         progress = drafted
@@ -369,7 +383,7 @@ def deliver_digest(paths: _common.ClockPaths, now: datetime) -> None:
     ):
         replace_file(fence, through + "\n", durable=True)
     key = f"slimemold-digest-{pending.date}{pending.key_suffix}"
-    delivered = send_digest_part(paths, pending.room, key, pending.text)
+    delivered = send_digest_part(paths, pending.room, key, pending.text, markdown=pending.markdown)
     if pending.follow_up is not None:
         follow_up = Pending(
             pending.date,
@@ -378,10 +392,18 @@ def deliver_digest(paths: _common.ClockPaths, now: datetime) -> None:
             pending.seen,
             pending.task_batch,
             key_suffix="-report",
+            markdown=pending.markdown,
+            drafted_at=pending.drafted_at,
+            merges_at=pending.merges_at,
         )
-        save_progress(state, Progress(progress.sent, progress.seen, follow_up))
+        save_progress(
+            state,
+            Progress(progress.sent, progress.seen, follow_up, progress.last_at, progress.merges_at),
+        )
         key = f"slimemold-digest-{pending.date}-report"
-        delivered = send_digest_part(paths, pending.room, key, pending.follow_up)
+        delivered = send_digest_part(
+            paths, pending.room, key, pending.follow_up, markdown=pending.markdown
+        )
     if pending.task_batch and not digest_tasks.settle(
         memory, pending.task_batch, delivered=delivered
     ):
@@ -389,7 +411,84 @@ def deliver_digest(paths: _common.ClockPaths, now: datetime) -> None:
             json.dumps({"event": "digest", "status": "task-memory-unreadable", "key": key})
         )
     reported = pending.seen if delivered else progress.seen
-    save_progress(state, Progress(today, reported))
+    last_at = (
+        pending.drafted_at
+        if delivered and pending.drafted_at is not None
+        else int(aware_now.timestamp())
+        if delivered
+        else progress.last_at
+    )
+    merges_at = pending.merges_at if delivered else progress.merges_at
+    save_progress(state, Progress(today, reported, last_at=last_at, merges_at=merges_at))
+
+
+def preview_digest(
+    paths: _common.ClockPaths,
+    config_path: Path,
+    now: datetime,
+    *,
+    as_clock: bool = False,
+) -> str:
+    aware_now = now if now.tzinfo is not None else now.astimezone()
+    settings = load_digest(config_path)
+    if settings is None:
+        raise ValueError(f"the daily digest is off: {config_path} does not exist")
+    progress = load_progress(paths.state_dir / "digest.json")
+    if progress is not None and progress.pending is not None:
+        pending = progress.pending
+        if pending.follow_up is not None:
+            return f"{pending.text}\n\n{pending.follow_up}"
+        return pending.text
+    fence = paths.state_dir / digest_tasks.DAY
+    try:
+        reserved = digest_tasks.reserved_day(fence)
+    except (OSError, ValueError):
+        raise ValueError(
+            "unreadable digest task day; restore it before building a digest"
+        ) from None
+    sources = digest_sources(
+        paths,
+        config_path,
+        settings,
+        progress,
+        aware_now,
+        reserved=reserved,
+        write_tasks=False,
+        as_clock=as_clock,
+    )
+    drafted = draft(settings, progress, sources, aware_now, force=True)
+    assert drafted.pending is not None  # noqa: S101
+    return drafted.pending.text
+
+
+def add_digest(commands: "argparse._SubParsersAction[argparse.ArgumentParser]") -> None:
+    parser = commands.add_parser(
+        "digest", help="print the next daily digest without sending or storing anything"
+    )
+    parser.add_argument(
+        "--as-clock",
+        action="store_true",
+        help="read the clock's config, policy and state (cannot be combined with --config or --state-dir)",
+    )
+    parser.add_argument(
+        "--config",
+        type=Path,
+        help="digest config; sibling poll.toml, usage.toml and digest-tasks.toml are read beside it (interactive only)",
+    )
+    parser.add_argument("--state-dir", type=Path, help="clock state directory (interactive only)")
+
+
+def run_digest(args: argparse.Namespace) -> int:
+    try:
+        paths = _common.clock_paths(args)
+        if args.as_clock:
+            paths = _common.service_paths(paths)
+        config = args.config or paths.config_home / "slimemold/digest.toml"
+        print(preview_digest(paths, config, _common.datetime.now(), as_clock=args.as_clock))
+    except (OSError, ValueError, RuntimeError) as exc:
+        print(f"slimemold digest: {printable(exc)}", file=sys.stderr)
+        return 1
+    return 0
 
 
 def deliver_close_nudges(paths: _common.ClockPaths) -> None:

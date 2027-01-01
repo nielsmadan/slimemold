@@ -191,39 +191,6 @@ def days_quiet(found: Entry, item: Item) -> int:
     return max(0, (found.read_at or 0) - item.updated_at) // DAY
 
 
-@dataclass(frozen=True)
-class Standing:
-    repo: str
-    number: int
-    days: int
-    agent: str | None
-    read_at: int
-    reason: str | None = None
-
-
-def standing(
-    settings: Settings, stored: Mapping[str, Entry], held: Store, quiet_days: int
-) -> tuple[Standing, ...]:
-    rows: list[tuple[bool, int, Standing]] = []
-    for repo in settings.repos:
-        found = stored.get(repo.slug, Entry(None, False, ()))
-        for item in found.pulls:
-            parked = find(held, repo.slug, item.number)
-            if item.state in OPEN and (parked or stale(quiet_days, found, item, parked)):
-                row = Standing(
-                    repo.slug,
-                    item.number,
-                    days_quiet(found, item),
-                    item.agent,
-                    found.read_at or 0,
-                    None if parked is None else parked.reason,
-                )
-                rows.append((parked is not None, item.updated_at, row))
-    return tuple(
-        row for *_, row in sorted(rows, key=lambda r: (r[0], r[1], r[2].repo, r[2].number))
-    )
-
-
 def facts(*, rule: Path, store: Path) -> tuple[Facts, list[str]]:
     try:
         days = load_quiet_days(rule)
