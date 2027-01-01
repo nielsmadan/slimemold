@@ -40,7 +40,10 @@ You can set any of these paths in `[antigravity_spore]`:
   `native_image` for a script or an entry that execs another image.
 - With `wrapper_dir`, Python runs the ack-capable `fleet-antigravity` wrapper. It must resolve
   to `launcher_source`, which defaults to `../fleet/launch` relative to the wrapper directory.
-  See [Antigravity worker wrappers](launcher.md#antigravity-worker-wrappers).
+  For an unsandboxed wrapper, the observer looks up `agy` with `wrapper_dir` first on PATH.
+  If the wrapper calls `slimemold.launch`, make sure its `path_first` and `path_last` select
+  the same `agy`, or pin `native_image` to the final executable. See
+  [Antigravity worker wrappers](launcher.md#antigravity-worker-wrappers).
 
 An Antigravity profile selected for sandboxing uses the managed launcher in the installed runtime.
 The observer still verifies the injected Python stage and the configured native image in the same

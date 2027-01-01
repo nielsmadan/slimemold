@@ -511,6 +511,31 @@ def native_site(tmp_path: Path, runtime: Path, monkeypatch: pytest.MonkeyPatch) 
     return Site(tmp_path.resolve(), runtime, monkeypatch)
 
 
+@pytest.mark.parametrize("explicit", [True, False], ids=["configured", "account-default"])
+def test_legacy_wrapper_uses_its_own_agy_despite_launcher_path_first(
+    native_site: Site,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    explicit: bool,
+) -> None:
+    site = native_site
+    home = site.app.parent
+    monkeypatch.setenv("HOME", str(home))
+    competing = home / "other"
+    competing.mkdir()
+    (competing / "agy").symlink_to("/usr/bin/false")
+    launcher_file = home / ".config/slimemold/launcher.toml"
+    launcher_file.parent.mkdir(parents=True)
+    launcher_file.write_text(f'path_first = ["{competing}"]\n[claude]\nhome = "{site.app}"\n')
+    launcher_file.chmod(0o600)
+    if explicit:
+        site.config.write_text(f'launcher_file = "{launcher_file}"\n' + site.config.read_text())
+
+    assert cli.main(["spore", "start", site.dispatch(capsys)]) == 0
+    assert json.loads(capsys.readouterr().out)["state"] == "waiting"
+    assert len(site.launches) == 1
+
+
 @pytest.mark.parametrize(
     ("fault", "error"),
     [

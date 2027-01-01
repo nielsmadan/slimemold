@@ -152,7 +152,10 @@ def native_observer(  # noqa: PLR0913, PLR0917
     path = os.pathsep.join(part for part in env["PATH"].split(os.pathsep) if os.path.isabs(part))
     if wrapper_dir is not None:
         path = os.pathsep.join((str(wrapper_dir), path))
-    native = native_image(config, file.search_path(path) if file else path)
+    search = path
+    if file is not None and (worker is not None or wrapper_dir is None):
+        search = file.search_path(path)
+    native = native_image(config, search)
     return OriginObserver(
         directory,
         cwd,
