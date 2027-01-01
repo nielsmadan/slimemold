@@ -418,7 +418,9 @@ slimemold clock plist: wrote /Users/you/first-fleet/org.example.slimemold-clock.
 The warning on standard error is expected because your preview files belong to you. Notice
 `ProcessType` is set to `Interactive` (without it, `launchd` throttles CPU and disk I/O for the
 clock and every command it runs, which can cause `list timeout` in run history on a busy machine),
-and `ExitTimeOut` is `drain_limit_secs + 30` (`330`, since `drain_limit_secs` defaults to `300`).
+and the plist requests an `ExitTimeOut` of `drain_limit_secs + 30` seconds (330 by default).
+`launchd` can set a shorter timeout. On macOS 27.3, `launchctl print` reported
+`exit timeout = 60` for this 330-second request. Check the loaded value before planning a stop.
 
 The label must end in `.slimemold-clock` or `.slimemold-tick`. Slime Mold scans
 `~/Library/LaunchAgents` and `/Library/LaunchAgents` for those endings; keeping more than one
@@ -481,7 +483,7 @@ When no supervisor is running (as in this trial), it prints:
 With the service loaded (not run here), also check:
 
 - `launchctl print gui/$(id -u)/org.example.slimemold-clock` for `launchd` state, PID, and
-  `ExitTimeOut`;
+  the effective timeout in seconds (look for `exit timeout`);
 - `slimemold health --json` (adds the `supervisor` object and reports `startup_error`,
   `config_error`, `conflict_error`, and `held_lanes`) and `slimemold selfcheck --json`;
 - logs in `log_dir` (default `~/Library/Logs/slimemold`): rotating logs (1 MiB, keeping `.1`,
@@ -492,15 +494,23 @@ With the service loaded (not run here), also check:
 
 ### Take it away again (not run here)
 
+Before a planned stop or reload, check `active` in `slimemold clock status --json`. If a long
+timed step is running, let it finish first. This check is a snapshot. Another step can start
+before you stop the clock.
+
 ```sh
 launchctl bootout gui/$(id -u)/org.example.slimemold-clock
 sudo rm /Library/LaunchAgents/org.example.slimemold-clock.plist
 ```
 
-Stopping the supervisor with `bootout` enters a clean drain: it stops `waiting` immediately, starts
-nothing new, and lets running timed steps finish within `drain_limit_secs`. It leaves detached
-Bellhop/tmux agent sessions untouched. Remove `/etc/slimemold/clock-service.toml` too if you no
-longer want the config.
+On `SIGTERM` the supervisor stops `waiting`, starts nothing new and gives running timed steps
+up to `drain_limit_secs` to finish, subject to each step’s own timeout. When `launchd` stops the
+clock (for example during `bootout`, logout or shutdown), it can kill the supervisor before
+that time runs out and interrupt a step. An automatic upgrade or runtime configuration change
+starts the drain inside the supervisor, so the `launchd` stop timeout does not apply to it.
+
+The supervisor leaves detached Bellhop/tmux agent sessions untouched. Remove
+`/etc/slimemold/clock-service.toml` too if you no longer want the config.
 
 ## 5. See what the clock did, and when an agent did not start
 
@@ -655,7 +665,7 @@ with one hard link, owned by `root` or the protected installation owner). Unknow
 | `alert_command` | unset | Absolute executable path exported as `SLIMEMOLD_ALERT_COMMAND` |
 | `log_dir` | `"~/Library/Logs/slimemold"` | Rotating logs (1 MiB × 3 backups); plist-baked (reload plist on change) |
 | `session_type` | `"Background"` | `Aqua`, `Background`, `LoginWindow`, `StandardIO`, or `System`; plist-baked |
-| `drain_limit_secs` | `300` | Seconds to let active timed steps finish on upgrade, config change, or `SIGTERM`; plist sets `ExitTimeOut = drain_limit_secs + 30` |
+| `drain_limit_secs` | `300` | Maximum seconds for running steps to finish on upgrade, config change or `SIGTERM`. A stop by `launchd` can cut this short. |
 | `replaces` | `[]` | Extra `launchd` labels treated as conflicts if loaded alongside the service |
 | `[injector]` | unset | Optional secret injector (`command`, `store`, `store_variable`, `forbidden_stores`, `forbid_caller_store`, `[injector.env]`) |
 | `[jobs.tick]` | `interval_secs = 300`, `timeout_secs = 1800` | Runs `tick` then `nudge` sequentially; also wakes on pause-marker change |
