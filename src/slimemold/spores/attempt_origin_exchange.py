@@ -1,4 +1,5 @@
 import sqlite3
+import subprocess
 import time
 from abc import ABC, abstractmethod
 from collections.abc import Callable
@@ -9,6 +10,7 @@ from uuid import uuid4
 
 from slimemold.adapters.antigravity import agy_transcript
 from slimemold.adapters.antigravity.agy_transcript import Cursor
+from slimemold.scheduler.clock_io import JSON, ServiceError
 from slimemold.spores import attempt_origin
 from slimemold.spores.attempt_finish import Task
 from slimemold.spores.attempt_observed import Call, Controller, observed_receipt, send_command
@@ -17,8 +19,10 @@ from slimemold.spores.dispatch import checked_id, table_exists, transaction
 from slimemold.spores.retirement_record import require_not_retired
 
 EXCHANGE_SECONDS = 60
+ACTIVITY_SECONDS = 2.0
 RECHECK_SECONDS = 8
 MAX_REPORT_BYTES = 16 * 1024
+ReplyState = Literal["waiting", "failed", "busy"]
 
 
 @dataclass(frozen=True)
@@ -138,7 +142,7 @@ class OriginExchange[R](ABC):
     def parse(self, payload: str) -> str: ...
 
     @abstractmethod
-    def reply(self, state: Literal["waiting", "failed"], detail: str, report: str | None) -> R: ...
+    def reply(self, state: ReplyState, detail: str, report: str | None) -> R: ...
 
     @abstractmethod
     def stamped(self, result: R, challenge: str) -> R: ...
@@ -151,6 +155,9 @@ class OriginExchange[R](ABC):
 
     @abstractmethod
     def resolve(self, state: State, deadline: int) -> R: ...
+
+    @abstractmethod
+    def require_startable(self, db: sqlite3.Connection, original: Ready) -> None: ...
 
     def _waiting(self, detail: str) -> R:
         return self.reply("waiting", detail, None)
@@ -313,16 +320,13 @@ class OriginExchange[R](ABC):
             reject_report(db, self.table, current.ready.task, detail)
             return self.reply("failed", detail, current.report)
 
-    def _begin(self, attempt: str, lead: str, *, retry: str | None) -> State:
-        with transaction(self.directory, initialize=False) as db:
-            original = ready(db, attempt, lead, self.action)
-            require_not_retired(db, attempt)
-            state = self.saved(db, original)
-            now = self.clock()
-            if retry is None:
-                return state or self._start(db, original, now)
-            if state is not None and retry == state.previous_challenge:
-                return state
+    def _load(
+        self, db: sqlite3.Connection, attempt: str, lead: str, retry: str | None
+    ) -> tuple[Ready, State | None]:
+        original = ready(db, attempt, lead, self.action)
+        require_not_retired(db, attempt)
+        state = self.saved(db, original)
+        if retry is not None and (state is None or retry != state.previous_challenge):
             if state is None or (state.settled is not None and not self.replaces_settled):
                 raise ValueError(f"retry requires an unfinished existing {self.action} exchange")
             if retry != state.exchange.challenge:
@@ -331,16 +335,60 @@ class OriginExchange[R](ABC):
                 state.settled is None
                 and state.exchange.failure is None
                 and state.rejection is None
-                and now < state.deadline
+                and self.clock() < state.deadline
             ):
                 raise ValueError(f"retry requires a failed or expired {self.action} exchange")
-            return self._start(db, original, now, previous=retry)
+            state = None
+        if state is None:
+            self.require_startable(db, original)
+        return original, state
 
-    def step(self, attempt: str, lead: str, *, retry: str | None = None) -> R:
+    def _activity(self, original: Ready) -> JSON:
+        native = Controller(self.directory, self.app_home, self.call, self.clock)
+        try:
+            row = native.original_session(
+                original.origin, original.cursor.path, self.clock() + ACTIVITY_SECONDS
+            )
+        except (OSError, ValueError, TypeError, KeyError, ServiceError, subprocess.SubprocessError):
+            return {}
+        return row or {}
+
+    def _begin(self, original: Ready, retry: str | None) -> State:
+        task = original.task
+        with transaction(self.directory, initialize=False) as db:
+            current, state = self._load(db, task.attempt_id, task.lead, retry)
+            if current != original:
+                raise ValueError(f"original {self.action} state changed; retry")
+            return state or self._start(db, original, self.clock(), previous=retry)
+
+    def step(
+        self,
+        attempt: str,
+        lead: str,
+        *,
+        retry: str | None = None,
+        warn: Callable[[str], None] | None = None,
+    ) -> R:
         checked_id(attempt, "attempt ID")
         if retry is not None:
             checked_id(retry, f"{self.action} challenge")
-        state = self._begin(attempt, lead, retry=retry)
+        with transaction(self.directory, initialize=False, read_only=True) as db:
+            original, state = self._load(db, attempt, lead, retry)
+        if state is None:
+            activity = self._activity(original)
+            phase, observed = activity.get("phase"), activity.get("observedAt")
+            if phase in ("working", "compacting", "permission", "waiting"):
+                when = f" at {observed}" if isinstance(observed, str) and observed else ""
+                return self.reply(
+                    "busy",
+                    f"Worker is busy (reported {phase}{when}). "
+                    "If the worker is already idle, send it one message asking for a one-line reply "
+                    "to record a fresh Stop. Run the same command once the worker is idle.",
+                    None,
+                )
+            if phase != "idle" and warn is not None:
+                warn("Continuing because HooklineSinker could not confirm the worker's activity.")
+            state = self._begin(original, retry)
         return self.stamped(self._advance(state), state.exchange.challenge)
 
     def _advance(self, state: State) -> R:

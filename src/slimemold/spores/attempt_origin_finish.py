@@ -26,7 +26,7 @@ from slimemold.spores.attempt_finish import (
     verify_evidence,
 )
 from slimemold.spores.attempt_origin_acceptance import prior_acceptance, save_acceptance
-from slimemold.spores.attempt_origin_exchange import ObservedReport, Ready, State
+from slimemold.spores.attempt_origin_exchange import ObservedReport, Ready, ReplyState, State
 from slimemold.spores.attempt_pulls import DROPPED, closed
 from slimemold.spores.dispatch import checked_id, transaction
 
@@ -128,7 +128,7 @@ def decode_report(text: str) -> FinishReport:
 
 @dataclass(frozen=True)
 class Result:
-    state: Literal["waiting", "finished", "failed"]
+    state: ReplyState | Literal["finished"]
     detail: str
     receipt: str | None = None
     report: FinishReport | None = None
@@ -168,6 +168,9 @@ class FinishController(attempt_origin_exchange.OriginExchange[Result]):
     settled_column = "receipt"
     replaces_settled = False
 
+    def require_startable(self, db: sqlite3.Connection, original: Ready) -> None:
+        pass
+
     def body(self, original: Ready, challenge: str) -> str:
         attempt = original.task.attempt_id
         return (
@@ -182,7 +185,7 @@ class FinishController(attempt_origin_exchange.OriginExchange[Result]):
     def parse(self, payload: str) -> str:
         return encode_report(decode_report(payload))
 
-    def reply(self, state: Literal["waiting", "failed"], detail: str, report: str | None) -> Result:
+    def reply(self, state: ReplyState, detail: str, report: str | None) -> Result:
         return Result(state, detail, report=decode_report(report) if report else None)
 
     def stamped(self, result: Result, challenge: str) -> Result:

@@ -599,8 +599,8 @@ Before running `slimemold sync` with this example, create the repository folders
   a dispatched worker claim the pull request.
 - There is no command to unclaim a pull request. Manual repair on a shared repository must update
   both `dispatch.sqlite3` and `claims.json`.
-- For Antigravity workers, the lead runs `slimemold spore claim --attempt ATTEMPT` (with optional
-  `--retry CHALLENGE`). See [origin-handoff.md](../origin-handoff.md#configured-code-task).
+- For Antigravity workers, the lead runs `slimemold spore claim --attempt ATTEMPT`. When it reports
+  `busy`, repeat the same command once the worker is idle. See the [configured code task](../origin-handoff.md#configured-code-task).
 
 ### Ending, closing and automatic cleanup
 
@@ -615,6 +615,11 @@ Before running `slimemold sync` with this example, create the repository folders
   Mismatches print:
   `report does not match the task's completion evidence: <details>` naming each missing, extra or
   changed outcome or key (`accepted '...', reported '...'`).
+- **Antigravity finish:** the lead runs `slimemold spore finish --attempt ATTEMPT`. When it reports
+  `busy`, the reason includes the phase's last observation time when available. This also applies
+  to `claim --attempt`. If the worker is already idle, send it one message asking for a one-line
+  reply to record a fresh Stop. Run the same command once the worker is idle. See
+  [busy workers](../origin-handoff.md#busy-workers).
 - **Close states and diagnostics:** while `spore close` is `requested`, both `spore close` and
   `spore retire` read Hooklinesinker once and print one line on stderr if there is no record, if a
   report has problems or cannot be read, or (for Claude and Pi) what it is waiting on (active turn,
@@ -764,9 +769,9 @@ Each entry has `project`, `task`, `receipt`, `attempt`, `session`, `caller`
 | `slimemold dispatch --project P --task T (--level L \| --profile N) [--priority normal\|high] --brief FILE [--state-dir DIR]` | `0` recorded, `1` refused/error, `3` deferred (all out/full or at `slow`/`stop`) | writes `dispatch.sqlite3` |
 | `slimemold spore start [--wait] RECEIPT` | `0` `ready`, `waiting` (without `--wait`), or `paused`; `1` `failed`, `unavailable`, or unread without `--wait`; `3` unread past grace with `--wait` | holds leave attempt retryable |
 | `slimemold spore answer ATTEMPT CHALLENGE` | `0` answered (`waiting` or `ready`), nonzero invalid/failed | run from spore session |
-| `slimemold spore claim URL` (or `--attempt ATTEMPT [--retry CHALLENGE]`) | `0` claimed or `already-claimed`, nonzero refused | code tasks |
+| `slimemold spore claim URL` (or `--attempt ATTEMPT [--retry CHALLENGE]`) | `0` `claimed`, `already-claimed` or `waiting`, `1` refused/error, `3` `busy` | code tasks |
 | `slimemold spore accept ATTEMPT (--merged URL \| --diagnosed ID RESULT SOURCE)` | `0` recorded/replayed, nonzero refused | lead bound session |
-| `slimemold spore finish (--dropped DECISION \| --diagnosed ID RESULT \| --merged URL SHA) --summary TEXT` (or `--attempt ATTEMPT [--retry CHALLENGE]`) | `0` receipt printed, nonzero mismatch/refused | worker session (first form) or Antigravity lead (second form) |
+| `slimemold spore finish (--dropped DECISION \| --diagnosed ID RESULT \| --merged URL SHA) --summary TEXT` (or `--attempt ATTEMPT [--retry CHALLENGE]`) | `0` receipt printed or `waiting`, `1` mismatch/refused, `3` `busy` | worker session (first form) or Antigravity lead (second form) |
 | `slimemold spore drop ATTEMPT --reason TEXT` | `0` decision ID printed, nonzero refused | lead bound session |
 | `slimemold spore close FINISH_RECEIPT` | `0` state printed, nonzero refused | lead bound session |
 | `slimemold spore retire ATTEMPT_ID` | `0` state printed, nonzero refused/error | lead bound session |

@@ -360,6 +360,7 @@ class Site:
         monkeypatch.setattr(
             attempt_origin_shutdown, "request_quit", lambda *_, **__: pytest.fail("sent input")
         )
+        self.activity = {"event": "PreInvocation", "phase": "working"}
         assert cli.main(args) == 0
         pending = json.loads(capsys.readouterr().out)
         assert (pending["state"], pending["queued"], pending["processes"]) == (
@@ -803,6 +804,7 @@ def test_lead_can_finish_only_after_rechecking_the_staged_original_report(
 ) -> None:
     site = Site(tmp_path.resolve(), runtime, monkeypatch)
     attempt = site.start_ready(capsys)
+    site.activity = {"event": "Stop", "phase": "idle"}
     site.config.unlink()
     site.new_exchange()
     finish = ["spore", "finish", "--attempt", attempt]
