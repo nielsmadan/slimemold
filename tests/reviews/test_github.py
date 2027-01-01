@@ -126,12 +126,12 @@ def test_fetch_asks_for_one_repo_and_reads_its_state() -> None:
     assert "files(" not in str(sent[0][0]["query"])
 
 
-def test_fetch_reads_no_update_fields_even_when_an_answer_carries_them() -> None:
+def test_fetch_reads_auto_merge_and_no_other_update_fields() -> None:
     def send(body: bytes, token: str) -> bytes:
         return changed(lambda reply: node(reply).update(UPDATE))
 
     (found,) = github.fetch("owner/name", "secret", send).pulls
-    assert (found.title, found.auto_merge, found.paths) == ("", False, ())
+    assert (found.title, found.auto_merge, found.paths) == ("", True, ())
 
 
 UPDATE = {

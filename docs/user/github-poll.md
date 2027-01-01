@@ -145,7 +145,7 @@ and task rules) — see
 
 When `slimemold poll --apply` sends findings, it delivers Callboard direct messages from the clock:
 
-- **Pull request findings** (`red`, `conflict`, `changes`, `merged`, `review`, `commit-identity`,
+- **Pull request findings** (`red`, `conflict`, `changes`, `approved`, `merged`, `review`, `commit-identity`,
   `unclaimed`) are grouped into one DM per agent per run (up to 15 lines; the rest follow on the
   next run):
 
@@ -154,6 +154,7 @@ When `slimemold poll --apply` sends findings, it delivers Callboard direct messa
   - owner/garden#12 has failed checks: https://github.com/owner/garden/pull/12
   - owner/garden#13 conflicts with its base branch: https://github.com/owner/garden/pull/13
   - owner/garden#14 has a review asking for changes: https://github.com/owner/garden/pull/14
+  - owner/garden#15 was approved by the maintainer and no check is failing or pending; merge head eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee: https://github.com/owner/garden/pull/15
   - owner/garden#11 was merged: https://github.com/owner/garden/pull/11
   ```
 
@@ -173,7 +174,8 @@ When `slimemold poll --apply` sends findings, it delivers Callboard direct messa
   ```
 
 Each finding fires once per event: `red` once per head commit, `conflict` each time a conflict
-begins, `changes` once per review, `red-main` once per failing commit, and `merged` once per merge.
+begins, `changes` once per review, `approved` once per approved head commit (delivered head SHAs
+are kept in `poll-approved.json`), `red-main` once per failing commit, and `merged` once per merge.
 The first `--apply` run with no saved `poll.json` remembers what is already true and sends nothing;
 the preview leaves past merges out.
 
@@ -204,7 +206,7 @@ Each repository in `poll.toml` names either one `lead` or a shared list of `owne
 
 Because every agent opens pull requests as `dev`, a shared repository needs a **claim** to know who
 opened a pull request. Until someone claims it, `slimemold poll` prints `unclaimed` with no
-recipient (and holds `review`, `changes`, `red`, `conflict` and `commit-identity` findings):
+recipient (and holds `review`, `changes`, `approved`, `red`, `conflict` and `commit-identity` findings):
 
 ```json
 {"event": "poll", "status": "preview", "kind": "unclaimed", "repo": "owner/garden", "number": 16, "to": [], "alert": null, "trigger": "poll:owner/garden#16:unclaimed:aaaa...", "at": 1798744271}
@@ -303,7 +305,7 @@ Removing `poll.toml` turns the poll off (`slimemold poll` prints `"status": "dis
 State files under `~/.local/state/slimemold/clock/` (`poll.json`, `poll-cancelled.json`,
 `claims.json`, `pulls.json`, `parked.json`, `poll-red-reminders.json`, `poll-stale.json`,
 `poll-workflows.json`, `poll-updates.json`, `poll-workers.json`, `poll-identity.json`,
-`reviewed-merges.json`) remain in place if you turn the poll back on later.
+`poll-approved.json`, `reviewed-merges.json`) remain in place if you turn the poll back on later.
 
 ## In full
 
@@ -369,6 +371,7 @@ updates. One line of JSON is printed per finding (`kind`, `repo`, `number`, `to`
 | --- | --- | --- | --- |
 | `review` | `steward` repo: open, non-draft, checks not failed, no approval or change request from `review` on head | head commit | one allowed reviewer in rotation (same one for later commits) |
 | `changes` | `review` or `maintainer` asked for changes on head | review | the PR's agent |
+| `approved` | open, non-draft PR; `review` is not `"maintainer"`; no agent review due (`review_due`) and no changes requested on head (`changes_on_head`); `maintainer`'s latest review approves head and is not re-requested; checks passed or absent; `MERGEABLE`; auto-merge off | head commit | the PR's agent |
 | `maintainer` | open, non-draft PR; `maintainer` is requested, reviewed/commented before, or reviews everything in this repo; checks passed or absent; not `CONFLICTING` (nor `UNKNOWN` after a remembered conflict); agent approval on head if `steward` + `after`; last review not on head unless requested again | head commit, and each new request | `alerts_room`, key `<name>-pr-<number>-review` (later rounds `-<round>`) |
 | `red` | head commit's checks failed | head commit | the PR's agent |
 | `conflict` | GitHub reports a conflict with the base branch | each time one begins | the PR's agent |

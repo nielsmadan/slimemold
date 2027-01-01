@@ -33,6 +33,7 @@ from slimemold.runtime.files import replace_file
 NAME = "poll.json"
 CANCELLED_NAME = "poll-cancelled.json"
 IDENTITY_NAME = "poll-identity.json"
+APPROVED_NAME = "poll-approved.json"
 VERSION = 1
 OUTAGE = 3600
 TEXT, FLAG, COUNT = (str,), (bool,), (int,)
@@ -166,7 +167,7 @@ def verdict(
         and repo.lead is None
         and claimant is None
         and before.finding_targets is None
-        and notice.kind in {"red", "conflict", "changes", "commit-identity"}
+        and notice.kind in {"red", "conflict", "changes", "commit-identity", "approved"}
         and notice.number is not None
         and notice.to is not None
         and repo.owned_by(notice.to)
@@ -608,6 +609,50 @@ def save_identity(
             path.unlink()
 
 
+def load_approved(path: Path) -> dict[str, dict[int, str]]:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, TypeError):
+        return {}
+    if not isinstance(data, dict) or data.get("version") != VERSION:
+        return {}
+    repos = data.get("repos")
+    if not isinstance(repos, dict):
+        return {}
+    result: dict[str, dict[int, str]] = {}
+    for slug, pulls in repos.items():
+        if not isinstance(slug, str) or not isinstance(pulls, dict):
+            continue
+        parsed = {
+            int(number): head
+            for number, head in pulls.items()
+            if isinstance(number, str)
+            and number.isascii()
+            and number.isdecimal()
+            and isinstance(head, str)
+            and head
+        }
+        if parsed:
+            result[slug] = parsed
+    return result
+
+
+def save_approved(path: Path, repos: Mapping[str, Mapping[int, str]]) -> None:
+    payload = {
+        slug: {str(number): head for number, head in sorted(pulls.items()) if head}
+        for slug, pulls in sorted(repos.items())
+    }
+    payload = {slug: pulls for slug, pulls in payload.items() if pulls}
+    with suppress(OSError):
+        if payload:
+            replace_file(
+                path,
+                json.dumps({"version": VERSION, "repos": payload}, sort_keys=True) + "\n",
+            )
+        elif path.exists():
+            path.unlink()
+
+
 def load(path: Path) -> Memory | None:
     try:
         text = path.read_text(encoding="utf-8")
@@ -621,13 +666,25 @@ def load(path: Path) -> Memory | None:
         ) from None
     cancelled = load_cancelled(path.with_name(CANCELLED_NAME))
     identity, identity_pending = load_identity(path.with_name(IDENTITY_NAME))
-    if not cancelled and not identity and not identity_pending:
+    approved = load_approved(path.with_name(APPROVED_NAME))
+    pending_approved: dict[str, dict[int, str]] = {}
+    for notice in memory.pending:
+        if notice.kind == "approved" and notice.number is not None and notice.message is None:
+            pending_approved.setdefault(notice.repo, {})[notice.number] = notice.mark
+    if (
+        not cancelled
+        and not identity
+        and not identity_pending
+        and not approved
+        and not pending_approved
+    ):
         return memory
     repos = {
         slug: replace(
             repo,
             cancelled=cancelled.get(slug, frozenset()),
             identity_told=identity.get(slug, {}),
+            approved_heads={**pending_approved.get(slug, {}), **approved.get(slug, {})},
         )
         for slug, repo in memory.repos.items()
     }
@@ -652,4 +709,21 @@ def save(path: Path, memory: Memory) -> None:
         path.with_name(IDENTITY_NAME),
         {slug: repo.identity_told for slug, repo in memory.repos.items() if repo.identity_told},
         memory.identity_pending,
+    )
+    waiting_approved = {
+        (n.repo, n.number, n.mark)
+        for n in memory.pending
+        if n.kind == "approved" and n.number is not None and n.message is None
+    }
+    save_approved(
+        path.with_name(APPROVED_NAME),
+        {
+            slug: {
+                number: head
+                for number, head in repo.approved_heads.items()
+                if (slug, number, head) not in waiting_approved
+            }
+            for slug, repo in memory.repos.items()
+            if repo.approved_heads
+        },
     )

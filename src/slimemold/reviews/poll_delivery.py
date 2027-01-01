@@ -10,6 +10,10 @@ TRIES = 3
 TO_AGENT = {
     "review": "{ref} wants your review: {url}",
     "changes": "{ref} has a review asking for changes: {url}",
+    "approved": (
+        "{ref} was approved by the maintainer and no check is failing or pending; "
+        "merge head {mark}: {url}"
+    ),
     "red": "{ref} has failed checks: {url}",
     "conflict": "{ref} conflicts with its base branch: {url}",
     "commit-identity": (
@@ -53,7 +57,7 @@ def line(notice: Notice, texts: dict[str, str], detail: str | None = None) -> st
     ref = f"{notice.repo}#{notice.number}"
     url = f"https://github.com/{notice.repo}/pull/{notice.number}"
     return texts[notice.kind].format(
-        ref=ref, url=url, repo=notice.repo, detail=detail or notice.mark[:12]
+        ref=ref, url=url, repo=notice.repo, detail=detail or notice.mark[:12], mark=notice.mark
     )
 
 
