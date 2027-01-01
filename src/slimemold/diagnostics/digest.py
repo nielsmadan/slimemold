@@ -18,10 +18,6 @@ JOB_TEXT_LIMIT = 2000
 TOP_REPOS = 5
 MAX_USAGE_GROUPS = 10
 MAX_GROUP_NAME_LEN = 64
-MAX_LINK_PASSES = 8
-MAX_DEST_LEN = 2048
-MAX_DEST_STEPS = 8192
-MAX_REF_LEN = 256
 DAY_SECONDS = 86400
 TOP_LEVEL_KEYS = frozenset({"room", "at", "markdown", "text_job", "tasks"})
 TOP_LEVEL_OLD_KEYS = ("backlog", "watch", "next", "rate_limit_sessions")
@@ -33,18 +29,9 @@ TASKS_EXPECTED = (
 )
 UNREADABLE_TASKS = "unavailable"
 MD_ESCAPED = frozenset("\\*_[]()`~#|!")
-_REF_PREFIX = r"(?:[ \t]*(?:>[ \t]*|(?:[-*+]|[0-9]{1,9}[.)])[ \t]+))* {0,3}"
-REF_DEF_HEAD = re.compile(rf"^{_REF_PREFIX}\[((?:\\.|[^\[\]\\])+)\]:[ \t]*(.*)$")
-REF_DEF_OPEN = re.compile(rf"^{_REF_PREFIX}\[(.*)$")
-REF_DEF_CLOSE = re.compile(r"^((?:\\.|[^\[\]\\])*)\]:[ \t]*(.*)$")
-FENCE_HEAD = re.compile(r"^( {0,3})(`{3,}|~{3,})(.*)$")
-BARE_URL = re.compile(
-    r"(?i)(?:(?:https?|ftp|file)\\?:(?:\\?/){2}[^\s<>()\"'\]]+"
-    r"|(?<![a-z0-9:/\\])(?:\\?/){2}[a-z0-9](?:[a-z0-9-]|\\?\.)*\\?\.[a-z]{2,}(?:[\\/?#:][^\s<>()\"'\]]*)?"
-    r"|(?<![a-z0-9])(?:mailto|tg|tel|javascript|data)\\?:[^\s<>()\"'\]]+"
-    r"|(?<![a-z0-9])www\\?\.[a-z0-9](?:[a-z0-9-]|\\?\.)*[^\s<>()\"'\]]*)"
-)
-TRAILING_URL_PUNCT = ".,;:!?"
+LINK = re.compile(r"!?\[([^\[\]\n]*)\]\([^()\n]*\)")
+BARE_URL = re.compile(r"(?i)(?:https?://|www\.)[^\s<>\"']+")
+UNESCAPED_BRACKET = re.compile(r"(?<!\\)(?:\\\\)*\[")
 UNATTRIBUTED = "unattributed"
 MISSING_REASON_MESSAGE_LIMIT = "the job result exceeded the message limit"
 MISSING_REASON_FAILED = "the latest run failed"
@@ -128,7 +115,6 @@ class GroupUsage:
     group: str
     tokens: int
     cost: float | None
-    cost_partial: bool = False
 
 
 @dataclass(frozen=True)
@@ -138,7 +124,6 @@ class UsageSummary:
     incomplete: bool = False
     total_tokens: int = 0
     total_cost: float | None = None
-    cost_partial: bool = False
     groups: tuple[GroupUsage, ...] = ()
 
 
@@ -177,7 +162,6 @@ class Progress:
 class _GroupBucket:
     tokens: int = 0
     costs: list[float] | None = None
-    cost_partial: bool = False
 
 
 def load_settings(path: Path) -> DigestSettings | None:
@@ -342,292 +326,6 @@ def digest_since(progress: Progress | None, now: datetime) -> int:
     return int(now.timestamp()) - DAY_SECONDS
 
 
-def strip_urls(text: str, replacement: str) -> str:
-    def replace_match(match: re.Match[str]) -> str:
-        raw = match[0]
-        trimmed = raw.rstrip(TRAILING_URL_PUNCT)
-        suffix = raw[len(trimmed) :]
-        if match.start() > 0 and text[match.start() - 1] == "_" and trimmed.endswith("_"):
-            trimmed = trimmed.rstrip("_")
-            suffix = raw[len(trimmed) :]
-        return replacement + suffix
-
-    return BARE_URL.sub(replace_match, text)
-
-
-def _normalize_label(raw: str) -> str:
-    return " ".join(raw.lower().split())
-
-
-def _has_unescaped_bracket(text: str) -> bool:
-    i = 0
-    while i < len(text):
-        ch = text[i]
-        if ch == "\\" and i + 1 < len(text):
-            i += 2
-            continue
-        if ch in ("[", "]"):
-            return True
-        i += 1
-    return False
-
-
-def _match_ref_def(lines: list[str], start: int) -> tuple[str, str, int] | None:
-    match = REF_DEF_HEAD.match(lines[start])
-    if match is not None:
-        return _normalize_label(match[1]), match[2].strip(), start + 1
-    opened = REF_DEF_OPEN.match(lines[start])
-    if opened is None or _has_unescaped_bracket(opened[1]):
-        return None
-    parts = [opened[1]]
-    size = len(opened[1])
-    i = start + 1
-    while i < len(lines) and size <= MAX_REF_LEN:
-        line = lines[i]
-        if not line.strip():
-            return None
-        closed = REF_DEF_CLOSE.match(line)
-        if closed is not None:
-            parts.append(closed[1])
-            label = _normalize_label(" ".join(parts))
-            return (label, closed[2].strip(), i + 1) if label else None
-        if _has_unescaped_bracket(line):
-            return None
-        parts.append(line)
-        size += len(line) + 1
-        i += 1
-    return None
-
-
-def _is_dest_only(rest: str) -> bool:
-    if not rest:
-        return False
-    if rest.startswith("<"):
-        i = 1
-        while i < len(rest):
-            if rest[i] == "\\":
-                i += 2
-                continue
-            if rest[i] == ">":
-                return not rest[i + 1 :].strip()
-            i += 1
-        return False
-    return not any(ch.isspace() for ch in rest)
-
-
-def _strip_ref_defs(text: str) -> tuple[str, set[str]]:
-    lines = text.split("\n")
-    kept: list[str] = []
-    labels: set[str] = set()
-    i = 0
-    while i < len(lines):
-        found = _match_ref_def(lines, i)
-        if found is None:
-            kept.append(lines[i])
-            i += 1
-            continue
-        label, rest, next_i = found
-        if rest:
-            dest = rest
-            i = next_i
-        elif next_i < len(lines) and lines[next_i].strip():
-            dest = lines[next_i].strip()
-            i = next_i + 1
-        else:
-            kept.append(lines[i])
-            i += 1
-            continue
-        labels.add(label)
-        if (
-            _is_dest_only(dest)
-            and i < len(lines)
-            and lines[i].lstrip(" ").startswith(('"', "'", "("))
-        ):
-            i += 1
-    return "\n".join(kept), labels
-
-
-def _flush_plain_parens(stack: list[tuple[int, bool]], matches: dict[int, int]) -> None:
-    for open_idx, special in stack:
-        if not special:
-            matches[open_idx] = -1
-    stack.clear()
-
-
-def _precompute_plain_parens(text: str) -> dict[int, int]:
-    matches: dict[int, int] = {}
-    stack: list[tuple[int, bool]] = []
-    n = len(text)
-    i = 0
-    while i < n:
-        ch = text[i]
-        if ch == "\\" and i + 1 < n:
-            i += 2
-            continue
-        if ch == "\n" and i + 1 < n and text[i + 1] == "\n":
-            _flush_plain_parens(stack, matches)
-            i += 2
-            continue
-        if ch == "(":
-            stack.append((i, False))
-        elif ch == ")" and stack:
-            open_idx, special = stack.pop()
-            if not special:
-                matches[open_idx] = i if i - open_idx < MAX_DEST_LEN else -1
-            if stack and special:
-                stack[-1] = (stack[-1][0], True)
-        elif ch in ("<", '"', "'") and stack:
-            stack[-1] = (stack[-1][0], True)
-        i += 1
-    _flush_plain_parens(stack, matches)
-    return matches
-
-
-def _find_ref_close(text: str, start: int, limit: int) -> int:
-    n = len(text)
-    i = start
-    while i < limit:
-        ch = text[i]
-        if ch == "\\" and i + 1 < limit:
-            i += 2
-            continue
-        if ch == "\n" and i + 1 < n and text[i + 1] == "\n":
-            return -1
-        if ch == "[":
-            return -1
-        if ch == "]":
-            return i
-        i += 1
-    return -1
-
-
-def _match_dest_end(text: str, open_paren: int, budget: list[int]) -> int | None:
-    if budget[0] <= 0:
-        return None
-    n = len(text)
-    end_limit = min(n, open_paren + MAX_DEST_LEN)
-    i = open_paren + 1
-    depth = 1
-    in_angle = False
-    quote: str | None = None
-    while i < end_limit and budget[0] > 0:
-        budget[0] -= 1
-        ch = text[i]
-        if ch == "\\" and i + 1 < end_limit:
-            i += 2
-            continue
-        if quote is not None:
-            quote = None if ch == quote else quote
-        elif in_angle:
-            if ch == "\n":
-                return None
-            in_angle = ch != ">"
-        elif ch == "<" and text[open_paren + 1 : i].strip() == "":
-            in_angle = True
-        elif ch in ('"', "'") and depth == 1 and i > open_paren + 1 and text[i - 1].isspace():
-            quote = ch
-        elif ch in ("(", ")"):
-            depth += 1 if ch == "(" else -1
-            if depth == 0:
-                return i
-        elif ch == "\n" and i + 1 < n and text[i + 1] == "\n":
-            return None
-        i += 1
-    return None
-
-
-@dataclass
-class _LinkScan:
-    text: str
-    out: list[str]
-    ref_labels: set[str]
-    budget: list[int]
-    paren_matches: dict[int, int]
-
-
-def _try_consume_link(scan: _LinkScan, pos: int, frame: tuple[int, int]) -> int | None:
-    text, out = scan.text, scan.out
-    n = len(text)
-    start, content_start = frame
-    if pos + 1 < n and text[pos + 1] == "(":
-        open_paren = pos + 1
-        cached = scan.paren_matches.get(open_paren)
-        if cached is None:
-            end = _match_dest_end(text, open_paren, scan.budget)
-        else:
-            end = cached if cached >= 0 else None
-        if end is not None:
-            out[start] = ""
-            return end + 1
-    if pos + 1 < n and text[pos + 1] == "[":
-        ref_end = _find_ref_close(text, pos + 2, min(n, pos + 2 + MAX_REF_LEN))
-        if ref_end != -1:
-            out[start] = ""
-            return ref_end + 1
-    if scan.ref_labels and pos - content_start <= MAX_REF_LEN:
-        label = _normalize_label(text[content_start:pos])
-        if label and label in scan.ref_labels:
-            out[start] = ""
-            return pos + 1
-    return None
-
-
-def _strip_balanced_links(text: str, ref_labels: set[str]) -> tuple[str, bool]:
-    scan = _LinkScan(
-        text=text,
-        out=[],
-        ref_labels=ref_labels,
-        budget=[MAX_DEST_STEPS],
-        paren_matches=_precompute_plain_parens(text),
-    )
-    out = scan.out
-    stack: list[tuple[int, int]] = []
-    n = len(text)
-    i = 0
-    changed = False
-    while i < n:
-        ch = text[i]
-        if ch == "\\" and i + 1 < n:
-            out.append(text[i : i + 2])
-            i += 2
-            continue
-        if ch == "!" and i + 1 < n and text[i + 1] == "[":
-            stack.append((len(out), i + 2))
-            out.append("![")
-            i += 2
-        elif ch == "[":
-            stack.append((len(out), i + 1))
-            out.append("[")
-            i += 1
-        elif ch == "]" and stack:
-            frame = stack.pop()
-            next_pos = _try_consume_link(scan, i, frame)
-            if next_pos is not None:
-                i = next_pos
-                changed = True
-            else:
-                out.append("]")
-                i += 1
-        else:
-            out.append(ch)
-            i += 1
-    return "".join(out), changed
-
-
-def strip_markdown_links(text: str, *, url_replacement: str, break_leftovers: bool = False) -> str:
-    cleaned = text
-    ref_labels: set[str] = set()
-    for _ in range(MAX_LINK_PASSES):
-        cleaned, found_labels = _strip_ref_defs(cleaned)
-        ref_labels.update(found_labels)
-        cleaned, changed = _strip_balanced_links(cleaned, ref_labels)
-        if not changed and not found_labels:
-            break
-    if break_leftovers:
-        cleaned = cleaned.replace("](", "] (").replace("![", "! [").replace("][", "] [")
-    return strip_urls(cleaned, url_replacement)
-
-
 def escape_html(text: str) -> str:
     return text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
 
@@ -638,9 +336,9 @@ def escape_markdown(text: str) -> str:
 
 
 def clean_field(value: str) -> str:
-    collapsed = "".join(" " if not ch.isprintable() or ch.isspace() else ch for ch in value)
-    without_links = strip_markdown_links(collapsed, url_replacement="")
-    return " ".join(without_links.split())
+    return " ".join(
+        "".join(" " if not ch.isprintable() or ch.isspace() else ch for ch in value).split()
+    )
 
 
 def escape_field(value: str, *, markdown: bool) -> str:
@@ -648,85 +346,30 @@ def escape_field(value: str, *, markdown: bool) -> str:
     return escape_markdown(cleaned) if markdown else cleaned
 
 
-def _fence_transition(
-    line: str, current: tuple[str, str, int] | None
-) -> tuple[str, str, int] | None:
-    match = FENCE_HEAD.match(line)
-    if match is None:
-        return current
-    indent, marker, rest = match[1], match[2], match[3]
-    char, count = marker[0], len(marker)
-    if current is None:
-        if char == "`" and "`" in rest:
-            return None
-        return (indent, char, count)
-    if char == current[1] and count >= current[2] and not rest.strip():
-        return None
-    return current
-
-
-def _closing_fence(fence: tuple[str, str, int] | None) -> str:
-    return "" if fence is None else f"\n{fence[0]}{fence[1] * fence[2]}"
-
-
-def _close_open_fence(text: str) -> str:
-    fence: tuple[str, str, int] | None = None
-    for line in text.split("\n"):
-        fence = _fence_transition(line, fence)
-    return text + _closing_fence(fence)
-
-
-def _entity_safe_cut(text: str, cut: int) -> int:
-    amp = text.rfind("&", max(0, cut - MIN_ENTITY_BACKUP), cut)
-    return amp if amp != -1 and ";" not in text[amp:cut] else cut
-
-
-def _truncate_first_line(text: str, limit: int, *, close_fences: bool) -> str:
-    suffix = "\n…"
-    if close_fences:
-        first_line = text.split("\n", 1)[0]
-        first_fence = _fence_transition(first_line, None)
-        if first_fence is not None:
-            close = _closing_fence(first_fence)
-            min_open = len(first_fence[0]) + first_fence[2]
-            cut = _entity_safe_cut(first_line, limit - len(close) - len(suffix))
-            if cut < min_open:
-                return "…"
-            return first_line[:cut].rstrip() + close + suffix
-    cut = _entity_safe_cut(text, limit - 1)
-    return text[:cut].rstrip() + "…"
-
-
-def truncate_lines(text: str, limit: int, *, close_fences: bool = False) -> str:
+def truncate_lines(text: str, limit: int) -> str:
     if len(text) <= limit:
-        if not close_fences:
-            return text
-        closed = _close_open_fence(text)
-        if len(closed) <= limit:
-            return closed
+        return text
     if limit <= 0:
         return ""
     if limit == 1:
         return "…"
     kept: list[str] = []
     used = 0
-    fence: tuple[str, str, int] | None = None
-    suffix = "\n…"
     for line in text.split("\n"):
         added = len(line) if not kept else len(line) + 1
-        next_fence = _fence_transition(line, fence) if close_fences else None
-        close = _closing_fence(next_fence) if close_fences else ""
-        if used + added + len(close) + len(suffix) > limit:
+        if used + added + 2 > limit:
             break
         kept.append(line)
         used += added
-        fence = next_fence
     while kept and not kept[-1]:
         kept.pop()
     if kept:
-        close = _closing_fence(fence) if close_fences else ""
-        return "\n".join(kept) + close + suffix
-    return _truncate_first_line(text, limit, close_fences=close_fences)
+        return "\n".join(kept) + "\n…"
+    cut = limit - 1
+    amp = text.rfind("&", max(0, cut - MIN_ENTITY_BACKUP), cut)
+    if amp != -1 and ";" not in text[amp:cut]:
+        cut = amp
+    return text[:cut].rstrip() + "…"
 
 
 def sanitize_job_text(value: str, *, markdown: bool) -> str:
@@ -734,15 +377,15 @@ def sanitize_job_text(value: str, *, markdown: bool) -> str:
     filtered = "".join(
         " " if ch == "\t" else ch for ch in normalized if ch == "\n" or ch.isprintable()
     )
-    cleaned = strip_markdown_links(
-        filtered, url_replacement="(link removed)", break_leftovers=markdown
-    )
     if markdown:
-        cleaned = escape_html(cleaned)
+        filtered = "\n".join(
+            line for line in filtered.split("\n") if not line.lstrip().startswith(("```", "~~~"))
+        )
+    cleaned = BARE_URL.sub("", LINK.sub(r"\1", filtered))
+    if markdown:
+        cleaned = UNESCAPED_BRACKET.sub(r"\\\g<0>", escape_html(cleaned))
     stripped = "\n".join(line.rstrip() for line in cleaned.split("\n")).strip()
-    if markdown:
-        stripped = _close_open_fence(stripped)
-    return truncate_lines(stripped, JOB_TEXT_LIMIT, close_fences=markdown)
+    return truncate_lines(stripped, JOB_TEXT_LIMIT)
 
 
 def display_repo_names(slugs: Sequence[str]) -> dict[str, str]:
@@ -846,25 +489,21 @@ def summarize_usage(
         row_tokens = sum(cast(int, row.get(key, 0)) for key in TOKEN_KEYS)
         bucket.tokens += row_tokens
         cost = row.get("cost")
-        cost_partial = bool(row.get("cost_partial"))
         if isinstance(cost, int | float) and not isinstance(cost, bool) and math.isfinite(cost):
             value = float(cost)
             if bucket.costs is None:
                 bucket.costs = []
             bucket.costs.append(value)
             all_costs.append(value)
-        elif row_tokens > 0:
-            bucket.cost_partial = True
-            any_partial = True
-        if cost_partial:
-            bucket.cost_partial = True
+            if bool(row.get("cost_partial")):
+                any_partial = True
+        elif row_tokens > 0 or bool(row.get("cost_partial")):
             any_partial = True
     groups = [
         GroupUsage(
             group=name,
             tokens=bucket.tokens,
             cost=math.fsum(bucket.costs) if bucket.costs is not None else None,
-            cost_partial=bucket.cost_partial,
         )
         for name, bucket in buckets.items()
     ]
@@ -884,7 +523,6 @@ def summarize_usage(
         incomplete=coverage_incomplete or attr_incomplete or any_partial,
         total_tokens=total_tokens,
         total_cost=total_cost,
-        cost_partial=any_partial,
         groups=tuple(groups),
     )
 
@@ -907,13 +545,6 @@ def format_cost(cost: float | None, tokens: int) -> str:
     return f"${cost:,.2f}"
 
 
-def _format_usage_value(tokens: int, cost: float | None, *, partial: bool) -> str:
-    price = format_cost(cost, tokens)
-    if cost is not None and partial:
-        price = f"{price} (partial)"
-    return f"{format_tokens(tokens)} tokens, {price}"
-
-
 def _clip_group_name(name: str) -> str:
     cleaned = clean_field(name)
     if len(cleaned) <= MAX_GROUP_NAME_LEN:
@@ -928,7 +559,7 @@ def numbers_section(sources: Sources, *, markdown: bool) -> list[str]:
         if not tasks.readable:
             value = UNREADABLE_TASKS
         elif tasks.asked is not None:
-            value = f"{tasks.done} ({tasks.asked} asked for by operator)"
+            value = f"{tasks.done} ({tasks.asked} asked for by the operator)"
         else:
             value = str(tasks.done)
         lines.append(f"- **Tasks done:** {value}" if markdown else f"Tasks done: {value}")
@@ -986,20 +617,21 @@ def usage_section(
         return [f"{heading}: {detail}"]
     suffix = ", incomplete" if usage.incomplete else ""
     heading = f"## Usage ({usage.day}{suffix})" if markdown else f"Usage ({usage.day}{suffix})"
-    total_text = _format_usage_value(
-        usage.total_tokens, usage.total_cost, partial=usage.cost_partial
+    total_text = (
+        f"{format_tokens(usage.total_tokens)} tokens, "
+        f"{format_cost(usage.total_cost, usage.total_tokens)}"
     )
     total_line = f"**Total:** {total_text}" if markdown else f"Total: {total_text}"
     shown = usage.groups[:max_groups]
     group_lines = [
         (
             f"- **{escape_markdown(_clip_group_name(item.group))}:** "
-            f"{_format_usage_value(item.tokens, item.cost, partial=item.cost_partial)}"
+            f"{format_tokens(item.tokens)} tokens, {format_cost(item.cost, item.tokens)}"
         )
         if markdown
         else (
             f"- {_clip_group_name(item.group)}: "
-            f"{_format_usage_value(item.tokens, item.cost, partial=item.cost_partial)}"
+            f"{format_tokens(item.tokens)} tokens, {format_cost(item.cost, item.tokens)}"
         )
         for item in shown
     ]
@@ -1031,11 +663,7 @@ def compose(sources: Sources, now: datetime, *, markdown: bool = False) -> str:
     ):
         overhead = len(render(["X"])) - 1
         budget = MESSAGE_LIMIT - overhead
-        cut = (
-            truncate_lines(body[0], budget, close_fences=markdown)
-            if budget >= MIN_TRUNCATE_BUDGET
-            else ""
-        )
+        cut = truncate_lines(body[0], budget) if budget >= MIN_TRUNCATE_BUDGET else ""
         if cut:
             fitted = render([cut])
             if len(fitted) <= MESSAGE_LIMIT:
@@ -1049,7 +677,7 @@ def compose(sources: Sources, now: datetime, *, markdown: bool = False) -> str:
                 return candidate
         text = render(body, max_groups=0)
     if len(text) > MESSAGE_LIMIT:
-        return truncate_lines(text, MESSAGE_LIMIT, close_fences=markdown)
+        return truncate_lines(text, MESSAGE_LIMIT)
     return text
 
 

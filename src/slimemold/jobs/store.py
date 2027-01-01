@@ -86,12 +86,6 @@ CREATE INDEX IF NOT EXISTS idx_job_runs_leftover
     WHERE end_kind IN ('still_running', 'not_observed', 'refused')
 """
 
-JOB_RUNS_DIGEST_INDEX = """
-CREATE INDEX IF NOT EXISTS idx_job_runs_digest
-    ON job_runs(job, ended_at DESC, created_at DESC)
-    WHERE state IN ('succeeded', 'failed', 'forced', 'missed') AND ended_at IS NOT NULL
-"""
-
 JOB_RUN_ATTEMPTS_SCHEMA = """
 CREATE TABLE IF NOT EXISTS job_run_attempts (
     attempt_id TEXT PRIMARY KEY REFERENCES attempts(attempt_id),
@@ -311,7 +305,6 @@ def ensure_schema(db: sqlite3.Connection) -> None:
     db.execute(JOB_RUNS_ACTIVE_INDEX)
     db.execute(JOB_RUNS_SLOT_INDEX)
     db.execute(JOB_RUNS_LEFTOVER_INDEX)
-    db.execute(JOB_RUNS_DIGEST_INDEX)
     db.execute(JOB_RUN_ATTEMPTS_SCHEMA)
     db.execute(JOB_RUN_ATTEMPTS_JOB_INDEX)
     db.execute(JOB_SCHEDULE_STATE_SCHEMA)
@@ -1587,26 +1580,15 @@ def latest_shared_run_summary(
     with job_transaction(directory, initialize=False, read_only=True, timeout=5.0) as db:
         if not table_exists(db, "job_runs"):
             return None
-        columns = {str(row[1]) for row in db.execute("PRAGMA table_info(job_runs)")}
-        if "item_key" in columns:
-            row = db.execute(
-                "SELECT state, finish_outcome, result_text FROM job_runs "
-                "WHERE job = ? "
-                "AND state IN ('succeeded', 'failed', 'forced', 'missed') "
-                "AND ended_at IS NOT NULL AND ended_at > ? AND ended_at <= ? "
-                "AND item_key = '' "
-                "ORDER BY ended_at DESC, created_at DESC, rowid DESC LIMIT 1",
-                (job, since, now_ts),
-            ).fetchone()
-        else:
-            row = db.execute(
-                "SELECT state, finish_outcome, result_text FROM job_runs "
-                "WHERE job = ? "
-                "AND state IN ('succeeded', 'failed', 'forced', 'missed') "
-                "AND ended_at IS NOT NULL AND ended_at > ? AND ended_at <= ? "
-                "ORDER BY ended_at DESC, created_at DESC, rowid DESC LIMIT 1",
-                (job, since, now_ts),
-            ).fetchone()
+        row = db.execute(
+            "SELECT state, finish_outcome, result_text FROM job_runs "
+            "WHERE job = ? "
+            "AND state IN ('succeeded', 'failed', 'forced', 'missed') "
+            "AND ended_at IS NOT NULL AND ended_at > ? AND ended_at <= ? "
+            "AND item_key = '' "
+            "ORDER BY ended_at DESC, created_at DESC, rowid DESC LIMIT 1",
+            (job, since, now_ts),
+        ).fetchone()
     if row is None:
         return None
     state, outcome, result_text = row

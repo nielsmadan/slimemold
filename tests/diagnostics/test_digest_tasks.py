@@ -97,7 +97,7 @@ def test_counts_finished_and_asked_tasks_and_tracks_memory(daily: Daily) -> None
         )
     )
     second = daily.run(2)
-    assert "Tasks done: 3 (1 asked for by operator)" in second
+    assert "Tasks done: 3 (1 asked for by the operator)" in second
     assert set(json.loads(daily.memory.read_bytes())["seen"]) == {uid(1), uid(2), uid(3), uid(4)}
 
     daily.finished.write_text(
@@ -130,7 +130,7 @@ def test_counts_finished_and_asked_tasks_and_tracks_memory(daily: Daily) -> None
         )
     )
     fourth = daily.run(4)
-    assert "Tasks done: 1 (0 asked for by operator)" in fourth
+    assert "Tasks done: 1 (0 asked for by the operator)" in fourth
 
 
 def test_without_asked_keys_omits_asked_count(daily: Daily) -> None:

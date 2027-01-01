@@ -260,7 +260,7 @@ At the first `nudge --as-clock --apply` at or after `08:00`, the clock sends a d
 Slime Mold, Thursday 2026-12-31
 
 Numbers
-Tasks done: 4 (2 asked for by operator)
+Tasks done: 4 (2 asked for by the operator)
 Merged pull requests by the agents: 6
 - widgets: 4
 - gadgets: 2
@@ -543,7 +543,7 @@ See [Schedules and the clock](schedules-and-the-clock.md#unread-messages).
 1. **Numbers:**
    - **Tasks done:** count of newly finished UIDs from `finished_command` since the last delivered
      digest. When both `asked_field` and `asked_value` are set, prints
-     `N (M asked for by operator)` for exact string matches in each row's `fields`; rows without the
+     `N (M asked for by the operator)` for exact string matches in each row's `fields`; rows without the
      field count as unknown, and the parenthetical is omitted if none of the newly finished tasks has
      the field set. Prints `unavailable` when the task source fails or is unreadable.
    - **Merged pull requests by the agents:** counts PRs in `pulls.json` with `state == "merged"`
@@ -574,13 +574,13 @@ See [Schedules and the clock](schedules-and-the-clock.md#unread-messages).
      `incomplete` when coverage is partial, attribution for that day is incomplete, or any row for
      that day has partial or missing cost.
 
-**Formatting and escaping:** when `markdown = false` (default), headings and labels are plain text
-and links/images/bare URLs are stripped from job text and external names. When `markdown = true`,
-Slime Mold passes `--markdown` to the alert command, formats headings with `#` / `##` and labels
-with `**bold**`, escapes `\`, `&`, `<`, `>`, `*`, `_`, `[`, `]`, `(`, `)`, `` ` ``, `~`, `#`, `|`,
-and `!` in repository and group names, and escapes HTML (`&`, `<`, `>`) while stripping Markdown
-images, inline links, reference links/definitions, and bare URLs (`http://`, `https://`, `ftp://`,
-`tg://`, `mailto:`, `www.`) in the job text.
+**Formatting and escaping:** when `markdown = false` (default), headings and labels are plain text,
+inline links and images keep only their label, and bare `http://`, `https://`, and `www.` addresses
+are removed. When `markdown = true`, Slime Mold passes `--markdown` to the alert command, formats
+headings with `#` / `##` and labels with `**bold**`, collapses whitespace and escapes `\`, `&`, `<`,
+`>`, `*`, `_`, `[`, `]`, `(`, `)`, `` ` ``, `~`, `#`, `|`, and `!` in repository and group names,
+drops code-fence lines, and escapes `&`, `<`, `>`, and `[` as `\[` in the job text so remaining link
+forms are inert.
 
 **Task counts (`[tasks]` or `digest-tasks.toml`):**
 
