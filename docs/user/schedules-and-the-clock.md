@@ -37,8 +37,7 @@ do not paste the editing commands below there: they modify `gardener`'s definiti
 > - `slimemold restart NAME --apply` and `slimemold cycle shutdown`, which read your account's
 >   default config and require a configured recipient list and administrator policy;
 > - `slimemold clock run`, `launchctl bootstrap`, `launchctl bootout`, `launchctl print`, and
->   `slimemold health` / `slimemold selfcheck` against a loaded LaunchAgent (described from the code
->   and [the clock service guide](../clock-service.md));
+>   `slimemold health` / `slimemold selfcheck` against a loaded LaunchAgent (described from the code);
 > - automatic recovery of unreached direct messages (`dm-recovery`), which runs only under
 >   `--as-clock` with the administrator's policy;
 > - `slimemold tick --as-clock`, `slimemold nudge --as-clock`, and scheduling with Codex, Pi or
@@ -434,19 +433,25 @@ refuses to write a second matching plist into either folder.
 ### Install it (not run here)
 
 The commands below require administrator rights for `/etc/slimemold` and `/Library/LaunchAgents`
-and were **not** run for this page. See [the clock service guide](../clock-service.md) for the full
-install and switch-over procedure, including symlinking from a separate installation owner.
+(or a separate protected installation owner) and were **not** run for this page.
 
 1. Ensure `/etc/slimemold/clock.toml` exists with `pause_marker` (and optional `clock_recipients`),
    owned by `root` and mode `0644`.
 2. Copy your service config (or [`docs/clock-service.example.toml`](../clock-service.example.toml))
    to `/etc/slimemold/clock-service.toml`, owned by `root` and mode `0644` inside a root-owned
-   `0755` directory.
+   `0755` directory. List any standalone LaunchAgents it replaces under `replaces = [...]`.
 3. Audit who can write `[injector].command`, any helper or interpreter it invokes, and every folder
-   in `path` by hand. `slimemold clock plist` warns on standard error about writable literal paths
-   for secret-bearing jobs, but no warning is not a pass.
-4. If you are replacing an older LaunchAgent, unload it first with
-   `launchctl bootout gui/$(id -u)/<old-label>` and remove its plist file.
+   in `path` (including any per-job `[timed_jobs.env]` `PATH`) by hand. Prepare the plist
+   **outside** `~/Library/LaunchAgents` and `/Library/LaunchAgents` (or omit `--out`) to check
+   stderr warnings about writable literal paths for secret-bearing jobs; no warning is not a pass.
+4. If replacing older LaunchAgents, unload them **first** (old `.slimemold-tick` wrapper, standalone
+   `resources` sampler, standalone `waiting serve`), then remove their plist files so only one
+   `*.slimemold-tick.plist` or `*.slimemold-clock.plist` remains across both `LaunchAgents` folders:
+
+```sh
+launchctl bootout gui/$(id -u)/<old-label>
+```
+
 5. Write the plist as `root` (passing `--home` so `~/` resolves to your service user's home, not
    root's):
 
@@ -463,6 +468,16 @@ sudo slimemold clock plist \
 ```sh
 launchctl bootstrap gui/$(id -u) /Library/LaunchAgents/org.example.slimemold-clock.plist
 ```
+
+If you install under a separate protected installation owner instead of `root`, write the plist to a
+protected folder owned by that account, symlink it into `~/Library/LaunchAgents/<label>.plist`, and
+bootstrap the symlink. Update the target file directly on changes (`clock plist --out` refuses to
+overwrite symlinks).
+
+When upgrading from an earlier supervised build, no plist regeneration is needed unless `log_dir`,
+`drain_limit_secs`, or `session_type` changed: the supervisor detects the updated binary, drains
+running timed steps, and exits `0` so `launchd` starts the new build. Remove any second matching
+clock plist across `~/Library/LaunchAgents` and `/Library/LaunchAgents`.
 
 Later valid, trusted edits to runtime settings in `/etc/slimemold/clock-service.toml` are picked up
 automatically: the supervisor drains running timed steps and exits `0` so `launchd` restarts it.
@@ -490,11 +505,11 @@ With the service loaded (not run here), also check:
   the effective timeout in seconds (look for `exit timeout`);
 - `slimemold health --json` (adds the `supervisor` object and reports `startup_error`,
   `config_error`, `conflict_error`, and `held_lanes`) and `slimemold selfcheck --json`;
-- logs in `log_dir` (default `~/Library/Logs/slimemold`): rotating logs (1 MiB, keeping `.1`,
-  `.2`, `.3`) in `tick.log` (supervisor events, `tick`, `nudge`, `poll`), `resources.log`,
-  `waiting.log`, and `models.log`, plus `supervisor.log` as `launchd`'s
-  `StandardOutPath`/`StandardErrorPath` for early startup errors (appended directly by `launchd`
-  without rotation).
+- logs in `log_dir` (default `~/Library/Logs/slimemold`, directory mode `0700`, files mode `0600`,
+  symlinks refused): rotating logs (1 MiB, keeping `.1`, `.2`, `.3`) in `tick.log` (supervisor
+  events, `tick`, `nudge`, `poll`), `resources.log`, `waiting.log`, and `models.log`, plus
+  `supervisor.log` as `launchd`'s `StandardOutPath`/`StandardErrorPath` for early startup errors
+  (appended directly by `launchd` without rotation).
 
 ### Take it away again (not run here)
 
@@ -698,8 +713,8 @@ for the complete `clock-service.toml` key rules.
   [Pausing and stopping](pausing-and-stopping.md): agent definitions, `[injector]` secrets,
   restarting, and shutting down the fleet.
 - [All guides](README.md): Alerts and the daily digest, Configuration files and the rest of the user guides.
-- [Clock service guide](../clock-service.md) and
-  [example clock-service config](../clock-service.example.toml): switching from legacy
-  LaunchAgents, per-job secret isolation, upgrades, and rollbacks.
+- [Clock service internals](../clock-service.md) and
+  [example clock-service config](../clock-service.example.toml): supervisor mechanics, injector
+  descriptor rules, and lifecycle event names.
 - [Commands](commands.md#tick) and [Configuration files](configuration-files.md): options, exit codes
   and complete file rules.

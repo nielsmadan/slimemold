@@ -67,7 +67,7 @@ While the agent runs (inside tmux)
    binding between the agent name and the session ID.
 5. **`slimemold launch` checks and prepares the start.** It checks whether starts are allowed,
    builds a clean environment, adds the keys you configured, and replaces itself with the agent
-   program. See [How the launcher works](../launcher.md) for the full sequence and
+   program. See [Launcher internals](../launcher.md) for the three stages and
    [Commands](commands.md#launch) for exit codes.
 6. **The agent program runs inside tmux.** It loads the merged prompt file, uses the chosen model
    and effort, and keeps its own settings and login in the home folder named for it.
@@ -142,7 +142,7 @@ what a spore can read and write) have guides listed in [All guides](README.md).
 
 - [Agents](agents.md): describe an agent, change its instructions, model and memory.
 - [All guides](README.md): the full list of user guides.
-- [How the launcher works](../launcher.md): the three stages of `slimemold launch`, sandboxes and
+- [Launcher internals and wrapper API](../launcher.md): the three stages of `slimemold launch` and
   custom wrappers.
 - [Commands](commands.md) and [Configuration files](configuration-files.md): every command and file.
 - [Documentation map](../overview.md): every other document in this repository.

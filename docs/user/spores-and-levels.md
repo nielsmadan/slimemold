@@ -700,11 +700,10 @@ Keep the store and use a new task key for any replacement worker.
 - Repeating an identical claim prints `already-claimed`. No new claim is accepted after `finish`,
   `drop` or `retire`.
 - A successor attempt can take over a pull request held by an earlier attempt when the earlier holder
-  has no acceptance (across ordinary, OpenCode and Antigravity acceptance tables), has no
-  non-dropped or conflicting finish record, and either has a non-failed retirement request
-  (failed-start retirements, including OpenCode `failed=1`, do not count) or has a drop decision
-  (either before finishing or after a verified dropped finish matching that decision). An active or
-  silently exited holder without a retirement or drop is refused, naming the attempt ID and the
+  has no acceptance, has no non-dropped or conflicting finish record, and either has a non-failed
+  retirement request (failed-start retirements do not count) or has a drop decision (before
+  finishing, or after a verified dropped finish matching that decision). An active or silently
+  exited holder without a retirement or drop is refused, naming the attempt ID and the
   retire-or-drop remedy.
 - For a transferred pull request, GitHub still checks author (and `OPEN` or `MERGED` state when
   checked), while skipping the successor's start-time check because the earlier holder already
@@ -714,12 +713,8 @@ Keep the store and use a new task key for any replacement worker.
   (even if the earlier holder was dispatched under a previous lead). On a shared repository (where
   `owners` is set and `lead` is not), takeover is allowed when `claims.json` has no holder or holds
   the successor's lead, and refused if another agent holds it.
-- Each transfer replaces the row in `attempt_pulls` by deleting and re-inserting it (so existing
-  acceptance and retirement triggers still apply to the successor) and appends a record to the
-  additive `attempt_pull_transfers` table, leaving `user_version` at `1`. Active snapshots, lists,
-  merge acceptance and poll routing read only `attempt_pulls`. On rollback, an earlier build sees
-  the successor in `attempt_pulls` and reads prior drop, finish and acceptance records normally
-  (without displaying the earlier superseded claim under the single-holder key).
+- For storage, trigger, transfer-history and rollback internals, see
+  [Dispatch snapshots](../dispatch-health.md#reading-dispatch-attempts-for-health).
 - For shared repositories (where `owners` is set in `poll.toml` and `lead` is not), `spore claim`
   also records the dispatching lead in `claims.json`. If interrupted, the worker can retry or the
   lead can run `slimemold pr claim <url>` (using both `--config` and `--state-dir` to write
@@ -885,14 +880,30 @@ Each entry has `project`, `task`, `receipt`, `attempt`, `session`, `caller`
   before a first complete pull succeeds; `"ok"` once a complete pull succeeds. A later failed fetch
   keeps the previous snapshot and records one sentence in `problem`.
 - **Scheduled failure exit code:** with `--scheduled`, a failed fetch recorded as `problem` exits
-  `0`; without `--scheduled`, it exits `1`. Another concurrent refresh exits `1` (`0` with
-  `--scheduled`).
-- **Daily clock service refresh:** add this to `clock-service.toml`:
+  `0`; without `--scheduled`, it exits `1`. The job fails only when it cannot record the result
+  (for example an unreadable `models.json`) or when the injector or time limit stops it. Another
+  concurrent refresh exits `1` (`0` with `--scheduled`).
+- **Daily clock service refresh:** add this to `clock-service.toml` (the lane exists only when the
+  table is present and names `ARTIFICIAL_ANALYSIS_KEY`):
 
   ```toml
   [jobs.models]
   optional_secrets = ["ARTIFICIAL_ANALYSIS_KEY"]
   ```
+
+  - *Timing:* runs when the last good fetch (`fetched_at` in `models.json`, including manual
+    refreshes) is at least `interval_secs` old (default `86400`), or there was none. Restarting the
+    clock does not trigger a fetch. After any attempt, it waits two hours (or `interval_secs` if
+    shorter), also across restarts, tracked by the modification time of `models.lock`.
+  - *Source limit:* 100 requests per 24 hours (about five per fetch). With the two-hour wait, a day
+    of failing fetches stays at about 60; keep `interval_secs` at two hours or more.
+  - *Missing key or pause:* with the key in `optional_secrets`, a missing key exits `ok` without a
+    log line and retries every two hours (fetching within two hours after the key is added). In
+    `required_secrets`, a missing key fails the run. With `--as-clock`, the lane does not run while
+    paused.
+  - *Existing `[[timed_jobs]]`:* remove any `[[timed_jobs]]` entry that runs `models refresh` when
+    adding `[jobs.models]` so both do not fetch. An entry named `models` cannot stand beside this
+    table.
 
 - **Matching and `beaten_by`:** profiles appear in `profiles.toml` order, one row per level
   assignment (or one row with `level` and `provider` `null` when unassigned). Model names are

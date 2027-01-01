@@ -111,7 +111,7 @@ What to do when a check fails:
   and writable by this user`. If it says there is an unfinished write, let the next clock run
   recover it.
 - `jobs_loaded`: load the clock LaunchAgent (see
-  [Schedules and the clock](schedules-and-the-clock.md) and [Clock service](../clock-service.md)),
+  [Schedules and the clock](schedules-and-the-clock.md#4-run-the-clock-as-a-service)),
   or pass
   `--launchd-label` with the label of your plist in `~/Library/LaunchAgents` or
   `/Library/LaunchAgents` (ending in `.slimemold-clock` or `.slimemold-tick`). While paused with a

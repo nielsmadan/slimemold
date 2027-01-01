@@ -321,7 +321,7 @@ poll back on later.
 - Daily digest layout is in
   [Alerts and the daily digest](alerts-and-the-daily-digest.md#3-get-one-summary-a-day).
 - Clock service setup and `recipients.toml` are in
-  [Schedules and the clock](schedules-and-the-clock.md) and [Clock service](../clock-service.md).
+  [Schedules and the clock](schedules-and-the-clock.md).
 
 ### Commands and options
 

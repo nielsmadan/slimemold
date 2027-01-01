@@ -266,7 +266,7 @@ a leading `-`; the lists in the table are enforced by Slime Mold on forks and si
 - [Agents](agents.md): define agents and change instructions, model, effort and memory.
 - [Secrets](secrets.md): control which environment variables and keys reach each agent program.
 - [All guides](README.md): the full list of user guides.
-- [The launcher example](../launcher.example.toml), [How the launcher works](../launcher.md),
+- [The launcher example](../launcher.example.toml), [Launcher internals and wrapper API](../launcher.md),
   [Commands](commands.md#exit), and [Configuration files](configuration-files.md): full key lists
   and internals.
 - [Codex restart isolation](../codex-restart.md) and [Origin handoff](../origin-handoff.md):

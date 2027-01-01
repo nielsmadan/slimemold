@@ -13,14 +13,13 @@ scheduler clock, nudge, run history, health and self-check; and the deploy watch
 - [Configuration files](user/configuration-files.md): every configuration file, its keys and rules.
 - [JSON output](user/json-output.md): nested JSON schemas and event shapes for programs.
 - [Dispatch snapshots and lifecycle helpers](dispatch-health.md): contributor Python APIs for reading `dispatch.sqlite3` and drop/shutdown hooks.
-- [Installing and rolling back](install.md): bootstrapping from a source archive, verified release and `main` installs, offline `activate` and `rollback`, retention, and recovery.
-- [Clock service](clock-service.md): how `slimemold clock` supervises `tick`, `poll`, `resources`, `waiting serve`, and the optional `models` refresh, with install, switchover, inspection, and rollback steps; [the clock-service file](clock-service.example.toml) with every key.
+- [Installer internals](install.md): contributor notes and site-wrapper calling form for `src/slimemold/install/`; for users, see [Updating and rolling back](user/updating-and-rolling-back.md).
+- [Clock service internals](clock-service.md): contributor notes and injector descriptor contract for `slimemold clock`; for users, see [Schedules and the clock](user/schedules-and-the-clock.md#4-run-the-clock-as-a-service) and [the clock-service file](clock-service.example.toml).
 - [Health contract](health-contract.md): the commands and documents the watchdog reads; the only
   interface between the two parts.
 - [Daily token-usage report schema](usage-report-schema.md): the versioned JSON contract printed by
   `slimemold usage report --json`, including visible states, attribution rules, and fixed vocabularies.
-- [Launcher](launcher.md): the stages of a start, and the API for wrappers with code of their own;
-  [the launcher file](launcher.example.toml) with every key.
+- [Launcher internals and wrapper API](launcher.md): the three launch stages, fork/side argv shapes, and Python APIs for custom wrappers; [the launcher file](launcher.example.toml) with every key. For users, see [Secrets](user/secrets.md), [Sandboxes and private projects](user/sandboxes-and-private-projects.md), and [Agent programs](user/agent-programs.md).
 - [Codex restart isolation](codex-restart.md): how a Codex steward launch is set up, approved and
   restarted.
 - [Original native session handoff](origin-handoff.md): how a wrapper's first native

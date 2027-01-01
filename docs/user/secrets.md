@@ -295,7 +295,7 @@ For workers running in the built-in `nono` sandbox, you can narrow an agent prog
 worker profile with `secrets = ["NAME"]` under `[spore_sandbox.profiles.<name>]`. Without
 `secrets`, a `nono` worker gets every secret listed for its agent program; `secrets = []` gives it
 none (accepted only when `required_secrets` is empty, because every name in `required_secrets` must
-still be included). See [Sandbox dispatched workers](../launcher.md#sandbox-dispatched-workers).
+still be included). See [Sandboxes and private projects](sandboxes-and-private-projects.md#2-turn-on-the-built-in-nono-sandbox).
 
 ### Sign-in for sandboxed Codex workers
 
@@ -314,7 +314,8 @@ still be included). See [Sandbox dispatched workers](../launcher.md#sandbox-disp
 
 The ordinary Codex sign-in is closed to sandboxed Codex workers. Only the app-server receives
 injected secrets. `save_login` is for Pi. See
-[Codex workers in nono](../launcher.md#codex-workers-in-nono).
+[Add a Codex worker](sandboxes-and-private-projects.md#add-a-codex-worker) (and
+[Codex workers in nono](../launcher.md#codex-workers-in-nono) for locking internals).
 
 ## 4. Check that a key arrived without printing it
 
@@ -459,6 +460,6 @@ Empty `~/first-fleet/bin` and `~/first-fleet/opencode` folders (and any lines wr
 - [Agents](agents.md): edit an agent's instructions, model, effort and memory.
 - [All guides](README.md): the full list of user guides.
 - [The launcher example](../launcher.example.toml): every key of `launcher.toml` with comments.
-- [How the launcher works](../launcher.md) and
+- [Launcher internals and wrapper API](../launcher.md) and
   [Configuration files](configuration-files.md#launchertoml): the three launch stages, custom
   wrappers, and complete key rules.

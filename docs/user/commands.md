@@ -350,7 +350,7 @@ Replace this process with an agent program, started according to `launcher.toml`
 - **Output:** replaces this process with the agent program. Holds write a JSON line to `hold_log`
   and print to stderr. No `--json`.
 - **Exit codes:** replaced on success, `1` error, `69` policy unavailable, `75` starts paused.
-- **Guide:** [Secrets](secrets.md) and [`docs/launcher.md`](../launcher.md).
+- **Guide:** [Secrets](secrets.md) (contributor and wrapper details: [Launcher internals](../launcher.md)).
 
 ## `log`
 
