@@ -28,6 +28,7 @@ from slimemold.runtime.self_exit import processes
 from slimemold.runtime.session_dirs import claude_project_folder, pi_project_folder
 from slimemold.spores import attempt_origin, nono_sandbox, spore_checkout, spore_diagnostics
 from slimemold.spores.attempt_readiness import saved_exchange
+from slimemold.spores.codex_worker_home import prepare_codex_home, verified_codex_home
 from slimemold.spores.dispatch import NAME, Request, checked_id, table_exists, transaction
 from slimemold.spores.nono_profile import HARNESSES, Folders
 from slimemold.spores.nono_sandbox import Caller
@@ -56,12 +57,27 @@ SESSION_DIR_REFUSALS = {
 
 
 @dataclass(frozen=True)
+class CodexConfinement:
+    home: Path
+    checkout: Path
+    key: str | None
+
+
+@dataclass(frozen=True)
 class Confinement:
     prefix: tuple[str, ...] = ()
     withheld: frozenset[str] = frozenset()
+    codex: CodexConfinement | None = None
 
     def visible(self, env: Mapping[str, str]) -> dict[str, str]:
         return {name: value for name, value in env.items() if name not in self.withheld}
+
+
+@dataclass(frozen=True)
+class NonoSelection:
+    folders: Folders
+    withheld: frozenset[str]
+    codex_key: str | None
 
 
 @dataclass(frozen=True)
@@ -120,6 +136,8 @@ def require_supported_worker(
             )
         if selected.save_login and needs.login is None:
             raise ValueError(f"{where}: save_login is not supported for {harness}")
+        if harness == "codex":
+            return
     elif SESSION_DIR not in selected:
         return
     try:
@@ -224,6 +242,7 @@ def prepare_worker(  # noqa: PLR0913, PLR0917
         return None
     selected = sandbox.profiles[request.profile]
     notes: tuple[str, ...] = ()
+    nono: NonoSelection | None = None
     if isinstance(selected, NonoWorker):
         caller = Caller(
             launcher_file=path,
@@ -231,7 +250,7 @@ def prepare_worker(  # noqa: PLR0913, PLR0917
             env=env if launch_env is None else launch_env,
             guarded=guarded,
         )
-        _nono_folders(file, caller, request.profile, selected, harness)
+        nono = _nono_folders(file, caller, request.profile, selected, harness)
         notes = tool_notes(nono_sandbox.settings(file).tools)
     else:
         executable(Path(selected[0]))
@@ -245,27 +264,44 @@ def prepare_worker(  # noqa: PLR0913, PLR0917
         env,
         checked_origin=checked_origin,
     )
+    if nono is not None and harness == "codex":
+        auth = nono.folders.codex_auth
+        if auth is not None:
+            nono_sandbox.prepare_codex_login(auth, create=True)
+        prepare_codex_home(
+            directory, attempt, checkout.path, _harness_home(file, harness), auth_dir=auth
+        )
     return Worker(path, attempt, checkout, notes)
 
 
 def _nono_folders(
     file: LauncherFile, caller: Caller, profile: str, selected: NonoWorker, harness: str
-) -> Folders:
+) -> NonoSelection:
     if (sandbox := file.spore_sandbox) is None:
         raise ValueError("the launcher file has no [spore_sandbox] table")
     program = nono_sandbox.settings(file).program
     executable(program)
     nono_sandbox.require_program(program)
     require_supported_worker(profile, selected, harness, sandbox.root)
-    home = _harness_home(file, harness)
-    withheld_secrets(file, profile, selected, harness)
+    entry = _harness_entry(file, harness)
+    home = entry.home
+    withheld = withheld_secrets(file, profile, selected, harness)
+    key = (
+        nono_sandbox.codex_provider_key(home, frozenset(entry.secrets) - withheld)
+        if harness == "codex"
+        else None
+    )
     if selected.save_login:
         nono_sandbox.require_plain_login(home, harness)
     nono_sandbox.prepare_registry(home, harness, create=False)
-    folders = nono_sandbox.checked_folders(file, caller, harness)
+    folders = nono_sandbox.checked_folders(
+        file, caller, harness, saved_codex_login=harness == "codex" and key is None
+    )
+    if folders.codex_auth is not None:
+        nono_sandbox.prepare_codex_login(folders.codex_auth, create=False)
     if selected.save_login:
         nono_sandbox.require_open_login(home, harness, folders.denied)
-    return folders
+    return NonoSelection(folders, withheld, key)
 
 
 def check_launch(  # noqa: PLR0913
@@ -292,11 +328,11 @@ def prefix(  # noqa: PLR0913
 ) -> Confinement:
     if attempt is None:
         return Confinement()
-    launch, withheld = _launch(
+    launch, withheld, codex = _launch(
         file, state, args, attempt, harness=harness, caller=caller, create=True
     )
     command = launch if isinstance(launch, tuple) else nono_sandbox.open_command(launch)
-    return Confinement(command, withheld)
+    return Confinement(command, withheld, codex)
 
 
 def _launch(  # noqa: PLR0913
@@ -308,7 +344,7 @@ def _launch(  # noqa: PLR0913
     harness: str,
     caller: Caller,
     create: bool,
-) -> tuple[tuple[str, ...] | nono_sandbox.Start, frozenset[str]]:
+) -> tuple[tuple[str, ...] | nono_sandbox.Start, frozenset[str], CodexConfinement | None]:
     profile, checkout = _assigned(file, state, args, attempt)
     if (sandbox := file.spore_sandbox) is None or (
         selected := sandbox.profiles.get(profile)
@@ -317,29 +353,43 @@ def _launch(  # noqa: PLR0913
     if isinstance(selected, NonoWorker):
         if checkout.parent != sandbox.root.resolve():
             raise ValueError("the sandbox launch is outside the configured checkout root")
-        folders = _nono_folders(file, caller, profile, selected, harness)
+        nono = _nono_folders(file, caller, profile, selected, harness)
         home = _harness_home(file, harness)
-        session = prepare_session_dir(home, harness, checkout, create=create)
+        codex = (
+            verified_codex_home(
+                clock_directory(state), attempt, checkout, home, auth_dir=nono.folders.codex_auth
+            )
+            if harness == "codex"
+            else None
+        )
+        session = (
+            codex.sessions if codex else prepare_session_dir(home, harness, checkout, create=create)
+        )
         if create:
             nono_sandbox.prepare_registry(home, harness, create=True)
-            nono_sandbox.make_tool_folders(folders)
+            nono_sandbox.make_tool_folders(nono.folders)
         start = nono_sandbox.start(
             file,
             selected,
             harness,
-            folders,
+            nono.folders,
             home=home,
             checkout=checkout,
             session=session,
             caller=caller,
+            codex=codex,
         )
-        return start, withheld_secrets(file, profile, selected, harness)
+        return (
+            start,
+            nono.withheld,
+            CodexConfinement(codex.home, checkout, nono.codex_key) if codex else None,
+        )
     executable(Path(selected[0]))
     replaced = {WORKDIR: str(checkout)}
     if SESSION_DIR in selected:
         home = _harness_home(file, harness)
         replaced[SESSION_DIR] = str(prepare_session_dir(home, harness, checkout, create=create))
-    return tuple(replaced.get(word, word) for word in selected), frozenset()
+    return tuple(replaced.get(word, word) for word in selected), frozenset(), None
 
 
 def _assigned(

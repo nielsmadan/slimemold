@@ -160,10 +160,10 @@ trusted_clone_roots = ["~/example/repos"]
 Each entry must be an absolute path or start with `~/` (expanded against the account's home), with
 no `..` components. `trusted_clone_roots` is accepted only under `[codex]` and defaults to empty.
 
-Before executing any Codex role (`codex`, `codex-server`, `codex-ui`) when `trusted_clone_roots` is
-non-empty, the launcher scans each existing root directory for direct non-symlink subdirectories
-containing `.git` and ensures each resolved clone path has a `[projects."<resolved_path>"]` entry
-with `trust_level = "trusted"` in `[codex].home / "config.toml"`:
+When a Codex role (`codex`, `codex-server`, `codex-ui`) uses the shared home and `trusted_clone_roots`
+is non-empty, the launcher scans each existing root for direct non-symlink subdirectories containing
+`.git`. It ensures each resolved clone path has a `[projects."<resolved_path>"]` entry with
+`trust_level = "trusted"` in `[codex].home / "config.toml"`.
 
 - Existing `[projects."<path>"]` entries are never overwritten or altered, even if set to
   `"untrusted"` or carrying additional keys; only missing entries are appended.
@@ -252,25 +252,24 @@ process identity that startup, readiness and exit checks use. The launcher clear
 `TMUX_PANE` and gives each worker a private `TMUX_TMPDIR` in the system's temporary directory for a
 tmux server of its own.
 
-With nono, or with `{session_dir}` in a list, a worker gets its own session directory inside the
-harness home instead of the folder that holds everyone's: under `projects/` for Claude Code and under `sessions/` for Pi. Slime Mold
-creates it with mode `0700` (accepting an existing directory owned by the same user) and refuses a
-path containing a symlink anywhere in it, another owner, or an existing non-directory. For Claude
-Code it refuses a checkout path longer than 200 characters (shorten `spore_sandbox.root`), because
-Claude Code shortens longer project directory names with a hash. Codex stores sessions by date,
-Antigravity by conversation ID, and OpenCode in one database, so these three have no per-checkout
-session directory and are refused.
+With `nono` or `{session_dir}` in a list, a Claude Code or Pi worker gets its own session directory
+under `projects/` or `sessions/`, respectively, in its harness home. Slime Mold creates it with
+mode `0700` (accepting an existing directory owned by the same user) and refuses a path containing a
+symlink anywhere in it, another owner, or an existing non-directory. For Claude Code it refuses a
+checkout path longer than 200 characters (shorten `spore_sandbox.root`), because Claude Code
+shortens longer project directory names with a hash. [Codex workers in `nono`](#codex-workers-in-nono)
+get a private home with their own session directory.
 
 ### The sandbox with nono
 
-Slime Mold writes a profile for [nono](https://nono.sh) for each worker, for Claude Code and Pi on
-macOS. It was tried with nono 0.84.0.
+Slime Mold writes a profile for [nono](https://nono.sh) for each Claude Code, Codex or Pi worker on
+macOS. It refuses Antigravity and OpenCode profiles. It was tried with nono 0.84.0.
 
 1. Install nono and name the program itself as `program`. A version manager's shim is refused,
    because it would run before the sandbox and could read files in the clone. With mise,
    `mise which nono` prints the right path.
-2. Give the launcher file a `[claude]` or `[pi]` table for each harness your workers use, with the
-   same `home` as under `[homes]` in the sync configuration.
+2. Give the launcher file a `[claude]`, `[codex]` or `[pi]` table for each harness your workers use,
+   with the same `home` as under `[homes]` in the sync configuration.
 3. Name the `tools` your workers use.
 4. Name `"nono"` for each worker profile that shall run in it. A profile that is not named here
    starts without a sandbox.
@@ -347,6 +346,8 @@ The other keys:
   the store's key lies depends on your tool, so name that yourself. A path that a worker needs is
   refused, such as one that holds its clone, its sessions, a folder it may write to, or a program
   folder.
+- `codex_auth_dir` names an optional directory for a worker-only saved sign-in. See
+  [sign-in for sandboxed Codex workers](user/secrets.md#sign-in-for-sandboxed-codex-workers).
 - `env`: fixed values for these workers. Never a secret, since they stand in the arguments of the
   start.
 - `secrets`: which of the harness's `required_secrets` and `optional_secrets` the workers of this
@@ -356,15 +357,15 @@ The other keys:
   what else the injector sets, only variables under `pass` and those that start with `LC_` get
   through. This keeps them out of the worker's environment, not out of its reach: see the known
   limits.
-- `save_login`: the worker may write Pi's `auth.json`, so that a refreshed login is saved. A
-  subscription login needs that once it expires; an API key does not. Off by default, and refused for Claude Code, which has no single file for it. **Give it only to workers
-  you trust like an agent outside the sandbox:** Pi runs a key in that file that starts with `!` as a
-  command, so a worker can place one that your next Pi session outside runs.
+- `save_login` lets a Pi worker write `auth.json` to save a refreshed login. It is off by default.
+  **Give it only to workers you trust like an agent outside the sandbox.** Pi runs a key in that file
+  that starts with `!` as a command, so a worker can place one that your next Pi session outside runs.
 
-**Sign-in.** Pi reads its `auth.json`. nono closes the macOS keychain, where Claude Code and Git
-usually keep their logins, and the SSH keys. So give Claude Code the token that `claude setup-token`
-prints, and Git a token through `gh`. A dispatched worker gets secrets only from the
-[injector](launcher.example.toml), not from the session that dispatches it:
+**Sign-in.** Pi reads its `auth.json`. For Codex, see
+[sign-in for sandboxed Codex workers](user/secrets.md#sign-in-for-sandboxed-codex-workers). nono
+closes the macOS keychain, where Claude Code and Git usually keep their logins, and the SSH keys.
+Give Claude Code the token that `claude setup-token` prints, and Git a token through `gh`. A
+dispatched worker gets secrets from the [injector](launcher.example.toml).
 
 ```toml
 [injector]
@@ -410,9 +411,9 @@ address can be cloned, but the worker cannot push to it.
   write through a link. For the same reason the worker cannot remove these files when it ends. The next
   Claude Code that starts outside clears them. `sessions/` itself must not be a link. What a worker could
   do to other sessions there stands under the known limits.
-- Pi also takes its lock files. The rest of the harness home stays read-only, so what a harness wants
-  to remember there is lost: Claude Code's prompt history and answers to one-time questions, Pi's
-  list of models. Answer such questions once outside. So that a new clone
+- Pi also takes its lock files. For Claude Code and Pi, the rest of the harness home stays read-only,
+  so workers cannot save Claude Code's prompt history and answers to one-time questions or Pi's list
+  of models. Answer such questions once outside. So that a new clone
   does not stop at Claude Code's folder trust prompt, Slime Mold sets `CLAUDE_CODE_SANDBOXED=1`,
   which Anthropic does not document and may change.
 - It cannot connect to the default tmux servers, Bellhop's tmux sockets, the
@@ -470,8 +471,9 @@ which reads it from there. A pipe has no name, so another worker cannot open or 
 - A container engine whose folder you moved (`COLIMA_HOME`, `LIMA_HOME`) is known only by the names of
   its sockets. Its keys stay readable.
 
-**Rollback.** An older Slime Mold refuses a launcher file with these entries. Before you switch to one,
-in this order:
+**Rollback.** To switch to a build without built-in `nono` support, follow these steps in order.
+For builds that support `nono` for Claude Code and Pi only, see
+[rolling back past Codex support](user/updating-and-rolling-back.md#rolling-back-past-codex-worker-sandbox-support).
 
 1. Give each profile that names `"nono"` a list with [another sandbox command](#another-sandbox-command).
    **Do not just delete its entry: a profile without one starts without a sandbox, in the older version
@@ -481,13 +483,44 @@ in this order:
 2. Remove `[spore_sandbox.nono]` and `[spore_sandbox.nono.env]`.
 3. Switch to the older version.
 
+#### Codex workers in nono
+
+Select `"nono"` for the worker profile in `[spore_sandbox.profiles]` and set `[codex].home` to match
+`[homes].codex` in the sync configuration. The app-server and remote terminal share a private
+mode `0700` `CODEX_HOME` beside the checkout. The launcher pins SQLite there and links the ordinary
+home's `config.toml`, `AGENTS.md`, `hooks.json` and `skills` read-only where present. It trusts the
+assigned checkout for that launch. `nono` confines both processes and their tools, so the launcher
+sets `sandbox_mode = "danger-full-access"` inside `nono` to turn off Codex's inner sandbox.
+
+When the shared `skills` directory exists, install or update its bundled skills from a regular
+Codex session.
+
+Active worker transcripts are one level deeper than ordinary sessions, at
+`sessions/worker-<attempt>/YYYY/MM/DD/rollout-….jsonl` in the shared Codex home. The attempt ID
+is 32 lowercase hexadecimal characters. Archived transcripts go under
+`archived_sessions/worker-<attempt>/` in the same home. Both folders stay after cleanup.
+
+The private home links to those folders. Point programs that read Codex histories at the shared
+home, where both folders are real directories. The native picker uses dated directories for
+ordinary sessions. The worker's `session_index.jsonl` stays private, so history readers that
+use the first question as a fallback show it as the worker session's title.
+
+With saved sign-in, `auth.lock` and `auth.json.lock` both live in `codex_auth_dir`. The private home
+links to `auth.json` and `auth.lock` there. The `auth.json.lock` path follows the resolved `auth.json`
+path, so workers use the same locks and Codex can atomically replace `auth.json` there on renewal.
+The locks serialize file updates. The provider can receive concurrent renewal requests.
+Only the app-server receives injected secrets. See
+[the Codex sign-in options](user/secrets.md#sign-in-for-sandboxed-codex-workers).
+
+A native probe with Codex 0.179.0 and nono 0.84.0 checked the session link, ordinary resume, and
+shared locking and renewal with a synthetic sign-in.
+
 ### Another sandbox command
 
 A sandbox command must start with an absolute program and contain a separate
 `{workdir}` word among the arguments after the program, which Slime Mold replaces with the
-absolute checkout path. An optional `{session_dir}` word is replaced with the worker's own
-per-checkout session directory, described above. It is refused for harnesses that have none, and
-never falls back to the parent sessions directory. Unknown placeholders of the form `{word}` in a
+absolute checkout path. For Claude Code and Pi only, an optional `{session_dir}` word is replaced
+with the worker's own per-checkout session directory. Unknown placeholders of the form `{word}` in a
 sandbox command are refused when reading `launcher.toml`. Without `{session_dir}`, Slime Mold
 leaves the command and session folders untouched.
 

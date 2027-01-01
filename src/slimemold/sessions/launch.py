@@ -276,8 +276,13 @@ def finish(harness: str, params: Sequence[str], env: Mapping[str, str]) -> Never
             sandbox=confined.prefix,
             sandbox_exec=sandbox_exec,
         )
-    plan = harness_plan(launch, args, handoff.process)
-    if plan.role in ("codex", "codex-server", "codex-ui") and launch.profile.trusted_clone_roots:
+    codex = confined.codex
+    plan = harness_plan(launch, args, handoff.process, codex=codex)
+    if (
+        codex is None
+        and plan.role in ("codex", "codex-server", "codex-ui")
+        and launch.profile.trusted_clone_roots
+    ):
         ensure_codex_trusted_clone_roots(launch.profile.home, launch.profile.trusted_clone_roots)
     child = confined.visible(
         {
@@ -287,6 +292,10 @@ def finish(harness: str, params: Sequence[str], env: Mapping[str, str]) -> Never
             **run_log(plan, clock_directory(state)),
         }
     )
+    if codex is not None:
+        if codex.key and plan.role == "codex-server" and not child.get(codex.key, "").strip():
+            raise ValueError(f"the Codex worker needs the configured provider secret {codex.key}")
+        child.update(CODEX_HOME=str(codex.home), CODEX_SQLITE_HOME=str(codex.home))
     child.pop(CODEX_PERMANENT, None)
     if (
         plan.role == "codex-server"
@@ -370,13 +379,20 @@ def harness_home(launch: Launch, env: Mapping[str, str]) -> Path:
     return home
 
 
-def harness_plan(launch: Launch, args: Sequence[str], env: Mapping[str, str]) -> LaunchPlan:
+def harness_plan(
+    launch: Launch,
+    args: Sequence[str],
+    env: Mapping[str, str],
+    *,
+    codex: spore_sandbox.CodexConfinement | None = None,
+) -> LaunchPlan:
     runtime_dir = env.get("BELLHOP_RUNTIME_DIR")
     return plan_launch(
         launch.python,
         launch.harness,
         args,
         runtime_dir=Path(runtime_dir) if runtime_dir else None,
+        codex_sandbox=(codex.home, codex.checkout) if codex is not None else None,
     )
 
 

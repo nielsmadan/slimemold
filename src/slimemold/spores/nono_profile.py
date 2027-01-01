@@ -43,6 +43,7 @@ class HarnessNeeds:
 HARNESSES = {
     # Undocumented: skips the folder trust prompt, whose answer read-only settings cannot keep.
     "claude": HarnessNeeds(env={"CLAUDE_CODE_SANDBOXED": "1"}, registry="sessions"),
+    "codex": HarnessNeeds(),
     # Pi takes these locks also to read.
     "pi": HarnessNeeds(
         locks=(
@@ -68,6 +69,7 @@ class Folders:
     read_protected: tuple[Path, ...] = ()
     browser: bool = False
     browsers: tuple[Path, ...] = ()
+    codex_auth: Path | None = None
 
     @property
     def temporary(self) -> tuple[Path, ...]:
@@ -88,6 +90,17 @@ class WorkerPaths:
     locks: tuple[Path, ...] = ()
     login: Path | None = None
     registry: Path | None = None
+    private_home: Path | None = None
+    archived_sessions: Path | None = None
+    fixed: tuple[Path, ...] = ()
+
+    @property
+    def writable(self) -> tuple[Path, ...]:
+        return tuple(
+            path
+            for path in (self.session, self.archived_sessions, self.private_home)
+            if path is not None
+        )
 
 
 def worker_paths(
@@ -134,7 +147,7 @@ def require_names(paths: Iterable[Path]) -> None:
 
 
 def profile(folders: Folders, worker: WorkerPaths) -> dict[str, object]:
-    granted = (*folders.all_granted, worker.session)
+    granted = (*folders.all_granted, *worker.writable)
     read_protected = [_plain(path) for path in folders.read_protected]
     return {
         "meta": {"name": NAME, "description": "Written by Slime Mold for one worker"},
@@ -210,7 +223,8 @@ def _links(folders: Folders, worker: WorkerPaths) -> Iterable[str]:
         *folders.unreadable,
         folders.runtime,
         worker.checkout,
-        worker.session,
+        *worker.writable,
+        *worker.fixed,
     )
     kept = dict.fromkeys(place for path in fixed for place in (path, *path.parents[:-1]))
     login = (worker.login,) if worker.login else ()
@@ -219,6 +233,13 @@ def _links(folders: Folders, worker: WorkerPaths) -> Iterable[str]:
         f"{_literals((*kept, *worker.locks, *login))}))"
     )
     yield f"(deny file-write-unlink file-clone {_literals((*kept, *login))})"
+    if worker.private_home is not None:
+        for folder in (worker.session, worker.archived_sessions):
+            if folder is not None:
+                yield (
+                    "(deny file-write-create (require-all (vnode-type SYMLINK) "
+                    f'(subpath "{_plain(folder)}")))'
+                )
     if folders.denied_links:
         yield f"(deny file-write* {_literals(folders.denied_links)})"
 
@@ -257,7 +278,7 @@ def _denied(paths: Iterable[Path]) -> Iterable[str]:
 
 # A worker clones whole folders only within the places it may write to.
 def _folder_clones(folders: Folders, worker: WorkerPaths) -> str:
-    writable = (*folders.all_granted, *folders.temporary, worker.checkout, worker.session)
+    writable = (*folders.all_granted, *folders.temporary, worker.checkout, *worker.writable)
     places = " ".join(f'(subpath "{_plain(path)}")' for path in dict.fromkeys(writable))
     return (
         "(deny file-clone (require-all (vnode-type DIRECTORY) "

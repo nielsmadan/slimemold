@@ -4,9 +4,10 @@ import os
 import shutil
 import stat
 import sys
+import tomllib
 from collections.abc import Iterable, Mapping
 from contextlib import suppress
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 from slimemold.config.launcher_file import (
@@ -17,6 +18,7 @@ from slimemold.config.launcher_file import (
 )
 from slimemold.config.sandbox_tools import BROWSER, tool_env, tool_folders
 from slimemold.runtime.bindings import configured_runtime_path
+from slimemold.spores.codex_worker_home import CODEX_CONFIG, CodexHome
 from slimemold.spores.nono_profile import (
     CONTAINER_FOLDERS,
     HARNESSES,
@@ -32,6 +34,9 @@ PATH_BYTES = 1024
 MAX_LINKS = 40
 SESSION_FOLDERS = ("projects", "sessions")
 WHERE = "spore_sandbox.nono"
+CODEX_AUTH_DIR = f"{WHERE}.codex_auth_dir"
+CODEX_LOCKS = ("auth.lock", "auth.json.lock")
+PRIVATE_DIRECTORY_MODE = 0o700
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -100,7 +105,9 @@ def worker_env(file: LauncherFile, harness: str, env: Mapping[str, str]) -> dict
     }
 
 
-def checked_folders(file: LauncherFile, caller: Caller, harness: str) -> Folders:
+def checked_folders(
+    file: LauncherFile, caller: Caller, harness: str, *, saved_codex_login: bool = False
+) -> Folders:
     nono, account = settings(file), true_path(caller.account)
     env = worker_env(file, harness, caller.env)
     config, state, data = (
@@ -125,7 +132,8 @@ def checked_folders(file: LauncherFile, caller: Caller, harness: str) -> Folders
     )
     engines = _engines(home=account, config=config, data=data)
     browsers = _route(account / ".agent-browser")
-    kept = _places(_kept(file, caller, config, state), account)
+    codex_config, codex_login = _codex_paths(file, harness)
+    kept = _places((*_kept(file, caller, config, state), *codex_config), account)
     programs = _places(_programs(file), account)
     searched = _places(_searched(file, caller.env.get("PATH", ""), harness), account)
     closed = (
@@ -142,21 +150,42 @@ def checked_folders(file: LauncherFile, caller: Caller, harness: str) -> Folders
         ("Bellhop's runtime folder", runtime),
     )
     chosen = (*((f"{WHERE}.write", folder) for folder in write), *tools)
+    auth = _codex_auth_folder(nono, file, account, (*kept, *closed), (*programs, *searched))
+    if saved_codex_login and auth is None:
+        raise ValueError(
+            f"set {CODEX_AUTH_DIR} to a directory with a saved login for Codex workers"
+        )
+    auth_place = ((CODEX_AUTH_DIR, auth),) if auth is not None else ()
     if reason := (
-        refusal(own, kept, programs) or refusal(chosen, (*kept, *closed), (*programs, *searched))
+        refusal(own, (*kept, *auth_place), programs)
+        or refusal(chosen, (*kept, *closed, *auth_place), (*programs, *searched))
     ):
         raise ValueError(reason)
-    routes = tuple((source, _route(path)) for source, path in _denied(file))
+    hidden_auth = () if saved_codex_login else auth_place
+    routes = tuple(
+        (source, _route(path)) for source, path in (*_denied(file), *codex_login, *hidden_auth)
+    )
     denied = tuple((source, route[-1]) for source, route in routes)
-    needed = (*own, *chosen, *_needed(file, caller, harness, config))
+    needed = (
+        *own,
+        *chosen,
+        *_needed(file, caller, harness, config),
+        *codex_config,
+        *(
+            (CODEX_AUTH_DIR, auth / name)
+            for name in ("auth.json", *CODEX_LOCKS)
+            if auth is not None and saved_codex_login
+        ),
+    )
     if reason := _hidden(denied, needed):
         raise ValueError(reason)
     for source, folder in tools:
         if folder.exists() and not folder.is_dir():
             raise ValueError(f"{source}: expected a folder: {folder}")
-    writable = tuple(folder for _, folder in (*own, *chosen))
+    codex_auth = auth if saved_codex_login else None
+    writable = tuple(folder for _, folder in (*own, *chosen, *(auth_place if codex_auth else ())))
     folders = Folders(
-        granted=(*states, *write),
+        granted=(*states, *write, *((codex_auth,) if codex_auth else ())),
         tools=tuple(folder for _, folder in tools),
         tmpdir=tmpdir,
         runtime=runtime,
@@ -170,6 +199,7 @@ def checked_folders(file: LauncherFile, caller: Caller, harness: str) -> Folders
         denied_links=tuple(dict.fromkeys(link for _, route in routes for link in route[:-1])),
         browser=BROWSER in nono.tools,
         browsers=browsers,
+        codex_auth=codex_auth,
     )
     require_names(
         (
@@ -184,6 +214,104 @@ def checked_folders(file: LauncherFile, caller: Caller, harness: str) -> Folders
         )
     )
     return folders
+
+
+def _codex_paths(
+    file: LauncherFile, harness: str
+) -> tuple[tuple[tuple[str, Path], ...], tuple[tuple[str, Path], ...]]:
+    if harness != "codex" or (entry := file.harnesses.get("codex")) is None:
+        return (), ()
+    return (
+        (
+            *(("shared Codex configuration", entry.home / name) for name in CODEX_CONFIG),
+            *(
+                ("shared Codex history", entry.home / name)
+                for name in ("sessions", "archived_sessions")
+            ),
+        ),
+        tuple(("shared Codex sign-in", entry.home / name) for name in ("auth.json", *CODEX_LOCKS)),
+    )
+
+
+def _codex_auth_folder(
+    nono: NonoSandbox,
+    file: LauncherFile,
+    account: Path,
+    kept: tuple[tuple[str, Path], ...],
+    programs: tuple[tuple[str, Path], ...],
+) -> Path | None:
+    if nono.codex_auth_dir is None:
+        return None
+    folder = _direct(CODEX_AUTH_DIR, nono.codex_auth_dir)
+    if account.is_relative_to(folder):
+        raise ValueError(f"{CODEX_AUTH_DIR}: the sign-in directory would open the account home")
+    if (codex := file.harnesses.get("codex")) is not None:
+        kept = (*kept, ("the shared Codex home", true_path(codex.home)))
+    if reason := refusal(((CODEX_AUTH_DIR, folder),), kept, programs):
+        raise ValueError(reason)
+    return folder
+
+
+def codex_provider_key(home: Path, secrets: frozenset[str]) -> str | None:
+    if not secrets:
+        return None
+    try:
+        with (home / "config.toml").open("rb") as stream:
+            config = tomllib.load(stream)
+    except FileNotFoundError:
+        return None
+    providers = config.get("model_providers")
+    if not isinstance(providers, dict):
+        return None
+    provider = config.get("model_provider")
+    profile, profiles = config.get("profile"), config.get("profiles")
+    if (
+        isinstance(profile, str)
+        and isinstance(profiles, dict)
+        and isinstance(active := profiles.get(profile), dict)
+    ):
+        provider = active.get("model_provider", provider)
+    if isinstance(provider, str) and isinstance(entry := providers.get(provider), dict):
+        key = entry.get("env_key")
+        if isinstance(key, str) and key in secrets:
+            return key
+    return None
+
+
+def prepare_codex_login(folder: Path, *, create: bool) -> None:
+    try:
+        info = folder.lstat()
+    except FileNotFoundError:
+        raise ValueError(f"{CODEX_AUTH_DIR}: the worker sign-in directory is missing") from None
+    if (
+        not stat.S_ISDIR(info.st_mode)
+        or info.st_uid != os.getuid()
+        or stat.S_IMODE(info.st_mode) != PRIVATE_DIRECTORY_MODE
+    ):
+        raise ValueError(f"{CODEX_AUTH_DIR}: expected a mode 0700 directory owned by this user")
+    for name in ("auth.json", *CODEX_LOCKS):
+        path = folder / name
+        if name != "auth.json" and create:
+            with suppress(FileExistsError):
+                fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+                os.close(fd)
+        try:
+            info = path.lstat()
+        except FileNotFoundError:
+            if name == "auth.json" or create:
+                raise ValueError(
+                    f"{CODEX_AUTH_DIR}: missing {name} in the worker sign-in directory"
+                ) from None
+            continue
+        if (
+            not stat.S_ISREG(info.st_mode)
+            or info.st_uid != os.getuid()
+            or info.st_nlink != 1
+            or info.st_mode & 0o022
+        ):
+            raise ValueError(
+                f"{CODEX_AUTH_DIR}: expected an owned regular file with no links at {path}"
+            )
 
 
 def _engines(**bases: Path) -> tuple[tuple[str, Path], ...]:
@@ -383,18 +511,37 @@ def start(  # noqa: PLR0913
     checkout: Path,
     session: Path,
     caller: Caller,
+    codex: CodexHome | None = None,
 ) -> Start:
     nono, env = settings(file), worker_env(file, harness, caller.env)
-    document = profile(
-        folders,
-        worker_paths(
-            harness,
-            true_path(home),
-            checkout=true_path(checkout),
-            session=true_path(session),
-            save_login=worker.save_login,
-        ),
+    paths = worker_paths(
+        harness,
+        true_path(home),
+        checkout=true_path(checkout),
+        session=true_path(session),
+        save_login=worker.save_login,
     )
+    if codex is not None:
+        auth = folders.codex_auth
+        paths = replace(
+            paths,
+            private_home=codex.home,
+            archived_sessions=true_path(codex.archived_sessions),
+            fixed=(
+                *(
+                    codex.home / name
+                    for name in (
+                        "sessions",
+                        "archived_sessions",
+                        "auth.json",
+                        "auth.lock",
+                        *CODEX_CONFIG,
+                    )
+                ),
+                *((auth / name for name in CODEX_LOCKS) if auth is not None else ()),
+            ),
+        )
+    document = profile(folders, paths)
     return Start(
         program=nono.program,
         checkout=checkout,
@@ -404,6 +551,7 @@ def start(  # noqa: PLR0913
             **tool_env(nono.tools, checkout.name),
             **nono.env,
             **HARNESSES[harness].env,
+            **({"CODEX_SQLITE_HOME": str(codex.home)} if codex is not None else {}),
         },
         private_tmpdir=folders.tmpdir is not None
         and any(folders.tmpdir.is_relative_to(place) for place in TEMPORARY),

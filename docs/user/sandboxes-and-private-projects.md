@@ -50,9 +50,8 @@ profile. Every other worker profile and every standing agent continues to run wi
 
 ## 2. Turn on the built-in `nono` sandbox
 
-Slime Mold can generate a per-worker [nono](https://nono.sh) profile for **Claude Code** and **Pi**
-on macOS. Codex, Antigravity and OpenCode are refused because they have no per-checkout session
-directory.
+Slime Mold can generate a per-worker `nono` profile for **Claude Code**, **Codex** and **Pi** on
+macOS.
 
 1. Create a private checkout root outside `/tmp` and `$TMPDIR`:
 
@@ -109,6 +108,8 @@ directory.
 
    - For **Claude Code**, inject `CLAUDE_CODE_OAUTH_TOKEN` (from `claude setup-token`) through
      `[injector]`.
+   - For **Codex**, use an injected key for the active custom provider or set up a separate
+     worker sign-in. See [Add a Codex worker](#add-a-codex-worker).
    - For **Git over HTTPS**, inject `GH_TOKEN` and point `GIT_CONFIG_GLOBAL` and `GH_CONFIG_DIR`
      under `[spore_sandbox.nono.env]` at worker-only paths so `gh` does not trip on a denied
      `~/.config/gh`. (SSH origins can be cloned, but the worker cannot push to them.)
@@ -150,14 +151,37 @@ directory.
    its agent program, and that `secrets` only names secrets listed for that agent program. The
    `nono` binary, folders and checkout root are checked again at each start, before cloning.
 
+### Add a Codex worker
+
+Choose a profile with `harness = "codex"` in `spores/profiles.toml`, such as `codex-boxed`. Select
+`"nono"` for it and set `[codex].home` to match `[homes].codex` in `config.toml`.
+
+```toml
+[spore_sandbox.profiles]
+codex-boxed = "nono"
+
+[codex]
+home = "~/first-fleet/codex"
+```
+
+Set up the profile's injected provider key or its file-store sign-in, then run `slimemold sync`.
+See [sign-in for sandboxed Codex workers](secrets.md#sign-in-for-sandboxed-codex-workers).
+
+`nono` confines the Codex app-server, remote terminal and their tools. Both Codex processes share
+one mode `0700` `CODEX_HOME` beside the checkout, with a private SQLite database and read-only links
+to the shared configuration. The launcher trusts the checkout for each launch. Worker transcripts
+stay under `sessions/worker-<attempt>/` and `archived_sessions/worker-<attempt>/` after cleanup.
+Point history readers at the shared Codex home to find those directories. See
+[Codex workers in nono](../launcher.md#codex-workers-in-nono).
+
 ## 3. What it allows and refuses
 
 | Area | Allowed inside `nono` | Refused or closed |
 | --- | --- | --- |
 | Filesystem reads | `/` except denied paths | `nono`'s `deny_credentials` group, `deny_read`, `injector.store` and `forbidden_stores`, and container engine folders (Docker, Colima, Lima, OrbStack, Rancher Desktop, Podman) |
-| Filesystem writes | Assigned clone (`spore-<attempt>`), worker's own session directory, temporary folders, `tools` and `write`, plus required state (`slimemold`, `bellhop`, `hooklinesinker`, `callboard`, Bellhop runtime) | Everything else, including other repositories, agent program settings (except Claude `sessions/` registry files and Pi lock files), and moving/replacing granted or parent folders |
+| Filesystem writes | Assigned clone (`spore-<attempt>`), worker's own session directory, private Codex home, temporary folders, `tools` and `write`, plus required state (`slimemold`, `bellhop`, `hooklinesinker`, `callboard`, Bellhop runtime) | Everything else, including other repositories, shared agent program settings (except Claude `sessions/` registry files and Pi lock files), and moving/replacing granted or parent folders |
 | Network | Outbound network | Outbound connections to default tmux sockets, Bellhop tmux sockets, default `agent-browser` sockets and container engine sockets |
-| Credentials | Only `required_secrets` / `optional_secrets` allowed by `secrets` | macOS keychain, SSH keys, and withheld secrets for that agent program (removed before `nono` runs) |
+| Credentials | `required_secrets` / `optional_secrets` allowed by `secrets`, Pi sign-in, worker-only Codex sign-in when configured and selected | macOS keychain, SSH keys, ordinary Codex sign-in for Codex workers, and withheld secrets for that agent program |
 
 `deny_read` names files and folders that these workers can neither read nor write, nor connect to a
 socket there. Links that lead there do not help a worker, and it cannot make a hard link to such a
@@ -183,8 +207,7 @@ file by file.
 
 ## 4. What does not work in `nono`
 
-- **Codex, Antigravity and OpenCode:** refused, because they do not keep one session directory per
-  checkout.
+- **Antigravity and OpenCode:** the built-in `nono` sandbox refuses their profiles.
 - **Nested sandboxes on macOS:** macOS cannot run a second sandbox inside `nono`.
   - With `tools = ["browser"]`, Slime Mold sets `AGENT_BROWSER_ARGS=--no-sandbox` and a per-worker
     `AGENT_BROWSER_SOCKET_DIR` under `/tmp`. `~/.agent-browser` stays read-only.
@@ -313,11 +336,13 @@ from the dispatcher even if named in `pass`. Missing tool folders are created at
   a file. Only a hard link that exists already stays open. A path that does not exist yet is closed
   too, in case it comes later. Any path a worker needs (clone root, session folders, origins of
   local clones, program folders, settings, runtime, `read_protected`) is refused.
+- `codex_auth_dir` names an optional private directory for a worker-only Codex file-store sign-in. See
+  [sign-in for sandboxed Codex workers](secrets.md#sign-in-for-sandboxed-codex-workers).
 - `env`: fixed non-secret values passed on the command line to `nono` (never secrets).
   `TMUX_TMPDIR`, `CLAUDE_CODE_SANDBOXED` and the standard launcher reserved names are refused here.
-- `save_login`: allows a Pi worker to write `auth.json` so a refreshed login persists. Off by
-  default and refused for Claude Code. Only enable it for workers you trust like an unsandboxed
-  agent: Pi executes an API key value starting with `!` as a command.
+- `save_login` allows a Pi worker to write `auth.json` so a refreshed login persists. It is off by
+  default. Enable it only for workers you trust like an unsandboxed agent. Pi executes an API key
+  value starting with `!` as a command.
 - `nono` profile delivery: the generated profile is passed through an anonymous pipe (`/dev/fd/<n>`),
   never written to disk.
 
@@ -407,6 +432,10 @@ pi-other = ["/opt/example/bin/confine", "--workdir", "{workdir}", "--allow", "{s
 
 ### Rollback
 
+- **Past Codex `nono` support.** Stop dispatching to the affected profiles. Finish their queued
+  work and clean up their workers before removing the Codex profile entries and `codex_auth_dir`.
+  Keep compatible settings for other harnesses. See
+  [rolling back past Codex worker sandbox support](updating-and-rolling-back.md#rolling-back-past-codex-worker-sandbox-support).
 - **Past `nono`:** older Slime Mold versions refuse `[spore_sandbox.nono]` and `"nono"` profiles.
   First replace each `"nono"` profile with a custom sandbox command list (do **not** delete the
   entry, or the profile starts unsandboxed in both versions), or stop dispatching to that profile and

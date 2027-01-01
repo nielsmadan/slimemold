@@ -53,10 +53,10 @@ EXAMPLE_REQUIRE_SECRETS = "1"
 # [spore_sandbox]
 # root = "~/example/worker-checkouts"
 #
-# The sandbox that comes with Slime Mold, for Claude Code and Pi. It needs nono (docs/launcher.md).
-# An older build refuses this table and the profiles that name it. Before rolling back, first give each
-# of these profiles a list command, then remove [spore_sandbox.nono] and its env. A profile whose entry
-# is only deleted starts without a sandbox, in both versions.
+# The sandbox that comes with Slime Mold, for Claude Code, Codex and Pi. It needs nono.
+# Builds before Codex nono support refuse codex_auth_dir and Codex "nono" profiles. Stop dispatching
+# to affected profiles and finish cleanup before removing their entries. A profile without an entry
+# starts unsandboxed. See docs/user/updating-and-rolling-back.md for rollback steps.
 # [spore_sandbox.nono]
 # program = "/opt/example/bin/nono"
 # The tools these workers use: cargo, npm, pnpm, swift, mise, gh, uv, browser, caches.
@@ -66,6 +66,9 @@ EXAMPLE_REQUIRE_SECRETS = "1"
 # read_protected = ["~/.npmrc"]
 # What they can neither read nor write: the key of your secrets store, saved logins of other tools.
 # deny_read = ["~/Library/Application Support/sops", "~/.config/sops", "~/example/keys"]
+# Optional Codex worker sign-in. Use an existing mode 0700 directory with its own file-store auth.json.
+# Keep it separate from the shared Codex home, checkout root and other write grants.
+# codex_auth_dir = "~/example/codex-worker-auth"
 #
 # Fixed values for these workers, never a secret.
 # [spore_sandbox.nono.env]
@@ -73,6 +76,7 @@ EXAMPLE_REQUIRE_SECRETS = "1"
 #
 # [spore_sandbox.profiles]
 # claude-small = "nono"
+# codex-small = "nono"
 # secrets names those of the harness's secrets that these workers get. Without it they get all.
 # save_login lets the worker write Pi's own sign-in file, which can hold commands (docs/launcher.md).
 # pi-small = { sandbox = "nono", secrets = ["EXAMPLE_GIT_TOKEN"], save_login = true }
@@ -94,6 +98,8 @@ required_secrets = ["EXAMPLE_GIT_TOKEN", "EXAMPLE_CLAUDE_TOKEN"]
 optional_secrets = ["EXAMPLE_SEARCH_KEY"]
 
 # These secrets reach the Codex server. The remote Codex UI never gets any.
+# Match [homes].codex in the sync config. For a profile using a custom provider key, list its env_key
+# here and in the profile's secrets list if set. Otherwise set codex_auth_dir above for the workers.
 [codex]
 home = "~/example/homes/codex"
 required_secrets = ["EXAMPLE_GIT_TOKEN"]

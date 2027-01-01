@@ -297,6 +297,25 @@ worker profile with `secrets = ["NAME"]` under `[spore_sandbox.profiles.<name>]`
 none (accepted only when `required_secrets` is empty, because every name in `required_secrets` must
 still be included). See [Sandbox dispatched workers](../launcher.md#sandbox-dispatched-workers).
 
+### Sign-in for sandboxed Codex workers
+
+- **Provider key.** If the active custom model provider in Codex names an `env_key`, list that
+  variable in `[codex].required_secrets` or `[codex].optional_secrets`. Include it in the profile's
+  `secrets` list if you set one. The app-server uses the injected key and the worker's saved
+  sign-in stays closed. If the allowed key is empty or missing after injection, the start fails
+  and names the variable.
+- **Saved sign-in.** For a profile without an allowed provider key, set `codex_auth_dir` under
+  `[spore_sandbox.nono]` to an existing plain directory owned by the dispatching user with mode
+  `0700`. Choose a directory that neither contains nor lies inside the shared Codex home, the
+  checkout root or another write grant. Use a separate Codex sign-in there with
+  `cli_auth_credentials_store = "file"`. `auth.json` must be an owned regular file with a single
+  link, writable only by its owner. Codex can renew this sign-in for workers in that directory. If
+  `codex_auth_dir` is missing, the start refuses and names the setting.
+
+The ordinary Codex sign-in is closed to sandboxed Codex workers. Only the app-server receives
+injected secrets. `save_login` is for Pi. See
+[Codex workers in nono](../launcher.md#codex-workers-in-nono).
+
 ## 4. Check that a key arrived without printing it
 
 Never run `env`, `printenv`, `set`, `export -p`, or `echo "$NAME"` to check a secret. A filter over
@@ -404,6 +423,7 @@ Work through the matching symptom:
 
 Everything else is dropped, including `SSH_AUTH_SOCK` and any key sitting in your shell that you
 did not name. The remote Codex UI never receives secrets and never runs the injector command.
+For `nono` workers, both Codex processes get the same private `CODEX_HOME`.
 
 You cannot configure any of the 12 named always-passed caller variables, `HOME`, `PATH`,
 `SSH_AUTH_SOCK`, `OPENCODE_CONFIG_CONTENT`, `PRATFALL_RUN_LOG`, `TMUX`, `TMUX_PANE`, the five home
