@@ -520,13 +520,15 @@ on the default branch produced by a merged PR) and no open PR.
 
 **In-use checks and atomic removal:** nothing is deleted while open in `lsof`, in a live
 Hooklinesinker session's working directory (or parent folder for build output), named in an open
-dispatch attempt, linked on `PATH`, or at an `unsupported_path`. If any check cannot run, the run
-records `in_use_unknown` and deletes nothing. Before deletion, the folder is re-checked, renamed
-into a sibling `.slimemold-cleanup-*` directory, re-checked once more together with Git's records,
-and put back if anything changed. Just before the first unlink, the run writes a marker beside the
-folder so a later run can finish an interrupted deletion (`interrupted_removal`); a folder cut off
-earlier stays as `interrupted_cleanup` for you to inspect or restore. A run stops deleting after 4
-hours. Concurrent runs print `busy` and exit `0`.
+dispatch attempt, linked on `PATH`, or at an `unsupported_path`. A failed start or a pending
+retirement keeps the attempt open. Once retirement records a verified exit for that launch,
+the attempt stops protecting the folder. If any check cannot run, including when exit records
+conflict, the run records `in_use_unknown` and deletes nothing. Before deletion, the folder is
+re-checked, renamed into a sibling `.slimemold-cleanup-*` directory, checked again together with
+Git's records, and put back if anything changed. Just before the first unlink, the run writes a
+marker beside the folder so a later run can finish an interrupted deletion (`interrupted_removal`).
+A folder cut off earlier stays as `interrupted_cleanup` for you to inspect or restore. A run stops
+deleting after 4 hours. Concurrent runs print `busy` and exit `0`.
 
 **Scheduled run and records:** the clock launches `cleanup run --as-clock --scheduled` detached
 after the first applied service poll at or after `at`, passing the clock's base environment plus

@@ -12,8 +12,15 @@ from slimemold.runtime.events import printable
 from slimemold.runtime.leftover_sessions import Generation
 from slimemold.runtime.self_exit import Process, processes
 from slimemold.sessions import attached_records, recorded_sessions, terminal
-from slimemold.spores.attempt_snapshot import snapshot_query
-from slimemold.spores.dispatch import NAME, table_exists
+from slimemold.spores import (
+    attempt_members,
+    attempt_origin,
+    attempt_retire,
+    failed_start,
+    retirement_record,
+)
+from slimemold.spores.attempt_snapshot import retirement_state, snapshot_query, start_evidence
+from slimemold.spores.dispatch import NAME, checked_id, table_exists
 from slimemold.spores.spore_checkout import opened_directory, recorded
 
 LSOF = "/usr/sbin/lsof"
@@ -173,6 +180,66 @@ def session_paths(reporter: Reporter) -> tuple[str, ...]:
     return tuple(sorted(found))
 
 
+def _retirements(db: sqlite3.Connection) -> dict[str, tuple[str, int | None]]:
+    found: dict[str, tuple[str, int | None]] = {}
+    for table in (
+        failed_start.TABLE,
+        *retirement_record.TABLES.values(),
+        retirement_record.ORIGIN_TABLE,
+    ):
+        if not table_exists(db, table):
+            continue
+        for attempt, receipt, requested, queued, exited in db.execute(
+            f"SELECT attempt_id,receipt,requested_at,queued_at,exited_at FROM {table}"  # noqa: S608
+        ):
+            if attempt in found:
+                raise ValueError("duplicate retirement for a dispatch attempt")
+            if exited is not None:
+                retirement_state(receipt, requested, queued, exited)
+            found[attempt] = (table, exited)
+    return found
+
+
+def _verify_origin_retirement(db: sqlite3.Connection, info: recorded_sessions.Attempt) -> None:
+    attempt = info.spore.attempt
+    receipt, session = db.execute(
+        "SELECT receipt,session FROM attempt_antigravity_retirements WHERE attempt_id=?",
+        (attempt,),
+    ).fetchone()
+    if info.harness != "antigravity" or session != info.session:
+        raise ValueError("retirement does not match the original session")
+    if attempt_origin.saved_terminal(db, attempt) is None:
+        raise ValueError("retirement lacks its original terminal")
+    shutdown = db.execute(
+        "SELECT receipt,kind,exited_at FROM attempt_origin_shutdowns WHERE attempt_id=?",
+        (attempt,),
+    ).fetchone()
+    if shutdown != (receipt, "retire", info.ended):
+        raise ValueError("original shutdown disagrees with retirement")
+
+
+def _verify_retirement(
+    db: sqlite3.Connection, spore: recorded_sessions.Spore, lead: str, table: str, exited: int
+) -> None:
+    attempt = checked_id(spore.attempt, "attempt ID")
+    info = recorded_sessions.read_attempt(
+        db, spore, pinned=attempt_members.has_ownership_tables(db)
+    )
+    if not info.pins or info.ended != exited:
+        raise ValueError("retirement lacks a verified exit for its launch")
+    if table == retirement_record.ORIGIN_TABLE:
+        _verify_origin_retirement(db, info)
+        return
+    target = attempt_retire.retirement_target(db, attempt, lead)
+    if target.table != table or attempt_retire.load(db, attempt, target) is None:
+        raise ValueError("retirement does not match the recorded attempt")
+    if table_exists(db, "attempt_starts"):
+        start = db.execute(
+            "SELECT agent,harness,token FROM attempt_starts WHERE attempt_id=?", (attempt,)
+        ).fetchone()
+        start_evidence(db, attempt, start, target.launch)
+
+
 def _read_open(db: sqlite3.Connection | None) -> tuple[OpenAttempt, ...]:
     if db is None:
         return ()
@@ -180,15 +247,24 @@ def _read_open(db: sqlite3.Connection | None) -> tuple[OpenAttempt, ...]:
         raise ValueError("unsupported dispatch schema")
     if not table_exists(db, "attempts"):
         return ()
+    retirements = _retirements(db)
+    found: list[OpenAttempt] = []
     rows = db.execute(
-        "SELECT a.attempt_id,r.task,r.brief FROM attempts a LEFT JOIN requests r USING(receipt)"
-    ).fetchall()
-    return tuple(
-        OpenAttempt(task or "", brief or "", str(kept.path) if kept is not None else None)
-        for attempt, task, brief in rows
-        if recorded_sessions.outcome(db, attempt) == "open"
-        for kept in (recorded(db, attempt),)
+        "SELECT a.attempt_id,r.project,r.task,r.brief,r.lead FROM attempts a "
+        "LEFT JOIN requests r USING(receipt)"
     )
+    for attempt, project, task, brief, lead in rows:
+        if recorded_sessions.outcome(db, attempt) != "open":
+            continue
+        if attempt in retirements:
+            table, exited = retirements[attempt]
+            if exited is not None:
+                spore = recorded_sessions.Spore(attempt, project, task, "open")
+                _verify_retirement(db, spore, lead, table, exited)
+                continue
+        kept = recorded(db, attempt)
+        found.append(OpenAttempt(task or "", brief or "", str(kept.path) if kept else None))
+    return tuple(found)
 
 
 def open_attempts(clock: Path) -> tuple[OpenAttempt, ...]:
