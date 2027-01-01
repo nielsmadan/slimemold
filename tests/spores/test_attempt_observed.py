@@ -1,6 +1,7 @@
 import json
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from pathlib import Path
 from threading import Event
 
@@ -9,6 +10,7 @@ import pytest
 from fixtures.origin_seed import PROCESS, SESSION, seed
 from slimemold.adapters.antigravity import agy_transcript
 from slimemold.scheduler.clock_io import JSON
+from slimemold.spores import attempt_origin, attempt_start
 from slimemold.spores.attempt_observed import Controller, load_state
 from slimemold.spores.attempt_readiness import LATE_RECOVERY_GRACE, UnreadableReport
 from slimemold.spores.attempt_receipt import Failure, Progress
@@ -355,6 +357,45 @@ def test_rejects_nonmatching_native_rows(case: Case, variant: str) -> None:
         False,
     )
     assert result.wrong_reply == (variant in ("wrong-reply", "extra-handle"))
+
+
+@pytest.mark.parametrize("change", ["binding", "snapshot"])
+def test_wrong_reply_requires_stable_evidence(case: Case, change: str) -> None:
+    user, model = case.turn(case.run().exchange.challenge)
+    case.tail(user, model | {"content": str(model["content"]) + "x"})
+    original_call = case.call
+
+    def changing_call(cmd: tuple[str, ...], budget: float) -> JSON | None:
+        if cmd[:2] == ("callboard", "who") and case.checked_status:
+            if change == "binding":
+                return {"schema_version": 1, "status": "ok", "warnings": [], "participants": []}
+            case.tail({"type": "GENERIC", "content": "later"})
+        return original_call(cmd, budget)
+
+    result = Controller(case.directory, case.app, changing_call, lambda: case.now).step(
+        case.attempt
+    )
+    assert (result.state, result.exchange.answered, result.wrong_reply) == ("waiting", False, False)
+    case.report_row["running"] = False
+    case.now = case.deadline
+    expired = case.run()
+    assert (expired.exchange.failure, expired.wrong_reply) == (Failure.DEADLINE, False)
+
+
+def test_wrong_reply_does_not_replace_non_deadline_failure(
+    case: Case, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    user, model = case.turn(case.run().exchange.challenge)
+    case.tail(user, model | {"content": str(model["content"]) + "x"})
+    observed = case.run()
+    assert observed.wrong_reply
+    failed = replace(
+        observed, state="failed", exchange=replace(observed.exchange, failure=Failure.JOIN)
+    )
+    monkeypatch.setattr(Controller, "step", lambda self, attempt: failed)
+    origin = attempt_origin.OriginProgress("bound", "bound", PROCESS, SESSION)
+    result = attempt_start.observed_readiness(case.directory, case.attempt, origin, case.call)
+    assert (result.state, result.detail) == ("failed", Failure.JOIN)
 
 
 def test_old_reply_is_not_read_as_suffix(case: Case) -> None:
