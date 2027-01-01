@@ -200,15 +200,31 @@ class JobFleet:
         ):
             (self.fleet.path / name).unlink(missing_ok=True)
 
-    def answer_startup_and_wait_running(self, run_id: str) -> tuple[str, str, dict[str, Any]]:
-        wait_until(
-            lambda: (
-                (self.fleet.path / "native.json").is_file()
-                and (self.fleet.path / "delivery.json").is_file()
-                and bool(list((self.fleet.state / "launches").glob("*.json")))
-            ),
-            seconds=60,
+    def startup_diagnostics(self, run_id: str) -> str:
+        native = (self.fleet.path / "native.json").is_file()
+        delivered = (self.fleet.path / "delivery.json").is_file()
+        records = len(list((self.fleet.state / "launches").glob("*.json")))
+        snapshot = attempt_snapshot.read_snapshot(self.fleet.state, include_jobs=True)
+        attempts = snapshot["attempts"] if snapshot is not None else "unavailable"
+        with dispatch.transaction(self.fleet.state, initialize=False, read_only=True) as db:
+            run = job_store.get_run(db, run_id)
+        return self.fleet.explained(
+            f"startup still incomplete after 60s: native={native}, delivery={delivered}, "
+            f"launch records={records}, run={run}, attempts={attempts}"
         )
+
+    def answer_startup_and_wait_running(self, run_id: str) -> tuple[str, str, dict[str, Any]]:
+        try:
+            wait_until(
+                lambda: (
+                    (self.fleet.path / "native.json").is_file()
+                    and (self.fleet.path / "delivery.json").is_file()
+                    and bool(list((self.fleet.state / "launches").glob("*.json")))
+                ),
+                seconds=60,
+            )
+        except AssertionError as exc:
+            raise AssertionError(self.startup_diagnostics(run_id)) from exc
         delivery = self.fleet.json("delivery.json")
         challenge = delivery["body"].split()[-1].removesuffix(".")
         info = self.fleet.json("native.json")

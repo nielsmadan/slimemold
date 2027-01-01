@@ -1,11 +1,14 @@
 import json
+import subprocess
 import time
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 
 from fixtures.dispatch_fixture import Worker
 from slimemold.cli import main
+from slimemold.spores import attempt_readiness
 
 
 @pytest.fixture(params=["pi", "codex", "claude"])
@@ -57,6 +60,57 @@ def test_spore_answer_waits_for_confirmed_delivery(
         "detail": "startup reply verified",
         "session": joined.sid,
     }
+
+
+@pytest.mark.parametrize("joined", ["pi"], indirect=True)
+def test_answer_uses_a_fresh_process_list_after_timeout(
+    joined: Worker, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    read = Mock(side_effect=[subprocess.TimeoutExpired("/bin/ps", 3), joined.table])
+    monkeypatch.setattr(attempt_readiness, "processes", read)
+    assert main(["spore", "answer", joined.attempt, joined.challenge]) == 0
+    assert json.loads(capsys.readouterr().out)["detail"] == "waiting for delivery confirmation"
+
+
+@pytest.mark.parametrize("joined", ["pi"], indirect=True)
+def test_answer_reports_a_second_timeout_without_recording_an_answer(
+    joined: Worker, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    read = Mock(side_effect=subprocess.TimeoutExpired("/bin/ps", 3))
+    monkeypatch.setattr(attempt_readiness, "processes", read)
+    assert main(["spore", "answer", joined.attempt, joined.challenge]) == 1
+    assert read.call_count == 2
+    assert "process list" in (error := capsys.readouterr().err)
+    assert "/bin/ps" in error and "3 seconds" in error
+    assert not attempt_readiness.update(joined.directory, joined.attempt, expire=False).answered
+
+
+@pytest.mark.parametrize("joined", ["pi"], indirect=True)
+def test_answer_stops_when_the_first_read_uses_the_remaining_time(
+    joined: Worker, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    def slow(*, timeout: float = 3) -> None:
+        monkeypatch.setattr(time, "time", lambda: joined.deadline)
+        raise subprocess.TimeoutExpired("/bin/ps", timeout)
+
+    monkeypatch.setattr(time, "time", lambda: joined.deadline - 2)
+    read = Mock(side_effect=slow)
+    monkeypatch.setattr(attempt_readiness, "processes", read)
+    assert main(["spore", "answer", joined.attempt, joined.challenge]) == 1
+    assert "2 seconds" in capsys.readouterr().err
+    assert read.call_count == 1
+
+
+@pytest.mark.parametrize("joined", ["pi"], indirect=True)
+def test_answer_refuses_a_process_list_the_sandbox_forbids(
+    joined: Worker, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    read = Mock(side_effect=PermissionError(1, "Operation not permitted", "/bin/ps"))
+    monkeypatch.setattr(attempt_readiness, "processes", read)
+    assert main(["spore", "answer", joined.attempt, joined.challenge]) == 1
+    assert "/bin/ps" in capsys.readouterr().err
+    assert read.call_count == 1
+    assert not attempt_readiness.update(joined.directory, joined.attempt, expire=False).answered
 
 
 @pytest.mark.parametrize("joined", ["codex"], indirect=True)

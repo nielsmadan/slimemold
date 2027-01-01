@@ -12,7 +12,7 @@ from uuid import UUID, uuid4
 
 from slimemold.runtime.events import printable
 from slimemold.runtime.launch_records import Kind
-from slimemold.runtime.self_exit import Process, ancestors, processes
+from slimemold.runtime.self_exit import Process, ancestors, processes, startup_processes
 from slimemold.scheduler.clock_io import JSON, inventory, message_object, rows
 from slimemold.spores.attempt_members import (
     PinnedLaunch,
@@ -253,8 +253,10 @@ def harness_process(launch: PinnedLaunch) -> ProcessPin:
     )
 
 
-def live(launch: PinnedLaunch, *, phase: str = "readiness") -> dict[int, Process]:
-    table = processes()
+def live(
+    launch: PinnedLaunch, *, phase: str = "readiness", deadline: int | None = None
+) -> dict[int, Process]:
+    table = processes() if deadline is None else startup_processes(processes, deadline)
     if reason := launch.process_mismatch(table, phase=phase):
         raise RouteMismatch(reason)
     return table
@@ -497,8 +499,10 @@ def check_readiness(directory: Path, attempt: str, deadline: int, call: Call) ->
         ).result()
 
 
-def verify_process_caller(launch: PinnedLaunch, *, phase: str = "readiness") -> None:
-    table = live(launch, phase=phase)
+def verify_process_caller(
+    launch: PinnedLaunch, *, phase: str = "readiness", deadline: int | None = None
+) -> None:
+    table = live(launch, phase=phase, deadline=deadline)
     if harness_process(launch).pid not in ancestors(os.getpid(), table):
         raise ValueError("caller is outside the pinned harness process")
 
@@ -518,7 +522,10 @@ def answer_startup(directory: Path, attempt: str, challenge: str, call: Call) ->
     if launch is None:
         raise ValueError("startup reply has no pinned launch")
     verify_caller_session(call, launch, attempt, exchange.session)
-    verify_process_caller(launch)
+    try:
+        verify_process_caller(launch, deadline=exchange.deadline)
+    except subprocess.TimeoutExpired as exc:
+        raise TimeoutError(f"could not read the process list: {exc}") from exc
     return update(
         directory, attempt, expire=False, change=lambda e: replace(e, answered=True)
     ).result()
