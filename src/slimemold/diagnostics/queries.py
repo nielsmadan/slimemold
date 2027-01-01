@@ -18,6 +18,10 @@ WARNING_LIMIT = 20
 type Document = dict[str, Any]
 
 
+class MissingHistory(FileNotFoundError):
+    pass
+
+
 class QueryError(ValueError):
     def __init__(self, code: str, message: str):
         super().__init__(message)
@@ -33,7 +37,11 @@ def text_column(raw: bytes) -> str | bytes:
 
 @contextmanager
 def history(path: Path) -> Iterator[sqlite3.Connection]:
-    if not stat.S_ISREG(path.lstat().st_mode):
+    try:
+        mode = path.lstat().st_mode
+    except FileNotFoundError as exc:
+        raise MissingHistory(*exc.args) from exc
+    if not stat.S_ISREG(mode):
         raise ValueError("history is not a regular file")
     with path.open("rb") as stream:
         header = stream.read(20)
@@ -197,7 +205,17 @@ def poll_subject(body: Mapping[str, object]) -> Document:
     }
 
 
-def log_page(db: sqlite3.Connection, limit: int, since: int | None, before: str | None) -> Document:
+def log(path: Path, limit: int, since: int | None, before: str | None) -> Document:
+    try:
+        with history(path) as db:
+            return log_page(db, limit, since, before)
+    except MissingHistory:
+        return log_page(None, limit, since, before)
+
+
+def log_page(
+    db: sqlite3.Connection | None, limit: int, since: int | None, before: str | None
+) -> Document:
     if not 1 <= limit <= MAX_LIMIT:
         raise QueryError("invalid_limit", f"limit must be between 1 and {MAX_LIMIT}")
     filters = []
@@ -214,11 +232,15 @@ def log_page(db: sqlite3.Connection, limit: int, since: int | None, before: str 
         if not match or int(match[1]) > MAX_INTEGER:
             raise QueryError("invalid_cursor", "expected an event ID from a log page")
         seq = int(match[1])
+        if db is None:
+            raise QueryError("invalid_cursor", "cursor no longer identifies a history row")
         boundary = db.execute("SELECT at FROM events WHERE seq = ?", (seq,)).fetchone()
         if boundary is None or type(boundary[0]) is not int:
             raise QueryError("invalid_cursor", "cursor no longer identifies a history row")
         filters.append("(at, seq) < (?, ?)")
         params.extend([boundary[0], seq])
+    if db is None:
+        return {"entries": [], "warnings": ["no run history yet"], "next_before": None}
     where = " WHERE " + " AND ".join(filters) if filters else ""
     cursor = db.execute(SELECT + where + " ORDER BY at DESC, seq DESC", params)
     warnings: list[str] = []

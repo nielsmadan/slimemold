@@ -391,6 +391,18 @@ def test_changing_the_account_does_not_inherit_usage(tmp_path: Path) -> None:
     assert values["green"].used is None
 
 
+def test_move_before_sync_explains_the_prerequisite(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    config = tmp_path / "pace.toml"
+    config.write_text(CONFIG + "[move]\n")
+    assert main(["pace", "move", "--config", str(config), "--state-dir", str(tmp_path)]) == 1
+    assert capsys.readouterr().err == (
+        f"slimemold pace: cannot preview the nightly move without "
+        f"{tmp_path}/provider-out.sides.json (it is missing); run `slimemold sync` first\n"
+    )
+
+
 def test_the_cli_reads_the_clock_state_and_a_pin_expires_without_a_tick(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:

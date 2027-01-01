@@ -211,6 +211,9 @@ Use `slimemold log --json` to read the 50 newest observations, then `slimemold t
 `trigger_id` through every event it caused. (A `due: 0` `tick --apply` logs `trigger_id: null`;
 the example below uses a synthetic failed service run.)
 
+If the history file is absent, `log` exits 0 with empty `entries` and the warning
+`no run history yet`. An unreadable history file gives exit 2 and `store_unreadable`.
+
 ```sh
 slimemold log --json --state-dir ~/.local/state/slimemold/clock --limit 3 | python3 -m json.tool
 ```

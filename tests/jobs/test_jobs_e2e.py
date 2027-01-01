@@ -76,6 +76,7 @@ EXPECTED_TABLES: dict[str, set[str]] = {
     "attempt_finishes": {"attempt_id", "receipt", "report"},
     "attempt_shutdowns": {"finish_receipt", "accepted"},
     "attempt_exits": {"finish_receipt"},
+    "attempt_exit_times": {"finish_receipt", "exited_at"},
 }
 
 

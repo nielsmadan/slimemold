@@ -80,7 +80,7 @@ def preview(
         print(json.dumps({"enabled": False}) if args.json else "The nightly move is off.")
         return 0
     root = args.config.absolute().parent
-    seats = [one.seat for one in provider_return.kept(root)]
+    seats = [one.seat for one in provider_return.kept(root, preview=True)]
     out = load(root).active(now)
     _, event = tonight.decide(seats, pace_move.load(root), out)
     if args.json:

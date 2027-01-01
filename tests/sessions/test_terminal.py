@@ -485,6 +485,17 @@ def fleet(
     return config
 
 
+def test_sessions_recognizes_an_ended_binding_before_bellhop_refreshes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    config = fleet(tmp_path, monkeypatch, ALDER_LIVE, agents=(ALDER,))
+    monkeypatch.setattr(terminal, "command", Answers(envelope()))
+    monkeypatch.setattr(terminal, "processes", lambda: {os.getpid(): RUNNING[1]})
+    assert main(["sessions", "--config", str(config), "--json"]) == 0
+    (row,) = json.loads(capsys.readouterr().out)["sessions"]
+    assert (row["state"], row["attachable"]) == ("not running", False)
+
+
 def test_sessions_prints_one_document_for_the_configured_fleet(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
