@@ -61,7 +61,9 @@ def test_hook_holds_the_worker_when_the_pinned_runtime_is_gone(
     monkeypatch.setattr("sys.stdin", io.TextIOWrapper(io.BytesIO(json.dumps(event).encode())))
     hook.main()
     [step] = json.loads(capsys.readouterr().out)["injectSteps"]
-    assert step["systemMessage"]["systemMessage"] == HOLD
+    assert step["systemMessage"]["systemMessage"] == (
+        f"{HOLD} Reason: startup runtime is unavailable or not isolated."
+    )
     assert not slot.exists()
 
 
@@ -84,7 +86,9 @@ def test_hook_holds_the_worker_without_callboard(
     monkeypatch.setenv("XDG_STATE_HOME", str(case.state))
     hook.main()
     [step] = json.loads(capsys.readouterr().out)["injectSteps"]
-    assert step["systemMessage"]["systemMessage"] == CLAIM_HOLD
+    assert step["systemMessage"]["systemMessage"] == (
+        f"{CLAIM_HOLD} Reason: Callboard claim was not confirmed."
+    )
     assert not slot.exists()
 
 
@@ -126,7 +130,7 @@ def test_malformed_hook_input_consumes_assignment(
     env = {"HOME": str(case.home)}
     monkeypatch.setattr("sys.stdin", SimpleNamespace(buffer=io.BytesIO(b"{")))
     monkeypatch.setattr(hook, "runtime_python", Mock(return_value=Path("/fixture/bin/python")))
-    assert hook.run(slot, env) == HOLD
+    assert hook.run(slot, env) == f"{HOLD} Reason: startup event did not match the handoff."
     assert list(case.home.iterdir()) == []
 
 
@@ -146,11 +150,13 @@ def test_failed_hook_runtime_does_not_spend_child_slot_but_consumes_root(
     check.assert_not_called()
     assert slot.is_file()
     monkeypatch.setattr(hook, "read_event", lambda: root)
-    assert hook.run(slot, env) == HOLD
+    assert hook.run(slot, env) == (
+        f"{HOLD} Reason: startup runtime is unavailable or not isolated."
+    )
     check.assert_called_once()
     assert list(case.home.iterdir()) == []
     check.side_effect = None
-    assert hook.run(slot, env) == HOLD
+    assert hook.run(slot, env) == f"{HOLD} Reason: startup handoff could not be read."
     report.assert_not_called()
 
 
@@ -167,11 +173,13 @@ def test_permanent_hook_holds_without_dispatcher_message(
         dispatched=False,
     )
     monkeypatch.setattr(hook, "read_event", lambda: case.event("hi"))
-    assert hook.run(slot, {}) == startup.PERMANENT_HOLD
+    assert hook.run(slot, {}) == f"{startup.PERMANENT_HOLD} Reason: home is missing."
     monkeypatch.setattr(
         hook, "runtime_python", Mock(side_effect=StartHeld("unavailable", "not isolated"))
     )
-    assert hook.run(slot, {"HOME": str(case.home)}) == startup.PERMANENT_HOLD
+    assert hook.run(slot, {"HOME": str(case.home)}) == (
+        f"{startup.PERMANENT_HOLD} Reason: startup runtime is unavailable or not isolated."
+    )
 
 
 def test_permanent_hook_caps_whoami_timeout_to_remaining_window(
@@ -217,7 +225,7 @@ def test_permanent_hook_caps_whoami_timeout_to_remaining_window(
 
     assert (
         hook.run(slot, {"HOME": str(case.home), "XDG_STATE_HOME": str(case.state)})
-        == startup.PERMANENT_CLAIM_HOLD
+        == f"{startup.PERMANENT_CLAIM_HOLD} Reason: agent name was not confirmed before timeout."
     )
     assert len(whoami_budgets) == 2
     assert whoami_budgets[0] == pytest.approx(5.0)

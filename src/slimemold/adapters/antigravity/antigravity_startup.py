@@ -10,6 +10,7 @@ from collections.abc import Callable, Mapping
 from contextlib import suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from enum import Enum
 from pathlib import Path
 from uuid import UUID, uuid4
 
@@ -50,6 +51,7 @@ PERMANENT_CLAIM_HOLD = (
     "Automatic Callboard registration could not be confirmed. Run `bellhop whoami`; once it shows "
     "your agent name, run `callboard join` with that name."
 )
+STARTUP_TIMEOUTS = (TimeoutError, subprocess.TimeoutExpired)
 STARTUP_ERRORS = (
     OSError,
     ValueError,
@@ -59,6 +61,22 @@ STARTUP_ERRORS = (
     subprocess.SubprocessError,
 )
 Report = Callable[[tuple[str, ...], Mapping[str, str]], JSON]
+
+
+class RootFailure(Enum):
+    INCOMPLETE = "Hooklinesinker snapshot has an invalid protocol"
+    PROBLEMS = "Hooklinesinker snapshot reports a problem"
+    MISSING = "no matching Hooklinesinker row for this launch"
+    MULTIPLE = "multiple matching Hooklinesinker rows for this launch"
+    DIFFERENT = "Hooklinesinker rows identify different sessions"
+    EVENT = "Hooklinesinker row has the wrong event"
+    ROW = "Hooklinesinker row did not corroborate the startup event"
+
+
+class StartupRefusal(ValueError):
+    def __init__(self, reason: RootFailure) -> None:
+        self.reason = reason
+        super().__init__(reason.value)
 
 
 def digest(text: str) -> str:
@@ -285,12 +303,10 @@ def original_input(event: JSON, startup: Startup, home: Path) -> tuple[str, str]
 
 
 def verify_root(snapshot: JSON, startup: Startup, conversation: str, transcript: str) -> None:
-    if (
-        type(snapshot.get("protocol")) is not int
-        or snapshot["protocol"] != 1
-        or snapshot.get("problems") != []
-    ):
-        raise ValueError("incomplete Hooklinesinker snapshot")
+    if type(snapshot.get("protocol")) is not int or snapshot["protocol"] != 1:
+        raise StartupRefusal(RootFailure.INCOMPLETE)
+    if snapshot.get("problems") != []:
+        raise StartupRefusal(RootFailure.PROBLEMS)
     running = [row for row in rows(snapshot, "sessions") if row.get("running") is True]
     routes = []
     roots = []
@@ -306,17 +322,23 @@ def verify_root(snapshot: JSON, startup: Startup, conversation: str, transcript:
             and process.get("startedAt") == startup.started_at
         ):
             roots.append(row)
-    if len(roots) != 1 or len(routes) != 1 or roots[0] != routes[0]:
-        raise ValueError("expected one unambiguous Antigravity root for this launch")
+    if not roots or not routes:
+        raise StartupRefusal(RootFailure.MISSING)
+    if len(roots) != 1 or len(routes) != 1:
+        raise StartupRefusal(RootFailure.MULTIPLE)
+    if roots[0] != routes[0]:
+        raise StartupRefusal(RootFailure.DIFFERENT)
     root = roots[0]
     if (
         type(root.get("protocol")) is not int
         or root["protocol"] != 1
         or root["remoteHost"] is not None
-        or root.get("event") != "SessionStart"
-        or root["session"].get("transcriptPath") != transcript
     ):
-        raise ValueError("Hooklinesinker did not corroborate the Antigravity startup event")
+        raise StartupRefusal(RootFailure.ROW)
+    if root.get("event") != "SessionStart":
+        raise StartupRefusal(RootFailure.EVENT)
+    if root["session"].get("transcriptPath") != transcript:
+        raise StartupRefusal(RootFailure.ROW)
 
 
 def read_role(path: Path) -> str:
@@ -416,10 +438,26 @@ def _record_launch_session(startup: Startup, home: Path, conversation: str) -> N
         )
 
 
+def claim_failure(
+    report: Report, startup: Startup, conversation: str, dispatched: bool
+) -> str | None:
+    try:
+        if not dispatched and not named(report, startup.handle, conversation):
+            return "agent name was not confirmed before timeout"
+        if claim(report, startup.handle, conversation, dispatched=dispatched):
+            return None
+    except STARTUP_TIMEOUTS:
+        return "Callboard claim timed out"
+    except STARTUP_ERRORS:
+        pass
+    return "Callboard claim was not confirmed"
+
+
 def startup_message(event: JSON, *, home: Path, slot: Path, report: Report) -> str | None:
     if not root_startup_event(event):
         return None
     dispatched = not is_permanent_slot(slot)
+    reason = "startup handoff could not be read"
     try:
         try:
             startup = consume_slot(home, slot)
@@ -428,27 +466,31 @@ def startup_message(event: JSON, *, home: Path, slot: Path, report: Report) -> s
                 return None
             raise
         dispatched = startup.dispatched
+        reason = "startup event did not match the handoff"
         conversation, transcript = original_input(event, startup, home)
+        reason = "Hooklinesinker report failed"
         snapshot = report((str(startup.hooklinesinker), "sessions", "--json"), {})
+        reason = "Hooklinesinker snapshot could not be verified"
         verify_root(snapshot, startup, conversation, transcript)
+        reason = "startup role could not be verified"
         role = read_role(startup.role_file)
         if digest(role) != startup.role_digest:
             raise ValueError("Antigravity startup role changed")
+        reason = "startup origin could not be recorded"
         if startup.origin is not None:
             publish_origin(startup.origin, startup.generation, conversation)
         else:
             record_root(slot, startup, conversation)
         _record_launch_session(startup, home, conversation)
-    except STARTUP_ERRORS:
-        return HOLD if dispatched else PERMANENT_HOLD
-    try:
-        joined = (dispatched or named(report, startup.handle, conversation)) and claim(
-            report, startup.handle, conversation, dispatched=dispatched
-        )
-    except STARTUP_ERRORS:
-        joined = False
-    if not joined:
-        return CLAIM_HOLD if dispatched else PERMANENT_CLAIM_HOLD
+    except STARTUP_ERRORS as error:
+        if isinstance(error, StartupRefusal):
+            reason = error.reason.value
+        elif isinstance(error, STARTUP_TIMEOUTS):
+            reason = f"{reason}: timeout"
+        return f"{HOLD if dispatched else PERMANENT_HOLD} Reason: {reason}."
+    if claim_reason := claim_failure(report, startup, conversation, dispatched):
+        hold = CLAIM_HOLD if dispatched else PERMANENT_CLAIM_HOLD
+        return f"{hold} Reason: {claim_reason}."
     if not dispatched:
         return (
             f"In the fleet role, resolve ~/{startup.fleet_root.name} as {startup.fleet_root}. "

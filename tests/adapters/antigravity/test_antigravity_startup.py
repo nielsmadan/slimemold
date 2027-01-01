@@ -1,5 +1,6 @@
 import json
 import os
+import subprocess
 import time
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
@@ -159,8 +160,13 @@ def test_original_role_after_exact_claim(case: Case, managed: bool) -> None:
         f"{ROLE}\n\nIn the fleet role, resolve ~/{case.fleet.name} as {case.fleet}. "
         f"Callboard handle {HANDLE} joined. Wait for the dispatcher's startup check before planning."
     )
-    assert case.hook(event, slot, report) == startup.HOLD
-    assert case.hook(case.event(initial, conversation=LATER), slot, report) == startup.HOLD
+    assert (
+        case.hook(event, slot, report)
+        == f"{startup.HOLD} Reason: startup handoff could not be read."
+    )
+    assert case.hook(case.event(initial, conversation=LATER), slot, report) == (
+        f"{startup.HOLD} Reason: startup handoff could not be read."
+    )
     assert seen == [
         ((str(HLS), "sessions", "--json"), {}),
         (
@@ -171,7 +177,7 @@ def test_original_role_after_exact_claim(case: Case, managed: bool) -> None:
 
 
 @pytest.mark.parametrize(
-    "fault", ["marker", "generation", "ambiguous", "transcript", "remote", "role"]
+    "fault", ["marker", "generation", "ambiguous", "transcript", "remote", "event", "role"]
 )
 def test_unverified_first_root_consumes_assignment(case: Case, fault: str) -> None:
     initial, slot = case.begin()
@@ -189,22 +195,71 @@ def test_unverified_first_root_consumes_assignment(case: Case, fault: str) -> No
             row["session"]["transcriptPath"] = "/wrong/transcript.jsonl"
         case "remote":
             row["remoteHost"] = "different-host"
+        case "event":
+            row["event"] = "UserPromptSubmit"
         case "role":
             case.role.write_text("Different role")
     report = Mock(return_value=report_data)
-    assert case.hook(event, slot, report) == startup.HOLD
-    assert case.hook(case.event(initial, conversation=LATER), slot, report) == startup.HOLD
+    reasons = {
+        "marker": "startup event did not match the handoff",
+        "generation": "no matching Hooklinesinker row for this launch",
+        "ambiguous": "multiple matching Hooklinesinker rows for this launch",
+        "transcript": "Hooklinesinker row did not corroborate the startup event",
+        "remote": "Hooklinesinker row did not corroborate the startup event",
+        "event": "Hooklinesinker row has the wrong event",
+        "role": "startup role could not be verified",
+    }
+    assert case.hook(event, slot, report) == f"{startup.HOLD} Reason: {reasons[fault]}."
+    assert case.hook(case.event(initial, conversation=LATER), slot, report) == (
+        f"{startup.HOLD} Reason: startup handoff could not be read."
+    )
     assert [call.args[0][0] for call in report.call_args_list] == (
         [] if fault == "marker" else [str(HLS)]
     )
     assert list(case.target.path.parent.iterdir()) == []
 
 
+@pytest.mark.parametrize(
+    ("failure", "reason"),
+    [
+        (
+            {"protocol": 1, "problems": ["fixture secret"], "sessions": []},
+            "Hooklinesinker snapshot reports a problem",
+        ),
+        (ValueError("fixture secret"), "Hooklinesinker report failed"),
+        (TimeoutError("fixture secret"), "Hooklinesinker report failed: timeout"),
+        (subprocess.TimeoutExpired("fixture secret", 1), "Hooklinesinker report failed: timeout"),
+    ],
+)
+def test_report_refusal_has_safe_reason(case: Case, failure: object, reason: str) -> None:
+    initial, slot = case.begin()
+    report = (
+        Mock(side_effect=failure) if isinstance(failure, Exception) else Mock(return_value=failure)
+    )
+    assert case.hook(case.event(initial), slot, report) == f"{startup.HOLD} Reason: {reason}."
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [TimeoutError("fixture secret"), subprocess.TimeoutExpired("fixture secret", 1)],
+    ids=["read-timeout", "wait-timeout"],
+)
+def test_claim_timeout_has_safe_reason(case: Case, failure: Exception) -> None:
+    initial, slot = case.begin()
+    event = case.event(initial)
+    report = Mock(side_effect=(snapshot(event), failure))
+    assert case.hook(event, slot, report) == (
+        f"{startup.CLAIM_HOLD} Reason: Callboard claim timed out."
+    )
+
+
 def test_slot_outside_native_home_is_not_consumed(case: Case) -> None:
     initial, slot = case.begin()
     elsewhere = slot.rename(case.home.parent / slot.name)
     report = Mock()
-    assert case.hook(case.event(initial), elsewhere, report) == startup.HOLD
+    assert case.hook(case.event(initial), elsewhere, report) == (
+        f"{startup.HOLD} Reason: startup handoff could not be read."
+    )
     assert elsewhere.is_file()
     report.assert_not_called()
 
@@ -226,7 +281,9 @@ def test_claim_refusal_keeps_original_receipt(case: Case, fault: str) -> None:
         case "schema_version":
             answer["schema_version"] = True
     report = Mock(side_effect=(snapshot(event), answer))
-    assert case.hook(event, slot, report) == startup.CLAIM_HOLD
+    assert case.hook(event, slot, report) == (
+        f"{startup.CLAIM_HOLD} Reason: Callboard claim was not confirmed."
+    )
     assert read_record(case.target.path) == {
         "schema_version": 1,
         "attempt_id": ATTEMPT,
@@ -267,7 +324,9 @@ def test_origin_publication_refuses_replacement(
         path.parent.mkdir(mode=0o700)
     event = case.event(initial)
     report = Mock(return_value=snapshot(event))
-    assert case.hook(event, slot, report) == startup.HOLD
+    assert case.hook(event, slot, report) == (
+        f"{startup.HOLD} Reason: startup origin could not be recorded."
+    )
     report.assert_called_once_with((str(HLS), "sessions", "--json"), {})
     if replace == "receipt":
         assert path.read_text() == "previous record"
@@ -451,7 +510,7 @@ def test_permanent_agent_records_session_before_claim_failure_and_uses_permanent
         raise FileNotFoundError("callboard")
 
     note = case.hook(event, slot, failing_join)
-    assert note == startup.PERMANENT_CLAIM_HOLD
+    assert note == f"{startup.PERMANENT_CLAIM_HOLD} Reason: Callboard claim was not confirmed."
     assert "dispatcher" not in note.lower()
     assert records.read_member(launch_rec.file(member_rec))["session_id"] == CONVERSATION
 
@@ -461,7 +520,9 @@ def test_permanent_agent_records_session_before_claim_failure_and_uses_permanent
     bad_note = case.hook(
         event, bad_slot, lambda _a, _o: {"protocol": 1, "problems": [], "sessions": []}
     )
-    assert bad_note == startup.PERMANENT_HOLD
+    assert bad_note == (
+        f"{startup.PERMANENT_HOLD} Reason: no matching Hooklinesinker row for this launch."
+    )
     assert "dispatcher" not in bad_note.lower()
 
 
@@ -534,7 +595,9 @@ def test_permanent_agent_does_not_join_when_name_never_arrives(
         raise AssertionError(f"unexpected callboard join: {args}")
 
     note = case.hook(event, slot, report)
-    assert note == startup.PERMANENT_CLAIM_HOLD
+    assert note == (
+        f"{startup.PERMANENT_CLAIM_HOLD} Reason: agent name was not confirmed before timeout."
+    )
     assert "bellhop whoami" in note
     assert "callboard join" in note
     assert not any(args[0] == "callboard" for args in calls)

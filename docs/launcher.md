@@ -31,7 +31,8 @@ origin observer accepts the third stage when it runs the `launch.py` of the runt
 `SLIMEMOLD_HOOK_PYTHON` tells the startup hook which interpreter the launch was pinned to. The
 hook moves to it at once, so the registered command can go through a link that deploys move. If
 that interpreter is gone, or the worker cannot join Callboard, the hook tells the worker to hold.
-Prepare refuses a launch without `callboard` on `PATH`, because the worker would never get its role.
+Holds from startup verification include a fixed reason in the injected system message, without
+exception text or environment values. Prepare refuses a launch without `callboard` on `PATH`, because the worker would never get its role.
 
 A dispatched worker also gets a hint for joining Callboard: `SLIMEMOLD_SPORE_HANDLE` and
 `SLIMEMOLD_SPORE_SESSION` on Pi, `SLIMEMOLD_CODEX_SPORE_STARTUP=1` on the Codex server. The Pi
