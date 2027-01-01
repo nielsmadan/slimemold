@@ -294,7 +294,7 @@ Each item below is optional and uses the same alert sender or daily digest:
   `slimemold-clock` to named agents for alerts about the clock and fleet itself; see
   [Copies for agents in full](#copies-for-agents-in-full).
 - **Leftover sessions (`leftover-alerts.toml`):** alerts when a recorded launch outlives its end,
-  loses its binding, or stays running six hours after a worker's task finished; see
+  loses its binding, or stays running six hours after a spore's task finished; see
   [Leftover sessions in full](#leftover-sessions-in-full).
 - **Leftover-session coverage (`leftover-coverage-alerts.toml`):** sends one notice if leftover
   scans stay partial or unavailable for four hours; see
@@ -470,12 +470,12 @@ enabled = true
   keys (`MAX_KEYS = 4096`). A damaged or full state file withholds new leftover alerts without
   blocking failed-run alerts.
 - Each launch has one key even if its reason changes (`duplicate`, `unbound`, `ended`, `finished`).
-- A `finish_requested` worker whose processes still run becomes a `finished` finding 6 hours after
-  acceptance (or after launch start / readiness deadline if dropped). Its alert names the worker,
+- A `finish_requested` spore whose processes still run becomes a `finished` finding 6 hours after
+  acceptance (or after launch start / readiness deadline if dropped). Its alert names the spore,
   task, lead, and `slimemold spore close <finish receipt>` (see
   [Spores and levels](spores-and-levels.md)).
 - Removing `leftover-alerts.toml` stops new alerts without forgetting keys. Older builds ignore both
-  files (and report still-running `finish_requested` workers as `dispatch_exit_unverified`).
+  files (and report still-running `finish_requested` spores as `dispatch_exit_unverified`).
 
 See [Configuration files](configuration-files.md#leftover-alertstoml).
 

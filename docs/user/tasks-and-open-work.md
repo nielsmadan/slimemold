@@ -397,7 +397,7 @@ raw failure text). An unavailable session source gives `"session": null`.
 | --- | --- | --- |
 | `tasks` | `work.toml` unreadable, or command fails, times out, prints too much or wrong shape (`unconfigured` without `work.toml`) | time of the run |
 | `pulls` | poll off, `poll.toml` unreadable, `pulls.json` missing/damaged, or no repo read yet | oldest `read_at` among repos |
-| `workers` | `dispatch.sqlite3` damaged, > 64 MiB or changed during read, or processes cannot be listed (no store yet = no workers) | time of the run |
+| `workers` | `dispatch.sqlite3` damaged, > 64 MiB or changed during read, or processes cannot be listed (no store yet = no spores) | time of the run |
 | `sessions` | Bellhop bindings unreadable, or session reporter fails / exits nonzero / wrong protocol | time of the run |
 
 If some repositories were never read or cut short, `pulls` stays `ok` with one warning.
@@ -415,7 +415,7 @@ If some repositories were never read or cut short, `pulls` stays `ok` with one w
   holds up to 20 unfinished tasks (`[]` for none, `null` if omitted); `pull_state` matches the
   task's GitHub PR `link` against `pulls.json`.
 - `pulls`: the owner's `open` and `draft` rows from [Pull request list](github-poll.md#pull-request-list).
-- `workers`: live dispatched workers (`starting`, `running`, `closing`); workers with no running
+- `workers`: live spores (`starting`, `running`, `closing`); spores with no running
   processes are omitted.
 - `counts`: `for_maintainer` counts tagged tasks plus PRs waiting for `maintainer` (tasks or pulls
   unreadable -> `null`).
@@ -623,7 +623,7 @@ even if `poll --config` points elsewhere.
 
 - Matches tasks in `in_progress_states` with a valid unique key per owner, belonging to a
   sync-config agent, whose `updated` and owner idle (or absent) time are both >= `quiet_hours`.
-- A live dispatched worker holds its owner's message unless its own pinned native session is idle
+- A live spore holds its owner's message unless its own pinned native session is idle
   for `quiet_hours` too.
 - Rechecks task and session evidence before each send; up to 15 keys per Callboard DM, 3 retries.
 - Only a new `updated` (microsecond precision) or new owner re-arms a notice.

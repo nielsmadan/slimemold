@@ -23,7 +23,7 @@ scheduler clock, nudge, run history, health and self-check; and the deploy watch
 - [Codex restart isolation](codex-restart.md): how a Codex steward launch is set up, approved and
   restarted.
 - [Original native session handoff](origin-handoff.md): how a wrapper's first native
-  root is bound to a dispatch attempt, and how the worker answers, finishes and ends.
+  root is bound to a dispatch attempt, and how the spore answers, finishes and ends.
 - [Watchdog](../watchdog/README.md): how it judges a deploy, alerts, the kill switch, config and
   installation.
 - [AGENTS.md](../AGENTS.md): commands, layout and conventions for working on the code.

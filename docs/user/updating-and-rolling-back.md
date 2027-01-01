@@ -230,7 +230,7 @@ file it does not accept, it refuses the whole commit (`refused rules entry`) or 
 | File or feature | Since | What an older version does | Action |
 | --- | --- | --- | --- |
 | `rules/cleanup.toml` | after `0.6.2` | Ignores `cleanup.toml` and `cleanup/`; refuses it in commits/manifests | Way **A** |
-| Codex workers in `nono` | after `0.6.2` | Refuses `codex_auth_dir` and Codex `"nono"` profiles | [Rolling back past Codex worker sandbox support](#rolling-back-past-codex-worker-sandbox-support) |
+| Codex spores in `nono` | after `0.6.2` | Refuses `codex_auth_dir` and Codex `"nono"` profiles | [Rolling back past Codex spore sandbox support](#rolling-back-past-codex-spore-sandbox-support) |
 | `rules/tasks.toml` | `0.6.2` | Cannot read the link (logs `tasks-unread`); refuses it in commits/manifests | Way **B** (or **C**) |
 | `rules/work.toml` | `0.6.2` | Fails on the link (`O_NOFOLLOW`: `work` unreadable, waiting list stalls, digest omits stalled tasks); refuses it in commits/manifests | Way **B** (or **C**) |
 | `rules/waiting.toml`, `rules/leftover-alerts.toml`, `rules/leftover-coverage-alerts.toml`, `rules/worker-idle.toml`, `rules/reviewed-merges.toml` | `0.6.2` | First four fail with `ELOOP` (`O_NOFOLLOW`); all five refused in commits/manifests | Way **B** (or **C**) |
@@ -417,7 +417,7 @@ install rules again.
 
 ### Rolling back past `jobs/`
 
-Builds from before jobs ignore `jobs/` and all `job_*` tables (an in-flight worker calling
+Builds from before jobs ignore `jobs/` and all `job_*` tables (an in-flight job session calling
 `slimemold job finish` fails). Builds that know jobs but not `at_once` or `after_job` reject those
 job definitions; a watcher of a still-active `at_once` run fails its item with
 `job definition unavailable`.
@@ -437,13 +437,15 @@ table, their kinds being a subset. If `leftover-alerts` is enabled when rolling 
 before jobs, it may flag a finished-unclosed job session after 6 hours because the watcher is no
 longer present to clean up or record its exit.
 
-### Rolling back past Codex worker sandbox support
+<a id="rolling-back-past-codex-worker-sandbox-support"></a>
+
+### Rolling back past Codex spore sandbox support
 
 Older builds refuse both `codex_auth_dir` and Codex profiles that select `"nono"`. Prepare on the
 current build before switching versions.
 
 1. Stop submitting and scheduling work for the affected Codex profiles. Let queued and running
-   work finish on the current build, then verify worker exit and clean up their private homes and
+   work finish on the current build, then verify spore exit and clean up their private homes and
    checkouts through the usual close or retirement flow. See
    [Ending, closing and automatic cleanup](spores-and-levels.md#ending-closing-and-automatic-cleanup).
 2. Remove those Codex entries from `[spore_sandbox.profiles]` and remove `codex_auth_dir` from

@@ -38,9 +38,9 @@ the key names and links to that table. For commands, see [Commands](commands.md)
 | [`red-reminders.toml`](#red-reminderstoml) | `~/.config/slimemold/` or `rules/` | Interval in days for reminding about red branches/PRs |
 | [`resources.toml`](#resourcestoml) | `~/.config/slimemold/` or `rules/` | Monitor agent and disk/build-tier thresholds |
 | [`reviewed-merges.toml`](#reviewed-mergestoml) | `~/.config/slimemold/` or `rules/` | Label marking maintainer-reviewed merges |
-| [`spores/levels.toml`](#sporeslevelstoml) | definitions repo | Worker capability levels mapped to subscription profiles |
-| [`spores/profiles.toml`](#sporesprofilestoml) | definitions repo | Worker program, model, effort and training-policy profiles |
-| [`spores/projects.toml`](#sporesprojectstoml) | definitions repo | Project privacy classes for worker model selection |
+| [`spores/levels.toml`](#sporeslevelstoml) | definitions repo | Spore capability levels mapped to subscription profiles |
+| [`spores/profiles.toml`](#sporesprofilestoml) | definitions repo | Spore program, model, effort and training-policy profiles |
+| [`spores/projects.toml`](#sporesprojectstoml) | definitions repo | Project privacy classes for spore and job model selection |
 | [`stale-pulls.toml`](#stale-pullstoml) | `~/.config/slimemold/` or `rules/` | Days of quiet before stale-PR notices |
 | [`stalled-tasks.toml`](#stalled-taskstoml) | `~/.config/slimemold/` or `rules/` | Hours of quiet before stalled-task notices |
 | [`standards.toml`](#standardstoml) | `~/.config/slimemold/` or `rules/` | Repository standards check command, staleness and timeout |
@@ -51,7 +51,7 @@ the key names and links to that table. For commands, see [Commands](commands.md)
 | [`waiting.toml`](#waitingtoml) | `~/.config/slimemold/` or `rules/` | Maintainer words matched in blocked-task hold reasons |
 | [`watches.toml`](#watchestoml) | `~/.config/slimemold/` | Built-in watch bounds, allowed repos and version sources |
 | [`work.toml`](#worktoml) | `~/.config/slimemold/` or `rules/` | Task-source commands, state names, tags and project owners |
-| [`worker-idle.toml`](#worker-idletoml) | `~/.config/slimemold/` or `rules/` | Quiet minutes before idle-worker and silent-worker notices |
+| [`worker-idle.toml`](#worker-idletoml) | `~/.config/slimemold/` or `rules/` | Quiet minutes before idle-spore and silent-spore notices |
 
 ## Folders and paths
 
@@ -132,7 +132,7 @@ commands included.
 | `clock_recipients` | no | List of valid agent names the clock may message when `recipients.toml` is absent. Ignored (with a warning) when `recipients.toml` is installed. |
 | `[homes]` | no | Map from agent program (`claude`, `codex`, `pi`, `antigravity`) to its config directory path. Required for every agent program used by a synced agent. |
 | `[nudge]` | no | Keys: `members`, `idle_minutes`, `max_backoff_minutes`, `message`. See [Schedules and the clock](schedules-and-the-clock.md#nudge-keys-and-nudge-event-statuses). |
-| `[antigravity_spore]` | no | Enables [Antigravity workers](../origin-handoff.md#configured-startup). Defaults to `[homes].antigravity`, the runtime Python and `agy` on the launch PATH. Optional pins are `home`, `bootstrap_python`, `python_image`, `native_entry`, `native_image` and `launcher_source`. |
+| `[antigravity_spore]` | no | Enables [Antigravity spores](../origin-handoff.md#configured-startup). Defaults to `[homes].antigravity`, the runtime Python and `agy` on the launch PATH. Optional pins are `home`, `bootstrap_python`, `python_image`, `native_entry`, `native_image` and `launcher_source`. |
 | `[fork]` | no | Fork helper paths: optional `ringleader`, `verified`. |
 
 An older build from before `launcher_file` or `[fork]` refuses the whole `config.toml` if either is
@@ -156,14 +156,14 @@ back.
 | `[env]` | no | Fixed `NAME = "value"` environment variables (`~/` expanded). |
 | `[injector]` | no | Optional secret injector table; keys below. |
 | `[claude]`, `[codex]`, `[pi]`, `[antigravity]`, `[opencode]` | per program | Agent-program tables; keys below. |
-| `[spore_sandbox]` | no | Worker sandbox configuration; keys below. |
+| `[spore_sandbox]` | no | Spore sandbox configuration; keys below. |
 
 `[injector]` keys: `command` (required non-empty list, `command[0]` absolute), `[injector.env]`
 (fixed map), `store` and `store_variable` (must appear together; `store` must be a regular,
 non-symlink file writable only by its owner), `forbidden_stores` (list of paths; requires `store`),
 `forbid_caller_store` (boolean, default `false`; requires `store`).
 
-- `[opencode]` configures manual launches and [OpenCode workers](spores-and-levels.md#opencode-workers).
+- `[opencode]` configures manual launches and [OpenCode spores](spores-and-levels.md#opencode-spores).
   For dispatch, set `launcher_file` in `config.toml` and point `[opencode].home` at an existing
   directory.
 
@@ -188,14 +188,14 @@ profile name to `"nono"`, `{ sandbox = "nono", save_login = bool, secrets = [...
 list with absolute `command[0]` containing `{workdir}` and optional `{session_dir}`), and optional
 `[spore_sandbox.nono]` (required if any profile uses `"nono"`): `program` (required path), `tools`
 (subset of `cargo`, `npm`, `pnpm`, `swift`, `mise`, `gh`, `uv`, `browser`, `caches`), `write`,
-`read_protected`, `deny_read` (path lists), `codex_auth_dir` (optional path to an existing worker-only
+`read_protected`, `deny_read` (path lists), `codex_auth_dir` (optional path to an existing spore-only
 Codex sign-in directory), and `env` (fixed map; refuses `TMUX_TMPDIR` and `CLAUDE_CODE_SANDBOXED`).
 
 `"nono"` supports Claude Code, Codex and Pi. `save_login` is Pi-only, and custom sandbox commands
 accept `{session_dir}` for Claude Code and Pi only. For a `"nono"` Codex profile, set `[codex].home`
 to match `[homes].codex` in the sync config. A saved sign-in requires a separate, owned mode `0700`
 directory with a file-store `auth.json`. See
-[sign-in for sandboxed Codex workers](secrets.md#sign-in-for-sandboxed-codex-workers).
+[sign-in for sandboxed Codex spores](secrets.md#sign-in-for-sandboxed-codex-spores).
 
 **Reserved variables and overlap rules:** `HOME`, `PATH`, `SSH_AUTH_SOCK`,
 `OPENCODE_CONFIG_CONTENT`, `SLIMEMOLD_*`, `PRATFALL_RUN_LOG`, `TMUX`, `TMUX_PANE`, the five
@@ -360,9 +360,9 @@ files, and the agent's own `AGENTS.md` into `<prompt_dir>/<agent>.md`. See [Agen
 - **Where:** optional file at the root of `agents_dir`.
 - **Who may write:** you (via your definitions repository).
 - **Symlink / `rules/`:** regular UTF-8 file only; never in `rules/`.
-- **Without it:** skipped when building agent and worker prompts.
+- **Without it:** skipped when building agent, spore and job prompts.
 
-Included immediately after root `AGENTS.md` in agent and worker prompts. See [Agents](agents.md).
+Included immediately after root `AGENTS.md` in agent, spore and job prompts. See [Agents](agents.md).
 
 ### `agent.toml`
 
@@ -432,7 +432,7 @@ the subscription key. See [Spores and levels](spores-and-levels.md).
 - **Where:** `<agents_dir>/spores/projects.toml`.
 - **Who may write:** you (via your definitions repository).
 - **Symlink / `rules/`:** regular file only; never in `rules/`.
-- **Without it:** no project privacy gate is applied to workers.
+- **Without it:** no project privacy gate is applied to spores and job sessions.
 - **Unknown key:** refused.
 
 | Key | Needed | Rule |
@@ -782,16 +782,16 @@ Keys: `list_command`, `owner_field`, `hold_field`, `link_field`, `step_field`, `
 - **Where:** `~/.config/slimemold/worker-idle.toml` (or `rules/worker-idle.toml`).
 - **Who may write:** you (or `sync --rules-commit`).
 - **Symlink / `rules/`:** accepts symlinks (max 4 KiB); allowed in `rules/`.
-- **Without it:** idle-worker and silent-worker notices are off.
+- **Without it:** idle-spore and silent-spore notices are off.
 - **Unknown key:** refused.
 
 | Key | Needed | Default | Rule |
 | --- | --- | --- | --- |
 | `idle_minutes` | no | `15` | Integer `>= 1`; minutes before sending `worker-idle`. |
-| `silent_minutes` | no | `60` | Integer `>= 1`; minutes before waking/reporting a silent worker or agent. |
+| `silent_minutes` | no | `60` | Integer `>= 1`; minutes before waking/reporting a silent spore or agent. |
 
 An empty file enables both with their defaults. See
-[Spores and levels](spores-and-levels.md#idle-and-silent-worker-notices).
+[Spores and levels](spores-and-levels.md#idle-and-silent-spore-notices).
 
 ## Companion configuration
 

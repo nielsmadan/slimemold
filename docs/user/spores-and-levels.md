@@ -4,8 +4,8 @@
 > Slime Mold is pre-alpha. It runs on one Mac today, and commands, files and formats change without
 > notice. Follow this page to try it out, not to depend on it.
 
-At the end of this page you can hand self-contained tasks to short-lived workers (*spores*), follow
-them from brief to close, handle stuck or dropped attempts, choose models by level across
+At the end of this page you can hand self-contained tasks to *spores* (short-lived agent sessions),
+follow them from brief to close, handle stuck or dropped attempts, choose models by level across
 subscriptions, and compare those models with benchmark figures. You also have the
 [`examples/project-leads`](../../examples/project-leads) example for two repositories with one lead
 each and three spore levels. Running the commands leaves dispatch records in
@@ -18,7 +18,7 @@ the repository.
   on your `PATH`, and `gardener` running;
 - enough room on your Claude subscription for one or two turns of a `haiku` spore. If
   `~/.config/slimemold` belongs to a fleet you depend on rather than the Getting started example, do
-  not run the trial task against it: dispatch writes to its `dispatch.sqlite3` and starts a worker
+  not run the trial task against it: dispatch writes to its `dispatch.sqlite3` and starts a spore
   session there.
 
 > [!NOTE]
@@ -32,10 +32,10 @@ the repository.
 >   automatic exit after Claude's `idle_prompt` (~1 min). Before the next clock check,
 >   `slimemold spore list --json` showed `exited_at: null` and `outcome: "diagnosed"`.
 >
-> A separate OpenCode 2.2.5 run used standalone workers behind a staying injector with a local model
+> A separate OpenCode 2.2.5 run used standalone spores behind a staying injector with a local model
 > stub: only the addressed root with the correct reply received its brief, and concurrent sibling
-> workers remained reachable through `spore finish`, `spore close`, live `spore retire`, and
-> failed-start leftover reporting and retirement. See [OpenCode workers](#opencode-workers).
+> spores remained reachable through `spore finish`, `spore close`, live `spore retire`, and
+> failed-start leftover reporting and retirement. See [OpenCode spores](#opencode-spores).
 >
 > These parts were **not** run and are described from the code:
 >
@@ -44,7 +44,7 @@ the repository.
 > - code tasks (`spore claim`, `pr claim`, `accept --merged`, `finish --merged`);
 > - `spore drop`, `spore retire`, failed-start retirement, `worker-idle` / `worker-silent` poll
 >   notices, `clock-nudge`, and multi-subscription pacing selection;
-> - Codex, Pi and Antigravity workers.
+> - Codex, Pi and Antigravity spores.
 
 ## 1. Hand out a task and follow it to the end
 
@@ -103,7 +103,7 @@ Four words appear in every step:
    slimemold spore start --wait RECEIPT
    ```
 
-   With `--wait`, `spore start` launches the worker and waits until its startup check settles,
+   With `--wait`, `spore start` launches the spore and waits until its startup check settles,
    then prints JSON with `attempt`, `state` (`ready`, `failed`, `paused` or `unavailable`),
    `detail` and `session` (the verified native session ID when `ready`). Without `--wait`, it also
    returns `attempt` and `state: "waiting"` while the handshake is still in progress. In its first
@@ -163,7 +163,7 @@ Four words appear in every step:
 For a task that opens pull requests instead of answering a question, steps 1–3 and 7 stay the same,
 and steps 4–6 change:
 
-1. As the worker opens each pull request, it claims the URL from its ready session:
+1. As the spore opens each pull request, it claims the URL from its ready session:
 
    ```sh
    slimemold spore claim https://github.com/owner/sprout/pull/12
@@ -178,14 +178,14 @@ and steps 4–6 change:
    slimemold spore accept ATTEMPT --merged https://github.com/owner/sprout/pull/12
    ```
 
-3. The worker reports every accepted pull request with its full 40-character **merge commit** (not
+3. The spore reports every accepted pull request with its full 40-character **merge commit** (not
    the pull request's head commit), repeating `--merged` for each:
 
    ```sh
    slimemold spore finish --merged https://github.com/owner/sprout/pull/12 0123456789abcdef0123456789abcdef01234567 --summary 'Merged fix. Ran on Claude, anthropic, haiku.'
    ```
 
-4. The lead closes the worker with `slimemold spore close FINISH_RECEIPT`.
+4. The lead closes the spore with `slimemold spore close FINISH_RECEIPT`.
 
 ### Check what was recorded
 
@@ -212,25 +212,25 @@ only hold is `slow`/`stop`.
 - If Bellhop, Callboard or Hooklinesinker could not be read, no failure is recorded: the attempt
   stays `waiting`. Run `slimemold spore start --wait RECEIPT` again with the same receipt once the
   service responds.
-- If the worker's original process could not be verified and a startup process-list read
+- If the spore's original process could not be verified and a startup process-list read
   failed, the failed reply includes the timeout limit or the `ps` error. The diagnostic is
   saved under `spore-start-notes/ATTEMPT.txt` in the clock state directory.
 - If the start policy is paused, `spore start` reports the hold reason and leaves the request
   retryable.
 - If `spore start` prints `failed`, do not retry that receipt. Dispatch a fresh task under a new
-  task key (for example `march-plants-2`) after checking that the old worker exited.
+  task key (for example `march-plants-2`) after checking that the old spore exited.
 
 **Idle or silent notices.** If you enable `worker-idle.toml` beside `poll.toml`, the clock watches
 running spores and sends Callboard DMs to the dispatching lead:
 
-- **`worker-idle`:** the worker has been idle with zero subagents for `idle_minutes` (default 15).
+- **`worker-idle`:** the spore has been idle with zero subagents for `idle_minutes` (default 15).
   The DM names the task and `(attempt ATTEMPT)`. Attach with `slimemold attach spore-ATTEMPT` (or
   run `slimemold attach` with no arguments to pick it from the list) to read what it is waiting for,
   or ask it to finish or report what blocked it. Do not pass `PROJECT/TASK`: `slimemold attach`
   rejects names containing `/`.
 - **`worker-silent`:** after `silent_minutes` (default 60) with no activity, the clock first wakes
-  the worker with one harmless Bellhop message; if nothing happens 15 minutes later, it notifies the
-  lead. A worker sitting at a **permission prompt** notifies its lead after 15 minutes (no wake is
+  the spore with one harmless Bellhop message; if nothing happens 15 minutes later, it notifies the
+  lead. A spore sitting at a **permission prompt** notifies its lead after 15 minutes (no wake is
   sent, because a message cannot answer a prompt). A stalled subagent also triggers a notice after
   `silent_minutes`.
 
@@ -247,7 +247,7 @@ Inside its own session, the lead records a drop decision:
 slimemold spore drop ATTEMPT --reason "The upstream change made this task unnecessary."
 ```
 
-This prints JSON with `attempt` and `decision`. The lead sends the decision ID to the worker so it
+This prints JSON with `attempt` and `decision`. The lead sends the decision ID to the spore so it
 finishes cleanly:
 
 ```sh
@@ -258,7 +258,7 @@ Then the lead closes it with `slimemold spore close FINISH_RECEIPT`. If the task
 admission, `drop` prevents it from starting.
 
 **Retire an unfinished or stuck spore.** Only the agent that started a spore can retire it. If a
-worker cannot run `spore finish` (or failed during startup with a pinned process), ask the lead to
+spore cannot run `spore finish` (or failed during startup with a pinned process), ask the lead to
 retire it:
 
 ```sh
@@ -272,7 +272,7 @@ slimemold spore retire ATTEMPT_ID
 ```
 
 It prints `attempt`, `receipt`, `state` (`requested`, `accepted` or `exited`) and `queued`.
-Retirement never forces a stop and never wakes the worker; it blocks any future `finish`, `claim`,
+Retirement never forces a stop and never wakes the spore; it blocks any future `finish`, `claim`,
 `accept` or `drop` on that attempt. Check progress by repeating the same command.
 
 **If `slimemold spore close` stays `requested`**, read the line it prints on stderr: it tells you
@@ -303,7 +303,7 @@ effort = "high"
 
 Valid keys per profile are `harness`, `model`, `effort` and optional `trains_on_requests` (see
 [Sandboxes and private projects](sandboxes-and-private-projects.md)). For `pi` and `opencode`,
-write `model` as `provider/model`. See [OpenCode workers](#opencode-workers) for setup and startup.
+write `model` as `provider/model`. See [OpenCode spores](#opencode-spores) for setup and startup.
 
 **`definitions/spores/levels.toml`** maps abstract level names to one profile per subscription:
 
@@ -557,7 +557,7 @@ Before running `slimemold sync` with this example, create the repository folders
   fields `null`.
 - **With `levels.toml` present:** new requests must use `--level`. Earlier requests made with
   `--profile` can still be repeated with `--profile` to recover their receipt.
-- **Retrying a failed task:** one receipt starts at most one worker. Make sure the old worker has
+- **Retrying a failed task:** one receipt starts at most one spore. Make sure the old spore has
   exited, then dispatch again under a new task key. The earlier attempt stays on record.
 - **Rolling back past `levels.toml`:** an older build ignores `spores/levels.toml` and
   `request_choices`, reads the saved profile from `requests`, and can still start it with
@@ -566,47 +566,49 @@ Before running `slimemold sync` with this example, create the repository folders
 ### Startup, start notices and session retention
 
 - **Deadline:** the first admitted attempt has five minutes to complete its startup handshake.
-  OpenCode uses that original deadline throughout. Other workers get a short window to finish
+  OpenCode uses that original deadline throughout. Other spores get a short window to finish
   the challenge and answer after a late reliable join.
 - **Without `--wait`:** `spore start RECEIPT` makes one observation and exits. Call it again while
   `state` is `waiting`. With `--wait`, a service that stays unreadable past the deadline usually
   gives exit `3` after a short grace window. OpenCode records a startup failure at its deadline.
 - **Start notice:** when an attempt becomes `ready`, Slime Mold sends one keyed notice
-  (`start-ATTEMPT`) through the verified native session route telling the worker to send its plan
+  (`start-ATTEMPT`) through the verified native session route telling the spore to send its plan
   and begin (with the stored model ID and effort when present). If sending fails, `state` stays
-  `ready` (exit `0`) and `detail` tells the lead to message the worker directly; retrying
+  `ready` (exit `0`) and `detail` tells the lead to message the spore directly; retrying
   `spore start` helps only for transient read/reach errors, not after a Bellhop rejection.
-- **Session retention:** for a managed Codex or Antigravity worker that has not ended, Slime Mold
+- **Session retention:** for a managed Codex or Antigravity spore that has not ended, Slime Mold
   calls `hooklinesinker sessions retain <binding-id> --json` at `ready` so the idle record lasts
   past 24 hours. Claude, Pi and OpenCode receive no call. A failed or unsupported retain call
   never fails readiness. `detail` reports why, and rerunning `spore start` retries the retain call
   without resending a recorded start notice.
-- **Worker role:** when preparing a worker's role, Slime Mold joins `agents_dir/AGENTS.md`,
+- **Spore role:** when preparing a spore's role, Slime Mold joins `agents_dir/AGENTS.md`,
   `agents_dir/APPROVAL.md` (if present), and `agents_dir/spores/AGENTS.md`, plus an assigned-checkout
   note and tool notes (for `browser` or `swift`) when sandboxed. Subfolder `AGENTS.md` files are not
   included.
-- **Antigravity workers:** configured Antigravity diagnosis and code tasks use the same `dispatch`
+- **Antigravity spores:** configured Antigravity diagnosis and code tasks use the same `dispatch`
   and `spore start` commands, but do not run `spore answer` or `spore claim` from inside the
-  worker. See [origin-handoff.md](../origin-handoff.md).
+  spore. See [origin-handoff.md](../origin-handoff.md).
 
-### OpenCode workers
+<a id="opencode-workers"></a>
+
+### OpenCode spores
 
 OpenCode supports dispatch, verified startup, brief delivery, `spore claim`, `spore accept`
 (`--merged` and `--diagnosed`), `spore drop`, `spore finish`, `spore close`, `spore retire`, and
 failed-start leftover reporting and cleanup. Process ownership, caller checks, shutdown,
 retirement, and exit verification handle both direct launches and staying `[injector]` chains
-(such as `tmux -> sh -> opencode -> opencode`) and isolate concurrent sibling workers.
+(such as `tmux -> sh -> opencode -> opencode`) and isolate concurrent sibling spores.
 
 1. Set `launcher_file` in `config.toml` and add an existing OpenCode configuration directory to
-   `launcher.toml`. Configure your model and allow the worker to run `slimemold spore answer`
-   from its shell. Use a separate database to keep the worker sessions together.
+   `launcher.toml`. Configure your model and allow the spore to run `slimemold spore answer`
+   from its shell. Use a separate database to keep the spore sessions together.
 
    ```toml
    [opencode]
    home = "~/example/opencode"
 
    [opencode.env]
-   OPENCODE_DB = "~/example/opencode/workers.db"
+   OPENCODE_DB = "~/example/opencode/spores.db"
    ```
 
 2. Install both plugins in that directory. Use the same Bellhop and Hooklinesinker installation
@@ -617,7 +619,7 @@ retirement, and exit verification handle both direct launches and staying `[inje
    bellhop integration export opencode --to "$HOME/example/opencode/plugins" --json
    ```
 
-   If you use Callboard autojoin, keep a skip rule for the worker directories so the dispatcher
+   If you use Callboard autojoin, keep a skip rule for the spore directories so the dispatcher
    can claim the assigned handle. With `default_cwd = "~/example/work"`, add this to Callboard's
    configuration.
 
@@ -631,7 +633,7 @@ retirement, and exit verification handle both direct launches and staying `[inje
    default effort or select a variant that the model supports.
 
    ```toml
-   [open-worker]
+   [open-spore]
    harness = "opencode"
    model = "example/model"
    effort = "none"
@@ -642,7 +644,7 @@ retirement, and exit verification handle both direct launches and staying `[inje
 
    ```toml
    [open]
-   example = "open-worker"
+   example = "open-spore"
    ```
 
 4. From the lead's session, dispatch as usual and start with the returned receipt.
@@ -652,12 +654,12 @@ retirement, and exit verification handle both direct launches and staying `[inje
    slimemold spore start --wait RECEIPT
    ```
 
-   Use `--profile open-worker` in place of `--level open` if you have no levels file. Before
-   starting several workers on a new shared database, initialize it once.
+   Use `--profile open-spore` in place of `--level open` if you have no levels file. Before
+   starting several spores on a new shared database, initialize it once.
 
    ```sh
    OPENCODE_CONFIG_DIR="$HOME/example/opencode" \
-     OPENCODE_DB="$HOME/example/opencode/workers.db" opencode session list --standalone
+     OPENCODE_DB="$HOME/example/opencode/spores.db" opencode session list --standalone
    ```
 
 Slime Mold launches OpenCode in private tmux with a startup prompt. The first prompt makes the
@@ -665,17 +667,17 @@ root visible to Hooklinesinker. Slime Mold checks the assigned `ses_ATTEMPT` ID,
 server's PID and start time, and the working directory. It joins Callboard as `spore-ATTEMPT`
 for that root and sends the challenge through Bellhop's `opencode-plugin` route.
 
-The worker runs the exact `slimemold spore answer ATTEMPT CHALLENGE` command from the message.
+The spore runs the exact `slimemold spore answer ATTEMPT CHALLENGE` command from the message.
 The output includes the full `brief` at `ready` once Bellhop confirms delivery to that server
 generation and Slime Mold verifies the answer from the bound root. If the answer prints
-`waiting`, the worker ends its turn and repeats the same command after the keyed start notice.
-With a queued message, missing root or silent worker, `spore start --wait` ends at the original
+`waiting`, the spore ends its turn and repeats the same command after the keyed start notice.
+With a queued message, missing root or silent spore, `spore start --wait` ends at the original
 deadline with `failed`. A conflicting identity or a wrong reply from the bound root fails the
 attempt. The brief stays in the dispatch store throughout startup.
 
-Once ready, the worker runs `slimemold spore claim` and `slimemold spore finish` from its own
-session; Slime Mold verifies the calling process belongs to the pinned OpenCode worker (including
-behind a staying `[injector]`). The lead closes a finished worker with `slimemold spore close
+Once ready, the spore runs `slimemold spore claim` and `slimemold spore finish` from its own
+session; Slime Mold verifies the calling process belongs to the pinned OpenCode spore (including
+behind a staying `[injector]`). The lead closes a finished spore with `slimemold spore close
 FINISH_RECEIPT`, or retires a live ready or failed-start attempt with `slimemold spore retire
 ATTEMPT_ID`, sending guarded quit input only to the pinned private terminal (`Ctrl-D` when idle
 with an empty prompt and zero subagents, or `Ctrl-C` twice for a failed start) and verifying all
@@ -685,7 +687,7 @@ until retired and verified exited.
 Before rolling back, finish using the OpenCode sessions and remove their profiles and level
 entries. Additive optional `attempt_opencode*` tables keep `user_version` at `1`, so earlier
 builds ignore them while continuing to read and write existing harnesses and earlier records.
-Keep the store and use a new task key for any replacement worker.
+Keep the store and use a new task key for any replacement spore.
 
 ### Pull request claims
 
@@ -716,15 +718,15 @@ Keep the store and use a new task key for any replacement worker.
 - For storage, trigger, transfer-history and rollback internals, see
   [Dispatch snapshots](../dispatch-health.md#reading-dispatch-attempts-for-health).
 - For shared repositories (where `owners` is set in `poll.toml` and `lead` is not), `spore claim`
-  also records the dispatching lead in `claims.json`. If interrupted, the worker can retry or the
+  also records the dispatching lead in `claims.json`. If interrupted, the spore can retry or the
   lead can run `slimemold pr claim <url>` (using both `--config` and `--state-dir` to write
   `claims.json`), which also allows claiming after a transferable retired or dropped attempt. On a
-  repository with a `lead`, `slimemold pr claim` refuses the lead and lets only a dispatched worker
+  repository with a `lead`, `slimemold pr claim` refuses the lead and lets only a spore
   claim the pull request.
 - There is no command to unclaim a pull request. Manual repair on a shared repository must update
   both `dispatch.sqlite3` and `claims.json`.
-- For Antigravity workers, the lead runs `slimemold spore claim --attempt ATTEMPT`. When it reports
-  `busy`, repeat the same command once the worker is idle. See the [configured code task](../origin-handoff.md#configured-code-task).
+- For Antigravity spores, the lead runs `slimemold spore claim --attempt ATTEMPT`. When it reports
+  `busy`, repeat the same command once the spore is idle. See the [configured code task](../origin-handoff.md#configured-code-task).
 
 ### Ending, closing and automatic cleanup
 
@@ -741,9 +743,9 @@ Keep the store and use a new task key for any replacement worker.
   changed outcome or key (`accepted '...', reported '...'`).
 - **Antigravity finish:** the lead runs `slimemold spore finish --attempt ATTEMPT`. When it reports
   `busy`, the reason includes the phase's last observation time when available. This also applies
-  to `claim --attempt`. If the worker is already idle, send it one message asking for a one-line
-  reply to record a fresh Stop. Run the same command once the worker is idle. See
-  [busy workers](../origin-handoff.md#busy-workers).
+  to `claim --attempt`. If the spore is already idle, send it one message asking for a one-line
+  reply to record a fresh Stop. Run the same command once the spore is idle. See
+  [busy spores](../origin-handoff.md#busy-spores).
 - **Close states and diagnostics:** while `spore close` is `requested`, both `spore close` and
   `spore retire` read Hooklinesinker once and print one line on stderr if there is no record, if a
   report has problems or cannot be read, or (for Claude, Pi and OpenCode) what it is waiting on
@@ -759,18 +761,18 @@ Keep the store and use a new task key for any replacement worker.
 - **Pi close:** the Pi adapter polls while idle and refuses in-process switches and forks for
   dispatched sessions so they cannot overlap receipt closure.
 - **Antigravity close:** `spore close` and `spore retire` send `Ctrl-D` twice into the idle
-  worker's terminal when the prompt is empty (dismissing an open quota-limit dialog with one
+  spore's terminal when the prompt is empty (dismissing an open quota-limit dialog with one
   guarded `Escape` first) and print `pending` or `exited`. See
-  [origin-handoff.md](../origin-handoff.md#ending-a-configured-worker).
-- **OpenCode close:** `spore close` sends `Ctrl-D` once into the worker's guarded private tmux
+  [origin-handoff.md](../origin-handoff.md#ending-a-configured-spore).
+- **OpenCode close:** `spore close` sends `Ctrl-D` once into the spore's guarded private tmux
   terminal when the prompt is empty and Hooklinesinker reports idle with zero subagents, matching
   the pinned socket, terminal, pane, and server generation (including behind a staying
   `[injector]`). It verifies all pinned processes exit and records `exited_at`; pending closes are
   rechecked on each `slimemold tick --apply`.
-- **Automatic sandboxed checkout cleanup:** for a finished, accepted sandboxed worker whose
+- **Automatic sandboxed checkout cleanup:** for a finished, accepted sandboxed spore whose
   `spore close` returned `requested`, `accepted` or `pending`, each `slimemold tick --apply`
   checks whether all pinned processes are gone and runs the same checkout verification and removal.
-  Dropped workers, failed starts and running workers keep their folders. If a check refuses (for
+  Dropped spores, failed starts and running spores keep their folders. If a check refuses (for
   example unpushed commits or uncommitted changes), it logs `spore-checkout-cleanup` with
   `status: "retained"` once per attempt (recorded in `attempt_checkout_cleanups`, after three tries
   for transient origin-clone errors or full-budget timeouts). Cleanup runs under a single-sweep lock
@@ -801,7 +803,9 @@ Keep the store and use a new task key for any replacement worker.
 - **Trust boundary:** `retire` checks the lead against the two SQLite stores under `XDG_STATE_HOME`.
   It is a CLI ownership check, not isolation against software running as the launcher user.
 
-### Idle and silent worker notices
+<a id="idle-and-silent-worker-notices"></a>
+
+### Idle and silent spore notices
 
 Enable both by creating `worker-idle.toml` beside `poll.toml`. An empty file uses both defaults:
 
@@ -810,22 +814,22 @@ idle_minutes = 15
 silent_minutes = 60
 ```
 
-- **`worker-idle`:** checks verified live workers with no claimed PR, finish, drop or retirement.
+- **`worker-idle`:** checks verified live spores with no claimed PR, finish, drop or retirement.
   Hooklinesinker must report the session running and `idle` with zero subagents, starting at
   `observedAt`. If `activity.problem` is reported, the DM includes it. State lives in
   `poll-worker-idle.json`.
-- **`worker-silent`:** checks verified live workers (including those with claimed PRs) and
+- **`worker-silent`:** checks verified live spores (including those with claimed PRs) and
   recipient-listed permanent agents (not `away`, not in a restart slot, not side sessions) whose
   Hooklinesinker report has `subagents: 0` and either `working`, or `idle` with
   `activity.problem` equal to `rate_limit` or `error`. Silence starts at the later of `observedAt`
   and the `lstat` mtime of `session.transcriptPath`. After `silent_minutes`, it sends one keyed
   Bellhop wake (`--session-only --urgency idle`), skipping subscriptions at `full_until` or 100%,
-  at most one wake per subscription per round. If no activity follows past two minutes, a worker's
+  at most one wake per subscription per round. If no activity follows past two minutes, a spore's
   lead gets a `worker-silent` DM 15 minutes later (permanent agents log `worker-wake-no-effect`).
   State lives in `poll-worker-silent.json`.
-- **Permission prompts:** a dispatched worker in phase `permission` triggers one `worker-silent`
+- **Permission prompts:** a spore in phase `permission` triggers one `worker-silent`
   DM to its lead after 15 minutes regardless of `silent_minutes`, with no wake.
-- **Stalled subagents:** a dispatched worker with `subagents > 0` triggers a `worker-silent` DM if
+- **Stalled subagents:** a spore with `subagents > 0` triggers a `worker-silent` DM if
   no `*.jsonl` file under `<transcript path without .jsonl>/subagents/` changed for
   `silent_minutes` (Claude Code only; other agent programs count as active while `subagents > 0`).
 - **What it cannot see:** agent programs without subagent tracking report `subagents: 0`, and long quiet
@@ -856,11 +860,11 @@ Each entry has `project`, `task`, `receipt`, `attempt`, `session`, `caller`
 | `retired` | retirement recorded without acceptance, drop or startup failure |
 
 > [!NOTE]
-> `exited_at` is the Unix time when Slime Mold verified the worker had ended. For Claude, Codex, Pi
+> `exited_at` is the Unix time when Slime Mold verified the spore had ended. For Claude, Codex, Pi
 > and OpenCode, each `slimemold tick --apply` checks pending closes (and OpenCode `spore close` and
 > `spore retire` also record `exited_at` immediately once all pinned processes exit). The field
-> stays `null` while any of the worker's original processes are still running. The check can come
-> several minutes after the worker ends. If the process list is unavailable, the next tick tries
+> stays `null` while any of the spore's original processes are still running. The check can come
+> several minutes after the spore ends. If the process list is unavailable, the next tick tries
 > again. For older requests without a recorded request time, the clock records the verified exit and
 > leaves `exited_at` as `null`.
 
@@ -924,7 +928,7 @@ Each entry has `project`, `task`, `receipt`, `attempt`, `session`, `caller`
 | `slimemold spore answer ATTEMPT CHALLENGE` | `0` answered (`waiting` or `ready`), nonzero invalid/failed | run from spore session |
 | `slimemold spore claim URL` (or `--attempt ATTEMPT [--retry CHALLENGE]`) | `0` `claimed`, `already-claimed` or `waiting`, `1` refused/error, `3` `busy` | code tasks |
 | `slimemold spore accept ATTEMPT (--merged URL \| --diagnosed ID RESULT SOURCE)` | `0` recorded/replayed, nonzero refused | lead bound session |
-| `slimemold spore finish (--dropped DECISION \| --diagnosed ID RESULT \| --merged URL SHA) --summary TEXT` (or `--attempt ATTEMPT [--retry CHALLENGE]`) | `0` receipt printed or `waiting`, `1` mismatch/refused, `3` `busy` | worker session (first form) or Antigravity lead (second form) |
+| `slimemold spore finish (--dropped DECISION \| --diagnosed ID RESULT \| --merged URL SHA) --summary TEXT` (or `--attempt ATTEMPT [--retry CHALLENGE]`) | `0` receipt printed or `waiting`, `1` mismatch/refused, `3` `busy` | spore session (first form) or Antigravity lead (second form) |
 | `slimemold spore drop ATTEMPT --reason TEXT` | `0` decision ID printed, nonzero refused | lead bound session |
 | `slimemold spore close FINISH_RECEIPT` | `0` state printed, nonzero refused | lead bound session |
 | `slimemold spore retire ATTEMPT_ID` | `0` state printed, nonzero refused/error | lead bound session |
@@ -934,9 +938,9 @@ Each entry has `project`, `task`, `receipt`, `attempt`, `session`, `caller`
 
 ## Where to go next
 
-- [Sandboxes and private projects](sandboxes-and-private-projects.md): confine dispatched workers
+- [Sandboxes and private projects](sandboxes-and-private-projects.md): confine spores
   with `nono` and restrict which projects a model may see.
-- [Secrets](secrets.md): inject credentials and narrow which secrets a `nono` worker receives.
+- [Secrets](secrets.md): inject credentials and narrow which secrets a `nono` spore receives.
 - [All guides](README.md): the complete list of user guides.
 - [Commands](commands.md#spore), [Commands](commands.md#models) and
   [Configuration files](configuration-files.md#sporesprofilestoml): complete lookup entries.

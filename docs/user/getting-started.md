@@ -5,12 +5,12 @@
 > notice. Follow this page to try it out, not to depend on it.
 
 At the end of this page a permanent agent runs on your Mac. You send it a message, it hands a small
-task to a short-lived worker, checks the answer and ends the worker. The last step removes what this
+task to a spore, checks the answer and ends the spore. The last step removes what this
 page has set up; the tools you install in step 1 stay.
 
 - **The agent** is called `gardener`. It is a Claude Code session with a name and standing
   instructions, and the clock can start it at a fixed time.
-- **The worker** is a *spore*: a session that gets one task with a written brief, reports the result
+- **The spore** is a session that gets one task with a written brief, reports the result
   and ends.
 - **The task** is a question about a small file, `plants.csv`. You need no repository of your own.
 
@@ -181,7 +181,7 @@ You are `gardener`. You look after the project `garden` in your working director
 
 When you start, run `callboard join gardener`.
 
-You give work to a spore, a short-lived worker with one task:
+You give work to a spore, a short-lived session with one task:
 
 1. Write the task to `brief.md`: what to find out, and the finding ID to report it under.
 2. `slimemold dispatch --project garden --task TASK --level low --brief brief.md` prints a receipt.
@@ -482,7 +482,7 @@ Each has its own first start and login, and its own settings for what it may do 
   there.
 - **Antigravity** needs much more preparation, which this page leaves out. The
   [launcher file](../launcher.example.toml) and the [page on its spores](../origin-handoff.md) list it.
-- **OpenCode** supports manual launches and [dispatched spores](spores-and-levels.md#opencode-workers).
+- **OpenCode** supports manual launches and [dispatched spores](spores-and-levels.md#opencode-spores).
 
 ## Where to go next
 
