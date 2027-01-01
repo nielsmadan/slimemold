@@ -2297,6 +2297,23 @@ def test_exclusion_command_allows_excludes_and_blocks_pane_capture(
     assert [e["status"] for e in third_sink.items] == ["ended"]
 
 
+def _exclusion_tick(cfg: Path, clock_dir: Path, started: int, *, apply: bool = True) -> ListSink:
+    row = _hls_row(started_at=started)
+    sink = ListSink()
+    tick_attached_idle(
+        cfg,
+        clock_dir,
+        {},
+        apply=apply,
+        sink=sink,
+        timer=FakeClock().clock(),
+        reporter=lambda: ({("claude", SID_1): [row]}, [], True),
+        bindings_loader=dict,
+        processes_loader=lambda: _proc_table(started_at=started),
+    )
+    return sink
+
+
 @pytest.mark.parametrize(
     ("kind", "script_body", "expected_fragment"),
     [
@@ -2339,6 +2356,7 @@ def test_exclusion_command_unknown_outcomes_hold_without_capture_and_retry(
     attached_records.write_record(clock_dir, rec)
     _fake_server(monkeypatch, rec.pane, [ForkPane("%1", 5000, rec.name)])
     if kind == "timeout":
+        original_timeout = attached_idle.EXCLUSION_SECONDS
         monkeypatch.setattr(attached_idle, "EXCLUSION_SECONDS", 0.3)
 
     tmux_calls: list[tuple[str, ...]] = []
@@ -2362,37 +2380,14 @@ def test_exclusion_command_unknown_outcomes_hold_without_capture_and_retry(
     (cfg / attached_idle.CONFIG).write_text(
         f'idle_hours = 24\nexclusion_command = [{json.dumps(str(prog))}, "{{session}}"]\n'
     )
-    row = _hls_row(started_at=started)
 
     if kind == "nonzero":
-        preview_sink = ListSink()
-        tick_attached_idle(
-            cfg,
-            clock_dir,
-            {},
-            apply=False,
-            sink=preview_sink,
-            timer=FakeClock().clock(),
-            reporter=lambda: ({("claude", SID_1): [row]}, [], True),
-            bindings_loader=dict,
-            processes_loader=lambda: _proc_table(started_at=started),
-        )
+        preview_sink = _exclusion_tick(cfg, clock_dir, started, apply=False)
         assert [e["status"] for e in preview_sink.items] == ["preview-unclear"]
         assert expected_fragment in str(preview_sink.items[0]["reason"])
         assert tmux_calls == []
 
-    first_sink = ListSink()
-    tick_attached_idle(
-        cfg,
-        clock_dir,
-        {},
-        apply=True,
-        sink=first_sink,
-        timer=FakeClock().clock(),
-        reporter=lambda: ({("claude", SID_1): [row]}, [], True),
-        bindings_loader=dict,
-        processes_loader=lambda: _proc_table(started_at=started),
-    )
+    first_sink = _exclusion_tick(cfg, clock_dir, started)
     assert tmux_calls == []
     assert [e["status"] for e in first_sink.items] == ["unclear"]
     assert expected_fragment in str(first_sink.items[0]["reason"])
@@ -2407,40 +2402,20 @@ def test_exclusion_command_unknown_outcomes_hold_without_capture_and_retry(
     )
 
     # Tick 2 with same failure: deduplicated (no spam), still zero tmux capture!
-    second_sink = ListSink()
-    tick_attached_idle(
-        cfg,
-        clock_dir,
-        {},
-        apply=True,
-        sink=second_sink,
-        timer=FakeClock().clock(),
-        reporter=lambda: ({("claude", SID_1): [row]}, [], True),
-        bindings_loader=dict,
-        processes_loader=lambda: _proc_table(started_at=started),
-    )
+    second_sink = _exclusion_tick(cfg, clock_dir, started)
     assert second_sink.items == []
     assert tmux_calls == []
 
     # Tick 3 once checker recovers to excluded=false: retries and ends cleanly!
     if script_body != "__MISSING__":
+        if kind == "timeout":
+            monkeypatch.setattr(attached_idle, "EXCLUSION_SECONDS", original_timeout)
         _write_exclusion_script(prog, 'import json; print(json.dumps({"excluded": False}))')
         monkeypatch.setattr(
             attached_idle, "send_normal_exit", lambda *_a: ("requested", "requested")
         )
         monkeypatch.setattr(attached_idle, "_wait_for_exit", lambda *_a: True)
-        third_sink = ListSink()
-        tick_attached_idle(
-            cfg,
-            clock_dir,
-            {},
-            apply=True,
-            sink=third_sink,
-            timer=FakeClock().clock(),
-            reporter=lambda: ({("claude", SID_1): [row]}, [], True),
-            bindings_loader=dict,
-            processes_loader=lambda: _proc_table(started_at=started),
-        )
+        third_sink = _exclusion_tick(cfg, clock_dir, started)
         assert [e["status"] for e in third_sink.items] == ["ended"]
 
 
