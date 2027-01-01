@@ -19,14 +19,17 @@ from slimemold.jobs import alerts, definitions, store, triggers
 from slimemold.jobs.definitions import JobDefinition, JobError, TriggerConfig
 from slimemold.jobs.items import separate_items
 from slimemold.jobs.store import JobRun, ScheduleState, TriggerState
+from slimemold.runtime import store as history_store
 from slimemold.runtime.events import Sink, render
+from slimemold.runtime.launch_records import PROCESS_LIST_PREFIX, format_process_list_error
 from slimemold.runtime.leftover_sessions import Generation
-from slimemold.runtime.self_exit import Process, processes
+from slimemold.runtime.self_exit import Process, startup_process_table
 from slimemold.scheduler.schedule import Cron
 from slimemold.spores import dispatch, spore_levels
 
 LOCK_NAME = "jobs-tick.lock"
 UNCLAIMED_GRACE_SECONDS = 15
+MAX_UNCLAIMED_RESTARTS = 2
 DEFAULT_TRIGGER_TICK_BUDGET_SECONDS = 60.0
 JOB_ISOLATION_ERRORS = (
     OSError,
@@ -61,7 +64,7 @@ class _TickContext:
     trigger_runner: Callable[..., list[dict[str, object]]]
     localtime: LocalTimeFn
     sink: Sink | None
-    proc_table: Callable[[], Mapping[int, Process]] = processes
+    proc_table: Callable[[], Mapping[int, Process]] = startup_process_table
     own_pid: Callable[[], int] = os.getpid
     trigger_budget_seconds: float = DEFAULT_TRIGGER_TICK_BUDGET_SECONDS
     monotonic: Callable[[], float] = time.monotonic
@@ -135,6 +138,8 @@ def _fail_unspawned_run(  # noqa: PLR0913
     now_int: int,
     env: Mapping[str, str],
     alert_command: object,
+    allowed_states: frozenset[str] | None = None,
+    require_no_attempts: bool = False,
 ) -> JobRun | None:
     with store.job_transaction(base_dir, initialize=False) as db:
         updated = store.fail_unspawned_run(
@@ -143,6 +148,8 @@ def _fail_unspawned_run(  # noqa: PLR0913
             ended_at=now_int,
             reason=reason,
             expected_watcher=(run.watcher_pid, run.watcher_started_at),
+            allowed_states=allowed_states,
+            require_no_attempts=require_no_attempts,
         )
     if updated is None:
         return None
@@ -182,6 +189,163 @@ def _checked_proc_table(
     return table
 
 
+def _unclaimed_restart_state(base_dir: Path, run_id: str) -> tuple[int, int | None]:
+    path = base_dir / history_store.NAME
+    if not path.exists(follow_symlinks=False):
+        return 0, None
+    with contextlib.suppress(*history_store.STORE_ERRORS):
+        page = history_store.events_after(path, 0, "job-recover")
+        times = [
+            record.entry.at
+            for record in page.records
+            if record.entry.body.get("run_id") == run_id
+            and record.entry.body.get("status") == "restarted"
+        ]
+        return len(times), (max(times) if times else None)
+    return 0, None
+
+
+def _fail_exhausted_unclaimed_run(  # noqa: PLR0913
+    base_dir: Path,
+    resolved_config_dir: Path | None,
+    run: JobRun,
+    *,
+    env: Mapping[str, str],
+    alert_command: object,
+    now_int: int,
+    sink: Sink | None,
+) -> dict[str, object] | None:
+    starts = MAX_UNCLAIMED_RESTARTS + 1
+    prefix = f"{store.UNCLAIMED_REASON_PREFIX}after {starts} starts"
+    generic = f"{store.UNCLAIMED_REASON_PREFIX}within {UNCLAIMED_GRACE_SECONDS}s"
+    detail = run.reason if run.reason and run.reason != generic else None
+    fail_reason = f"{prefix}: {detail}" if detail else prefix
+    failed = _fail_unspawned_run(
+        base_dir,
+        resolved_config_dir,
+        run,
+        fail_reason,
+        now_int=now_int,
+        env=env,
+        alert_command=alert_command,
+        allowed_states=frozenset({"starting"}),
+        require_no_attempts=True,
+    )
+    if failed is None:
+        return None
+    event: dict[str, object] = {
+        "event": "job-recover",
+        "status": "error",
+        "job": run.job,
+        "run_id": run.run_id,
+        "reason": failed.reason or fail_reason,
+        "at": now_int,
+    }
+    alerts.record_history_event(base_dir, "job-recover", event, at=now_int)
+    _emit_sink(sink, event, recorded=True)
+    return event
+
+
+def _recover_one_run(  # noqa: PLR0913
+    base_dir: Path,
+    config_path: Path | None,
+    resolved_config_dir: Path | None,
+    run: JobRun,
+    table: Mapping[int, Process],
+    *,
+    env: Mapping[str, str],
+    as_clock: bool,
+    apply: bool,
+    spawner: Spawner,
+    alert_command: object,
+    now_int: int,
+    sink: Sink | None,
+) -> dict[str, object] | None:
+    unclaimed = run.watcher_pid is None or run.watcher_started_at is None
+    if run.watcher_pid is None or run.watcher_started_at is None:
+        waiting = now_int - run.created_at < UNCLAIMED_GRACE_SECONDS
+        restarts, last_restarted_at = (
+            _unclaimed_restart_state(base_dir, run.run_id)
+            if not waiting and apply and run.state == "starting"
+            else (0, None)
+        )
+        if waiting or (
+            restarts >= MAX_UNCLAIMED_RESTARTS
+            and last_restarted_at is not None
+            and now_int - last_restarted_at < UNCLAIMED_GRACE_SECONDS
+        ):
+            return None
+        reason = run.reason or f"{store.UNCLAIMED_REASON_PREFIX}within {UNCLAIMED_GRACE_SECONDS}s"
+        if restarts >= MAX_UNCLAIMED_RESTARTS:
+            with store.job_transaction(base_dir, initialize=False, read_only=True) as db:
+                has_attempts = bool(store.attempts_for_run(db, run.run_id))
+            if not has_attempts:
+                return _fail_exhausted_unclaimed_run(
+                    base_dir,
+                    resolved_config_dir,
+                    run,
+                    env=env,
+                    alert_command=alert_command,
+                    now_int=now_int,
+                    sink=sink,
+                )
+    elif Generation(run.watcher_pid, run.watcher_started_at).live(table):
+        return None
+    else:
+        reason = f"{store.DEAD_WATCHER_REASON_PREFIX}{run.watcher_pid} exited"
+    if not apply:
+        event: dict[str, object] = {
+            "event": "job-recover",
+            "status": "planned",
+            "job": run.job,
+            "run_id": run.run_id,
+            "state": run.state,
+            "reason": reason,
+            "at": now_int,
+        }
+        _emit_sink(sink, event, recorded=False)
+        return event
+    argv = _watcher_argv(run.job, run.run_id, base_dir, config_path, as_clock=as_clock)
+    try:
+        spawner(argv, env)
+    except OSError as exc:
+        spawn_reason = f"failed to restart watcher: {exc}"
+        failed = _fail_unspawned_run(
+            base_dir,
+            resolved_config_dir,
+            run,
+            spawn_reason,
+            now_int=now_int,
+            env=env,
+            alert_command=alert_command,
+        )
+        event = {
+            "event": "job-recover",
+            "status": "error",
+            "job": run.job,
+            "run_id": run.run_id,
+            "reason": failed.reason if failed is not None and failed.reason else spawn_reason,
+            "at": now_int,
+        }
+        _emit_sink(sink, event, recorded=failed is not None)
+        return event
+    if unclaimed and run.reason is None:
+        with store.job_transaction(base_dir, initialize=False) as db:
+            store.note_unclaimed_watcher_reason(db, run.run_id, reason, only_if_empty=True)
+    event = {
+        "event": "job-recover",
+        "status": "restarted",
+        "job": run.job,
+        "run_id": run.run_id,
+        "state": run.state,
+        "reason": reason,
+        "at": now_int,
+    }
+    alerts.record_history_event(base_dir, "job-recover", event, at=now_int)
+    _emit_sink(sink, event, recorded=True)
+    return event
+
+
 def recover_orphaned_watchers(  # noqa: PLR0913
     state_dir: Path,
     config_path: Path | None,
@@ -190,7 +354,7 @@ def recover_orphaned_watchers(  # noqa: PLR0913
     as_clock: bool,
     apply: bool,
     spawner: Spawner = _default_spawn,
-    proc_table: Callable[[], Mapping[int, Process]] = processes,
+    proc_table: Callable[[], Mapping[int, Process]] = startup_process_table,
     own_pid: Callable[[], int] = os.getpid,
     config_dir: Path | None = None,
     alert_command: object = None,
@@ -228,70 +392,43 @@ def recover_orphaned_watchers(  # noqa: PLR0913
     try:
         table = _checked_proc_table(proc_table, own_pid)
     except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        reason = (
+            f"{PROCESS_LIST_PREFIX}incomplete process snapshot"
+            if isinstance(exc, ValueError) and str(exc) == "incomplete process snapshot"
+            else format_process_list_error(exc)
+        )
         event: dict[str, object] = {
             "event": "job-recover",
             "status": "unavailable",
-            "reason": str(exc),
+            "reason": reason,
             "at": now_int,
         }
-        _emit_sink(sink, event, recorded=False)
+        if apply:
+            alerts.record_history_event(base_dir, "job-recover", event, at=now_int)
+        _emit_sink(sink, event, recorded=apply)
         return [event]
     resolved_config_dir = _resolve_config_dir(config_dir, config_path)
-    events: list[dict[str, object]] = []
-    for run in runs:
-        if run.watcher_pid is None or run.watcher_started_at is None:
-            if now_int - run.created_at < UNCLAIMED_GRACE_SECONDS:
-                continue
-        elif Generation(run.watcher_pid, run.watcher_started_at).live(table):
-            continue
-        if not apply:
-            event = {
-                "event": "job-recover",
-                "status": "planned",
-                "job": run.job,
-                "run_id": run.run_id,
-                "state": run.state,
-                "at": now_int,
-            }
-            _emit_sink(sink, event, recorded=False)
-            events.append(event)
-            continue
-        argv = _watcher_argv(run.job, run.run_id, base_dir, config_path, as_clock=as_clock)
-        try:
-            spawner(argv, env)
-        except OSError as exc:
-            reason = f"failed to restart watcher: {exc}"
-            failed = _fail_unspawned_run(
+    return [
+        item
+        for run in runs
+        if (
+            item := _recover_one_run(
                 base_dir,
+                config_path,
                 resolved_config_dir,
                 run,
-                reason,
-                now_int=now_int,
+                table,
                 env=env,
+                as_clock=as_clock,
+                apply=apply,
+                spawner=spawner,
                 alert_command=alert_command,
+                now_int=now_int,
+                sink=sink,
             )
-            event = {
-                "event": "job-recover",
-                "status": "error",
-                "job": run.job,
-                "run_id": run.run_id,
-                "reason": failed.reason if failed is not None and failed.reason else reason,
-                "at": now_int,
-            }
-            _emit_sink(sink, event, recorded=failed is not None)
-            events.append(event)
-        else:
-            event = {
-                "event": "job-recover",
-                "status": "restarted",
-                "job": run.job,
-                "run_id": run.run_id,
-                "state": run.state,
-                "at": now_int,
-            }
-            _emit_sink(sink, event, recorded=False)
-            events.append(event)
-    return events
+        )
+        is not None
+    ]
 
 
 def _check_availability(  # noqa: PLR0913, PLR0917
@@ -1493,7 +1630,7 @@ def tick_jobs(  # noqa: PLR0913
     alert_command: object = None,
     sink: Sink | None = None,
     spawner: Spawner = _default_spawn,
-    proc_table: Callable[[], Mapping[int, Process]] = processes,
+    proc_table: Callable[[], Mapping[int, Process]] = startup_process_table,
     own_pid: Callable[[], int] = os.getpid,
     availability: AvailabilityFn = _check_availability,
     trigger_runner: Callable[..., list[dict[str, object]]] = triggers.run_trigger,

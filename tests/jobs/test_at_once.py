@@ -1076,6 +1076,7 @@ def _manual_item_config(
         sleep=on_sleep,
         own_pid=lambda: OWN_PID,
         processes=lambda: table,
+        claim_processes=lambda: table,
         advance=advance,
         cleanup=cleanup,
         verify_exit=lambda _d, r: ExitCheck(r, ()),
@@ -1554,6 +1555,7 @@ def test_manual_run_is_busy_for_an_item_newer_than_its_snapshot(
         clock=lambda: float(NOW),
         own_pid=lambda: OWN_PID,
         processes=lambda: table,
+        claim_processes=lambda: table,
         choose_factory=factory,
     )
     with pytest.raises(JobBusyError, match="newer than this command's process snapshot"):
@@ -1842,6 +1844,7 @@ def _resume_config(
         sleep=lambda _s: clock_now.__setitem__(0, clock_now[0] + 1.0),
         own_pid=lambda: OWN_PID,
         processes=lambda: table,
+        claim_processes=lambda: table,
         advance=advance if advance is not None else _default_advance,
         cleanup=lambda *_a, **_kw: {"path": str(Path.cwd() / "checkout"), "state": "removed"},
         verify_exit=lambda _d, r: ExitCheck(r, ()),
@@ -2151,6 +2154,7 @@ def _manual_table_config(table: dict[int, Process]) -> RunnerConfig:
         clock=lambda: float(NOW),
         own_pid=lambda: OWN_PID,
         processes=lambda: table,
+        claim_processes=lambda: table,
         choose_factory=lambda *_a: lambda _p: Choice("oak", "example", "first"),
     )
 
@@ -2188,6 +2192,7 @@ def test_manual_run_refuses_an_item_the_tick_already_handed_over(
         clock=lambda: float(NOW),
         own_pid=lambda: OWN_PID,
         processes=lambda: table,
+        claim_processes=lambda: table,
         choose_factory=factory,
     )
     with pytest.raises(JobBusyError, match="handed over"):
@@ -2268,5 +2273,6 @@ def _observer_config() -> RunnerConfig:
         clock=lambda: float(NOW),
         own_pid=lambda: OWN_PID,
         processes=lambda: table,
+        claim_processes=lambda: table,
         choose_factory=lambda *_a: lambda _prev: Choice("oak", "example", "first"),
     )

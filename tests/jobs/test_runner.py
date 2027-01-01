@@ -1,6 +1,7 @@
 import os
 import sqlite3
-from collections.abc import Callable, Mapping
+import subprocess
+from collections.abc import Callable, Mapping, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 from uuid import UUID, uuid4
@@ -14,6 +15,7 @@ from slimemold.jobs.force_end import ForceOutcome
 from slimemold.jobs.runner import RunnerConfig
 from slimemold.jobs.store import JobBusyError, JobRun
 from slimemold.runtime import launch_records
+from slimemold.runtime import store as history_store
 from slimemold.runtime.launch_records import Kind
 from slimemold.runtime.leftover_sessions import Generation
 from slimemold.runtime.self_exit import Process
@@ -284,6 +286,7 @@ def test_runner_failed_outcome_cleans_checkout_unaccepted(
         sleep=on_sleep,
         own_pid=lambda: OWN_PID,
         processes=lambda: table,
+        claim_processes=lambda: table,
         advance=advance,
         verify_exit=lambda _d, r: ExitCheck(r, ()),
         cleanup=cleanup_record,
@@ -520,6 +523,7 @@ def test_stale_watcher_cannot_requeue_a_paused_slot(tmp_path: Path) -> None:
             clock=lambda: NOW,
             own_pid=lambda: OWN_PID,
             processes=lambda: {OWN_PID: Process(1, STAMP, "watcher")},
+            claim_processes=lambda: {OWN_PID: Process(1, STAMP, "watcher")},
             choose_factory=_choose_factory,
             advance=lose_ownership,
         ),
@@ -540,6 +544,7 @@ def test_pause_between_real_failures_preserves_one_trigger_failure(
         clock=lambda: NOW,
         own_pid=lambda: OWN_PID,
         processes=lambda: {OWN_PID: Process(1, STAMP, "watcher")},
+        claim_processes=lambda: {OWN_PID: Process(1, STAMP, "watcher")},
         choose_factory=_choose_factory,
     )
 
@@ -1000,6 +1005,7 @@ def test_runner_finishing_nudges_claude_and_forces_if_stuck(
         sleep=lambda _s: clock_now.__setitem__(0, clock_now[0] + 30.0),
         own_pid=lambda: OWN_PID,
         processes=lambda: table,
+        claim_processes=lambda: table,
         send_message=send_nudge,
         verify_exit=verify_stuck,
         force_end=force_record,
@@ -1053,7 +1059,9 @@ def test_runner_resume_guards_and_reuses_attempt_and_warned_at(
         )
         assert store.claim_watcher(db, run.run_id, live_watcher_pid, int(STAMP.timestamp()))
 
-    cfg_base = RunnerConfig(own_pid=lambda: OWN_PID, processes=lambda: table)
+    cfg_base = RunnerConfig(
+        own_pid=lambda: OWN_PID, processes=lambda: table, claim_processes=lambda: table
+    )
     # Live watcher blocks resume.
     assert runner.resume_run(directory, run.run_id, env, job=_job(), config=cfg_base) is None
 
@@ -1095,6 +1103,7 @@ def test_runner_resume_guards_and_reuses_attempt_and_warned_at(
         sleep=lambda _s: clock_now.__setitem__(0, clock_now[0] + 30.0),
         own_pid=lambda: OWN_PID,
         processes=lambda: table,
+        claim_processes=lambda: table,
         send_message=send_warning,
         force_end=lambda _d, _a, _e, *, config_home=None, config_dir=None: ForceOutcome(
             "ended", "ended by force"
@@ -1154,6 +1163,7 @@ def test_runner_resume_guards_and_reuses_attempt_and_warned_at(
         sleep=on_sleep_starting,
         own_pid=lambda: OWN_PID,
         processes=lambda: table,
+        claim_processes=lambda: table,
         advance=advance_resumed_start,
         verify_exit=lambda _d, r: ExitCheck(r, ()),
         cleanup=lambda _d, _a, _e, *, accepted=False, exited=None: {"state": "removed"},
@@ -1474,6 +1484,7 @@ def test_runner_retries_claude_nudge_and_fails_closed_on_corrupted_report(
         sleep=lambda _s: clock_now.__setitem__(0, clock_now[0] + 10.0),
         own_pid=lambda: OWN_PID,
         processes=lambda: table,
+        claim_processes=lambda: table,
         send_message=flaky_nudge,
         verify_exit=verify_on_exit,
         cleanup=record_cleanup,
@@ -1609,6 +1620,7 @@ def test_runner_resume_zero_attempt_starting_run_paths(
         sleep=on_sleep,
         own_pid=lambda: OWN_PID,
         processes=lambda: table,
+        claim_processes=lambda: table,
         advance=advance,
         verify_exit=lambda _d, r: ExitCheck(r, ()),
         cleanup=lambda _d, _a, _e, *, accepted=False, exited=None: {"state": "removed"},
@@ -1635,7 +1647,10 @@ def test_runner_resume_zero_attempt_starting_run_paths(
         env,
         job=None,
         config=RunnerConfig(
-            clock=lambda: float(NOW), own_pid=lambda: OWN_PID, processes=lambda: table
+            clock=lambda: float(NOW),
+            own_pid=lambda: OWN_PID,
+            processes=lambda: table,
+            claim_processes=lambda: table,
         ),
     )
     assert failed_no_job is not None
@@ -1666,6 +1681,7 @@ def test_runner_resume_zero_attempt_starting_run_paths(
             clock=lambda: float(NOW),
             own_pid=lambda: OWN_PID,
             processes=lambda: table,
+            claim_processes=lambda: table,
             choose_factory=fail_factory,
         ),
     )
@@ -1698,7 +1714,11 @@ def test_runner_claim_rechecks_stale_snapshot_before_stealing(tmp_path: Path) ->
         directory,
         run.run_id,
         env,
-        config=RunnerConfig(own_pid=lambda: OWN_PID, processes=progressive_procs),
+        config=RunnerConfig(
+            own_pid=lambda: OWN_PID,
+            processes=progressive_procs,
+            claim_processes=progressive_procs,
+        ),
     )
     assert resumed is None
     assert calls[0] == 2
@@ -1727,7 +1747,10 @@ def test_runner_finishing_outcomes_and_missing_receipt(
         no_receipt.run_id,
         env,
         config=RunnerConfig(
-            clock=lambda: float(NOW), own_pid=lambda: OWN_PID, processes=lambda: table
+            clock=lambda: float(NOW),
+            own_pid=lambda: OWN_PID,
+            processes=lambda: table,
+            claim_processes=lambda: table,
         ),
     )
     assert res_no_receipt is not None
@@ -1830,6 +1853,7 @@ def test_runner_finishing_outcomes_and_missing_receipt(
             sleep=lambda _s, now_box=clock_now: now_box.__setitem__(0, now_box[0] + 30.0),  # type: ignore[misc]
             own_pid=lambda: OWN_PID,
             processes=lambda: table,
+            claim_processes=lambda: table,
             verify_exit=make_verify(aid, force_called, force_status),
             force_end=make_force(force_status, force_called),
             cleanup=make_cleanup(cleanups),
@@ -1980,6 +2004,7 @@ def test_runner_failure_cleanup_retry_and_race_branches(
             clock=lambda: float(NOW),
             own_pid=lambda: OWN_PID,
             processes=lambda: table,
+            claim_processes=lambda: table,
             advance=advance_val_err,
             cleanup=lambda _d, _a, _e, *, accepted=False, exited=None: None,
         ),
@@ -2271,6 +2296,7 @@ def test_runner_finishing_limit_deadline_and_failed_forced_close(
         sleep=lambda _s: clock_now.__setitem__(0, clock_now[0] + 10.0),
         own_pid=lambda: OWN_PID,
         processes=lambda: table,
+        claim_processes=lambda: table,
         verify_exit=verify_live,
         force_end=force_record,
         cleanup=cleanup_record,
@@ -2375,6 +2401,7 @@ def test_runner_finishing_unwarned_limit_deadline_stands(
         sleep=lambda _s: clock_now.__setitem__(0, clock_now[0] + 15.0),
         own_pid=lambda: OWN_PID,
         processes=lambda: table,
+        claim_processes=lambda: table,
         verify_exit=verify_live2,
         force_end=force_record,
         cleanup=cleanup_record,
@@ -2471,6 +2498,7 @@ def test_runner_enforce_limit_finish_race_stands(
         clock=lambda: float(NOW),
         own_pid=lambda: OWN_PID,
         processes=lambda: table,
+        claim_processes=lambda: table,
         verify_exit=verify_after_force,
         force_end=force_with_finish_race,
         cleanup=cleanup_record,
@@ -2586,6 +2614,7 @@ def test_runner_finishing_skips_claude_nudge_at_deadline(
         sleep=lambda _s: clock_now.__setitem__(0, clock_now[0] + 30.0),
         own_pid=lambda: OWN_PID,
         processes=lambda: table,
+        claim_processes=lambda: table,
         send_message=record_nudge,
         verify_exit=verify_live,
         force_end=force_record,
@@ -2687,3 +2716,250 @@ def test_runner_manual_skips_on_live_prior_attempt_and_unreadable_procs(
     )
     assert unverified.state == "skipped"
     assert unverified.reason == store.UNVERIFIED_PRIOR_REASON
+
+
+def _install_fake_ps(
+    monkeypatch: pytest.MonkeyPatch,
+    respond: Callable[[int, list[str], float], str],
+) -> list[int]:
+    calls = [0]
+
+    class FakePs:
+        def __init__(self, args: Sequence[str], **_kw: object) -> None:
+            self.args = list(args)
+            self.returncode = 0
+            self.stdout = None
+            self.stderr = None
+
+        def communicate(self, *, timeout: float) -> tuple[str, str]:
+            calls[0] += 1
+            return respond(calls[0], self.args, timeout), ""
+
+        def kill(self) -> None:
+            pass
+
+        def wait(self) -> int:
+            return 0
+
+    monkeypatch.setattr(subprocess, "Popen", FakePs)
+    return calls
+
+
+def test_resume_run_retries_slow_process_list_and_records_unclaimed_errors(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    directory = tmp_path / "clock"
+    env = {"HOME": str(tmp_path), "XDG_CONFIG_HOME": str(tmp_path / "cfg")}
+    stamp_text = STAMP.strftime("%a %b %d %H:%M:%S %Y")
+    full_stdout = f"1 0 {stamp_text} /sbin/launchd\n{OWN_PID} 1 {stamp_text} /usr/bin/python3\n"
+    incomplete_stdout = "1 0 Thu Jan 01 00:00:00 1970 /sbin/launchd\n"
+
+    with store.job_transaction(directory, initialize=True) as db:
+        first = store.create_run(
+            db, job="nightly", source="schedule", limit_minutes=5, created_at=NOW
+        )
+        second = store.create_run(
+            db, job="other", source="schedule", limit_minutes=5, created_at=NOW
+        )
+        missing = store.create_run(
+            db, job="missing", source="schedule", limit_minutes=5, created_at=NOW
+        )
+
+    def fail_once(call: int, args: list[str], timeout: float) -> str:
+        if call == 1:
+            raise subprocess.TimeoutExpired(args, timeout)
+        return full_stdout
+
+    read_calls = _install_fake_ps(monkeypatch, fail_once)
+    resumed = runner.resume_run_with_status(
+        directory,
+        first.run_id,
+        env,
+        job=None,
+        config=RunnerConfig(
+            clock=lambda: float(NOW + 1),
+            own_pid=lambda: OWN_PID,
+            choose_factory=_choose_factory,
+        ),
+    )
+    assert resumed.error is None
+    assert resumed.run is not None and resumed.run.state == "failed"
+    assert read_calls[0] == 2
+
+    def always_timeout(_call: int, args: list[str], timeout: float) -> str:
+        raise subprocess.TimeoutExpired(args, timeout)
+
+    _install_fake_ps(monkeypatch, always_timeout)
+    failed = runner.resume_run_with_status(
+        directory,
+        second.run_id,
+        env,
+        job=None,
+        config=RunnerConfig(clock=lambda: float(NOW + 2), own_pid=lambda: OWN_PID),
+    )
+    assert failed.run is None
+    assert failed.error == "could not read the process list: timed out after 3 seconds"
+    with store.job_transaction(directory, initialize=False, read_only=True) as db:
+        stored_second = store.get_run(db, second.run_id)
+    assert stored_second is not None and stored_second.watcher_pid is None
+    assert stored_second.reason == failed.error
+
+    _install_fake_ps(monkeypatch, lambda _call, _args, _timeout: incomplete_stdout)
+    incomplete = runner.resume_run_with_status(
+        directory,
+        missing.run_id,
+        env,
+        job=None,
+        config=RunnerConfig(clock=lambda: float(NOW + 4), own_pid=lambda: OWN_PID),
+    )
+    assert incomplete.run is None
+    assert incomplete.error == "could not read the process list: incomplete process snapshot"
+    with store.job_transaction(directory, initialize=False, read_only=True) as db:
+        stored_missing = store.get_run(db, missing.run_id)
+    assert stored_missing is not None and stored_missing.reason == incomplete.error
+
+    history = history_store.read(directory / history_store.NAME)
+    recover_errors = [
+        record.entry.body
+        for record in history.records
+        if record.entry.body.get("event") == "job-recover"
+        and record.entry.body.get("status") == "error"
+    ]
+    assert {item["run_id"] for item in recover_errors} == {second.run_id, missing.run_id}
+
+
+def test_resume_run_fails_closed_without_overwriting_reason_on_fresh_ps_timeout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    directory = tmp_path / "clock"
+    env = {"HOME": str(tmp_path), "XDG_CONFIG_HOME": str(tmp_path / "cfg")}
+    stamp_text = STAMP.strftime("%a %b %d %H:%M:%S %Y")
+    full_stdout = f"1 0 {stamp_text} /sbin/launchd\n{OWN_PID} 1 {stamp_text} /usr/bin/python3\n"
+
+    with store.job_transaction(directory, initialize=True) as db:
+        claimed_dead = store.create_run(
+            db, job="resilient", source="schedule", limit_minutes=5, created_at=NOW
+        )
+        assert store.claim_watcher(db, claimed_dead.run_id, 999999, int(STAMP.timestamp()))
+        terminal = store.create_run(
+            db,
+            job="done",
+            source="schedule",
+            state="succeeded",
+            limit_minutes=5,
+            created_at=NOW,
+            ended_at=NOW,
+        )
+
+    wrote_during_fresh = [False]
+
+    def fail_second_read(call: int, args: list[str], timeout: float) -> str:
+        if call == 1:
+            return full_stdout
+        if not wrote_during_fresh[0]:
+            with store.job_transaction(directory, initialize=False, timeout=0.5) as db:
+                db.execute(
+                    "UPDATE job_runs SET reason = 'concurrent' WHERE run_id = ?", (terminal.run_id,)
+                )
+                wrote_during_fresh[0] = True
+        raise subprocess.TimeoutExpired(args, timeout)
+
+    _install_fake_ps(monkeypatch, fail_second_read)
+    blocked = runner.resume_run_with_status(
+        directory,
+        claimed_dead.run_id,
+        env,
+        job=None,
+        config=RunnerConfig(clock=lambda: float(NOW + 3), own_pid=lambda: OWN_PID),
+    )
+    assert wrote_during_fresh[0] is True
+    assert blocked.run is None
+    assert blocked.error == "could not read the process list: timed out after 3 seconds"
+
+    def forbid_ps() -> dict[int, Process]:
+        raise AssertionError("must not read ps for terminal run")
+
+    done = runner.resume_run_with_status(
+        directory,
+        terminal.run_id,
+        env,
+        job=None,
+        config=RunnerConfig(
+            clock=lambda: float(NOW + 4),
+            own_pid=lambda: OWN_PID,
+            processes=forbid_ps,
+            claim_processes=forbid_ps,
+        ),
+    )
+    assert done == runner.ResumeResult(None, None)
+    with store.job_transaction(directory, initialize=False, read_only=True) as db:
+        stored_dead = store.get_run(db, claimed_dead.run_id)
+    assert stored_dead is not None
+    assert stored_dead.watcher_pid == 999999
+    assert stored_dead.reason is None
+
+    history = history_store.read(directory / history_store.NAME)
+    assert any(
+        record.entry.body.get("event") == "job-recover"
+        and record.entry.body.get("status") == "error"
+        and record.entry.body.get("run_id") == claimed_dead.run_id
+        for record in history.records
+    )
+
+
+def test_claim_watcher_and_mark_started_clear_only_watcher_reasons(tmp_path: Path) -> None:
+    directory = tmp_path / "clock"
+    with store.job_transaction(directory, initialize=True) as db:
+        watcher_run = store.create_run(
+            db, job="alpha", source="schedule", limit_minutes=5, created_at=NOW
+        )
+        assert store.note_unclaimed_watcher_reason(
+            db, watcher_run.run_id, "could not read the process list: timed out after 3 seconds"
+        )
+        assert store.claim_watcher(db, watcher_run.run_id, 42, NOW, expected=(None, None))
+        after_claim = store.get_run(db, watcher_run.run_id)
+        assert after_claim is not None and after_claim.reason is None
+
+        kept = store.create_run(
+            db,
+            job="beta",
+            source="schedule",
+            limit_minutes=5,
+            created_at=NOW,
+            reason="custom note",
+        )
+        assert store.claim_watcher(db, kept.run_id, 43, NOW, expected=(None, None))
+        started_kept = store.mark_started(
+            db, kept.run_id, watcher_pid=43, watcher_started_at=NOW, started_at=NOW + 1
+        )
+        assert started_kept is not None and started_kept.reason == "custom note"
+
+        stale_started = store.create_run(
+            db,
+            job="gamma",
+            source="schedule",
+            limit_minutes=5,
+            created_at=NOW,
+            reason="watcher did not register within 15s",
+        )
+        assert store.claim_watcher(db, stale_started.run_id, 44, NOW)
+        claimed_gamma = store.get_run(db, stale_started.run_id)
+        assert claimed_gamma is not None and claimed_gamma.reason is None
+
+        dead_takeover = store.create_run(
+            db,
+            job="delta",
+            source="schedule",
+            limit_minutes=5,
+            created_at=NOW,
+            reason="watcher did not register within 15s",
+        )
+        assert store.claim_watcher(db, dead_takeover.run_id, 45, NOW)
+        assert store.note_unclaimed_watcher_reason(db, dead_takeover.run_id, "watcher") is False
+        db.execute(
+            "UPDATE job_runs SET reason = ? WHERE run_id = ?",
+            ("watcher pid 45 exited", dead_takeover.run_id),
+        )
+        assert store.claim_watcher(db, dead_takeover.run_id, 46, NOW + 1, expected=(45, NOW))
+        taken = store.get_run(db, dead_takeover.run_id)
+        assert taken is not None and taken.reason is None

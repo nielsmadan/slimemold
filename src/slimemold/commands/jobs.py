@@ -284,16 +284,18 @@ def _run_resume(args: argparse.Namespace, paths: _JobPaths) -> int:
         on_event=on_event,
         on_terminal=on_terminal,
     )
-    resumed = runner.resume_run(paths.state_dir, run_id, paths.env, job=job, config=config)
-    if resumed is not None:
-        return _emit_run_result(resumed, as_json=args.json)
-    current = _read_run_readonly(paths.state_dir, run_id)
-    if current is None:
-        _emit_error("run", f"unknown job run {run_id!r}", as_json=args.json, job=args.name)
+    outcome = runner.resume_run_with_status(
+        paths.state_dir, run_id, paths.env, job=job, config=config
+    )
+    if outcome.run is not None:
+        return _emit_run_result(outcome.run, as_json=args.json)
+    error = outcome.error
+    current = None if error is not None else _read_run_readonly(paths.state_dir, run_id)
+    if error is not None or current is None:
+        _emit_error("run", error or f"unknown job run {run_id!r}", as_json=args.json, job=args.name)
         return 1
-    if current.state in store.ACTIVE_STATES:
-        return _emit_run_result(current, as_json=args.json, status="already_watched")
-    return _emit_run_result(current, as_json=args.json)
+    status = "already_watched" if current.state in store.ACTIVE_STATES else None
+    return _emit_run_result(current, as_json=args.json, status=status)
 
 
 def _run_new_at_once(args: argparse.Namespace, paths: _JobPaths, job: JobDefinition) -> int:

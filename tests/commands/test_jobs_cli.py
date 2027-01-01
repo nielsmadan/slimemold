@@ -741,12 +741,12 @@ def test_job_run_resume_and_as_clock_behavior(
         *,
         job: JobDefinition | None = None,
         config: RunnerConfig | None = None,
-    ) -> JobRun | None:
+    ) -> runner.ResumeResult:
         del config
         resumed_calls.append((directory, run_id, env, job))
-        return _fake_run(run_id=run_id, job="alpha", state="succeeded")
+        return runner.ResumeResult(_fake_run(run_id=run_id, job="alpha", state="succeeded"))
 
-    monkeypatch.setattr(runner, "resume_run", fake_resume)
+    monkeypatch.setattr(runner, "resume_run_with_status", fake_resume)
     assert main(["job", "run", "alpha", "--resume", active.run_id, "--as-clock", "--json"]) == 0
     resumed_doc = json.loads(capsys.readouterr().out)
     assert resumed_doc["run_id"] == active.run_id
@@ -755,9 +755,23 @@ def test_job_run_resume_and_as_clock_behavior(
     assert "/usr/local/bin" in resumed_calls[0][2]["PATH"]
     assert resumed_calls[0][3] is None
 
-    monkeypatch.setattr(runner, "resume_run", lambda *_a, **_kw: None)
+    monkeypatch.setattr(
+        runner, "resume_run_with_status", lambda *_a, **_kw: runner.ResumeResult(None)
+    )
     assert main(["job", "run", "alpha", "--resume", active.run_id, "--as-clock", "--json"]) == 0
     assert json.loads(capsys.readouterr().out)["status"] == "already_watched"
+
+    monkeypatch.setattr(
+        runner,
+        "resume_run_with_status",
+        lambda *_a, **_kw: runner.ResumeResult(
+            None, "could not read the process list: timed out after 3 seconds"
+        ),
+    )
+    assert main(["job", "run", "alpha", "--resume", active.run_id, "--as-clock", "--json"]) == 1
+    failed_doc = json.loads(capsys.readouterr().out)
+    assert failed_doc["status"] == "error"
+    assert "timed out after 3 seconds" in failed_doc["error"]
 
     assert main(["job", "run", "other", "--resume", active.run_id, "--as-clock"]) == 1
     assert "belongs to" in capsys.readouterr().err
@@ -1341,7 +1355,9 @@ def test_job_cli_additional_error_schema_and_text_branches(
     )
     assert json.loads(capsys.readouterr().out)["status"] == "unconfigured"
 
-    monkeypatch.setattr(runner, "resume_run", lambda *_a, **_k: None)
+    monkeypatch.setattr(
+        runner, "resume_run_with_status", lambda *_a, **_k: runner.ResumeResult(None)
+    )
     assert (
         main(
             [

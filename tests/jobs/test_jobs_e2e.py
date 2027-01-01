@@ -886,7 +886,7 @@ def test_killed_watcher_is_restarted_by_next_tick_and_finishes(job_fleet: JobFle
     os.kill(old_watcher.pid, signal.SIGKILL)
     wait_until(lambda: not old_watcher.live(processes()), seconds=10)
 
-    jf.tick("--apply")
+    tick_result = jf.tick("--apply")
 
     def _reclaimed() -> bool:
         with dispatch.transaction(jf.fleet.state, initialize=False, read_only=True) as db:
@@ -899,7 +899,17 @@ def test_killed_watcher_is_restarted_by_next_tick_and_finishes(job_fleet: JobFle
             and Generation(current.watcher_pid, current.watcher_started_at).live(processes())
         )
 
-    wait_until(_reclaimed, seconds=15)
+    try:
+        wait_until(_reclaimed, seconds=15)
+    except AssertionError as exc:
+        with dispatch.transaction(jf.fleet.state, initialize=False, read_only=True) as db:
+            current = job_store.get_run(db, run_id)
+        raise AssertionError(
+            jf.fleet.explained(
+                f"watcher not reclaimed after 15s: old={old_watcher}, run={current}, "
+                f"tick_stdout={tick_result['stdout']!r}, tick_stderr={tick_result['stderr']!r}"
+            )
+        ) from exc
     detail = jf.finish_worker_and_wait_terminal(run_id, "resumed.md", "Finished after resume.\n")
     assert detail["state"] == "succeeded"
     assert detail["result"] == "Finished after resume.\n"
