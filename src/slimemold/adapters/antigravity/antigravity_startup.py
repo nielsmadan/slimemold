@@ -51,6 +51,7 @@ PERMANENT_CLAIM_HOLD = (
     "Automatic Callboard registration could not be confirmed. Run `bellhop whoami`; once it shows "
     "your agent name, run `callboard join` with that name."
 )
+STARTUP_TIMEOUTS = (TimeoutError, subprocess.TimeoutExpired)
 STARTUP_ERRORS = (
     OSError,
     ValueError,
@@ -445,7 +446,7 @@ def claim_failure(
             return "agent name was not confirmed before timeout"
         if claim(report, startup.handle, conversation, dispatched=dispatched):
             return None
-    except subprocess.TimeoutExpired:
+    except STARTUP_TIMEOUTS:
         return "Callboard claim timed out"
     except STARTUP_ERRORS:
         pass
@@ -484,7 +485,7 @@ def startup_message(event: JSON, *, home: Path, slot: Path, report: Report) -> s
     except STARTUP_ERRORS as error:
         if isinstance(error, StartupRefusal):
             reason = error.reason.value
-        elif isinstance(error, subprocess.TimeoutExpired):
+        elif isinstance(error, STARTUP_TIMEOUTS):
             reason = f"{reason}: timeout"
         return f"{HOLD if dispatched else PERMANENT_HOLD} Reason: {reason}."
     if claim_reason := claim_failure(report, startup, conversation, dispatched):

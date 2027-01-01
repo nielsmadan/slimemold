@@ -227,6 +227,7 @@ def test_unverified_first_root_consumes_assignment(case: Case, fault: str) -> No
             "Hooklinesinker snapshot reports a problem",
         ),
         (ValueError("fixture secret"), "Hooklinesinker report failed"),
+        (TimeoutError("fixture secret"), "Hooklinesinker report failed: timeout"),
         (subprocess.TimeoutExpired("fixture secret", 1), "Hooklinesinker report failed: timeout"),
     ],
 )
@@ -236,6 +237,20 @@ def test_report_refusal_has_safe_reason(case: Case, failure: object, reason: str
         Mock(side_effect=failure) if isinstance(failure, Exception) else Mock(return_value=failure)
     )
     assert case.hook(case.event(initial), slot, report) == f"{startup.HOLD} Reason: {reason}."
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [TimeoutError("fixture secret"), subprocess.TimeoutExpired("fixture secret", 1)],
+    ids=["read-timeout", "wait-timeout"],
+)
+def test_claim_timeout_has_safe_reason(case: Case, failure: Exception) -> None:
+    initial, slot = case.begin()
+    event = case.event(initial)
+    report = Mock(side_effect=(snapshot(event), failure))
+    assert case.hook(event, slot, report) == (
+        f"{startup.CLAIM_HOLD} Reason: Callboard claim timed out."
+    )
 
 
 def test_slot_outside_native_home_is_not_consumed(case: Case) -> None:
