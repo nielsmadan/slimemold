@@ -431,6 +431,10 @@ class PullState:
     finding_to: str | None
     identity_told: frozenset[str] = frozenset()
     approved_head: str | None = None
+    red_told: tuple[str, frozenset[str]] | None = None
+    conflict_told: frozenset[str] = frozenset()
+    red_pending: frozenset[str] = frozenset()
+    conflict_pending: bool = False
 
 
 @dataclass(frozen=True)
@@ -444,6 +448,10 @@ class RepoMemory:
     cancelled: frozenset[str] = frozenset()
     identity_told: Mapping[int, frozenset[str]] = field(default_factory=dict)
     approved_heads: Mapping[int, str] = field(default_factory=dict)
+    red_told: Mapping[int, tuple[str, frozenset[str]]] = field(default_factory=dict)
+    conflict_told: Mapping[int, frozenset[str]] = field(default_factory=dict)
+    red_pending: Mapping[int, frozenset[str]] = field(default_factory=dict)
+    conflict_pending: frozenset[int] = frozenset()
 
     def pull_state(self, number: int) -> PullState:
         return PullState(
@@ -451,6 +459,10 @@ class RepoMemory:
             (self.finding_targets or {}).get(number),
             self.identity_told.get(number, frozenset()),
             self.approved_heads.get(number),
+            self.red_told.get(number),
+            self.conflict_told.get(number, frozenset()),
+            self.red_pending.get(number, frozenset()),
+            number in self.conflict_pending,
         )
 
 
@@ -714,10 +726,29 @@ def observe_pull(
         if asked:
             event("changes", pull.head, [finding_agent])
             seen = replace(seen, answered=(*seen.answered, *asked))
-        if pull.checks in FAILED and seen.red_head != pull.head:
+        red_for_head = (
+            state.red_told[1]
+            if state.red_told is not None and state.red_told[0] == pull.head
+            else frozenset()
+        )
+        red_waiting = (
+            seen.red_head == pull.head and not red_for_head and pull.head in state.red_pending
+        )
+        if (
+            pull.checks in FAILED
+            and not red_waiting
+            and finding_agent not in red_for_head
+            and (seen.red_head != pull.head or bool(red_for_head))
+        ):
             event("red", pull.head, [finding_agent])
             seen = replace(seen, red_head=pull.head)
-        if pull.mergeable == "CONFLICTING" and not seen.conflicted:
+        conflict_waiting = seen.conflicted and not state.conflict_told and state.conflict_pending
+        if (
+            pull.mergeable == "CONFLICTING"
+            and not conflict_waiting
+            and finding_agent not in state.conflict_told
+            and (not seen.conflicted or bool(state.conflict_told))
+        ):
             event("conflict", pull.head, [finding_agent])
             seen = replace(seen, conflicted=True)
         if approved_to_merge(settings, repo, pull, seen) and state.approved_head != pull.head:
@@ -766,9 +797,71 @@ def main_recipients(repo: Repo, known: RepoMemory, snapshot: Snapshot) -> tuple[
 
 
 def told_of(memory: RepoMemory, event: Event) -> RepoMemory:
-    if event.kind != "red-main" or memory.red_main != event.mark:
-        return memory
-    return replace(memory, red_main_told=tuple(dict.fromkeys([*memory.red_main_told, *event.to])))
+    if event.kind == "red-main" and memory.red_main == event.mark:
+        return replace(
+            memory, red_main_told=tuple(dict.fromkeys([*memory.red_main_told, *event.to]))
+        )
+    if event.kind == "red" and event.number is not None and event.to:
+        seen = memory.pulls.get(event.number)
+        if seen is None or seen.red_head != event.mark:
+            return memory
+        prev = memory.red_told.get(event.number)
+        names = prev[1] if prev is not None and prev[0] == event.mark else frozenset()
+        return replace(
+            memory,
+            red_told={**memory.red_told, event.number: (event.mark, names | frozenset(event.to))},
+        )
+    if event.kind == "conflict" and event.number is not None and event.to:
+        seen = memory.pulls.get(event.number)
+        if seen is None or not seen.conflicted:
+            return memory
+        names = memory.conflict_told.get(event.number, frozenset())
+        return replace(
+            memory,
+            conflict_told={**memory.conflict_told, event.number: names | frozenset(event.to)},
+        )
+    return memory
+
+
+def _next_red_told(
+    state: PullState,
+    seen: Seen,
+    pull: Pull,
+    finding_agent: str | None,
+    emitted: bool,
+) -> tuple[str, frozenset[str]] | None:
+    if state.red_told is not None and state.red_told[0] == seen.red_head:
+        return state.red_told
+    if (
+        seen.red_head is not None
+        and seen.red_head == pull.head
+        and finding_agent is not None
+        and not emitted
+        and state.seen.red_head == pull.head
+        and pull.head not in state.red_pending
+    ):
+        return (pull.head, frozenset({finding_agent}))
+    return None
+
+
+def _next_conflict_told(
+    state: PullState,
+    seen: Seen,
+    finding_agent: str | None,
+    emitted: bool,
+) -> frozenset[str] | None:
+    if not seen.conflicted:
+        return None
+    if state.conflict_told:
+        return state.conflict_told
+    if (
+        finding_agent is not None
+        and not emitted
+        and state.seen.conflicted
+        and not state.conflict_pending
+    ):
+        return frozenset({finding_agent})
+    return None
 
 
 def _updated_approved(
@@ -781,6 +874,38 @@ def _updated_approved(
         current[pull.number] = pull.head
     else:
         current.pop(pull.number, None)
+
+
+def _updated_finding_told(
+    state: PullState,
+    seen: Seen,
+    pull: Pull,
+    finding_agent: str | None,
+    found: Sequence[Event] | None,
+) -> tuple[tuple[str, frozenset[str]] | None, frozenset[str] | None]:
+    if found is None:
+        if finding_agent is None:
+            return None, None
+        return (
+            (pull.head, frozenset({finding_agent})) if seen.red_head == pull.head else None,
+            frozenset({finding_agent}) if seen.conflicted else None,
+        )
+    return (
+        _next_red_told(state, seen, pull, finding_agent, any(ev.kind == "red" for ev in found)),
+        _next_conflict_told(state, seen, finding_agent, any(ev.kind == "conflict" for ev in found)),
+    )
+
+
+def _copy_if_present[V](source: Mapping[int, V], target: dict[int, V], key: int) -> None:
+    if key in source:
+        target[key] = source[key]
+
+
+def _put_or_pop[V](target: dict[int, V], key: int, value: V | None) -> None:
+    if value is None:
+        target.pop(key, None)
+    else:
+        target[key] = value
 
 
 def observe(
@@ -798,21 +923,37 @@ def observe(
         dict(known.identity_told) if settings.commit_emails and snapshot.truncated else {}
     )
     approved_heads: dict[int, str] = dict(known.approved_heads) if snapshot.truncated else {}
+    red_told: dict[int, tuple[str, frozenset[str]]] = (
+        dict(known.red_told) if snapshot.truncated else {}
+    )
+    conflict_told: dict[int, frozenset[str]] = (
+        dict(known.conflict_told) if snapshot.truncated else {}
+    )
     mine = [pull for pull in snapshot.pulls if pull.author == settings.dev]
     unread = tuple(pull.number for pull in mine if not pull.complete)
     for pull in mine:
         if not pull.complete:
             pulls[pull.number] = known.pulls.get(pull.number, Seen())
-            if settings.commit_emails and pull.number in known.identity_told:
-                identity_told[pull.number] = known.identity_told[pull.number]
-            if pull.number in known.approved_heads:
-                approved_heads[pull.number] = known.approved_heads[pull.number]
+            if settings.commit_emails:
+                _copy_if_present(known.identity_told, identity_told, pull.number)
+            _copy_if_present(known.approved_heads, approved_heads, pull.number)
+            _copy_if_present(known.red_told, red_told, pull.number)
+            _copy_if_present(known.conflict_told, conflict_told, pull.number)
             continue
-        found, pulls[pull.number], turns = observe_pull(
-            settings, repo, pull, known.pull_state(pull.number), turns
-        )
+        state = known.pull_state(pull.number)
+        finding_agent = repo.lead or state.finding_to or state.seen.agent
+        found, pulls[pull.number], turns = observe_pull(settings, repo, pull, state, turns)
         events.extend(found)
         _updated_approved(known.approved_heads, approved_heads, pull, found)
+        next_red, next_conflict = _updated_finding_told(
+            state,
+            pulls[pull.number],
+            pull,
+            finding_agent,
+            None if memory is None else found,
+        )
+        _put_or_pop(red_told, pull.number, next_red)
+        _put_or_pop(conflict_told, pull.number, next_conflict)
         if settings.commit_emails:
             current = {commit.oid for commit, _ in foreign_commits(settings, pull)}
             kept_told = known.identity_told.get(pull.number, frozenset()) & current
@@ -846,6 +987,8 @@ def observe(
         cancelled=cancelled,
         identity_told=identity_told,
         approved_heads=approved_heads,
+        red_told=red_told,
+        conflict_told=conflict_told,
     )
     return Outcome(() if memory is None else tuple(events), remembered, turns, unread)
 
@@ -881,6 +1024,19 @@ def routed(repo: Repo, event: Event, claimant: str | None = None) -> bool:
     return event.kind not in allowed or all(name in allowed[event.kind] for name in event.to)
 
 
+def _forget_red(memory: RepoMemory, seen: Seen, number: int, mark: str) -> Seen:
+    told = memory.red_told.get(number)
+    if told is not None and told[0] == mark and told[1]:
+        return seen
+    return replace(seen, red_head=None) if seen.red_head == mark else seen
+
+
+def _forget_conflict(memory: RepoMemory, seen: Seen, number: int) -> Seen:
+    if memory.conflict_told.get(number):
+        return seen
+    return replace(seen, conflicted=False)
+
+
 def forgotten(memory: RepoMemory, event: Event) -> RepoMemory:
     if event.kind == "approved" and event.number is not None:
         if memory.approved_heads.get(event.number) != event.mark:
@@ -894,8 +1050,8 @@ def forgotten(memory: RepoMemory, event: Event) -> RepoMemory:
         return memory
     undone = {
         "review": replace(seen, review_head=None) if seen.review_head == event.mark else seen,
-        "red": replace(seen, red_head=None) if seen.red_head == event.mark else seen,
-        "conflict": replace(seen, conflicted=False),
+        "red": _forget_red(memory, seen, event.number, event.mark),
+        "conflict": _forget_conflict(memory, seen, event.number),
         "changes": replace(
             seen, answered=tuple(a for a in seen.answered if not a.endswith(f":{event.mark}"))
         ),

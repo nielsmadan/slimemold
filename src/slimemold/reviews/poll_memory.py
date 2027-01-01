@@ -34,6 +34,7 @@ NAME = "poll.json"
 CANCELLED_NAME = "poll-cancelled.json"
 IDENTITY_NAME = "poll-identity.json"
 APPROVED_NAME = "poll-approved.json"
+TOLD_NAME = "poll-told.json"
 VERSION = 1
 OUTAGE = 3600
 TEXT, FLAG, COUNT = (str,), (bool,), (int,)
@@ -198,6 +199,14 @@ def queued(pending: tuple[Notice, ...], found: list[Notice]) -> tuple[Notice, ..
     return (*pending, *fresh.values())
 
 
+def _pending_red_marks(pending: tuple[Notice, ...], slug: str) -> dict[int, frozenset[str]]:
+    marks: dict[int, set[str]] = {}
+    for notice in pending:
+        if notice.repo == slug and notice.kind == "red" and notice.number is not None:
+            marks.setdefault(notice.number, set()).add(notice.mark)
+    return {number: frozenset(found) for number, found in marks.items()}
+
+
 def assigned(pending: tuple[Notice, ...], repo: Repo, snapshot: Snapshot) -> tuple[str, ...]:
     waiting = [
         notice
@@ -314,6 +323,12 @@ def surveyed(
             with_claims(before or RepoMemory(), claims.get(repo.slug, {})),
             red_main_assigned=assigned(known.pending, repo, snapshot),
             finding_targets=None if finding_targets is None else finding_targets.get(repo.slug, {}),
+            red_pending=_pending_red_marks(known.pending, repo.slug),
+            conflict_pending=frozenset(
+                n.number
+                for n in known.pending
+                if n.repo == repo.slug and n.kind == "conflict" and n.number is not None
+            ),
         )
         resolved_snapshot, _ = resolve_cancelled(snapshot, held.cancelled)
         outcome = observe(settings, repo, held, done.turns, snapshot)
@@ -657,6 +672,102 @@ def save_approved(path: Path, repos: Mapping[str, Mapping[int, str]]) -> None:
             path.unlink()
 
 
+def _decimal_key(value: object) -> int | None:
+    if isinstance(value, str) and value.isascii() and value.isdecimal():
+        return int(value)
+    return None
+
+
+def _nonempty_texts(value: object) -> frozenset[str]:
+    if not isinstance(value, list) or not all(isinstance(v, str) and v for v in value):
+        return frozenset()
+    return frozenset(value)
+
+
+def _parse_red_told(raw: object) -> dict[int, tuple[str, frozenset[str]]]:
+    if not isinstance(raw, dict):
+        return {}
+    parsed: dict[int, tuple[str, frozenset[str]]] = {}
+    for raw_num, item in raw.items():
+        num = _decimal_key(raw_num)
+        if num is None or not isinstance(item, dict):
+            continue
+        head = item.get("head")
+        names = _nonempty_texts(item.get("told"))
+        if isinstance(head, str) and head and names:
+            parsed[num] = (head, names)
+    return parsed
+
+
+def _parse_conflict_told(raw: object) -> dict[int, frozenset[str]]:
+    if not isinstance(raw, dict):
+        return {}
+    parsed: dict[int, frozenset[str]] = {}
+    for raw_num, raw_names in raw.items():
+        num = _decimal_key(raw_num)
+        names = _nonempty_texts(raw_names)
+        if num is not None and names:
+            parsed[num] = names
+    return parsed
+
+
+def load_told(
+    path: Path,
+) -> tuple[
+    dict[str, dict[int, tuple[str, frozenset[str]]]],
+    dict[str, dict[int, frozenset[str]]],
+]:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, TypeError):
+        return {}, {}
+    if not isinstance(data, dict) or data.get("version") != VERSION:
+        return {}, {}
+    repos = data.get("repos")
+    if not isinstance(repos, dict):
+        return {}, {}
+    red_result: dict[str, dict[int, tuple[str, frozenset[str]]]] = {}
+    conflict_result: dict[str, dict[int, frozenset[str]]] = {}
+    for slug, entry in repos.items():
+        if not isinstance(slug, str) or not isinstance(entry, dict):
+            continue
+        if parsed_red := _parse_red_told(entry.get("red")):
+            red_result[slug] = parsed_red
+        if parsed_conflict := _parse_conflict_told(entry.get("conflict")):
+            conflict_result[slug] = parsed_conflict
+    return red_result, conflict_result
+
+
+def save_told(path: Path, repos: Mapping[str, RepoMemory]) -> None:
+    payload: dict[str, dict[str, object]] = {}
+    for slug, repo in sorted(repos.items()):
+        entry: dict[str, object] = {}
+        red = {
+            str(number): {"head": head, "told": sorted(names)}
+            for number, (head, names) in sorted(repo.red_told.items())
+            if head and names
+        }
+        if red:
+            entry["red"] = red
+        conflict = {
+            str(number): sorted(names)
+            for number, names in sorted(repo.conflict_told.items())
+            if names
+        }
+        if conflict:
+            entry["conflict"] = conflict
+        if entry:
+            payload[slug] = entry
+    with suppress(OSError):
+        if payload:
+            replace_file(
+                path,
+                json.dumps({"version": VERSION, "repos": payload}, sort_keys=True) + "\n",
+            )
+        elif path.exists():
+            path.unlink()
+
+
 def load(path: Path) -> Memory | None:
     try:
         text = path.read_text(encoding="utf-8")
@@ -671,6 +782,7 @@ def load(path: Path) -> Memory | None:
     cancelled = load_cancelled(path.with_name(CANCELLED_NAME))
     identity, identity_pending = load_identity(path.with_name(IDENTITY_NAME))
     approved = load_approved(path.with_name(APPROVED_NAME))
+    red_told, conflict_told = load_told(path.with_name(TOLD_NAME))
     pending_approved: dict[str, dict[int, str]] = {}
     for notice in memory.pending:
         if notice.kind == "approved" and notice.number is not None and notice.message is None:
@@ -681,6 +793,8 @@ def load(path: Path) -> Memory | None:
         and not identity_pending
         and not approved
         and not pending_approved
+        and not red_told
+        and not conflict_told
     ):
         return memory
     repos = {
@@ -689,6 +803,8 @@ def load(path: Path) -> Memory | None:
             cancelled=cancelled.get(slug, frozenset()),
             identity_told=identity.get(slug, {}),
             approved_heads={**pending_approved.get(slug, {}), **approved.get(slug, {})},
+            red_told=red_told.get(slug, {}),
+            conflict_told=conflict_told.get(slug, {}),
         )
         for slug, repo in memory.repos.items()
     }
@@ -731,3 +847,4 @@ def save(path: Path, memory: Memory) -> None:
             if repo.approved_heads
         },
     )
+    save_told(path.with_name(TOLD_NAME), memory.repos)
