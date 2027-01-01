@@ -5,8 +5,9 @@ from pathlib import Path
 import pytest
 
 from slimemold.commands import common as _common
-from slimemold.commands.poll_rounds import deliver_poll
-from slimemold.reviews import github, poll_delivery, poll_memory
+from slimemold.commands.poll_rounds import deliver_poll, recovered_notices
+from slimemold.reviews import claims as pull_claims
+from slimemold.reviews import github, poll_delivery, poll_memory, poll_worker, pull_list
 from slimemold.reviews.poll import (
     UNREAD,
     WITHHELD,
@@ -514,8 +515,8 @@ def test_approved_message_wording_names_head_and_merge_action() -> None:
     [letter] = poll_delivery.letters([notice])
     assert letter.to == "lead-a"
     assert (
-        f"- o/project#7 was approved by the maintainer, merge head {HEAD_1}: "
-        f"https://github.com/o/project/pull/7"
+        f"- o/project#7 was approved by the maintainer and no check is failing or pending; "
+        f"merge head {HEAD_1}: https://github.com/o/project/pull/7"
     ) in letter.text
 
 
@@ -535,3 +536,162 @@ def test_unreadable_dispatch_keeps_pending_approved_for_owner(settings: Settings
         )
         == poll_memory.WAIT
     )
+
+
+def test_steward_review_due_blocks_approved_until_reviewed(settings: Settings) -> None:
+    project = repo(settings, "o/project")
+    unreviewed = approved_pull(reviews=(Review("maintainer", "APPROVED", HEAD_1),))
+    first = observe(settings, project, RepoMemory(), {}, snap(unreviewed))
+    assert [e.kind for e in first.events] == ["review"]
+    assert approved_events(first) == []
+    assert (
+        pull_list.waiting_for(settings, project, unreviewed, first.memory.pulls[7], None).kind
+        == "reviewer"
+    )
+    second = observe(settings, project, first.memory, first.turns, snap(approved_pull()))
+    assert [e.kind for e in approved_events(second)] == ["approved"]
+    assert (
+        pull_list.waiting_for(settings, project, approved_pull(), second.memory.pulls[7], None).kind
+        == "merge"
+    )
+
+
+def test_steward_changes_requested_blocks_approved_until_resolved(settings: Settings) -> None:
+    project = repo(settings, "o/project")
+    changes_pr = approved_pull(
+        reviews=(
+            Review("maintainer", "APPROVED", HEAD_1),
+            Review("rev", "CHANGES_REQUESTED", HEAD_1),
+        )
+    )
+    first = observe(settings, project, RepoMemory(), {}, snap(changes_pr))
+    assert [e.kind for e in first.events] == ["changes"]
+    assert approved_events(first) == []
+    assert (
+        pull_list.waiting_for(settings, project, changes_pr, first.memory.pulls[7], None).kind
+        == "author"
+    )
+    second = observe(settings, project, first.memory, first.turns, snap(approved_pull()))
+    assert [e.kind for e in approved_events(second)] == ["approved"]
+    assert (
+        pull_list.waiting_for(settings, project, approved_pull(), second.memory.pulls[7], None).kind
+        == "merge"
+    )
+
+
+def test_waiting_approved_is_omitted_from_sidecar_and_loaded_from_pending(
+    tmp_path: Path,
+) -> None:
+    memory_path = tmp_path / poll_memory.NAME
+    waiting = Notice("lead-a", "approved", "o/project", 7, HEAD_1, tries=1)
+    saved = Memory(
+        repos={
+            "o/project": RepoMemory(
+                merged_at="2026-12-31T00:00:00Z",
+                approved_heads={7: HEAD_1, 8: HEAD_1},
+            )
+        },
+        pending=(waiting,),
+    )
+    poll_memory.save(memory_path, saved)
+    raw_sidecar = json.loads(memory_path.with_name(poll_memory.APPROVED_NAME).read_text())
+    assert raw_sidecar == {"version": 1, "repos": {"o/project": {"8": HEAD_1}}}
+    loaded = poll_memory.load(memory_path)
+    assert loaded is not None
+    assert loaded.repos["o/project"].approved_heads == {7: HEAD_1, 8: HEAD_1}
+
+
+def test_waiting_approved_survives_rollback_without_resending_delivered(
+    settings: Settings, tmp_path: Path
+) -> None:
+    state = tmp_path / "state"
+    state.mkdir()
+    config_home = tmp_path / "config"
+    config_home.mkdir()
+    memory_path = state / poll_memory.NAME
+    paths = _common.ClockPaths(tmp_path, config_home, state, {}, Path("/nonexistent-alert"))
+    calls = 0
+
+    def board(*args: str, **_: object) -> dict[str, object]:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise ServiceError("callboard down", payload={})
+        return {
+            "message": {
+                "id": "cb_000000000003",
+                "receipts": [{"recipient": "lead-a", "ping_state": "sent"}],
+            }
+        }
+
+    services = Services({}, frozenset({"lead-a"}), config_home)
+    object.__setattr__(services, "board", board)
+    delivery = _common.PollDelivery(settings, services, (), paths, False, [])
+    sink = Sink(lambda _: None)
+
+    baseline = Memory(repos={"o/project": RepoMemory(merged_at="2026-12-31T00:00:00Z")})
+    view = snap(approved_pull(number=7, head=HEAD_1), approved_pull(number=8, head=HEAD_1))
+    first = advance(
+        settings,
+        baseline,
+        {},
+        Reader(lambda r, s: view if r.slug == "o/project" else snap(), Down, lambda: False),
+        1000,
+    )
+    # Deliver #8 and fail #7 so #7 stays pending while #8 is recorded as delivered.
+    notice_7, notice_8 = sorted(first.ready, key=lambda n: n.number or 0)
+    after_fail, _ = deliver_poll(delivery, first.memory, (notice_7,), sink)
+    after_both, _ = deliver_poll(delivery, after_fail, (notice_8,), sink)
+    poll_memory.save(memory_path, after_both)
+
+    # Simulate previous version reading poll.json and dropping the unknown pending notice.
+    old_doc = json.loads(memory_path.read_text(encoding="utf-8"))
+    assert [n["number"] for n in old_doc["pending"]] == [7]
+    old_doc["pending"] = [n for n in old_doc["pending"] if n["kind"] != "approved"]
+    memory_path.write_text(json.dumps(old_doc))
+
+    after_rollback = poll_memory.load(memory_path)
+    assert after_rollback is not None
+    found = advance(
+        settings,
+        after_rollback,
+        {},
+        Reader(lambda r, s: view if r.slug == "o/project" else snap(), Down, lambda: False),
+        1060,
+    )
+    assert [(n.kind, n.number, n.mark) for n in found.ready] == [("approved", 7, HEAD_1)]
+
+
+def test_recovered_approved_notice_reroutes_to_new_claimant(
+    settings: Settings, tmp_path: Path
+) -> None:
+    assert "approved" not in poll_worker.KINDS
+    notice = Notice("alder", "approved", "o/shared", 7, HEAD_1)
+    recovered = recovered_notices((notice,), {}, {"o/shared": {7: "alder"}})
+    assert recovered == frozenset({notice})
+
+    state = tmp_path / "state"
+    state.mkdir()
+    pull_claims.save(state / pull_claims.NAME, {"o/shared": {7: "birch"}})
+    config_home = tmp_path / "config"
+    config_home.mkdir()
+    paths = _common.ClockPaths(tmp_path, config_home, state, {}, Path("/nonexistent-alert"))
+    sent_to: list[str] = []
+
+    def board(*args: str, **_: object) -> dict[str, object]:
+        sent_to.append(args[1])
+        return {
+            "message": {
+                "id": "cb_000000000002",
+                "receipts": [{"recipient": args[1], "ping_state": "sent"}],
+            }
+        }
+
+    services = Services({}, frozenset({"alder", "birch"}), config_home)
+    object.__setattr__(services, "board", board)
+    delivery = _common.PollDelivery(settings, services, (), paths, False, [], recovered=recovered)
+    memory = Memory(repos={"o/shared": RepoMemory(approved_heads={7: HEAD_1})}, pending=(notice,))
+    after, failed = deliver_poll(delivery, memory, (notice,), Sink(lambda _: None))
+    assert failed is False
+    assert after.pending == ()
+    assert sent_to == ["birch"]

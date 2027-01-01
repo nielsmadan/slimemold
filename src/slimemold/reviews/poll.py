@@ -530,7 +530,7 @@ def changes_on_head(settings: Settings, pull: Pull) -> bool:
     )
 
 
-def approved_to_merge(settings: Settings, repo: Repo, pull: Pull) -> bool:
+def approved_to_merge(settings: Settings, repo: Repo, pull: Pull, seen: Seen) -> bool:
     maintainer = review_by(pull, settings.maintainer)
     return (
         repo.review != MAINTAINER
@@ -539,6 +539,8 @@ def approved_to_merge(settings: Settings, repo: Repo, pull: Pull) -> bool:
         and pull.mergeable == "MERGEABLE"
         and pull.checks in ("SUCCESS", None)
         and settings.maintainer not in pull.requested
+        and not review_due(settings, repo, pull, seen)
+        and not changes_on_head(settings, pull)
         and decided_on_head(pull, maintainer)
         and maintainer is not None
         and maintainer.state == APPROVED
@@ -704,7 +706,7 @@ def observe_pull(
         if pull.mergeable == "CONFLICTING" and not seen.conflicted:
             event("conflict", pull.head, [finding_agent])
             seen = replace(seen, conflicted=True)
-        if approved_to_merge(settings, repo, pull) and state.approved_head != pull.head:
+        if approved_to_merge(settings, repo, pull, seen) and state.approved_head != pull.head:
             event("approved", pull.head, [finding_agent])
     events.extend(_identity_events(settings, repo, pull, state.identity_told, finding_agent))
     if agent is None and seen.unclaimed < UNCLAIMED_RUNS:
@@ -845,7 +847,7 @@ def pull_stands(settings: Settings, repo: Repo, pull: Pull, state: PullState, ev
         and event.to == ((seen.reviewer,) if seen.reviewer else ())
         and seen.reviewer in settings.reviewers.get(agent or "", ()),
         "changes": changes_on_head(settings, pull),
-        "approved": approved_to_merge(settings, repo, pull),
+        "approved": approved_to_merge(settings, repo, pull, seen),
         "red": pull.checks in FAILED,
         "conflict": pull.mergeable == "CONFLICTING",
         "commit-identity": bool(settings.commit_emails)

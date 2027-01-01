@@ -667,14 +667,24 @@ def load(path: Path) -> Memory | None:
     cancelled = load_cancelled(path.with_name(CANCELLED_NAME))
     identity, identity_pending = load_identity(path.with_name(IDENTITY_NAME))
     approved = load_approved(path.with_name(APPROVED_NAME))
-    if not cancelled and not identity and not identity_pending and not approved:
+    pending_approved: dict[str, dict[int, str]] = {}
+    for notice in memory.pending:
+        if notice.kind == "approved" and notice.number is not None:
+            pending_approved.setdefault(notice.repo, {})[notice.number] = notice.mark
+    if (
+        not cancelled
+        and not identity
+        and not identity_pending
+        and not approved
+        and not pending_approved
+    ):
         return memory
     repos = {
         slug: replace(
             repo,
             cancelled=cancelled.get(slug, frozenset()),
             identity_told=identity.get(slug, {}),
-            approved_heads=approved.get(slug, {}),
+            approved_heads={**approved.get(slug, {}), **pending_approved.get(slug, {})},
         )
         for slug, repo in memory.repos.items()
     }
@@ -700,7 +710,20 @@ def save(path: Path, memory: Memory) -> None:
         {slug: repo.identity_told for slug, repo in memory.repos.items() if repo.identity_told},
         memory.identity_pending,
     )
+    waiting_approved = {
+        (n.repo, n.number, n.mark)
+        for n in memory.pending
+        if n.kind == "approved" and n.number is not None
+    }
     save_approved(
         path.with_name(APPROVED_NAME),
-        {slug: repo.approved_heads for slug, repo in memory.repos.items() if repo.approved_heads},
+        {
+            slug: {
+                number: head
+                for number, head in repo.approved_heads.items()
+                if (slug, number, head) not in waiting_approved
+            }
+            for slug, repo in memory.repos.items()
+            if repo.approved_heads
+        },
     )

@@ -10,7 +10,10 @@ TRIES = 3
 TO_AGENT = {
     "review": "{ref} wants your review: {url}",
     "changes": "{ref} has a review asking for changes: {url}",
-    "approved": "{ref} was approved by the maintainer, merge head {mark}: {url}",
+    "approved": (
+        "{ref} was approved by the maintainer and no check is failing or pending; "
+        "merge head {mark}: {url}"
+    ),
     "red": "{ref} has failed checks: {url}",
     "conflict": "{ref} conflicts with its base branch: {url}",
     "commit-identity": (

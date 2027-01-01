@@ -154,7 +154,7 @@ When `slimemold poll --apply` sends findings, it delivers Callboard direct messa
   - owner/garden#12 has failed checks: https://github.com/owner/garden/pull/12
   - owner/garden#13 conflicts with its base branch: https://github.com/owner/garden/pull/13
   - owner/garden#14 has a review asking for changes: https://github.com/owner/garden/pull/14
-  - owner/garden#15 was approved by the maintainer, merge head eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee: https://github.com/owner/garden/pull/15
+  - owner/garden#15 was approved by the maintainer and no check is failing or pending; merge head eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee: https://github.com/owner/garden/pull/15
   - owner/garden#11 was merged: https://github.com/owner/garden/pull/11
   ```
 
@@ -371,7 +371,7 @@ updates. One line of JSON is printed per finding (`kind`, `repo`, `number`, `to`
 | --- | --- | --- | --- |
 | `review` | `steward` repo: open, non-draft, checks not failed, no approval or change request from `review` on head | head commit | one allowed reviewer in rotation (same one for later commits) |
 | `changes` | `review` or `maintainer` asked for changes on head | review | the PR's agent |
-| `approved` | open, non-draft PR; `review` is not `"maintainer"`; `maintainer`'s latest review approves head and is not re-requested; checks passed or absent; `MERGEABLE`; auto-merge off | head commit | the PR's agent |
+| `approved` | open, non-draft PR; `review` is not `"maintainer"`; no agent review due (`review_due`) and no changes requested on head (`changes_on_head`); `maintainer`'s latest review approves head and is not re-requested; checks passed or absent; `MERGEABLE`; auto-merge off | head commit | the PR's agent |
 | `maintainer` | open, non-draft PR; `maintainer` is requested, reviewed/commented before, or reviews everything in this repo; checks passed or absent; not `CONFLICTING` (nor `UNKNOWN` after a remembered conflict); agent approval on head if `steward` + `after`; last review not on head unless requested again | head commit, and each new request | `alerts_room`, key `<name>-pr-<number>-review` (later rounds `-<round>`) |
 | `red` | head commit's checks failed | head commit | the PR's agent |
 | `conflict` | GitHub reports a conflict with the base branch | each time one begins | the PR's agent |

@@ -89,6 +89,9 @@ def update_error(sink: Sink, status: str, error: Exception) -> None:
     sink.write(stamp({"event": "poll", "status": status, "error": str(error)}, time.time()))
 
 
+RECOVERABLE_KINDS = (*poll_worker.KINDS, "approved")
+
+
 def recovered_notices(
     ready: Sequence[Notice], initial: poll_memory.Claims, targets: pull_claims.Claims
 ) -> frozenset[Notice]:
@@ -98,7 +101,7 @@ def recovered_notices(
         if n.message is None
         and n.number is not None
         and n.to is not None
-        and n.kind in poll_worker.KINDS
+        and n.kind in RECOVERABLE_KINDS
         and targets.get(n.repo, {}).get(n.number) == n.to
         and initial.get(n.repo, {}).get(n.number) != n.to
     )
