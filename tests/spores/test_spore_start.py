@@ -21,6 +21,7 @@ from slimemold.commands import common as cli_common
 from slimemold.config import service_policy
 from slimemold.config.sync import load_settings
 from slimemold.jobs.definitions import EXCLUDED_HARNESSES
+from slimemold.runtime import self_exit
 from slimemold.runtime.launch_records import Kind, note_process_list_error
 from slimemold.runtime.layout import Engine
 from slimemold.runtime.leftover_sessions import Generation
@@ -31,9 +32,11 @@ from slimemold.spores import (
     attempt_opencode,
     attempt_readiness,
     attempt_start,
+    spore_checkout,
     spore_levels,
     spore_start,
 )
+from slimemold.spores.attempt_readiness import Readiness
 from slimemold.spores.dispatch import Request, begin_attempt, record_request, transaction
 from slimemold.spores.spore_start import launcher_for, runtime_directory
 
@@ -877,3 +880,55 @@ def test_opencode_uses_managed_private_terminal(
                 f"spore-{attempt}",
             ),
         )
+
+
+def test_startup_has_exited_retries_slow_ps_and_recover_reports_errors(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    attempt = "a" * 32
+    checkout = tmp_path / f"spore-{attempt}"
+    checkout.mkdir()
+    ps_calls = [0]
+
+    def slow_ps_once(*, timeout: float = 3) -> dict[int, self_exit.Process]:
+        ps_calls[0] += 1
+        if ps_calls[0] == 1:
+            raise subprocess.TimeoutExpired(["/bin/ps"], timeout)
+        return {}
+
+    monkeypatch.setattr(attempt_start, "processes", slow_ps_once)
+    monkeypatch.setattr(attempt_start, "failed_generations", lambda _d, _a: set())
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        lambda *_a, **_kw: subprocess.CompletedProcess(["/usr/sbin/lsof"], 0, b"n/\n", b""),
+    )
+    assert attempt_start.startup_has_exited(tmp_path, attempt, checkout) is True
+    assert ps_calls[0] == 2
+
+    status = Readiness("failed", "the sandbox command must exec the harness in place", None)
+    monkeypatch.setattr(
+        spore_checkout,
+        "cleanup",
+        lambda _d, _a, _e, **_kw: (_ for _ in ()).throw(
+            subprocess.TimeoutExpired(["/usr/sbin/lsof"], 2)
+        ),
+    )
+    timed_out = attempt_start.recover_failed_checkout(tmp_path, attempt, status)
+    assert timed_out.detail == (
+        "the sandbox command must exec the harness in place. "
+        "could not check or remove checkout: lsof timed out after 2 seconds"
+    )
+
+    monkeypatch.setattr(
+        spore_checkout,
+        "cleanup",
+        lambda _d, _a, _e, **_kw: (_ for _ in ()).throw(
+            subprocess.CalledProcessError(1, ["/usr/sbin/lsof"])
+        ),
+    )
+    exited = attempt_start.recover_failed_checkout(tmp_path, attempt, status)
+    assert exited.detail == (
+        "the sandbox command must exec the harness in place. "
+        "could not check or remove checkout: lsof exited with status 1"
+    )
