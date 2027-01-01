@@ -149,12 +149,10 @@ a leading `-`; the lists in the table are enforced by Slime Mold on forks and si
   sandbox setting. See [launcher.toml](configuration-files.md#launchertoml) for overrides.
 - **Hook export:** run `slimemold integration export antigravity` and merge its two named groups
   into `.gemini/config/hooks.json`. With Loadout, save the output as a named hooks fragment and
-  include it in the Antigravity profile alongside Hooklinesinker. The commands use the absolute
-  Python path of the resolved Slime Mold runtime. After switching versions and before the next
-  launch, run the export with the new Slime Mold and render the profile again. Compare the
-  `command` strings in both groups in `.gemini/config/hooks.json` with the fresh export. The
-  launcher checks the startup command exactly and refuses a stale one. If you use a custom
-  startup command, set `startup_hook` to that exact command in `launcher.toml`.
+  include it in the Antigravity profile alongside Hooklinesinker. Managed installs use
+  `current/bin/python` so both groups work across version switches. The startup hook then switches
+  to the interpreter pinned at launch. A plain virtual environment uses its resolved `bin/python`.
+  If you use a custom startup command, set `startup_hook` to that exact command in `launcher.toml`.
 - **Hooks:** `.gemini/config/hooks.json` must contain exactly one enabled `SessionStart` command
   for Hooklinesinker ingestion (`<hooklinesinker> ingest --agent antigravity --event SessionStart`)
   and one for `startup_hook` in a group whose name sorts alphabetically **after** the Hooklinesinker

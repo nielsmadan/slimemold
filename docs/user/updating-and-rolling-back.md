@@ -432,6 +432,13 @@ past the version that added them:
   `program` — remove them, restore wrappers, and run `slimemold sync` first. Keep a runtime on disk
   while a session started from it still runs.
 - **Antigravity (`0.6.2`):** older builds refuse `harness = "antigravity"` and `homes.antigravity`.
+- **Antigravity launcher defaults (after `0.6.2`):** before switching to a build that requires
+  explicit settings, restore `startup_hook` under `[antigravity]` in `launcher.toml` with the exact
+  SessionStart command from the installed hooks. Restore `[antigravity.required_settings]` with
+  `enableTerminalSandbox = true` and `[antigravity.env]` with `AGENT_HARNESS = "antigravity"` and
+  `AGY_CLI_DISABLE_AUTO_UPDATE = "true"` if you relied on those defaults. For a build that supports
+  `[antigravity.permanent_settings]`, set `enableTerminalSandbox = false` there to retain self-exit.
+  Remove that table before switching to a build that predates it.
 - **`APPROVAL.md` (`0.6.2`):** older builds omit it silently from rendered prompts; check prompts
   after rolling back.
 - **`restart_only_idle` and `keepalive` (`agent.toml`):** older builds refuse `restart_only_idle`,

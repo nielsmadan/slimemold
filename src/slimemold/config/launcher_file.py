@@ -12,6 +12,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from slimemold.config.sandbox_tools import TOOLS
+from slimemold.install.model import hook_runtime
 from slimemold.runtime.child_runs import RUN_LOG
 from slimemold.runtime.layout import valid_name
 
@@ -515,7 +516,7 @@ def _harness(name: str, table: Table, home: Path) -> HarnessProfile:
 
 
 def antigravity_hook_command(module: str = "slimemold.antigravity_hook") -> str:
-    python = Path(sys.prefix).resolve() / "bin/python"
+    python = hook_runtime(Path(sys.prefix).resolve()) / "bin/python"
     return shlex.join((str(python), "-I", "-m", module))
 
 

@@ -622,6 +622,10 @@
   },
   "allowed_exceptions": [
     [
+      "config.launcher_file",
+      "install.model"
+    ],
+    [
       "spores.accept_merges",
       "reviews.claims"
     ],

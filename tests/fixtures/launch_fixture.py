@@ -244,10 +244,16 @@ OPENCODE_DB = "~/homes/opencode/opencode.db"
         }
 
     def run(
-        self, *args: str, env: Mapping[str, str] | None = None
+        self, *args: str, env: Mapping[str, str] | None = None, runtime: Path | None = None
     ) -> subprocess.CompletedProcess[str]:
         self.file("injected.json", json.dumps(self.injected))
-        command = (str(self.current / "bin/python"), "-I", "-m", "slimemold.launch", *args)
+        command = (
+            str((runtime or self.current) / "bin/python"),
+            "-I",
+            "-m",
+            "slimemold.launch",
+            *args,
+        )
         return subprocess.run(
             command,
             env={**self.caller(), **(env or {})},

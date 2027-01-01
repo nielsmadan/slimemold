@@ -70,6 +70,23 @@ def is_version_dir_name(name: str) -> bool:
     )
 
 
+def hook_runtime(runtime: Path) -> Path:
+    if not is_version_dir_name(runtime.name):
+        return runtime
+    versions = runtime.parent
+    # A site can choose its own completion marker. Every switch also writes deploy.log.
+    if not ((runtime / COMPLETE_MARKER).is_file() or (versions / DEPLOY_LOG).is_file()):
+        return runtime
+    current = versions / "current"
+    try:
+        target = str(current.readlink())
+    except OSError:
+        return runtime
+    if not is_version_dir_name(target) or (versions / target).is_symlink():
+        return runtime
+    return current if (current / "bin" / COMMAND_NAME).is_file() else runtime
+
+
 def validate_installed_version(version: str) -> str:
     if not is_version_dir_name(version):
         raise UsageError(

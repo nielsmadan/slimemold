@@ -30,6 +30,8 @@ from slimemold.config.launcher_file import (
     parse_launcher_file,
     read_launcher_file,
 )
+from slimemold.install.model import COMPLETE_MARKER, InstallPaths
+from slimemold.install.ops import SwitchOptions, activate_version
 from slimemold.runtime import self_exit
 from slimemold.runtime.leftover_sessions import Generation
 from slimemold.runtime.self_exit import Process
@@ -1002,6 +1004,18 @@ def test_antigravity_explicit_env_overrides_defaults(site: Installation) -> None
     assert env["AGY_CLI_DISABLE_AUTO_UPDATE"] == "false"
 
 
+def test_antigravity_defaults_yield_to_global_and_passed_values(site: Installation) -> None:
+    site.write(
+        site.toml()
+        .replace('AGENT_HARNESS = "antigravity"', "")
+        .replace("[env]", '[env]\nAGENT_HARNESS = "global"')
+        .replace('pass = ["FIXTURE_PASSED"]', 'pass = ["AGY_CLI_DISABLE_AUTO_UPDATE"]')
+    )
+    env = site.launch("antigravity", env={"AGY_CLI_DISABLE_AUTO_UPDATE": "false"}).env
+    assert env["AGENT_HARNESS"] == "global"
+    assert env["AGY_CLI_DISABLE_AUTO_UPDATE"] == "false"
+
+
 def test_antigravity_configuration_must_not_hold_links(site: Installation) -> None:
     (site.app / ".gemini/config/linked").symlink_to(site.prompt)
     assert "must not hold links" in site.refused("antigravity")
@@ -1501,7 +1515,7 @@ example = "https://git.example.test/team/widgets.git"
     assert current == baseline
 
 
-def _reference_exit_hooks(site: Installation) -> dict[str, object]:
+def _reference_exit_hooks(runtime: Path) -> dict[str, object]:
     reference = (Path(__file__).resolve().parents[2] / "docs/user/agent-programs.md").read_text(
         encoding="utf-8"
     )
@@ -1511,7 +1525,7 @@ def _reference_exit_hooks(site: Installation) -> dict[str, object]:
     block = (
         "{"
         + reference[start:end].replace(
-            "/path/to/slimemold/current/bin/python", shlex.quote(str(site.runtime / "bin/python"))
+            "/path/to/slimemold/current/bin/python", shlex.quote(str(runtime / "bin/python"))
         )
         + "}"
     )
@@ -1522,17 +1536,19 @@ def _reference_exit_hooks(site: Installation) -> dict[str, object]:
 def _add_exit_hooks(site: Installation, *, skip: str | None = None) -> None:
     hooks_path = site.app / ".gemini/config/hooks.json"
     hooks = json.loads(hooks_path.read_text())
-    group = _reference_exit_hooks(site)
+    group = _reference_exit_hooks(site.runtime)
     if skip is not None:
         group.pop(skip, None)
     hooks["90-exit"] = group
     hooks_path.write_text(json.dumps(hooks))
 
 
-def _render_antigravity_hooks(site: Installation) -> None:
+def _render_antigravity_hooks(
+    site: Installation, expected: Path, *, runtime: Path | None = None
+) -> None:
     exported = subprocess.run(
         [
-            site.current / "bin/python",
+            (runtime or site.current) / "bin/python",
             "-I",
             "-m",
             "slimemold",
@@ -1548,41 +1564,78 @@ def _render_antigravity_hooks(site: Installation) -> None:
     )
     hooks = json.loads(exported.stdout)
     assert set(hooks) == {"zz-callboard-autojoin", "slimemold-exit"}
+    assert hooks["slimemold-exit"] == _reference_exit_hooks(expected)
+    startup = hooks["zz-callboard-autojoin"]["SessionStart"][0]
+    assert shlex.split(startup["command"]) == [
+        str(expected / "bin/python"),
+        "-I",
+        "-m",
+        "slimemold.antigravity_hook",
+    ]
     hooks["a-ingest"] = {"SessionStart": [{"type": "command", "command": site.ingest}]}
     site.file("homes/antigravity/.gemini/config/hooks.json", json.dumps(hooks))
 
 
-def test_antigravity_reexport_after_switching_runtimes(site: Installation) -> None:
+def _configure_antigravity_defaults(site: Installation) -> None:
     site.write(site.toml(agy_defaults=True))
     site.file(
         "homes/antigravity/.gemini/antigravity-cli/settings.json",
         '{"enableTerminalSandbox": true}',
     )
-    _render_antigravity_hooks(site)
-    assert site.launch("antigravity").env["SLIMEMOLD_HOOK_PYTHON"] == str(
-        site.runtime / "bin/python"
-    )
-    new = shutil.copytree(site.runtime, site.home / "v2", symlinks=True)
+
+
+def test_plain_venv_ignores_an_unrelated_current_link(site: Installation) -> None:
+    plain = shutil.copytree(site.runtime, site.home / "1.0.0", symlinks=True)
+    other = site.home / "2.0.0"
+    (other / "bin").mkdir(parents=True)
+    (other / "bin/slimemold").touch()
     site.current.unlink()
-    site.current.symlink_to(new)
-    assert "SessionStart hook for startup" in site.refused("antigravity")
-    _render_antigravity_hooks(site)
-    result = site.launch("antigravity")
-    assert result.env["SLIMEMOLD_HOOK_PYTHON"] == str(new / "bin/python")
-    assert "--settings" not in result.argv
+    site.current.symlink_to(other.name)
+    _configure_antigravity_defaults(site)
+    _render_antigravity_hooks(site, plain, runtime=plain)
+
+
+@pytest.mark.parametrize(
+    ("use_previous", "marker"), [(False, COMPLETE_MARKER), (True, ".custom-complete")]
+)
+def test_antigravity_export_survives_switching_managed_runtimes(
+    site: Installation, use_previous: bool, marker: str
+) -> None:
+    paths = InstallPaths.from_prefix(site.home / "managed", complete_marker_name=marker)
+    old, new = "1.0.0", "main-0123456789ab"
+    for version in (old, new):
+        prefix = shutil.copytree(site.runtime, paths.version_dir(version), symlinks=True)
+        paths.complete_marker(version).touch()
+        command = paths.command_path(version)
+        command.write_text("#!/bin/sh\nexit 0\n")
+        command.chmod(0o700)
+        package = next(prefix.glob("lib/python*/site-packages/slimemold"))
+        with (package / "adapters/antigravity/antigravity_hook.py").open("a") as source:
+            source.write(f'\nPath(os.environ["HOME"], "startup-version").write_text({version!r})\n')
+        with (package / "antigravity_exit_hook.py").open("a") as source:
+            source.write(
+                f'\nfrom pathlib import Path\nPath.home().joinpath("exit-version").write_text({version!r})\n'
+            )
+    options = SwitchOptions(actor="fixture")
+    activate_version(paths, old, options)
+    site.current = paths.current_link
+    _configure_antigravity_defaults(site)
+    _render_antigravity_hooks(site, site.current)
+    activate_version(paths, new, options)
+    _launch_permanent_antigravity(site, paths.version_dir(old) if use_previous else site.current)
+    assert (site.app / "startup-version").read_text() == (old if use_previous else new)
+    assert (site.app / "exit-version").read_text() == new
 
 
 def test_launch_permanent_antigravity_passes_permanent_settings_and_records_session(
     site: Installation,
 ) -> None:
-    site.write(site.toml(agy_defaults=True))
-    site.file(
-        "homes/antigravity/.gemini/antigravity-cli/settings.json",
-        '{"enableTerminalSandbox": true}',
-    )
-    _render_antigravity_hooks(site)
-    hooks = json.loads((site.app / ".gemini/config/hooks.json").read_text())
-    assert hooks["slimemold-exit"] == _reference_exit_hooks(site)
+    _configure_antigravity_defaults(site)
+    _render_antigravity_hooks(site, site.runtime)
+    _launch_permanent_antigravity(site, site.current)
+
+
+def _launch_permanent_antigravity(site: Installation, runtime: Path) -> None:
     prompt = site.home / "prompts/lead-a.md"
     prompt.parent.mkdir(parents=True, exist_ok=True)
     prompt.write_text("Permanent lead role\n", encoding="utf-8")
@@ -1639,7 +1692,7 @@ for name, entries in hooks["slimemold-exit"].items():
     assert done.stdout == done.stderr == ""
 """,
     )
-    done = site.run("antigravity", "gemini-example", "medium", str(prompt))
+    done = site.run("antigravity", "gemini-example", "medium", str(prompt), runtime=runtime)
     assert done.returncode == 0, done.stderr
     lines = done.stdout.strip().splitlines()
     argv = json.loads(lines[0])["argv"]
