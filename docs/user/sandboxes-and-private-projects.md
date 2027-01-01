@@ -172,6 +172,10 @@ home = "~/first-fleet/codex"
 Set up the profile's injected provider key or its file-store sign-in, then run `slimemold sync`.
 See [sign-in for sandboxed Codex spores](secrets.md#sign-in-for-sandboxed-codex-spores).
 
+On macOS, Codex in `nono` uses `/etc/ssl/cert.pem` for TLS verification. A launcher's explicit
+`CODEX_CA_CERTIFICATE`, `SSL_CERT_FILE` or `SSL_CERT_DIR` takes precedence. If the default bundle
+is missing, set `CODEX_CA_CERTIFICATE` in `[codex.env]` to a PEM CA bundle the spore can read.
+
 `nono` confines the Codex app-server, remote terminal and their tools. Both Codex processes share
 one mode `0700` `CODEX_HOME` beside the checkout, with a private SQLite database and read-only links
 to the shared configuration (`config.toml`, `AGENTS.md`, `hooks.json` and `skills` where present).

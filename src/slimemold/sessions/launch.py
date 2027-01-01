@@ -51,7 +51,7 @@ from slimemold.sessions.launcher import (
     plan_launch,
     runtime_python,
 )
-from slimemold.spores import spore_sandbox
+from slimemold.spores import nono_sandbox, spore_sandbox
 from slimemold.spores.attempt_origin import unique_fields
 from slimemold.spores.nono_sandbox import Caller
 
@@ -301,6 +301,8 @@ def finish(harness: str, params: Sequence[str], env: Mapping[str, str]) -> Never
     if codex is not None:
         if codex.key and plan.role == "codex-server" and not child.get(codex.key, "").strip():
             raise ValueError(f"the Codex spore needs the configured provider secret {codex.key}")
+        sandbox_env = nono_sandbox.settings(launch.file).env
+        child.update(nono_sandbox.codex_ca_default({**child, **sandbox_env}, platform=sys.platform))
         child.update(CODEX_HOME=str(codex.home), CODEX_SQLITE_HOME=str(codex.home))
     child.pop(CODEX_PERMANENT, None)
     if (
