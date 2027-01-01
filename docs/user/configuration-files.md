@@ -172,9 +172,14 @@ Agent-program table keys (`[claude]`, `[codex]`, `[pi]`, `[antigravity]`, `[open
 passes; a variable cannot appear in both lists. Extra keys:
 
 - `[codex]`: `trusted_clone_roots` (list of absolute or `~/` paths without `..`).
-- `[antigravity]`: `fleet_root` (required path), `hooklinesinker` (required path), `startup_hook`
-  (required non-empty printable string), `required_settings` (required table; empty table requires
-  none), `permanent_settings` (optional JSON-serializable table).
+- `[antigravity]` requires `fleet_root` and `hooklinesinker` paths. The optional `startup_hook`
+  (non-empty printable string) defaults to the SessionStart command from
+  `slimemold integration export antigravity`. Each explicit settings table replaces its whole
+  default. `required_settings` defaults to `{ enableTerminalSandbox = true }` and `{}` requires
+  no settings. `permanent_settings` defaults to `{ enableTerminalSandbox = false }` and accepts
+  a JSON-serializable table. Set it to `{}` to pass an empty override. The launch environment
+  defaults to `AGENT_HARNESS = "antigravity"` and `AGY_CLI_DISABLE_AUTO_UPDATE = "true"`.
+  Set either in `[antigravity.env]` to override it.
 
 `[spore_sandbox]` keys: `root` (required path), `[spore_sandbox.repositories]` (maps lowercase
 project name to clone path or address; `~/` expanded), `[spore_sandbox.profiles]` (maps lowercase

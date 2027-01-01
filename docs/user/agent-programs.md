@@ -139,12 +139,22 @@ a leading `-`; the lists in the table are enforced by Slime Mold on forks and si
   `~/<name>/...` paths in role text keep working inside `HOME`, and passes `XDG_CONFIG_HOME`,
   `XDG_DATA_HOME` and `XDG_STATE_HOME` resolved from your account's home.
 - **Login:** kept inside `[antigravity].home`.
-- **Permissions and settings:** `[antigravity]` in `launcher.toml` requires `fleet_root`,
-  `hooklinesinker`, `startup_hook`, and `[antigravity.required_settings]` (leave the table empty to
-  require none). Launch fails if `.gemini/config` or `.gemini/antigravity-cli/settings.json` leaves
-  the home via symlinks, or if a required setting has a different value. Optional
-  `[antigravity.permanent_settings]` is passed with `agy --settings` to permanent agents only,
-  never to dispatched workers.
+- **Permissions and settings:** set `fleet_root` and `hooklinesinker` under `[antigravity]` in
+  `launcher.toml`. By default, `.gemini/antigravity-cli/settings.json` must contain
+  `"enableTerminalSandbox": true`. Launch fails if a required setting differs or if
+  `.gemini/config` or the settings file leaves the home via symlinks. Permanent agents get
+  `agy --settings '{"enableTerminalSandbox": false}'` so self-exit can see the process list.
+  Dispatched workers use their own sandbox policy. If you previously omitted
+  `permanent_settings`, set `permanent_settings = {}` under `[antigravity]` to keep the profile's
+  sandbox setting. See [launcher.toml](configuration-files.md#launchertoml) for overrides.
+- **Hook export:** run `slimemold integration export antigravity` and merge its two named groups
+  into `.gemini/config/hooks.json`. With Loadout, save the output as a named hooks fragment and
+  include it in the Antigravity profile alongside Hooklinesinker. The commands use the absolute
+  Python path of the resolved Slime Mold runtime. After switching versions and before the next
+  launch, run the export with the new Slime Mold and render the profile again. Compare the
+  `command` strings in both groups in `.gemini/config/hooks.json` with the fresh export. The
+  launcher checks the startup command exactly and refuses a stale one. If you use a custom
+  startup command, set `startup_hook` to that exact command in `launcher.toml`.
 - **Hooks:** `.gemini/config/hooks.json` must contain exactly one enabled `SessionStart` command
   for Hooklinesinker ingestion (`<hooklinesinker> ingest --agent antigravity --event SessionStart`)
   and one for `startup_hook` in a group whose name sorts alphabetically **after** the Hooklinesinker
@@ -160,8 +170,8 @@ a leading `-`; the lists in the table are enforced by Slime Mold on forks and si
 - **Self-exit:** run `slimemold exit` as a standalone shell command. It writes a 120-second request
   under `$XDG_STATE_HOME/slimemold/antigravity-exit` and `antigravity_exit_hook` sends `SIGTERM`
   after the turn finishes idle. It refuses if Antigravity's terminal sandbox hides the process
-  list, so permanent agents need `enableTerminalSandbox = false` (for example in
-  `[antigravity.permanent_settings]`). End any running background command or subagent first. On
+  list, so permanent agents need `enableTerminalSandbox = false`. End any running background
+  command or subagent first. On
   `clock-nudge`, open permanent Antigravity launch records whose `(pid, started_at)` is gone get
   `ended_at` together with `ended_at_observed: true`, and matching
   `.slimemold-antigravity-permanent-*` startup files are removed without following symlinks.

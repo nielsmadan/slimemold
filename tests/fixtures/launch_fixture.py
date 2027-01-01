@@ -139,7 +139,9 @@ class Installation:
         self.config.write_text(text)
         self.config.chmod(0o600)
 
-    def toml(self, *, top: str = "", injector: str | None = None) -> str:
+    def toml(
+        self, *, top: str = "", injector: str | None = None, agy_defaults: bool = False
+    ) -> str:
         table = (
             f"""
 [injector]
@@ -152,6 +154,17 @@ FIXTURE_REQUIRE = "1"
 """
             if injector is None
             else injector
+        )
+        agy = (
+            ""
+            if agy_defaults
+            else f"""
+startup_hook = {json.dumps(self.hook)}
+[antigravity.env]
+AGENT_HARNESS = "antigravity"
+[antigravity.required_settings]
+sandbox = true
+"""
         )
         return f"""
 hold_log = "~/logs/holds.log"
@@ -180,11 +193,7 @@ home = "~/homes/antigravity"
 required_secrets = ["FIXTURE_GIT_TOKEN"]
 fleet_root = "~/catalog"
 hooklinesinker = {json.dumps(str(self.hls))}
-startup_hook = {json.dumps(self.hook)}
-[antigravity.env]
-AGENT_HARNESS = "antigravity"
-[antigravity.required_settings]
-sandbox = true
+{agy}
 [opencode]
 home = "~/homes/opencode"
 required_secrets = ["FIXTURE_GIT_TOKEN"]

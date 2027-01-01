@@ -28,6 +28,7 @@ the shell reports the exit code of the last program, not `slimemold`.
 | Start one configured permanent agent | `slimemold start` | Bellhop's `wake_command`, Slime Mold (for agents with `managed_start = true`), or you |
 | Start a fork pane from a capture receipt | `slimemold fork start` | Slime Mold (or a tool) |
 | Start an agent program from `launcher.toml` | `slimemold launch` | Bellhop, or Slime Mold |
+| Render Slime Mold's Antigravity hooks | `slimemold integration export antigravity` | you, or a configuration tool |
 | Ask your own bound session to exit | `slimemold exit` | an agent in its session |
 | Restart one or all agents now | `slimemold restart` | you (preview: anyone; `--apply`: you at a terminal, never an agent) |
 | Inspect, shut down, or restart the whole fleet | `slimemold cycle status`, `shutdown`, `start` | you (`status`: anyone; `shutdown`/`start`: you at a terminal, never an agent) |
@@ -261,6 +262,17 @@ Report whether each clock job ran and succeeded within its expected interval.
   `supervisor`, `leftover_sessions` when applicable), or `error` when unreadable.
 - **Exit codes:** `0` all jobs healthy, `1` any job unhealthy, `2` history store unreadable.
 - **Guide:** [Health, history and the watchdog](health-history-and-the-watchdog.md#check-the-clock-jobs-with-health).
+
+## `integration`
+
+### `integration export`
+
+- **Who runs it:** you, or a configuration tool.
+- **Call:** `slimemold integration export antigravity`
+- **Output:** one JSON object on stdout with the `zz-callboard-autojoin` and `slimemold-exit` hook
+  groups for this runtime. Merge the groups into the profile through your configuration tool.
+- **Exit codes:** `0` success, `2` invalid arguments.
+- **Guide:** [Antigravity](agent-programs.md#antigravity).
 
 ## `job`
 

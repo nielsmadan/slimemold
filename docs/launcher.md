@@ -623,7 +623,7 @@ adapter's arguments and the final child environment.
 Antigravity uses a separate two-stage API because the injected process must be observed before
 it execs `agy`. It supports dispatched spore roles and permanent agents (without
 `--require-origin-ack` or a dispatch origin, writing `.gemini/config/agents/<name>.md`, running
-`agy --agent <name>`, and passing optional `permanent_settings` via `agy --settings`), not Slime
+`agy --agent <name>`, and passing `permanent_settings` via `agy --settings`), not Slime
 Mold resume or forks. `slimemold.launch` also calls `require_antigravity_profile` to require the
 `slimemold.antigravity_exit_hook` events in `hooks.json`; custom wrappers using the two-stage API
 directly must run that check themselves. It does not establish readiness; the dispatcher still
@@ -667,8 +667,9 @@ On macOS, `sandbox-exec` cannot be nested inside a profile that denies anything:
 
 With Antigravity 1.6.2, two sessions running at once in one app home, from separate working directories, each kept their own messages and completion, and closing one left the other working. This was observed with a local stand-in model and no tool calls, so it says nothing about sign-in or rate limits with a real subscription. In the same setup, `agy` processes that start within the same second write to one log file and overwrite each other's lines. Routing is unaffected, but startup diagnostics can be lost, so start them at least a second apart when the log matters.
 
-Register a `SessionStart` hook **after** Hooklinesinker ingestion. It must run the same pinned
-runtime's absolute Python (shell-quote the path as needed):
+For the built-in launcher, `slimemold integration export antigravity` prints both hook groups
+for the resolved runtime. Register the `SessionStart` hook **after** Hooklinesinker ingestion.
+The default command runs the pinned runtime's absolute Python (shell-quoted as needed):
 
 ```sh
 /example/runtimes/slimemold/version/bin/python -I -m slimemold.antigravity_hook

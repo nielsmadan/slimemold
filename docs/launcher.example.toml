@@ -116,22 +116,13 @@ required_secrets = ["EXAMPLE_GIT_TOKEN"]
 # The folder that ~/<its name> means in the text of a worker's role.
 fleet_root = "~/example"
 hooklinesinker = "/opt/example/bin/hooklinesinker"
-# The SessionStart command that .gemini/config/hooks.json must hold, exactly as written there.
-startup_hook = "/opt/example/slimemold/current/bin/python -I -m slimemold.antigravity_hook"
-
-# Settings that .gemini/antigravity-cli/settings.json must hold with exactly this value.
-# The table is required; leave it empty to require none.
-[antigravity.required_settings]
-enableTerminalSandbox = true
-
-# Optional settings passed with `agy --settings` for permanent agents only, never for workers.
-# Without this table nothing is passed. An older build refuses this key: remove it before rolling back.
-[antigravity.permanent_settings]
-enableTerminalSandbox = false
+# Merge the groups from `slimemold integration export antigravity` into .gemini/config/hooks.json.
+# Set enableTerminalSandbox = true in .gemini/antigravity-cli/settings.json.
+# Slime Mold passes enableTerminalSandbox = false to permanent agents for self-exit.
+# To keep the profile's sandbox setting for permanent agents, set permanent_settings = {} here.
 
 # Antigravity runs with HOME set to its own home, so name here what it would look for in yours.
 [antigravity.env]
-AGENT_HARNESS = "antigravity"
 EXAMPLE_KEY_FILE = "~/.config/example/key"
 
 # OpenCode runs with OPENCODE_CONFIG_DIR set from home and launcher-generated OPENCODE_CONFIG_CONTENT.
