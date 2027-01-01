@@ -173,9 +173,11 @@ When `slimemold poll --apply` sends findings, it delivers Callboard direct messa
   The default branch has failed checks. Single failing checks are not listed; the checks page has them.
   ```
 
-Each finding fires once per event: `red` once per head commit, `conflict` each time a conflict
-begins, `changes` once per review, `approved` once per approved head commit (delivered head SHAs
-are kept in `poll-approved.json`), `red-main` once per failing commit, and `merged` once per merge.
+Each finding fires once per event (and per recipient for `red` and `conflict`): `red` once per
+head commit (delivered recipients are kept in `poll-told.json`), `conflict` each time a conflict
+begins (delivered recipients are kept in `poll-told.json`), `changes` once per review, `approved`
+once per approved head commit (delivered head SHAs are kept in `poll-approved.json`), `red-main`
+once per failing commit, and `merged` once per merge.
 The first `--apply` run with no saved `poll.json` remembers what is already true and sends nothing;
 the preview leaves past merges out.
 
@@ -305,7 +307,8 @@ Removing `poll.toml` turns the poll off (`slimemold poll` prints `"status": "dis
 State files under `~/.local/state/slimemold/clock/` (`poll.json`, `poll-cancelled.json`,
 `claims.json`, `pulls.json`, `parked.json`, `poll-red-reminders.json`, `poll-stale.json`,
 `poll-workflows.json`, `poll-updates.json`, `poll-workers.json`, `poll-identity.json`,
-`poll-approved.json`, `reviewed-merges.json`) remain in place if you turn the poll back on later.
+`poll-approved.json`, `poll-told.json`, `reviewed-merges.json`) remain in place if you turn the
+poll back on later.
 
 ## In full
 
@@ -373,8 +376,8 @@ updates. One line of JSON is printed per finding (`kind`, `repo`, `number`, `to`
 | `changes` | `review` or `maintainer` asked for changes on head | review | the PR's agent |
 | `approved` | open, non-draft PR; `review` is not `"maintainer"`; no agent review due (`review_due`) and no changes requested on head (`changes_on_head`); `maintainer`'s latest review approves head and is not re-requested; checks passed or absent; `MERGEABLE`; auto-merge off | head commit | the PR's agent |
 | `maintainer` | open, non-draft PR; `maintainer` is requested, reviewed/commented before, or reviews everything in this repo; checks passed or absent; not `CONFLICTING` (nor `UNKNOWN` after a remembered conflict); agent approval on head if `steward` + `after`; last review not on head unless requested again | head commit, and each new request | `alerts_room`, key `<name>-pr-<number>-review` (later rounds `-<round>`) |
-| `red` | head commit's checks failed | head commit | the PR's agent |
-| `conflict` | GitHub reports a conflict with the base branch | each time one begins | the PR's agent |
+| `red` | head commit's checks failed | head commit and recipient | the PR's agent |
+| `conflict` | GitHub reports a conflict with the base branch | each time one begins, and per recipient | the PR's agent |
 | `commit-identity` | `commit_emails` is set and an open PR by `dev` has a commit (in last 100 read) whose author or committer is not in `commit_emails`, not `maintainer`, not a bot and not `committedViaWeb` | foreign commit | the PR's agent |
 | `red-main` | default branch head commit has failed checks | commit | `lead`, else PR author agent, else one owner chosen deterministically from commit and owner names (stays the same unless removed from config) |
 | `workflow-red` | newest finished decisive default-branch run of a `schedule`, `workflow_dispatch` or `dynamic` workflow failed (`failure`, `timed_out`, `startup_failure`) within 40 days | failing streak and workflow | `lead` or one owner (grouped into one DM per recipient) |

@@ -460,6 +460,8 @@ def deliver_poll(  # noqa: PLR0913
         nonlocal kept
         for notice in sent:
             kept = remember_identity(kept, notice)
+            if notice.kind in ("red", "conflict"):
+                kept = told(kept, notice)
 
     initial_pending = (*kept.pending, *kept.identity_pending)
     ephemeral = tuple(n for n in ready if n.kind == "commit-identity" and n not in initial_pending)
