@@ -582,8 +582,10 @@ stay = []
 - Between `at` and `latest` (in `zone`; `at` and `latest` must differ), the first applied tick
   computes **room after the coming day's share** for each subscription (capped at 100% on the last
   day; tighter window wins when both weekly and monthly are set; pins and short windows are ignored).
-- An agent whose home subscription is at `leave` points or less moves to an open provider with
-  positive room (distributed proportionally to room).
+- An agent whose home subscription is at `leave` points or less moves to an open provider. A
+  provider is open when its room is both positive and above `leave`; moves are distributed
+  proportionally to room. An agent already away leaves a place that is no longer open if another
+  eligible provider is open; otherwise it stays. A negative `leave` still requires positive room.
 - It returns home once its home subscription reaches `back` points or more (`back` must be greater
   than both `0` and `leave`).
 - Agents listed in `stay` stay home (or return home if their provider is open).
