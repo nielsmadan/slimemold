@@ -163,8 +163,9 @@ back.
 non-symlink file writable only by its owner), `forbidden_stores` (list of paths; requires `store`),
 `forbid_caller_store` (boolean, default `false`; requires `store`).
 
-- `[opencode]` is supported only by `slimemold launch` (sessions you start yourself), not by `sync`,
-  `agent.toml`, or `spores/profiles.toml`.
+- `[opencode]` configures manual launches and [OpenCode workers](spores-and-levels.md#opencode-workers).
+  For dispatch, set `launcher_file` in `config.toml` and point `[opencode].home` at an existing
+  directory.
 
 Agent-program table keys (`[claude]`, `[codex]`, `[pi]`, `[antigravity]`, `[opencode]`): `home`
 (required absolute or `~/` path), `required_secrets` (list), `optional_secrets` (list), `env`
@@ -396,9 +397,9 @@ See [Usage and limits](usage-and-limits.md).
 
 | Key | Needed | Rule |
 | --- | --- | --- |
-| `harness` | yes | `claude`, `codex`, `pi`, or `antigravity`. |
-| `model` | yes | Non-empty printable string (`provider/model` for `pi`). |
-| `effort` | yes | Non-empty printable string. |
+| `harness` | yes | `claude`, `codex`, `pi`, `antigravity`, or `opencode`. |
+| `model` | yes | Non-empty printable string (`provider/model` for `pi` and `opencode`). |
+| `effort` | yes | Non-empty printable string. For OpenCode, use `none` or a variant name. |
 | `trains_on_requests` | no | Boolean (default `true`); checked against `spores/projects.toml`. |
 
 Top-level keys are lowercase fleet profile names. See [Spores and levels](spores-and-levels.md).

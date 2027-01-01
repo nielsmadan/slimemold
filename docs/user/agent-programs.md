@@ -23,20 +23,20 @@ when Slime Mold launches them. It runs no commands and changes no files.
 
 | | Claude Code | Codex | Pi | Antigravity | OpenCode |
 | --- | --- | --- | --- | --- | --- |
-| `harness` key and `launcher.toml` table | `claude` | `codex` | `pi` | `antigravity` | `opencode` (launcher only) |
-| Home variable | `CLAUDE_CONFIG_DIR` | `CODEX_HOME` | `PI_CODING_AGENT_DIR` | `ANTIGRAVITY_HOME` | `OPENCODE_CONFIG_DIR` (launcher only) |
+| `harness` key and `launcher.toml` table | `claude` | `codex` | `pi` | `antigravity` | `opencode` (manual launches and dispatch) |
+| Home variable | `CLAUDE_CONFIG_DIR` | `CODEX_HOME` | `PI_CODING_AGENT_DIR` | `ANTIGRAVITY_HOME` | `OPENCODE_CONFIG_DIR` |
 | Programs required on `PATH` | `claude` | `codex` | `pi` | `agy`, `callboard` | `opencode` |
-| Provider name in `levels.toml` / `strengths.toml` | `anthropic` | `openai` | prefix in `model` | `google` | none (not accepted by `sync`) |
+| Provider name in `levels.toml` / `strengths.toml` | `anthropic` | `openai` | prefix in `model` | `google` | prefix in `model` (`levels.toml` only) |
 | `model` format | Claude model name | Codex model name | `provider/model` | Antigravity model name | `provider/model` (no whitespace or `#`) |
 | `effort` values | `low`, `medium`, `high`, `xhigh`, `max` (forks/side) | `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, `ultra` (forks/side) | `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max` (forks/side) | `none`, `low`, `medium`, `high`, `xhigh`, `max` (must match model suffix if present) | non-empty without whitespace or `#`; `none` omits `#EFFORT` |
 | `HOME` inside the session | account's home | account's home | account's home | `[antigravity].home` | account's home |
 | Standing agents (`agent.toml` / `sync`) | yes | yes | yes | yes | no |
-| Dispatched spores | yes | yes | yes | yes | no |
+| Dispatched spores | yes | yes | yes | yes | yes |
 | Fork and side sessions (`slimemold attach`) | yes | yes | yes | no | no |
 | Built-in `nono` sandbox and `{session_dir}` | yes | no (sessions by date) | yes | no (sessions by conversation ID) | no (one database) |
 | Self-exit on macOS | `slimemold exit` via `slimemold.claude_host` | `slimemold.exit` tool via `slimemold.codex_host` | `slimemold exit` via `adapters/pi.ts` | `slimemold exit` via `antigravity_exit_hook` | none |
 | Login & home sharing | separate `home`; keychain blocked inside `nono` | `~/.codex` for Hooklinesinker hooks | `auth.json` inside `home` | private `0700` `home` | `OPENCODE_CONFIG_DIR` from `home` |
-| Hooklinesinker hooks | `--agent claude` with `CLAUDE_CONFIG_DIR` set | `--agent codex` (writes `~/.codex` only) | `--agent pi` with `PI_CODING_AGENT_DIR` set | `ingest --agent antigravity --event SessionStart` (must sort before startup hook) | none |
+| Hooklinesinker hooks | `--agent claude` with `CLAUDE_CONFIG_DIR` set | `--agent codex` (writes `~/.codex` only) | `--agent pi` with `PI_CODING_AGENT_DIR` set | `ingest --agent antigravity --event SessionStart` (must sort before startup hook) | `--agent opencode` (plugin) |
 
 For `claude`, `codex` and `pi`, `slimemold launch` accepts any non-empty printable `effort` without
 a leading `-`; the lists in the table are enforced by Slime Mold on forks and side sessions.
@@ -220,7 +220,8 @@ a leading `-`; the lists in the table are enforced by Slime Mold on forks and si
   `HOME` and `XDG_*` intact.
 - **Login:** handled by your OpenCode configuration inside `OPENCODE_CONFIG_DIR`.
 - **Permissions:** left to your OpenCode configuration; Slime Mold passes no permission flags.
-- **Hooks:** none. Slime Mold does not wire Hooklinesinker or self-exit hooks for OpenCode.
+- **Hooks** for spores require the Hooklinesinker and Bellhop plugins. See
+  [OpenCode workers](spores-and-levels.md#opencode-workers).
 - **Model names and effort:** `model` must be `provider/model` (printable, non-empty halves, no
   whitespace, `#`, NUL, or leading `-`). `effort` must be a printable non-empty token without
   whitespace, `#`, NUL, or leading `-`; `none` selects `MODEL` as written, and any other value
@@ -236,11 +237,8 @@ a leading `-`; the lists in the table are enforced by Slime Mold on forks and si
 
   An optional `--cwd DIR` before `--` sets the working directory.
 - **Self-exit:** none.
-- **What does not work:** OpenCode is accepted by `slimemold launch` only and is not registered in
-  Slime Mold's definition loader (`HOME_KEYS`), so `slimemold sync`, `agent.toml`,
-  `spores/profiles.toml`, `levels.toml`, standing agents, dispatched spores, forks, side sessions,
-  Hooklinesinker, self-exit, `nono` sandboxes and `{session_dir}` are not supported (OpenCode stores
-  sessions in one database).
+- **Dispatch** uses `harness = "opencode"` in `spores/profiles.toml` and the built-in launcher.
+  Slime Mold starts each worker in a private tmux session.
 
 ## Where to go next
 

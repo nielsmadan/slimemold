@@ -255,7 +255,10 @@ def run_spore_answer(args: argparse.Namespace) -> int:
     except (*STORE_ERRORS, ServiceError, subprocess.SubprocessError, KeyError, TypeError) as exc:
         print(f"slimemold spore answer: {exc}", file=sys.stderr)
         return 1
-    print(json.dumps({"state": result.state, "detail": result.detail, "session": result.session}))
+    output = {"state": result.state, "detail": result.detail, "session": result.session}
+    if result.brief is not None:
+        output["brief"] = result.brief
+    print(json.dumps(output, ensure_ascii=False))
     return int(result.state == "failed")
 
 

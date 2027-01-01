@@ -486,7 +486,7 @@ close, alerts and run history without adding a separate daemon or changing the c
 
 | Key | Required | Rule |
 | --- | --- | --- |
-| `level` | yes | Lowercase level from `spores/levels.toml`; Antigravity profiles are excluded (`antigravity`-only levels are rejected) |
+| `level` | yes | Lowercase level from `spores/levels.toml` with at least one Claude Code, Codex or Pi profile. Jobs skip Antigravity and OpenCode profiles. |
 | `project` | yes | Lowercase fleet name; selects `[spore_sandbox.repositories.<project>]` when sandboxed |
 | `priority` | no | `"normal"` (default) or `"high"` (dispatches through `slow` / `stop` pacing holds) |
 | `limit` | yes | Positive integer time limit in minutes (`>= 1`) from startup readiness |

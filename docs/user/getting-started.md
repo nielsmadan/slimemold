@@ -482,7 +482,7 @@ Each has its own first start and login, and its own settings for what it may do 
   there.
 - **Antigravity** needs much more preparation, which this page leaves out. The
   [launcher file](../launcher.example.toml) and the [page on its spores](../origin-handoff.md) list it.
-- **OpenCode** works only for sessions that you start yourself, not for agents or spores.
+- **OpenCode** supports manual launches and [dispatched spores](spores-and-levels.md#opencode-workers).
 
 ## Where to go next
 

@@ -1,7 +1,7 @@
 import re
 import sqlite3
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import NamedTuple
 from uuid import UUID
@@ -18,6 +18,7 @@ from slimemold.runtime.leftover_sessions import (
     positive_int,
 )
 from slimemold.runtime.self_exit import Process, processes
+from slimemold.spores import attempt_opencode
 from slimemold.spores.dispatch import checked_id, table_exists, transaction
 
 LAUNCHES = """
@@ -55,9 +56,17 @@ class ProcessPin(NamedTuple):
 class PinnedLaunch:
     key: LaunchKey
     processes: tuple[ProcessPin, ...]
+    cwd: Path | None = None
+    terminal: Generation | None = None
 
     def process_mismatch(self, table: Mapping[int, Process], *, phase: str) -> str | None:
         owners = {p.role: p.pid for p in self.processes if p.part == "owner"}
+        if self.terminal is not None and (
+            not self.terminal.live(table)
+            or owners[Kind.OPENCODE] not in table
+            or table[owners[Kind.OPENCODE]].parent != self.terminal.pid
+        ):
+            return "the OpenCode pane lost its private terminal"
         for p in self.processes:
             if not Generation(p.pid, p.started_at).live(table):
                 return f"a pinned process exited before {phase}"
@@ -142,7 +151,7 @@ def has_ownership_tables(db: sqlite3.Connection) -> bool:
     ).fetchall()
     if len(tables) == 1:
         raise ValueError("incomplete dispatch ownership schema")
-    return bool(tables)
+    return bool(tables) or table_exists(db, "attempt_opencode")
 
 
 def require_attempt(db: sqlite3.Connection, attempt_id: str) -> None:
@@ -156,7 +165,21 @@ def require_attempt(db: sqlite3.Connection, attempt_id: str) -> None:
         raise ValueError("unknown dispatch attempt")
 
 
+def opencode_launch(attempt: str, start: attempt_opencode.Start) -> PinnedLaunch | None:
+    if start.pane is None or start.server is None:
+        return None
+    key = (f"spore-{attempt}", "opencode", attempt)
+    pins = (
+        ProcessPin(Kind.OPENCODE, "owner", attempt, start.pane.pid, start.pane.started_at),
+        ProcessPin(Kind.OPENCODE, "child", attempt, start.server.pid, start.server.started_at),
+    )
+    return replace(checked_launch(key, pins), cwd=start.cwd, terminal=start.terminal)
+
+
 def stored(db: sqlite3.Connection, attempt_id: str) -> PinnedLaunch | None:
+    start = attempt_opencode.stored(db, attempt_id)
+    if not table_exists(db, "attempt_launches"):
+        return opencode_launch(attempt_id, start) if start is not None else None
     key = db.execute(
         "SELECT agent, harness, launch_id FROM attempt_launches WHERE attempt_id=?", (attempt_id,)
     ).fetchone()
@@ -170,7 +193,9 @@ def stored(db: sqlite3.Connection, attempt_id: str) -> PinnedLaunch | None:
     if key is None:
         if pins:
             raise ValueError("stored processes lack a launch")
-        return None
+        return opencode_launch(attempt_id, start) if start is not None else None
+    if start is not None or key[1] == "opencode":
+        raise ValueError("conflicting dispatch launch records")
     return checked_launch((key[0], key[1], key[2]), pins)
 
 
@@ -194,7 +219,7 @@ def pin_launch(
                 if previous != launch:
                     raise ValueError("attempt already owns different launch members")
                 return previous
-        else:
+        if not table_exists(db, "attempt_launches"):
             db.execute(LAUNCHES)
             db.execute(PROCESSES)
         db.execute("INSERT INTO attempt_launches VALUES (?,?,?,?)", (attempt_id, *key))
@@ -214,4 +239,11 @@ def other_process_generations(db: sqlite3.Connection, attempt_id: str) -> list[t
                 (attempt_id,),
             ).fetchall()
             others.extend((int(pid), int(started)) for pid, started in rows)
+    if table_exists(db, "attempt_opencode"):
+        for row in db.execute(
+            "SELECT tmux_pid,tmux_started_at,pane_pid,pane_started_at,pid,started_at "
+            "FROM attempt_opencode WHERE attempt_id != ?",
+            (attempt_id,),
+        ):
+            others.extend((row[i], row[i + 1]) for i in (0, 2, 4) if row[i] is not None)
     return others

@@ -44,6 +44,12 @@ launcher persists the roots, the map can be empty even while the server is runni
 token is the eight-character launch ID. For Pi and Claude it is the full attempt ID in hex, which
 corresponds to the native UUID. Their member files have a separate launch ID.
 
+For OpenCode, `attempt_opencode` holds the start and readiness evidence together. The token is the
+full attempt ID, `roots.opencode` identifies the private tmux server, and the `opencode` member
+identifies the pane as owner and the standalone OpenCode server as child. The native root is
+`ses_ATTEMPT`. The optional table keeps `user_version` at `1` so earlier readers can still load
+the store and see the other workers. An earlier reader sees an OpenCode attempt as unobserved.
+
 The `readiness` field is `unobserved` when no readiness row exists, `pending` while the exchange is
 incomplete, `failed` after a recorded failure, or `verified` after confirmed delivery and answer.
 The adjacent `readiness_deadline` is the row's absolute deadline in Unix seconds, or null when no

@@ -10,7 +10,7 @@ from typing import TypedDict
 from uuid import UUID
 
 from slimemold.runtime.launch_records import Kind
-from slimemold.runtime.layout import valid_name
+from slimemold.runtime.layout import opencode_session, valid_name
 from slimemold.runtime.leftover_sessions import (
     Generation,
     StoreVersion,
@@ -21,7 +21,7 @@ from slimemold.runtime.leftover_sessions import (
     store_version,
 )
 from slimemold.scheduler.clock_io import JSON
-from slimemold.spores import failed_start, job_links, retirement_record
+from slimemold.spores import attempt_opencode, failed_start, job_links, retirement_record
 from slimemold.spores.attempt_members import PinnedLaunch, has_ownership_tables, stored
 from slimemold.spores.dispatch import NAME, checked_id
 
@@ -72,6 +72,15 @@ def start_evidence(
     start: tuple[str, str, str] | None,
     launch: PinnedLaunch | None,
 ) -> JSON | None:
+    if (native := attempt_opencode.stored(db, attempt)) is not None:
+        if start is not None or (launch is not None and launch.key[1] != "opencode"):
+            raise ValueError("conflicting dispatch start records")
+        return {
+            "agent": f"spore-{attempt}",
+            "harness": "opencode",
+            "token": attempt,
+            "roots": {"opencode": native.terminal.wire()} if native.terminal is not None else {},
+        }
     if start is None:
         return None
     agent, harness, marker = start
@@ -99,11 +108,22 @@ def start_evidence(
     }
 
 
-def readiness_evidence(db: sqlite3.Connection) -> dict[str, tuple[str, str | None, int]]:
+def readiness_evidence(
+    db: sqlite3.Connection, tables: set[str]
+) -> dict[str, tuple[str, str | None, int]]:
     evidence: dict[str, tuple[str, str | None, int]] = {}
+    sources = [
+        f"SELECT attempt_id,session,delivered,answered,failure,deadline FROM {table}"  # noqa: S608
+        for table in ("attempt_readiness", "attempt_opencode")
+        if table in tables
+    ]
+    if not sources:
+        return evidence
     for attempt, session, delivered, answered, failure, stored_deadline in db.execute(
-        "SELECT attempt_id,session,delivered,answered,failure,deadline FROM attempt_readiness"
+        " UNION ALL ".join(sources)
     ):
+        if attempt in evidence:
+            raise ValueError("conflicting dispatch readiness records")
         deadline = positive_int(stored_deadline)
         if failure is not None:
             if not isinstance(failure, str) or not failure.strip():
@@ -235,6 +255,18 @@ def _attempt_rows(
     return [row for row in rows if include_jobs or row[0] not in jobs]
 
 
+def verify_session(attempt: str, sid: str | None, launch: PinnedLaunch | None) -> None:
+    if not isinstance(sid, str) or launch is None:
+        raise ValueError("verified readiness lacks a valid launch or native session")
+    if launch.key[1] == "opencode":
+        if sid != opencode_session(attempt):
+            raise ValueError("OpenCode session differs from its attempt")
+    elif str(UUID(sid)) != sid:
+        raise ValueError("verified readiness lacks a valid native session")
+    elif launch.key[1] != "codex" and UUID(sid) != UUID(attempt):
+        raise ValueError("native session differs from its attempt")
+
+
 def inventory(db: sqlite3.Connection, *, include_jobs: bool = False) -> list[JSON]:
     if db.execute("PRAGMA user_version").fetchone() != (1,):
         raise ValueError("unsupported dispatch schema")
@@ -260,7 +292,7 @@ def inventory(db: sqlite3.Connection, *, include_jobs: bool = False) -> list[JSO
         if "attempt_starts" in tables
         else {}
     )
-    readiness = readiness_evidence(db) if "attempt_readiness" in tables else {}
+    readiness = readiness_evidence(db, tables)
     finishes = (
         dict(db.execute("SELECT attempt_id,receipt FROM attempt_finishes"))
         if "attempt_finishes" in tables
@@ -302,10 +334,7 @@ def inventory(db: sqlite3.Connection, *, include_jobs: bool = False) -> list[JSO
         finish = finishes.get(attempt)
         state = "unknown"
         if outcome == "verified":
-            if not isinstance(sid, str) or str(UUID(sid)) != sid or launch is None:
-                raise ValueError("verified readiness lacks a valid launch or native session")
-            if launch.key[1] != "codex" and UUID(sid) != UUID(attempt):
-                raise ValueError("native session differs from its attempt")
+            verify_session(attempt, sid, launch)
             state = "live"
         if attempt in finishes:
             checked_id(finish, "finish receipt")

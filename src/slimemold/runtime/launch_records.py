@@ -44,6 +44,7 @@ class Kind(StrEnum):
     CODEX_TERMINAL = "codex-terminal"
     PI = "pi"
     ANTIGRAVITY = "antigravity"
+    OPENCODE = "opencode"
 
     @property
     def harness(self) -> str:
@@ -53,7 +54,7 @@ class Kind(StrEnum):
 def dispatch_roles(harness: str) -> set[Kind]:
     if harness == "codex":
         return {Kind.CODEX_SERVER, Kind.CODEX_TERMINAL}
-    if harness in ("pi", "claude"):
+    if harness in ("pi", "claude", "opencode"):
         return {Kind(harness)}
     raise ValueError("invalid dispatch harness")
 
@@ -106,7 +107,7 @@ def identity(env: Mapping[str, str], kind: Kind) -> Launch | None:
     state = state_home(env)
     if state is None:
         return None
-    home = harness_home(env.get(HOME_KEYS[kind.harness]))
+    home = harness_home(env.get(HOME_KEYS.get(kind.harness, "OPENCODE_CONFIG_DIR")))
     return Launch(agent, launch, clock_directory(state) / "launches", home)
 
 
@@ -340,7 +341,8 @@ def reap(worker: subprocess.Popen[bytes]) -> None:
 
 
 def notify(action: str, member: Member, env: Mapping[str, str]) -> None:
-    kept = (*METADATA, "HOME", "XDG_STATE_HOME", HOME_KEYS[member.kind.harness])
+    home = HOME_KEYS.get(member.kind.harness, "OPENCODE_CONFIG_DIR")
+    kept = (*METADATA, "HOME", "XDG_STATE_HOME", home)
     scoped = {name: env[name] for name in kept if name in env}
     argv = [
         sys.executable,

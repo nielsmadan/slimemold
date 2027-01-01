@@ -50,7 +50,7 @@ binding, and the state comes from Hooklinesinker.
 | Column | What it shows |
 | --- | --- |
 | `SESSION` | Agent name, `project/task` for a verified spore, or a Callboard handle / tmux name / session ID for another session |
-| `HARNESS` | The agent program: `claude`, `codex`, `pi` or `antigravity` |
+| `HARNESS` | The agent program (`claude`, `codex`, `pi`, `antigravity` or `opencode`) |
 | `STATE` | Current phase (see the table below), with a problem from the last failed turn in parentheses |
 | `SINCE` | How long ago that state was observed (`s`, `m`, `h` or `d`) |
 | `CONTEXT` | How full the context window is, when the agent program reports it |

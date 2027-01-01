@@ -6,8 +6,8 @@ from pathlib import Path
 
 from slimemold.runtime.files import read_file
 from slimemold.runtime.launch_records import check_directory
-from slimemold.runtime.layout import valid_name
-from slimemold.runtime.leftover_sessions import HARNESSES, READ_ERRORS, native_session
+from slimemold.runtime.layout import HOME_KEYS, valid_name
+from slimemold.runtime.leftover_sessions import READ_ERRORS, native_session
 
 RUN_LOG = "PRATFALL_RUN_LOG"
 DIRECTORY = "child-runs"
@@ -38,7 +38,7 @@ def child_session(line: bytes) -> ChildSession | None:
     harness = row.get("agent")
     if not isinstance(harness, str) or "native_session_id" not in row:
         raise ValueError("invalid child run record")
-    if harness not in HARNESSES:
+    if harness not in HOME_KEYS:
         return None
     session = native_session(row["native_session_id"])
     return (harness, session) if session is not None else None

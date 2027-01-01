@@ -100,6 +100,37 @@ def weekdays(data: Mapping[str, object], key: str) -> tuple[int, ...]:
     return tuple(sorted(WEEKDAYS.index(day) for day in value))
 
 
+def opencode_session(attempt: str) -> str:
+    if re.fullmatch(r"[0-9a-f]{32}", attempt) is None:
+        raise ValueError("invalid OpenCode dispatch attempt")
+    return f"ses_{attempt}"
+
+
+def opencode_attempt(prompt: Path, session: str) -> str:
+    attempt = prompt.stem.removeprefix("spore-")
+    if prompt.name != f"spore-{attempt}.md" or session != opencode_session(attempt):
+        raise ValueError("the OpenCode task role must name its dispatch attempt")
+    return attempt
+
+
+def validate_opencode_engine(model: str, effort: str) -> None:
+    if any(
+        not value or not value.isprintable() or value.startswith("-") for value in (model, effort)
+    ):
+        raise ValueError("invalid model or effort")
+    provider, sep, model_id = model.partition("/")
+    if (
+        not sep
+        or not provider
+        or not model_id
+        or "#" in model
+        or any(char.isspace() for char in model)
+    ):
+        raise ValueError("expected a provider/model for OpenCode")
+    if "#" in effort or any(char.isspace() for char in effort):
+        raise ValueError("invalid effort for OpenCode")
+
+
 def parse_engine(
     data: Mapping[str, object], harnesses: Collection[str] = tuple(HOME_KEYS)
 ) -> Engine:
@@ -109,7 +140,10 @@ def parse_engine(
     model = required_string(data, "model")
     if harness == "pi" and not re.fullmatch(r"[^/\s]+/\S+", model):
         raise ValueError("Pi model must include provider/model")
-    return Engine(harness, model, required_string(data, "effort"))
+    effort = required_string(data, "effort")
+    if harness == "opencode":
+        validate_opencode_engine(model, effort)
+    return Engine(harness, model, effort)
 
 
 def parse_side(provider: str, value: object) -> Engine:

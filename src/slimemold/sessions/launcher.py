@@ -14,7 +14,7 @@ from uuid import UUID, uuid4
 from slimemold.adapters.codex.codex_host import HOOK_TRUST
 from slimemold.runtime.files import installed_in
 from slimemold.runtime.launch_records import AGENT, LAUNCH
-from slimemold.runtime.layout import valid_name
+from slimemold.runtime.layout import opencode_attempt, valid_name, validate_opencode_engine
 from slimemold.runtime.self_exit import SIDE_SESSION
 
 Role = Literal["claude", "codex", "codex-server", "codex-ui", "pi", "opencode"]
@@ -752,18 +752,12 @@ def _opencode_plan(
     tail: tuple[str, ...],
     runtime_dir: Path | None,
 ) -> LaunchPlan:
-    provider, sep, model_id = model.partition("/")
-    if (
-        not sep
-        or not provider
-        or not model_id
-        or "#" in model
-        or "\0" in model
-        or any(char.isspace() for char in model)
-    ):
-        raise ValueError("expected a provider/model for OpenCode")
-    if "#" in effort or "\0" in effort or any(char.isspace() for char in effort):
-        raise ValueError("invalid effort for OpenCode")
+    validate_opencode_engine(model, effort)
+    session_args: tuple[str, ...] = ()
+    match tail:
+        case ("--session", session, "--cwd", _, "--", _):
+            opencode_attempt(prompt, session)
+            session_args, tail = tail[:2], tail[2:]
     match tail:
         case ("--", message):
             cwd: str | None = None
@@ -788,6 +782,7 @@ def _opencode_plan(
         "--standalone",
         "--prompt",
         message,
+        *session_args,
         *((cwd,) if cwd is not None else ()),
     )
     identity = MappingProxyType(

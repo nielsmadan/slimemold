@@ -23,7 +23,7 @@ from slimemold.runtime.launch_records import (
     read_member,
     session_id,
 )
-from slimemold.runtime.layout import valid_name
+from slimemold.runtime.layout import opencode_session, valid_name
 from slimemold.runtime.self_exit import Process, ancestors
 
 MEMBER_LIMIT = 4096
@@ -573,7 +573,7 @@ def dispatch_start(row: object) -> DispatchStart | None:
     if (
         not isinstance(agent, str)
         or not valid_name(agent)
-        or harness not in ("pi", "codex", "claude")
+        or harness not in ("pi", "codex", "claude", "opencode")
         or not isinstance(token, str)
         or not re.fullmatch(rf"[0-9a-f]{{{width}}}", token)
         or not isinstance(roots, dict)
@@ -626,7 +626,7 @@ def dispatch_attempt(row: Mapping[str, object]) -> DispatchAttempt:
     if (
         not isinstance(agent, str)
         or not isinstance(launch, str)
-        or harness not in ("pi", "codex", "claude")
+        or harness not in ("pi", "codex", "claude", "opencode")
     ):
         raise ValueError("invalid dispatch launch key")
     roles = dispatch_roles(harness)
@@ -637,6 +637,13 @@ def dispatch_attempt(row: Mapping[str, object]) -> DispatchAttempt:
         or (harness == "codex" and start.token != launch)
     ):
         raise ValueError("dispatch start differs from the launch")
+    if harness == "opencode" and (
+        start is None
+        or start.token != launch
+        or agent != f"spore-{launch}"
+        or session not in (None, opencode_session(launch))
+    ):
+        raise ValueError("invalid OpenCode dispatch identity")
     return DispatchAttempt(
         (agent, harness, launch),
         state,
@@ -753,6 +760,46 @@ def _finish_ready(attempt: DispatchAttempt, launch: Launch, now: int) -> bool:
     return now - finished_at >= FINISH_GRACE
 
 
+def opencode_coverage(
+    attempt: DispatchAttempt, table: Mapping[int, Process], now: int
+) -> str | None:
+    terminal = attempt.start.roots.get(Kind.OPENCODE) if attempt.start else None
+    member = attempt.members[Kind.OPENCODE]
+    if (
+        terminal is None
+        or member.child is None
+        or not terminal.live(table)
+        or not member.owner.live(table)
+        or not member.child.live(table)
+        or table[member.owner.pid].parent != terminal.pid
+        or table[member.child.pid].parent != member.owner.pid
+    ):
+        return "dispatch_identity_conflict"
+    if (
+        attempt.state == "unknown"
+        and attempt.readiness != "failed"
+        and (attempt.readiness_deadline is None or now < attempt.readiness_deadline)
+    ):
+        return "dispatch_start_unverified"
+    return None
+
+
+def dispatch_issue(
+    attempt: DispatchAttempt,
+    launch: Launch | None,
+    binding: Binding | None,
+    table: Mapping[int, Process],
+    now: int,
+) -> str | None:
+    if attempt.key is not None and attempt.key[1] == "opencode" and launch is None:
+        return opencode_coverage(attempt, table, now)
+    if attempt.state == "unknown":
+        return unready_dispatch_issue(attempt, launch, now)
+    if launch is None or not matches_dispatch(launch, attempt, binding):
+        return "dispatch_identity_conflict"
+    return None
+
+
 def dispatch_coverage(
     rows: Sequence[Mapping[str, object]],
     launches: Sequence[Launch],
@@ -785,14 +832,10 @@ def dispatch_coverage(
         launch = by_key.get(key)
         if not live and launch is None:
             continue
-        if attempt.state == "unknown":
-            if issue := unready_dispatch_issue(attempt, launch, now):
-                issues.add(issue)
+        if issue := dispatch_issue(attempt, launch, bound_launches.get(key), table, now):
+            issues.add(issue)
             continue
-        if launch is None or not matches_dispatch(launch, attempt, bound_launches.get(key)):
-            issues.add("dispatch_identity_conflict")
-            continue
-        if launch.ended():
+        if attempt.state == "unknown" or launch is None or launch.ended():
             continue
         accounted.add(key)
         if (
