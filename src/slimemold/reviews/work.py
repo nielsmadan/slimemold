@@ -14,7 +14,7 @@ from slimemold.reviews import poll, task_list
 from slimemold.reviews.pull_list import linked_pull, plain
 from slimemold.runtime.files import read_file
 from slimemold.runtime.layout import Agent, required_string, valid_name
-from slimemold.runtime.leftover_sessions import DispatchAttempt, dispatch_attempt
+from slimemold.runtime.leftover_sessions import DispatchAttempt, dispatch_attempt, retry_store_read
 from slimemold.runtime.self_exit import Process, processes
 from slimemold.scheduler.clock_io import JSON
 from slimemold.sessions import terminal
@@ -519,7 +519,7 @@ def dispatched(directory: Path) -> list[tuple[JSON, str]]:
         )
         return [(row, str(profiles[row["attempt"]])) for row in found]
 
-    return snapshot_query(directory / dispatch.NAME, read)[1]
+    return retry_store_read(lambda: snapshot_query(directory / dispatch.NAME, read)[1])
 
 
 def read_workers(directory: Path, now: int) -> Source[dict[str, list[Worker]]]:

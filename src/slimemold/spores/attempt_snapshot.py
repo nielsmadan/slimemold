@@ -13,6 +13,7 @@ from slimemold.runtime.launch_records import Kind
 from slimemold.runtime.layout import valid_name
 from slimemold.runtime.leftover_sessions import (
     Generation,
+    StoreChangedError,
     StoreVersion,
     companion,
     copy_snapshot_file,
@@ -371,7 +372,7 @@ def snapshot_query[T](
                 db.execute("BEGIN")
                 result = read(db)
     if source != source_version(path):
-        raise ValueError("database changed during snapshot")
+        raise StoreChangedError("database changed during snapshot")
     return source, result
 
 
