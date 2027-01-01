@@ -32,6 +32,9 @@ the repository.
 >   automatic exit after Claude's `idle_prompt` (~1 min). Before the next clock check,
 >   `slimemold spore list --json` showed `exited_at: null` and `outcome: "diagnosed"`.
 >
+> A separate OpenCode 2.2.5 run used two standalone workers with a local model stub. Only the
+> addressed root with the correct reply received its brief. See [OpenCode workers](#opencode-workers).
+>
 > These parts were **not** run and are described from the code:
 >
 > - `slimemold models refresh` (requires `ARTIFICIAL_ANALYSIS_KEY`) and the daily
@@ -297,8 +300,8 @@ effort = "high"
 ```
 
 Valid keys per profile are `harness`, `model`, `effort` and optional `trains_on_requests` (see
-[Sandboxes and private projects](sandboxes-and-private-projects.md)). For `pi`, write `model` as
-`provider/model`.
+[Sandboxes and private projects](sandboxes-and-private-projects.md)). For `pi` and `opencode`,
+write `model` as `provider/model`. See [OpenCode workers](#opencode-workers) for setup and startup.
 
 **`definitions/spores/levels.toml`** maps abstract level names to one profile per subscription:
 
@@ -560,11 +563,12 @@ Before running `slimemold sync` with this example, create the repository folders
 
 ### Startup, start notices and session retention
 
-- **Deadline:** the first admitted attempt has five minutes to complete its startup handshake. A
-  late reliable join after the deadline gets a short window to finish the challenge and answer.
-- **Without `--wait`:** `spore start RECEIPT` makes one observation and exits; call it again while
-  `state` is `waiting`. With `--wait`, if a service stays unreadable past the deadline, it waits a
-  short grace window and exits `3` without recording failure.
+- **Deadline:** the first admitted attempt has five minutes to complete its startup handshake.
+  OpenCode uses that original deadline throughout. Other workers get a short window to finish
+  the challenge and answer after a late reliable join.
+- **Without `--wait`:** `spore start RECEIPT` makes one observation and exits. Call it again while
+  `state` is `waiting`. With `--wait`, a service that stays unreadable past the deadline usually
+  gives exit `3` after a short grace window. OpenCode records a startup failure at its deadline.
 - **Start notice:** when an attempt becomes `ready`, Slime Mold sends one keyed notice
   (`start-ATTEMPT`) through the verified native session route telling the worker to send its plan
   and begin (with the stored model ID and effort when present). If sending fails, `state` stays
@@ -572,9 +576,9 @@ Before running `slimemold sync` with this example, create the repository folders
   `spore start` helps only for transient read/reach errors, not after a Bellhop rejection.
 - **Session retention:** for a managed Codex or Antigravity worker that has not ended, Slime Mold
   calls `hooklinesinker sessions retain <binding-id> --json` at `ready` so the idle record lasts
-  past 24 hours. Claude and Pi receive no call. A failed or unsupported retain call never fails
-  readiness; `detail` reports why, and rerunning `spore start` retries the retain call without
-  resending a recorded start notice.
+  past 24 hours. Claude, Pi and OpenCode receive no call. A failed or unsupported retain call
+  never fails readiness. `detail` reports why, and rerunning `spore start` retries the retain call
+  without resending a recorded start notice.
 - **Worker role:** when preparing a worker's role, Slime Mold joins `agents_dir/AGENTS.md`,
   `agents_dir/APPROVAL.md` (if present), and `agents_dir/spores/AGENTS.md`, plus an assigned-checkout
   note and tool notes (for `browser` or `swift`) when sandboxed. Subfolder `AGENTS.md` files are not
@@ -582,6 +586,92 @@ Before running `slimemold sync` with this example, create the repository folders
 - **Antigravity workers:** configured Antigravity diagnosis and code tasks use the same `dispatch`
   and `spore start` commands, but do not run `spore answer` or `spore claim` from inside the
   worker. See [origin-handoff.md](../origin-handoff.md).
+
+### OpenCode workers
+
+OpenCode supports dispatch, startup and brief delivery. Manage the OpenCode terminal directly for
+exit and cleanup. Choose a worker with managed shutdown for scheduled jobs or tasks that require
+`spore claim`, `spore finish`, `spore close` or `spore retire`.
+
+1. Set `launcher_file` in `config.toml` and add an existing OpenCode configuration directory to
+   `launcher.toml`. Configure your model and allow the worker to run `slimemold spore answer`
+   from its shell. Use a separate database to keep the worker sessions together.
+
+   ```toml
+   [opencode]
+   home = "~/example/opencode"
+
+   [opencode.env]
+   OPENCODE_DB = "~/example/opencode/workers.db"
+   ```
+
+2. Install both plugins in that directory. Use the same Bellhop and Hooklinesinker installation
+   as the dispatcher and a private Bellhop runtime directory with mode `0700`.
+
+   ```sh
+   OPENCODE_CONFIG_DIR="$HOME/example/opencode" hooklinesinker hooks install --agent opencode
+   bellhop integration export opencode --to "$HOME/example/opencode/plugins" --json
+   ```
+
+   If you use Callboard autojoin, keep a skip rule for the worker directories so the dispatcher
+   can claim the assigned handle. With `default_cwd = "~/example/work"`, add this to Callboard's
+   configuration.
+
+   ```toml
+   [[autojoin.skip]]
+   harnesses = ["opencode"]
+   cwd_paths = ["~/example/work"]
+   ```
+
+3. Add a profile to `spores/profiles.toml` using your provider and model. Use `none` for the
+   default effort or select a variant that the model supports.
+
+   ```toml
+   [open-worker]
+   harness = "opencode"
+   model = "example/model"
+   effort = "none"
+   ```
+
+   If you use `spores/levels.toml`, add a level with the provider from `model`. Run
+   `slimemold sync` to check the level and the configured home.
+
+   ```toml
+   [open]
+   example = "open-worker"
+   ```
+
+4. From the lead's session, dispatch as usual and start with the returned receipt.
+
+   ```sh
+   slimemold dispatch --project garden --task check-input --level open --brief brief.md
+   slimemold spore start --wait RECEIPT
+   ```
+
+   Use `--profile open-worker` in place of `--level open` if you have no levels file. Before
+   starting several workers on a new shared database, initialize it once.
+
+   ```sh
+   OPENCODE_CONFIG_DIR="$HOME/example/opencode" \
+     OPENCODE_DB="$HOME/example/opencode/workers.db" opencode session list --standalone
+   ```
+
+Slime Mold launches OpenCode in private tmux with a startup prompt. The first prompt makes the
+root visible to Hooklinesinker. Slime Mold checks the assigned `ses_ATTEMPT` ID, the owning
+server's PID and start time, and the working directory. It joins Callboard as `spore-ATTEMPT`
+for that root and sends the challenge through Bellhop's `opencode-plugin` route.
+
+The worker runs the exact `slimemold spore answer ATTEMPT CHALLENGE` command from the message.
+The output includes the full `brief` at `ready` once Bellhop confirms delivery to that server
+generation and Slime Mold verifies the answer from the bound root. If the answer prints
+`waiting`, the worker ends its turn and repeats the same command after the keyed start notice.
+With a queued message, missing root or silent worker, `spore start --wait` ends at the original
+deadline with `failed`. A conflicting identity or a wrong reply from the bound root fails the
+attempt. The brief stays in the dispatch store throughout startup.
+
+Before rolling back, finish using the OpenCode sessions and remove their profiles and level
+entries. Earlier builds ignore the optional `attempt_opencode` table in `dispatch.sqlite3`.
+Keep the store and use a new task key for any replacement worker.
 
 ### Pull request claims
 

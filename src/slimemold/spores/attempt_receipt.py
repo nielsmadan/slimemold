@@ -1,7 +1,5 @@
-import re
 import sqlite3
 from dataclasses import dataclass, replace
-from datetime import UTC, datetime
 from enum import StrEnum
 from typing import Literal
 from uuid import uuid4
@@ -10,11 +8,15 @@ from slimemold.runtime.leftover_sessions import Generation
 from slimemold.scheduler.clock_io import JSON, rows
 from slimemold.spores.attempt_origin import OriginStart, stored
 from slimemold.spores.attempt_readiness import (
+    MESSAGE_ID,
     UnreadableReport,
     envelope,
+    generation_matches,
     rejected_push,
     require_clean,
 )
+
+__all__ = ["generation_matches"]
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS attempt_receipt_exchanges (
@@ -34,11 +36,6 @@ CREATE TABLE IF NOT EXISTS attempt_receipt_deadlines (
     deadline INTEGER NOT NULL CHECK (deadline > 0)
 ) STRICT
 """
-STAMP = re.compile(
-    r"([0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2})(?:\.([0-9]+))?(?:Z|\+00:00)"
-)
-EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
-MESSAGE_ID = re.compile(r"bh_[0-9a-f]{12}")
 
 
 class Failure(StrEnum):
@@ -180,22 +177,6 @@ def joined(origin: OriginStart, board: JSON | None) -> bool:
     if len(handles) != 1 or handles != routes or handles[0].get("kind") != "agent":
         raise JoinMismatch(Failure.JOIN)
     return True
-
-
-def generation_matches(raw: object, process: Generation) -> bool | None:
-    if not isinstance(raw, dict):
-        return None
-    pid, started = raw.get("pid"), raw.get("started_at")
-    if type(pid) is not int or pid <= 0 or not isinstance(started, str):
-        return None
-    match = STAMP.fullmatch(started)
-    if match is None:
-        return None
-    try:
-        whole = (datetime.fromisoformat(match[1]).replace(tzinfo=UTC) - EPOCH).total_seconds()
-    except ValueError:
-        return None
-    return pid == process.pid and whole == process.started_at and not (match[2] or "").strip("0")
 
 
 def message(reply: JSON, *, sends: bool) -> JSON | None:

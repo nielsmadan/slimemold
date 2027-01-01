@@ -59,6 +59,12 @@ def _started_times(
             stamp = _optional_int(started_at)
             if stamp is not None:
                 times[attempt_id] = stamp
+    if "attempt_opencode" in tables:
+        for attempt_id, started_at in db.execute(
+            "SELECT attempt_id, tmux_started_at FROM attempt_opencode"
+        ):
+            if (stamp := _optional_int(started_at)) is not None:
+                times[attempt_id] = stamp
     return times
 
 
@@ -79,6 +85,9 @@ def _worker_harnesses(
         for attempt_id, harness in db.execute("SELECT attempt_id, harness FROM attempt_launches"):
             if text := _optional_text(harness):
                 harnesses[attempt_id] = text
+    if "attempt_opencode" in tables:
+        for (attempt_id,) in db.execute("SELECT attempt_id FROM attempt_opencode"):
+            harnesses[attempt_id] = "opencode"
     return harnesses
 
 
@@ -143,7 +152,7 @@ def _readiness(
         attempt_id for attempt_id, (_, _, has_failure) in origin_starts.items() if has_failure
     }
     ready: set[str] = set()
-    for table in ("attempt_readiness", "attempt_receipt_exchanges"):
+    for table in ("attempt_readiness", "attempt_receipt_exchanges", "attempt_opencode"):
         if table in tables:
             for attempt_id, delivered, answered, failure in db.execute(
                 f"SELECT attempt_id, delivered, answered, failure FROM {table}"  # noqa: S608
@@ -172,12 +181,13 @@ def _sessions(
     origin_starts: dict[str, tuple[str | None, int | None, bool, str | None]],
 ) -> dict[str, str]:
     sessions = {k: sid for k, (_, _, _, sid) in origin_starts.items() if sid is not None}
-    if "attempt_readiness" in tables:
-        for attempt_id, sid in db.execute(
-            "SELECT attempt_id, session FROM attempt_readiness WHERE session IS NOT NULL"
-        ):
-            if text := _optional_text(sid):
-                sessions[attempt_id] = text
+    for table in ("attempt_readiness", "attempt_opencode"):
+        if table in tables:
+            for attempt_id, sid in db.execute(
+                f"SELECT attempt_id, session FROM {table} WHERE session IS NOT NULL"  # noqa: S608
+            ):
+                if text := _optional_text(sid):
+                    sessions[attempt_id] = text
     return sessions
 
 

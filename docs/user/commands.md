@@ -815,7 +815,9 @@ deadline still allows it. A timeout on that check leaves the answer unrecorded.
 
 - **Who runs it:** the dispatched worker session.
 - **Call:** `slimemold spore answer ATTEMPT CHALLENGE`
-- **Output:** JSON: `state`, `detail`, `session`.
+- **Output:** JSON: `state`, `detail`, `session`. [OpenCode workers](spores-and-levels.md#opencode-workers)
+  receive a `brief` string only on `ready`. On `waiting`, they repeat the command when the keyed
+  start notice arrives.
 - **Exit codes:** `0` state is not `"failed"`, `1` failed or error.
 
 ### `spore claim`
@@ -886,7 +888,8 @@ Start a dispatched worker from its receipt (and optionally wait for readiness).
 
 - **Who runs it:** the request's `lead` agent session.
 - **Call:** `slimemold spore start [--wait] RECEIPT`
-- **Options:** `--wait` (wait until ready or deadline + 15 s grace).
+- **Options:** `--wait` waits for startup. OpenCode uses the original five-minute deadline.
+  For other workers, `--wait` can retry unreadable reports for up to 15 s past the deadline.
 - **Output:** JSON: `attempt`, `state`, `detail`, `session`.
 - **Exit codes:** `0` ready/waiting/paused, `1` failed/unavailable/error, `3` unreadable past
   `--wait` deadline, `130` interrupted.

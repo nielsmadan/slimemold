@@ -14,7 +14,7 @@ from slimemold.spores.dispatch import MAX_BRIEF_BYTES
 
 JOBS_DIR = Path("jobs")
 ROLE_FILE = Path("jobs/AGENTS.md")
-EXCLUDED_HARNESSES = frozenset({"antigravity"})
+EXCLUDED_HARNESSES = frozenset({"antigravity", "opencode"})
 MAX_JOB_NAME_LENGTH = 60
 MAX_MANIFEST_BYTES = 64 * 1024
 MAX_ROLE_BYTES = 256 * 1024

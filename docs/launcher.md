@@ -68,6 +68,12 @@ Codex, whose command line takes none.
   an `opencode` command run inside another harness sees neither the configured directory nor its
   database.
 
+  For [OpenCode workers](user/spores-and-levels.md#opencode-workers), the built-in launcher takes
+  `--session ses_<attempt> --cwd DIR -- STARTUP_PROMPT` after `PROMPT_FILE`. The root session ID
+  must name the same attempt as `spore-<attempt>.md`. Slime Mold runs
+  `opencode --standalone --prompt STARTUP_PROMPT --session ses_<attempt> DIR` in a private tmux
+  session. See [Dispatch snapshots](dispatch-health.md#reading-dispatch-attempts-for-health).
+
 The stages pass the arguments on unread, and `plan_launch` in `sessions/launcher.py` alone turns them into
 a command, an identity and join hints. Besides the form that Bellhop uses, which starts a new
 session, there are three forms for a [forked session](user/day-to-day-operation.md#4-talk-to-a-copy-while-the-original-works-on) and three matching

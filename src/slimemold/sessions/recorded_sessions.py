@@ -149,7 +149,7 @@ def verified_exit(
 def stored_session(db: sqlite3.Connection, attempt: str, harness: str) -> str | None:
     exchange = saved_exchange(db, attempt)
     joined = exchange.session if exchange is not None else None
-    if harness == "codex":
+    if harness in ("codex", "opencode"):
         ready = exchange is not None and exchange.result().state == "ready"
         return native_session(joined) if ready else None
     assigned = str(UUID(attempt))
@@ -181,7 +181,9 @@ def read_attempt(db: sqlite3.Connection, spore: Spore, *, pinned: bool) -> Attem
         harness = launch.key[1]
         pins = frozenset(Generation(pin.pid, pin.started_at) for pin in launch.processes)
         session = stored_session(db, attempt, harness)
-        exits = (retirement_record.TABLES[harness], failed_start.TABLE)
+        exits = (
+            () if harness == "opencode" else (retirement_record.TABLES[harness], failed_start.TABLE)
+        )
         return Attempt(
             spore,
             harness,
