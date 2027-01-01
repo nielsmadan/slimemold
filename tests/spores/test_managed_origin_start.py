@@ -1,5 +1,6 @@
 import json
 import os
+import shutil
 import sqlite3
 import sys
 import tempfile
@@ -30,6 +31,7 @@ from slimemold.spores import (
     attempt_origin_shutdown,
     attempt_start,
     origin_control,
+    origin_observer,
     spore_start,
 )
 from slimemold.spores.attempt_readiness import saved_exchange
@@ -57,6 +59,8 @@ def runtime() -> Iterator[Path]:
 
 class Site:
     bootstrap: tuple[str, ...] | None = None
+    python_image = Path(sys.executable).resolve()
+    native_image = Path(sys.executable).resolve()
 
     def __init__(self, base: Path, runtime: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         self.app = base / "antigravity"
@@ -143,8 +147,8 @@ class Site:
         assert program == OriginProgram(
             self.launcher.resolve(),
             self.bootstrap or (sys.executable, "-I", str(self.wrapper)),
-            Path(sys.executable),
-            self.agy,
+            self.python_image,
+            self.native_image,
             self.app,
         )
 
@@ -452,14 +456,22 @@ def test_an_origin_without_wrappers_starts_through_the_packaged_launcher(
     site = Site(tmp_path.resolve(), runtime, monkeypatch)
     site.wrapper.unlink()
     launcher_file = site.config.with_name("launcher.toml")
-    launcher_file.write_text(f'[claude]\nhome = "{site.app}"\n')
+    launcher_file.write_text(f'path_first = ["{site.agy.parent}"]\n[claude]\nhome = "{site.app}"\n')
     launcher_file.chmod(0o600)
     site.config.write_text(
         site.config.read_text().replace(
             'wrapper_dir="../../bin"', f"launcher_file={json.dumps(str(launcher_file))}"
         )
     )
-    monkeypatch.setenv("PATH", f"{site.agy.parent}{os.pathsep}{os.environ['PATH']}")
+    site.config.write_text(
+        site.config.read_text().split("[homes]")[0]
+        + f'[homes]\nantigravity = "{site.app}"\n[antigravity_spore]\n'
+    )
+    site.python_image = Path(shutil.copy("/usr/bin/false", site.app.parent / "python"))
+    monkeypatch.setattr(origin_observer, "executable_image", lambda pid: str(site.python_image))
+    site.agy.unlink()
+    site.native_image = Path(shutil.copy("/usr/bin/true", site.app.parent / "native"))
+    site.agy.symlink_to(site.native_image)
     site.launcher = Path(slimemold.__file__).with_name("launch.py")
     module = (sys.executable, "-I", "-m", "slimemold.launch")
     site.bootstrap = (*module, "--config", str(launcher_file), "antigravity")
@@ -467,6 +479,77 @@ def test_an_origin_without_wrappers_starts_through_the_packaged_launcher(
     assert cli.main(["spore", "start", site.dispatch(capsys)]) == 0
     assert json.loads(capsys.readouterr().out)["state"] == "waiting"
     assert len(site.launches) == 1
+
+
+def test_spore_start_honors_explicit_images_for_wrapper_entries(
+    tmp_path: Path,
+    runtime: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    site = Site(tmp_path.resolve(), runtime, monkeypatch)
+    site.agy.unlink()
+    site.agy.write_text("#!/bin/sh\nexit 1\n")
+    site.agy.chmod(0o700)
+    site.native_image = Path(shutil.copy("/usr/bin/true", site.app.parent / "native"))
+    site.python_image = Path(shutil.copy("/usr/bin/false", site.app.parent / "python"))
+    bootstrap = site.app.parent / "bin/python"
+    bootstrap.symlink_to(sys.executable)
+    site.bootstrap = (str(bootstrap), "-I", str(site.wrapper))
+    site.config.write_text(
+        site.config.read_text().split("[homes]")[0]
+        + f'[homes]\nantigravity = "other"\n[antigravity_spore]\nhome = "{site.app}"\n'
+        + f'bootstrap_python = "{bootstrap}"\npython_image = "../../python"\n'
+        + 'native_entry = "../../bin/agy"\nnative_image = "../../native"\n'
+    )
+    assert cli.main(["spore", "start", site.dispatch(capsys)]) == 0
+    assert len(site.launches) == 1
+
+
+@pytest.fixture
+def native_site(tmp_path: Path, runtime: Path, monkeypatch: pytest.MonkeyPatch) -> Site:
+    return Site(tmp_path.resolve(), runtime, monkeypatch)
+
+
+@pytest.mark.parametrize(
+    ("fault", "error"),
+    [
+        ("runtime", "cannot identify the runtime Python image"),
+        ("missing", "requires an executable agy"),
+        ("script", "set native_image for an agy script"),
+        ("bootstrap_python", "executable bootstrap_python"),
+        ("python_image", "executable python_image"),
+        ("native_entry", "executable native_entry"),
+        ("native_image", "executable native_image"),
+    ],
+)
+def test_spore_start_refuses_unusable_programs(
+    native_site: Site,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    fault: str,
+    error: str,
+) -> None:
+    site = native_site
+    receipt = site.dispatch(capsys)
+    config = site.config.read_text().split("[homes]")[0]
+    config += f'[homes]\nantigravity = "{site.app}"\n[antigravity_spore]\n'
+    monkeypatch.setattr(origin_observer, "executable_image", lambda pid: str(site.python_image))
+    if fault == "runtime":
+        monkeypatch.setattr(origin_observer, "executable_image", lambda pid: None)
+    elif fault == "missing":
+        site.agy.unlink()
+        monkeypatch.setenv("PATH", str(site.agy.parent))
+    elif fault == "script":
+        site.agy.unlink()
+        site.agy.write_text("#!/bin/sh\nexit 1\n")
+        site.agy.chmod(0o700)
+    else:
+        config += f'{fault} = "missing"\n'
+    site.config.write_text(config)
+    monkeypatch.setattr(spore_start, "OriginObserver", lambda *_: pytest.fail("created observer"))
+    assert cli.main(["spore", "start", receipt]) == 1
+    assert error in capsys.readouterr().err
 
 
 @pytest.mark.parametrize("reply", ["exact", "miscopied", "silent"])

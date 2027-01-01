@@ -13,16 +13,34 @@ model = "gemini-3.6-flash-medium"
 effort = "medium"
 ```
 
-In the same `slimemold/config.toml` used by `spore start`, set `launcher_file` and configure:
+In the same `slimemold/config.toml` used by `spore start`, set `launcher_file` and add the
+`antigravity_spore` table. An empty table enables these workers and uses the existing home.
 
 ```toml
+[homes]
+antigravity = "/path/to/private/harness/antigravity"
+
 [antigravity_spore]
-home = "/path/to/private/harness/antigravity"
-bootstrap_python = "/path/to/slimemold/current/bin/python"
-native_entry = "/path/to/agy"
 ```
 
-The home must already exist, be canonical, owned by the caller and have mode 0700. Prepare it with the managed startup hook and the Antigravity spore settings. These settings do not register an Antigravity fleet agent or install a provider. Without `wrapper_dir`, the worker starts through the packaged launcher: `bootstrap_python` must be the Python of a Slime Mold installation that has it, and `launcher_source` is not used. With `wrapper_dir`, `bootstrap_python` runs `fleet-antigravity` from that directory, which must be ack-capable and resolve to the pinned `launcher_source`; that defaults to `../fleet/launch` relative to the wrapper directory for legacy layouts. Set `python_image` or `native_image` explicitly when the respective entry execs into a different executable image. See [Antigravity worker wrappers](launcher.md#antigravity-worker-wrappers) for the installed core and exact inner argv. These pins are chosen by the operator, not inferred from a receipt. The configured `agy` entry must resolve on the launch PATH and the observer checks the actual image separately. Use the same private state and configuration roots for Slime Mold, Bellhop, Callboard and HooklineSinker.
+The home must already exist, be canonical, owned by the caller and have mode 0700. Prepare it
+with the managed startup hook and the Antigravity spore settings. Use the same private state
+and configuration roots for Slime Mold, Bellhop, Callboard and HooklineSinker.
+
+At startup Slime Mold uses its own Python executable for the bootstrap and reads the running
+interpreter's image from macOS. It finds `agy` on the launch PATH and follows symlinks to the
+native image. The observer checks both images against the running process.
+
+You can set any of these paths in `[antigravity_spore]`:
+
+- `home` overrides `[homes].antigravity`.
+- `bootstrap_python` selects a Python installation with Slime Mold. With this pin, the default
+  `python_image` is the resolved bootstrap path. Set `python_image` if it execs another image.
+- `native_entry` must resolve to the same executable as `agy` on the launch PATH. Set
+  `native_image` for a script or an entry that execs another image.
+- With `wrapper_dir`, Python runs the ack-capable `fleet-antigravity` wrapper. It must resolve
+  to `launcher_source`, which defaults to `../fleet/launch` relative to the wrapper directory.
+  See [Antigravity worker wrappers](launcher.md#antigravity-worker-wrappers).
 
 An Antigravity profile selected for sandboxing uses the managed launcher in the installed runtime.
 The observer still verifies the injected Python stage and the configured native image in the same

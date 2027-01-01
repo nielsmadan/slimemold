@@ -63,6 +63,13 @@ class Budget:
         return max(0, min(self.unix - time.time(), self.monotonic - time.monotonic()))
 
 
+def runtime_python_image() -> Path:
+    image = executable_image(os.getpid())
+    if not image:
+        raise ValueError("antigravity_spore: cannot identify the runtime Python image")
+    return Path(image)
+
+
 def injected_arguments(block: bytes) -> tuple[bytes, ...]:
     if len(block) < ARGC.size or ARGC.unpack_from(block)[0] != INJECTED_ARGC:
         return ()
