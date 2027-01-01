@@ -521,13 +521,14 @@ The supervisor leaves detached Bellhop/tmux agent sessions untouched. Remove
 Applied `tick` and `nudge` runs record events in `history.sqlite3` inside
 `~/.local/state/slimemold/clock` (or the directory passed to `--state-dir`).
 
-Before any applied `tick` or `nudge` run has happened (if you skipped `nudge --apply` in step 3
-and step 8 of Getting started), `slimemold log --json` fails with `store_unreadable` because
-`history.sqlite3` does not exist yet:
+Before the first applied `tick` or `nudge`, `history.sqlite3` may not exist yet. In that case
+`slimemold log --json` exits 0 with an empty list and a warning:
 
-```text
-{"schema_version": 1, "status": "error", "warnings": [], "error": {"code": "store_unreadable", "message": "[Errno 2] No such file or directory: '/Users/you/.local/state/slimemold/clock/history.sqlite3'"}}
+```json
+{"schema_version": 1, "status": "ok", "entries": [], "warnings": ["no run history yet"], "next_before": null}
 ```
+
+If the store exists but cannot be read, the command exits 2 with `store_unreadable`.
 
 Run `slimemold tick --apply` once (even with `due: 0`), then read the log and status:
 

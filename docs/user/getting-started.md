@@ -343,8 +343,8 @@ bellhop send gardener 'Run `slimemold exit` as a command of its own, then end yo
 `--from me` signs the message; the instructions of your agents say who `me` is.
 
 After some seconds `bellhop agents` shows `failed` and `slimemold sessions` shows `not running`.
-`failed` only means that the session is gone. Run the two in this order: until Bellhop has looked,
-`slimemold sessions` can show `unknown`.
+`failed` only means that the session is gone. Slime Mold can show `not running` as soon as it
+verifies the bound process has ended, even before Bellhop updates its record.
 
 Set the wake time to the next minute, and look at what the clock would do:
 

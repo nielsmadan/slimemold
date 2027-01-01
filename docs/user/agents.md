@@ -56,9 +56,8 @@ bellhop send gardener 'Run `slimemold exit` as a command of its own, then end yo
 ```
 
 `slimemold exit` asks Slime Mold to shut down the session cleanly. Wait until `bellhop agents` shows
-`failed` and `slimemold sessions` shows `not running`, in that order (`failed` only means the
-session has ended; until Bellhop has looked, `slimemold sessions` can show `unknown`). Then start
-`gardener` again:
+`failed` and `slimemold sessions` shows `not running`. Here `failed` only means the session has ended.
+Then start `gardener` again:
 
 ```sh
 bellhop launch gardener --start-prompt "Start as your instructions say."
