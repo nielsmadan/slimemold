@@ -2449,15 +2449,15 @@ def test_make_deps_preserves_caller_policy_paths_separately_from_target_state_di
     journal_dir = tmp_path / "custom-journal"
     journal_dir.mkdir()
     policy_paths = _common.ClockPaths(paths.home, paths.config_home, journal_dir, dict(paths.env))
-    settings = _sync_settings(tmp_path, cfg_path)
+    recipients = frozenset({"demo"})
+    settings = replace(_sync_settings(tmp_path, cfg_path), config_recipients=recipients)
     target = _target_for(tmp_path, paths)
     seen_state_dirs: list[Path] = []
     monkeypatch.setattr(
         service_policy,
-        "installed_start_decision",
-        lambda: service_policy.StartDecision("allowed", "ok"),
+        "installed_policy",
+        lambda: service_policy.ClockPolicy(recipients),
     )
-    monkeypatch.setattr(recipient_list, "permitted", lambda *_a: frozenset({"demo"}))
 
     def fake_under_way(state_dir: Path, _agent: str, _now: float) -> bool:
         seen_state_dirs.append(state_dir)
@@ -2466,7 +2466,7 @@ def test_make_deps_preserves_caller_policy_paths_separately_from_target_state_di
     monkeypatch.setattr(restart_record, "under_way", fake_under_way)
     deps = cmd._make_deps(settings, cfg_path, paths, target, policy_paths=policy_paths)
     assert target.state_dir == paths.state_dir
-    deps.policy(
+    decision = deps.policy(
         PolicyInput(
             target,
             "clock",
@@ -2476,6 +2476,7 @@ def test_make_deps_preserves_caller_policy_paths_separately_from_target_state_di
             Budget(time.monotonic() + 10, time.time() + 10, time.monotonic, time.time),
         )
     )
+    assert decision is None
     assert seen_state_dirs == [journal_dir]
 
 

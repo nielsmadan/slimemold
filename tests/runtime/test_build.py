@@ -71,7 +71,8 @@ def test_a_build_from_git_archive_reports_its_commit(tmp_path: Path) -> None:
         ).stdout
 
     version = f"{__version__}+{head[:12]}"
-    health = json.loads(archived("health", "--json", "--state-dir", str(tmp_path / "s")))
+    state = ["--state-dir", str(tmp_path / "s"), "--launchd-label", "no.such.label"]
+    health = json.loads(archived("health", "--json", *state))
     assert archived("--version") == f"slimemold {version}\n"
     assert (health["version"], health["commit"]) == (version, head)
 
