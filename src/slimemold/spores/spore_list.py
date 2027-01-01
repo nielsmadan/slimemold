@@ -117,6 +117,13 @@ def _retirements_and_exits(
         ):
             if stamp := _optional_int(exited_at):
                 exits[attempt_id] = stamp
+    if "attempt_exit_times" in tables:
+        exits.update(
+            db.execute(
+                "SELECT f.attempt_id, t.exited_at FROM attempt_exit_times t "
+                "JOIN attempt_finishes f ON f.receipt=t.finish_receipt WHERE t.exited_at > 0"
+            )
+        )
     if "attempt_origin_shutdowns" in tables:
         for attempt_id, exited_at in db.execute(
             "SELECT attempt_id, exited_at FROM attempt_origin_shutdowns WHERE exited_at IS NOT NULL"

@@ -1,15 +1,17 @@
 import os
+import time
 from dataclasses import replace
 from datetime import timedelta
 from uuid import uuid4
 
 import pytest
 
-from fixtures.dispatch_fixture import STAMP, Worker, finish_worker
+from fixtures.dispatch_fixture import STAMP, Worker, finish_worker, request_shutdown
 from slimemold.runtime.self_exit import Process
 from slimemold.spores import attempt_exit
 from slimemold.spores.attempt_exit import ExitCheck, verify_exit
 from slimemold.spores.dispatch import transaction
+from slimemold.spores.spore_list import list_dispatches
 
 
 @pytest.fixture
@@ -27,6 +29,29 @@ def test_one_exit_preserves_the_other_finished_workers_pins(
     assert live.finish_receipt == other_receipt
     assert [pin.pid for pin in live.remaining] == [30]
     assert verify_exit(worker.directory, receipt).exited
+
+
+def test_close_records_the_first_verified_exit_in_spore_list(
+    worker: Worker, receipt: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    assert request_shutdown(worker.directory, receipt) == "requested"
+    assert list_dispatches(worker.directory)["dispatches"][0]["exited_at"] is None
+    worker.table = {os.getpid(): worker.table[os.getpid()]}
+    monkeypatch.setattr(time, "time", lambda: 1_800_000_000)
+    assert request_shutdown(worker.directory, receipt) == "exited"
+    monkeypatch.setattr(time, "time", lambda: 1_800_000_100)
+    assert request_shutdown(worker.directory, receipt) == "exited"
+    assert list_dispatches(worker.directory)["dispatches"][0]["exited_at"] == 1_800_000_000
+
+
+def test_a_receipt_written_by_an_older_version_keeps_its_unknown_time(
+    worker: Worker, receipt: str
+) -> None:
+    with transaction(worker.directory, initialize=False) as db:
+        db.execute(attempt_exit.SCHEMA)
+        db.execute("INSERT INTO attempt_exits VALUES (?)", (receipt,))
+    assert request_shutdown(worker.directory, receipt) == "exited"
+    assert list_dispatches(worker.directory)["dispatches"][0]["exited_at"] is None
 
 
 def test_exit_requires_the_attempts_finish_receipt(worker: Worker) -> None:

@@ -723,9 +723,9 @@ Each entry has `project`, `task`, `receipt`, `attempt`, `session`, `caller`
 | `retired` | retirement recorded without acceptance, drop or startup failure |
 
 > [!NOTE]
-> `exited_at` is populated only from retirement records, failed-start exit records and Antigravity
-> origin shutdown records. For ordinary `spore close` on Claude, Codex and Pi workers, `exited_at`
-> stays `null` even after exit verification finishes.
+> `exited_at` is the Unix time when Slime Mold verified the worker had ended. For Claude, Codex and
+> Pi, `spore close` can return `requested` while the worker is still running. The field stays `null`
+> until Slime Mold verifies the exit. Older close records that saved only the receipt keep `null`.
 
 ### Model benchmarks (`models` and `models refresh`)
 
