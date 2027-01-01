@@ -69,11 +69,16 @@ def run_query(args: argparse.Namespace) -> int:
         if args.command == "log":
             report = queries.log(path, args.limit, args.since, args.before)
         else:
-            with queries.history(path) as db:
-                if args.command == "status":
-                    report = triggers.status(db, args.limit)
-                else:
-                    report, observed = triggers.trace(db, args.id)
+            try:
+                with queries.history(path) as db:
+                    if args.command == "status":
+                        report = triggers.status(db, args.limit)
+                    else:
+                        report, observed = triggers.trace(db, args.id)
+            except queries.MissingHistory:
+                if args.command == "trace":
+                    raise queries.QueryError("trigger_not_found", "no run history yet") from None
+                report = triggers.status(None, args.limit)
             if args.command == "trace":
                 data_home = Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local/share")
                 report = trace_links.join(state_home, data_home, observed, report)

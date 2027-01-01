@@ -199,8 +199,9 @@ slimemold status --json --state-dir ~/.local/state/slimemold/clock | python3 -m 
 }
 ```
 
-Before any triggered event exists (including after a `due: 0` `tick --apply`), `agents`, `triggers`
-and `warnings` are all `[]`. Once a trigger is recorded, `phase` and `session_id` stay `null`
+Before the history file exists, `agents` and `triggers` are empty and `warnings` contains
+`no run history yet`. An initialized history with no relevant events (including after a
+`due: 0` `tick --apply`) has empty lists and warnings. Once a trigger is recorded, `phase` and `session_id` stay `null`
 because `slimemold status` does not yet query Bellhop's read-only inventory (and prints a warning
 saying live session inventory is unavailable); use `bellhop agents` or `slimemold sessions` for live
 state.
@@ -212,7 +213,8 @@ Use `slimemold log --json` to read the 50 newest observations, then `slimemold t
 the example below uses a synthetic failed service run.)
 
 If the history file is absent, `log` exits 0 with empty `entries` and the warning
-`no run history yet`. An unreadable history file gives exit 2 and `store_unreadable`.
+`no run history yet`. `trace` exits 2 with `trigger_not_found` and the message `no run history yet`.
+An unreadable history file gives exit 2 and `store_unreadable` for all three commands.
 
 ```sh
 slimemold log --json --state-dir ~/.local/state/slimemold/clock --limit 3 | python3 -m json.tool
