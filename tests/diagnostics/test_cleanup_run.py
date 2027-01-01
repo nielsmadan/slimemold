@@ -25,12 +25,15 @@ from fixtures.cleanup_fixture import (
     reasons,
     site,
 )
+from fixtures.dispatch_fixture import Worker
 from slimemold.diagnostics import cleanup_run, cleanup_tree, cleanup_use
 from slimemold.diagnostics.cleanup_config import ExactTarget, Settings, TargetKind
 from slimemold.diagnostics.cleanup_tree import HOLDING, REMOVING
 from slimemold.diagnostics.cleanup_use import OpenAttempt, Unknown
 from slimemold.reviews.github import Unreachable
 from slimemold.runtime.bounded_run import Deadline
+from slimemold.spores import attempt_start, dispatch, failed_start
+from slimemold.spores.attempt_retire import request, retirement_target
 
 
 @pytest.fixture
@@ -81,6 +84,41 @@ def test_merged_worktree_is_removed_and_only_its_registration(place: Site) -> No
     assert git(place.clone, "rev-parse", "done") == head
     assert str(stale) in git(place.clone, "worktree", "list", "--porcelain")
     assert not list(path.parent.glob(f"{HOLDING}*"))
+
+
+def test_failed_start_holds_merged_worktree_until_verified_exit(
+    place: Site, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    place.worktree()
+    clock = place.root / "clock"
+    clock.mkdir(mode=0o700)
+    worker = Worker(clock, "pi", monkeypatch, task="task")
+    assert worker.check().state == "waiting"
+    with dispatch.transaction(clock, initialize=False) as db:
+        db.execute(attempt_start.STARTS)
+        db.execute(attempt_start.ROOTS)
+        db.execute(
+            "INSERT INTO attempt_starts VALUES (?,'worker','pi',?)",
+            (worker.attempt, worker.attempt),
+        )
+        failed_start.mark(db, worker.attempt, "pi")
+        db.execute("UPDATE attempt_readiness SET failure='timed out'")
+
+    def look() -> cleanup_use.InUse:
+        return replace(NOTHING, attempts=cleanup_use.open_attempts(clock))
+
+    assert reasons(place.run("dry_run", look=look)) == {"task": "open_dispatch_attempt"}
+    with dispatch.transaction(clock, initialize=False) as db:
+        target = retirement_target(db, worker.attempt, "lead")
+        request(db, worker.attempt, target, None)
+    assert reasons(place.run("dry_run", look=look)) == {"task": "open_dispatch_attempt"}
+    with dispatch.transaction(clock, initialize=False) as db:
+        db.execute("UPDATE attempt_failed_start_retirements SET exited_at=?", (int(time.time()),))
+
+    assert names(place.run("dry_run", look=look)) == ["task"]
+    with dispatch.transaction(clock, initialize=False) as db:
+        db.execute("UPDATE attempt_failed_start_retirements SET launch='other'")
+    assert reasons(place.run("dry_run", look=look)) == {"task": "in_use_unknown"}
 
 
 def test_closed_pull_request_with_its_commit_on_github_is_enough(place: Site) -> None:

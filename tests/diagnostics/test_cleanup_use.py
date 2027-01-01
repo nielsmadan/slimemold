@@ -12,6 +12,8 @@ from pathlib import Path
 import pytest
 
 from fixtures.cleanup_fixture import NOTHING
+from fixtures.dispatch_fixture import Worker, ready_worker
+from fixtures.origin_seed import PROCESS, SESSION, seed
 from slimemold.diagnostics import cleanup_use
 from slimemold.diagnostics.cleanup_use import (
     InUse,
@@ -30,7 +32,16 @@ from slimemold.diagnostics.cleanup_use import (
 from slimemold.runtime.leftover_sessions import Generation
 from slimemold.runtime.self_exit import Process
 from slimemold.sessions.attached_records import AttachedRecord, write_record
-from slimemold.spores import dispatch
+from slimemold.spores import (
+    attempt_origin,
+    attempt_origin_shutdown,
+    attempt_retire,
+    attempt_start,
+    dispatch,
+    failed_start,
+    retirement_record,
+)
+from slimemold.spores.attempt_drop import record_drop
 
 HOME = Path("/home/me")
 PATH = HOME / "work/widget/task-1"
@@ -169,6 +180,124 @@ def test_only_open_attempts_are_listed(tmp_path: Path) -> None:
         db.execute("INSERT INTO attempt_acceptances VALUES (?)", (f"{2:032x}",))
 
     assert open_attempts(tmp_path) == (OpenAttempt("running", "brief", None),)
+
+
+def test_dropped_attempt_is_closed(tmp_path: Path) -> None:
+    receipt = dispatch.record_request(
+        tmp_path, dispatch.Request("widget", "task", "lead", "worker", "brief")
+    )
+    attempt_id = dispatch.begin_attempt(tmp_path, receipt).id
+    record_drop(tmp_path, attempt_id, "withdrawn", lambda: "lead")
+
+    assert open_attempts(tmp_path) == ()
+
+
+def test_ready_attempt_stays_open(worker: Worker, monkeypatch: pytest.MonkeyPatch) -> None:
+    ready_worker(worker, monkeypatch)
+
+    assert open_attempts(worker.directory) == (OpenAttempt("work", "Fixture", None),)
+
+
+def test_retirement_requires_verified_exit(worker: Worker, monkeypatch: pytest.MonkeyPatch) -> None:
+    ready_worker(worker, monkeypatch)
+    with dispatch.transaction(worker.directory, initialize=False) as db:
+        target = attempt_retire.retirement_target(db, worker.attempt, "lead")
+        attempt_retire.request(db, worker.attempt, target, None)
+
+    assert open_attempts(worker.directory) == (OpenAttempt("work", "Fixture", None),)
+    worker.table = {os.getpid(): worker.table[os.getpid()]}
+    assert attempt_retire.retire(worker.directory, worker.attempt, lambda: "lead").state == "exited"
+    assert open_attempts(worker.directory) == ()
+
+
+def test_failed_codex_without_a_joined_session_can_have_a_verified_exit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    worker = Worker(tmp_path, "codex", monkeypatch)
+    assert worker.check().state == "waiting"
+    with dispatch.transaction(tmp_path, initialize=False) as db:
+        db.execute(attempt_start.STARTS)
+        db.execute(attempt_start.ROOTS)
+        db.execute(
+            "INSERT INTO attempt_starts VALUES (?,'worker','codex',?)",
+            (worker.attempt, worker.attempt[:8]),
+        )
+        failed_start.mark(db, worker.attempt, "codex")
+        db.execute("UPDATE attempt_readiness SET failure='timed out',session=NULL,delivered=0")
+    worker.table = {os.getpid(): worker.table[os.getpid()]}
+    monkeypatch.setattr("slimemold.spores.attempt_exit.processes", lambda **_: worker.table)
+    assert attempt_retire.retire(tmp_path, worker.attempt, lambda: "lead").state == "exited"
+
+    assert open_attempts(tmp_path) == ()
+
+
+@pytest.mark.parametrize(
+    "damage",
+    [
+        pytest.param("UPDATE attempt_retirements SET session='other'", id="wrong-session"),
+        pytest.param("UPDATE attempt_retirements SET exited_at=0", id="invalid-time"),
+        pytest.param("UPDATE attempt_retirements SET exited_at=1", id="before-launch"),
+        pytest.param("UPDATE attempt_readiness SET answered=0", id="starting"),
+        pytest.param("DELETE FROM attempt_processes", id="missing-processes"),
+    ],
+)
+def test_inconsistent_retirement_is_unknown(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, damage: str
+) -> None:
+    worker = Worker(tmp_path, "codex", monkeypatch)
+    ready_worker(worker, monkeypatch)
+    with dispatch.transaction(tmp_path, initialize=False) as db:
+        target = attempt_retire.retirement_target(db, worker.attempt, "lead")
+        attempt_retire.request(db, worker.attempt, target, None)
+        db.execute("UPDATE attempt_retirements SET exited_at=?", (worker.deadline,))
+        db.execute(damage)
+
+    with pytest.raises(Unknown, match="open dispatch attempts"):
+        open_attempts(tmp_path)
+
+
+def test_pending_retirement_in_another_table_cannot_be_hidden_by_an_exit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    worker = Worker(tmp_path, "codex", monkeypatch)
+    ready_worker(worker, monkeypatch)
+    with dispatch.transaction(tmp_path, initialize=False) as db:
+        target = attempt_retire.retirement_target(db, worker.attempt, "lead")
+        attempt_retire.request(db, worker.attempt, target, None)
+        db.execute("UPDATE attempt_retirements SET exited_at=?", (worker.deadline,))
+        db.execute(retirement_record.SCHEMA.format(table="attempt_pi_retirements"))
+        db.execute("INSERT INTO attempt_pi_retirements SELECT * FROM attempt_retirements")
+        db.execute("UPDATE attempt_pi_retirements SET exited_at=NULL")
+
+    with pytest.raises(Unknown, match="duplicate retirement"):
+        open_attempts(tmp_path)
+
+
+def test_origin_retirement_requires_verified_exit(tmp_path: Path) -> None:
+    attempt_id = seed(tmp_path, tmp_path / "home", PROCESS.started_at + 60)
+    with dispatch.transaction(tmp_path, initialize=False) as db:
+        db.execute("UPDATE attempt_origin_starts SET native_session_id=?", (SESSION,))
+        start = attempt_origin.stored(db, attempt_id)
+        assert start is not None
+        receipt = attempt_origin_shutdown.record(db, start, "retire", None)
+
+    assert open_attempts(tmp_path) == (OpenAttempt("receipt", "Synthetic origin", None),)
+    with dispatch.transaction(tmp_path, initialize=False) as db:
+        db.execute(
+            "UPDATE attempt_origin_shutdowns SET exited_at=? WHERE receipt=?",
+            (PROCESS.started_at + 1, receipt),
+        )
+    assert open_attempts(tmp_path) == (OpenAttempt("receipt", "Synthetic origin", None),)
+    with dispatch.transaction(tmp_path, initialize=False) as db:
+        db.execute(
+            "UPDATE attempt_antigravity_retirements SET exited_at=? WHERE receipt=?",
+            (PROCESS.started_at + 1, receipt),
+        )
+    assert open_attempts(tmp_path) == ()
+    with dispatch.transaction(tmp_path, initialize=False) as db:
+        db.execute("UPDATE attempt_antigravity_retirements SET session='other'")
+    with pytest.raises(Unknown, match="recorded exit"):
+        open_attempts(tmp_path)
 
 
 def test_missing_dispatch_store_has_no_open_attempts(tmp_path: Path) -> None:
