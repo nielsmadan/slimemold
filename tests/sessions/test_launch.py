@@ -229,6 +229,16 @@ def test_pi_loads_the_packaged_adapter_and_its_own_fixed_variables(site: Install
     }
 
 
+@pytest.mark.parametrize(
+    ("sandboxed", "expected"), [(True, 1), (False, 0)], ids=["sandboxed", "unsandboxed"]
+)
+def test_only_a_sandboxed_pi_answers_the_project_trust_prompt_with_no(
+    site: Installation, sandboxed: bool, expected: int
+) -> None:
+    plan = plan_launch(site.runtime / "bin/python", "pi", site.args("pi")[1:], sandboxed=sandboxed)
+    assert plan.argv.count("--no-approve") == expected
+
+
 def test_opencode_gets_its_command_isolation_env_and_db(site: Installation) -> None:
     result = site.launch("opencode")
     assert result.argv[-4:] == [

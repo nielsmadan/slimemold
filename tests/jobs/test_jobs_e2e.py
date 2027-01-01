@@ -300,7 +300,9 @@ except PermissionError as exc:
     assert exc.errno == errno.EPERM
 else:
     raise AssertionError("an outside process accepted the signal probe")
-extension, model, effort, role, sid, message = sys.argv[2::2] + sys.argv[-1:]
+arguments = [value for value in sys.argv if value != "--no-approve"]
+assert len(arguments) == len(sys.argv) - 1
+extension, model, effort, role, sid, message = arguments[2::2] + arguments[-1:]
 terminal_socket = target / "run" / ("pi-" + Path(role).stem + ".tmux")
 assert terminal_socket.is_socket()
 with socket.socket(socket.AF_UNIX) as probe:

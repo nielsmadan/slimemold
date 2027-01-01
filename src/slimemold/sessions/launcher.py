@@ -26,6 +26,7 @@ _CHECK_EXITS: dict[int, Literal["allowed", "paused", "unavailable"]] = {
     69: "unavailable",
 }
 _DISPATCH_HANDLE = re.compile(r"spore-[0-9a-f]{32}")
+PI_IGNORE_PROJECT_FILES = "--no-approve"
 _CODEX_SOCKET = re.compile(r"codex-([a-z0-9_-]+)-([0-9a-f]{6,64})\.sock")
 # A fallbackModel in Claude's settings would send the fork's conversation to another model.
 _NO_FALLBACK = ("--fallback-model", "")
@@ -816,13 +817,14 @@ def _opencode_plan(
     return LaunchPlan("opencode", argv, identity, prompt, None, None, runtime_dir)
 
 
-def plan_launch(
+def plan_launch(  # noqa: PLR0913
     python: Path,
     harness: str,
     args: Sequence[str],
     *,
     runtime_dir: Path | None = None,
     codex_sandbox: tuple[Path, Path] | None = None,
+    sandboxed: bool = False,
 ) -> LaunchPlan:
     if harness not in ("claude", "codex", "pi", "opencode"):
         raise ValueError("unknown harness")
@@ -854,6 +856,7 @@ def plan_launch(
     prompt_text = _read_prompt(prompt, limit)
     options = _codex_options(prompt_text, model, effort) if limit is not None else ()
     options += _codex_sandbox_options(codex_sandbox)
+    options += (PI_IGNORE_PROJECT_FILES,) if sandboxed and harness == "pi" else ()
     argv = (*_adapter(harness, python), *options, *invocation.args)
     if limit is not None and sum(len(os.fsencode(arg)) + 1 for arg in argv) > limit:
         raise ValueError("Codex launch arguments exceed the platform size limit")
