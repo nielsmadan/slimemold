@@ -54,6 +54,82 @@ def read(
     return pace.standings(directory, settings, now)
 
 
+@pytest.mark.parametrize(
+    ("provider", "windows"),
+    [
+        ("claude", 'weekly = "seven_day"'),
+        ("codex", 'weekly = "codex:*"\nshort = "codex:*"'),
+        ("antigravity", 'weekly = "gemini-weekly"\nshort = "gemini-5h"'),
+        ("opencode-go", 'weekly = "weekly"\nmonthly = "monthly"\nshort = "rolling"'),
+    ],
+)
+def test_provider_defaults_match_explicit_windows_in_saved_reports(
+    tmp_path: Path, provider: str, windows: str
+) -> None:
+    base = f'[subscriptions.test]\nprovider = "{provider}"\naccount = "example"\nslow = 1\nstop = -10\n'
+    default = pace_config.parse_settings(base)
+    explicit = pace_config.parse_settings(base + windows + "\n")
+    doc = report()
+    row = doc["results"][0]
+    row["provider"] = provider
+    row["account"]["id"] = "example"
+    row["data"]["windows"] = [
+        {"key": key, "duration_minutes": duration, "used_percent": used, "resets_at": reset}
+        for key, duration, used, reset in [
+            (
+                "seven_day"
+                if provider == "claude"
+                else "codex:weekly"
+                if provider == "codex"
+                else "gemini-weekly"
+                if provider == "antigravity"
+                else "weekly",
+                10080,
+                12,
+                "2027-01-02T08:00:00Z",
+            ),
+            (
+                "codex:short"
+                if provider == "codex"
+                else "gemini-5h"
+                if provider == "antigravity"
+                else "rolling",
+                300,
+                95,
+                "2026-12-26T18:00:00Z",
+            ),
+            ("monthly", 43200, 25, "2027-01-26T08:00:00Z"),
+        ]
+    ]
+    actual = read(tmp_path / "default", default, NOW, doc)["test"]
+    expected = read(tmp_path / "explicit", explicit, NOW, doc)["test"]
+    assert actual.known
+    assert actual == expected
+
+
+def test_explicit_window_subset_does_not_add_provider_windows() -> None:
+    settings = pace_config.parse_settings(
+        '[subscriptions.test]\nprovider = "opencode-go"\naccount = "example"\nweekly = "custom"\n'
+    )
+    assert settings.subscriptions["test"] == pace_config.Subscription(
+        "opencode-go", "example", weekly="custom"
+    )
+
+
+def test_explicit_window_override_reads_its_matching_report(tmp_path: Path) -> None:
+    settings = pace_config.parse_settings(
+        '[subscriptions.red]\nprovider = "antigravity"\naccount = "account-4"\n'
+        'weekly = "3p-weekly"\nshort = "3p-5h"\n'
+    )
+    doc = report()
+    doc["results"][3]["data"]["windows"][3].update(
+        used_percent=95, resets_at="2026-12-26T18:00:00Z"
+    )
+    item = read(tmp_path, settings, NOW, doc)["red"]
+    assert item.known and item.used == 0
+    assert item.full_until == datetime(2026, 12, 26, 18, tzinfo=UTC).timestamp()
+
+
 def test_the_saved_report_uses_the_account_id_and_each_weeks_own_start(tmp_path: Path) -> None:
     settings = pace_config.parse_settings(CONFIG)
     pace.refresh(tmp_path, replace(settings, command=("cat", str(REPORT))), os.environ, lambda: NOW)
@@ -385,7 +461,7 @@ def test_no_configuration_explains_how_to_start_and_writes_nothing(
 ) -> None:
     args = ["pace", "--config", str(tmp_path / "pace.toml"), "--state-dir", str(tmp_path)]
     assert main(args) == 0
-    assert "provider, account (ID) and weekly" in capsys.readouterr().out
+    assert "Supported providers supply window defaults" in capsys.readouterr().out
     assert main([*args, "--json"]) == 0
     assert json.loads(capsys.readouterr().out)["subscriptions"] is None
     assert list(tmp_path.iterdir()) == []
@@ -747,9 +823,7 @@ def test_pace_json_without_monthly_is_readable_by_the_previous_build(tmp_path: P
 
 def test_monthly_config_validation() -> None:
     with pytest.raises(ValueError, match="expected weekly or monthly"):
-        pace_config.parse_settings(
-            '[subscriptions.test]\nprovider = "opencode-go"\naccount = "a"\n'
-        )
+        pace_config.parse_settings('[subscriptions.test]\nprovider = "droid"\naccount = "a"\n')
     with pytest.raises(ValueError, match="distinct window keys"):
         pace_config.parse_settings(
             '[subscriptions.test]\nprovider = "opencode-go"\naccount = "a"\n'

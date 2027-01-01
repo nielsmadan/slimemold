@@ -445,7 +445,7 @@ See [Daily token-usage report schema](../usage-report-schema.md) for the full JS
 Before `pace.toml` exists, `slimemold pace` prints:
 
 ```text
-Configure subscriptions in /Users/you/.config/slimemold/pace.toml with provider, account (ID) and weekly or monthly.
+Configure subscriptions in /Users/you/.config/slimemold/pace.toml with provider and account (ID). Supported providers supply window defaults; other providers need weekly or monthly.
 ```
 
 Full three-subscription example matching the worked example above:
@@ -480,6 +480,15 @@ account = "account-3"
 weekly = "gemini-weekly"
 short = "gemini-5h"
 ```
+
+When no window keys are specified, the defaults are `claude`: `weekly = "seven_day"`;
+`codex`: `weekly = "codex:*"`, `short = "codex:*"`; `antigravity`:
+`weekly = "gemini-weekly"`, `short = "gemini-5h"`; and `opencode-go`:
+`weekly = "weekly"`, `monthly = "monthly"`, `short = "rolling"`. Specifying any window
+key uses only the explicitly configured windows, so existing subsets and overrides keep their behavior.
+To customize one window, spell out the entire desired subset: for example, to change Antigravity's
+weekly window while keeping its default short window, specify `weekly = "3p-weekly"` and
+`short = "gemini-5h"` together.
 
 Window and calculation rules:
 
@@ -803,8 +812,8 @@ Failover state file errors:
 | `alert_after_minutes` | no | `max_age_minutes` | Integer `>= max_age_minutes` before sending an unknown-figure alert |
 | `[subscriptions.NAME]` | yes (at least one) | — | `NAME` matches `strengths.toml` and `spores/levels.toml` |
 | `provider`, `account` | yes | — | Match `provider` and `account.id` in `rl usage limits --json` |
-| `weekly`, `monthly` | at least one | — | Window key or prefix ending in `*` (weekly: 10080 min; monthly: `null` or 28–31 days); `weekly`, `monthly` and `short` cannot repeat the same exact key unless it ends in `*` |
-| `short` | no | — | Short window key or prefix ending in `*` (`1`–`1439` min, or `null` for exact key) |
+| `weekly`, `monthly` | at least one for custom windows or unsupported providers | provider-dependent | Window key or prefix ending in `*` (weekly: 10080 min; monthly: `null` or 28–31 days); `weekly`, `monthly` and `short` cannot repeat the same exact key unless it ends in `*` |
+| `short` | no | provider-dependent | Short window key or prefix ending in `*` (`1`–`1439` min, or `null` for exact key) |
 | `short_limit` | no | `90` | `0`–`100`; short window counts as full at or above this percent (requires `short`) |
 | `slow`, `stop` | no | `0`, `-14` | Room thresholds in percentage points (`stop <= slow`) |
 | `surplus`, `surplus_end` | no | off, `surplus` | Room thresholds to enter and stay in surplus (`surplus_end <= surplus`; requires `surplus`) |

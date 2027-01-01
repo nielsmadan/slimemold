@@ -118,8 +118,8 @@ def run(args: argparse.Namespace, directory: Path, now: float) -> int:
             return 0
         if settings is None:
             hint = (
-                f"Configure subscriptions in {args.config} with provider, account (ID) "
-                "and weekly or monthly."
+                f"Configure subscriptions in {args.config} with provider and account (ID). "
+                "Supported providers supply window defaults; other providers need weekly or monthly."
             )
             if args.pace_action:
                 raise ValueError(hint)
