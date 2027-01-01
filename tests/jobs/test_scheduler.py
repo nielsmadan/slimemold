@@ -70,6 +70,7 @@ def _recover_watchers(  # noqa: PLR0913
     config_dir: Path | None = None,
     alert_command: object = None,
     now: int | None = None,
+    clock: Callable[[], float] | None = None,
     sink: Sink | None = None,
 ) -> list[dict[str, object]]:
     return scheduler.recover_orphaned_watchers(
@@ -84,6 +85,7 @@ def _recover_watchers(  # noqa: PLR0913
         config_dir=config_dir,
         alert_command=alert_command,
         now=now,
+        clock=clock,
         sink=sink,
     )
 
@@ -2664,6 +2666,9 @@ def test_recover_orphaned_watchers_concurrent_claim_beats_final_failure(
         raced = store.create_run(
             db, job="raced", source="schedule", limit_minutes=5, created_at=BASE_NOW - 7200
         )
+        raced_open = store.create_run(
+            db, job="raced-open", source="schedule", limit_minutes=5, created_at=BASE_NOW - 7200
+        )
 
     spawned: list[list[str]] = []
     for offset in (0, 60):
@@ -2677,23 +2682,41 @@ def test_recover_orphaned_watchers_concurrent_claim_beats_final_failure(
             alert_command=str(sender),
             now=BASE_NOW + offset,
         )
-        assert [event["status"] for event in events] == ["restarted"]
+        assert [event["status"] for event in events] == ["restarted", "restarted"]
 
-    orig_fail = scheduler._fail_unspawned_run
+    orig_fail = store.fail_unspawned_run
+    orig_get_run = store.get_run
 
-    def claim_during_race(
-        base_dir: Path,
-        config_dir: Path | None,
-        run: store.JobRun,
-        reason: str,
+    def claim_before_fail(
+        db: sqlite3.Connection,
+        run_id: str,
         **kwargs: object,
     ) -> store.JobRun | None:
-        if run.run_id == raced.run_id:
-            with store.job_transaction(state_dir, initialize=False) as writer:
-                assert store.claim_watcher(writer, raced.run_id, 555, BASE_NOW + 120)
-        return orig_fail(base_dir, config_dir, run, reason, **kwargs)  # type: ignore[arg-type]
+        if run_id == raced.run_id:
+            assert store.claim_watcher(db, raced.run_id, 555, BASE_NOW + 120)
+        return orig_fail(db, run_id, **kwargs)  # type: ignore[arg-type]
 
-    monkeypatch.setattr(scheduler, "_fail_unspawned_run", claim_during_race)
+    inserted_open = [False]
+
+    def open_row_before_recheck(
+        db: sqlite3.Connection,
+        run_id: str,
+    ) -> store.JobRun | None:
+        if run_id == raced_open.run_id and not inserted_open[0]:
+            inserted_open[0] = True
+            assert (
+                store.begin_watcher_restart(
+                    db,
+                    raced_open.run_id,
+                    requested_at=BASE_NOW + 120,
+                    expected_watcher=(None, None),
+                )
+                is not None
+            )
+        return orig_get_run(db, run_id)
+
+    monkeypatch.setattr(store, "fail_unspawned_run", claim_before_fail)
+    monkeypatch.setattr(store, "get_run", open_row_before_recheck)
     third = _recover_watchers(
         state_dir,
         config_path,
@@ -2705,36 +2728,296 @@ def test_recover_orphaned_watchers_concurrent_claim_beats_final_failure(
         now=BASE_NOW + 120,
     )
     assert third == []
-    assert len(spawned) == 2
+    assert inserted_open[0] is True
+    assert len(spawned) == 4
     assert not log_path.exists()
     with store.job_transaction(state_dir, initialize=False, read_only=True) as db:
         stored = store.get_run(db, raced.run_id)
+        stored_open = store.get_run(db, raced_open.run_id)
     assert stored is not None and stored.state == "starting" and stored.watcher_pid == 555
+    assert stored_open is not None and stored_open.state == "starting"
 
 
-def test_recover_orphaned_watchers_unreadable_history_restarts(tmp_path: Path) -> None:
-    config_path, state_dir, _, _ = _setup_fleet(tmp_path, with_jobs=False)
+def test_recover_orphaned_watchers_measures_grace_from_spawn_completion(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config_path, state_dir, _, _ = _setup_fleet(tmp_path, with_jobs=False, with_alerts=True)
+    log_path = tmp_path / "alerts.jsonl"
+    sender = _write_fake_sender(tmp_path, log_path)
     with store.job_transaction(state_dir, initialize=True) as db:
         run = store.create_run(
-            db, job="orphan", source="schedule", limit_minutes=5, created_at=BASE_NOW - 7200
+            db, job="slow-spawn", source="schedule", limit_minutes=5, created_at=BASE_NOW - 7200
         )
-    (state_dir / history_store.NAME).write_bytes(b"not a sqlite database")
-    spawned: list[list[str]] = []
-    events = _recover_watchers(
-        state_dir,
-        config_path,
-        env={},
-        as_clock=False,
-        apply=True,
-        spawner=lambda argv, _env: spawned.append(list(argv)),
-        now=BASE_NOW,
-    )
-    assert [event["status"] for event in events] == ["restarted"]
-    assert events[0]["run_id"] == run.run_id
-    assert len(spawned) == 1
+
+    clock_now = [float(BASE_NOW)]
+    monkeypatch.setattr(time, "time", lambda: clock_now[0])
+
+    def slow_second_spawn(_argv: Sequence[str], _env: Mapping[str, str]) -> None:
+        if clock_now[0] == float(BASE_NOW + 60):
+            clock_now[0] = BASE_NOW + 74.95
+
+    def tick(*, apply: bool = True) -> list[dict[str, object]]:
+        return _recover_watchers(
+            state_dir,
+            config_path,
+            env={},
+            as_clock=False,
+            apply=apply,
+            spawner=slow_second_spawn,
+            alert_command=str(sender),
+        )
+
+    assert [event["status"] for event in tick()] == ["restarted"]
+    clock_now[0] = float(BASE_NOW + 60)
+    assert [event["status"] for event in tick()] == ["restarted"]
+    assert clock_now[0] == BASE_NOW + 74.95
+
+    with store.job_transaction(state_dir, initialize=False, read_only=True) as db:
+        rows = store.watcher_restarts_for_run(db, run.run_id)
+    assert [(r.requested_at, r.spawned_at) for r in rows] == [
+        (BASE_NOW, BASE_NOW),
+        (BASE_NOW + 60, BASE_NOW + 75),
+    ]
+
+    clock_now[0] = float(BASE_NOW + 89)
+    assert tick(apply=False) == []
+    assert tick(apply=True) == []
+    assert not log_path.exists()
+
+    clock_now[0] = float(BASE_NOW + 90)
+    preview = tick(apply=False)
+    assert [(event["status"], event["action"]) for event in preview] == [("planned", "end")]
+    ended = tick(apply=True)
+    assert [event["status"] for event in ended] == ["error"]
+    assert ended[0]["reason"] == "watcher did not register after 3 starts"
+    assert len(_read_sent(log_path)) == 1
+
+
+def test_recover_orphaned_watchers_ignores_locked_and_corrupt_history(
+    tmp_path: Path,
+) -> None:
+    config_path, state_dir, _, _ = _setup_fleet(tmp_path, with_jobs=False, with_alerts=True)
+    log_path = tmp_path / "alerts.jsonl"
+    sender = _write_fake_sender(tmp_path, log_path)
+    with store.job_transaction(state_dir, initialize=True) as db:
+        run = store.create_run(
+            db, job="locked-hist", source="schedule", limit_minutes=5, created_at=BASE_NOW - 7200
+        )
+
+    history_path = state_dir / history_store.NAME
+    alerts.record_history_event(state_dir, "seed", {"ok": True}, at=BASE_NOW - 10)
+    locker = sqlite3.connect(str(history_path), isolation_level=None)
+    try:
+        locker.execute("BEGIN EXCLUSIVE")
+        for offset in (0, 60):
+            events = _recover_watchers(
+                state_dir,
+                config_path,
+                env={},
+                as_clock=False,
+                apply=True,
+                alert_command=str(sender),
+                now=BASE_NOW + offset,
+            )
+            assert [event["status"] for event in events] == ["restarted"]
+        assert (
+            _recover_watchers(
+                state_dir,
+                config_path,
+                env={},
+                as_clock=False,
+                apply=True,
+                alert_command=str(sender),
+                now=BASE_NOW + 65,
+            )
+            == []
+        )
+        ended = _recover_watchers(
+            state_dir,
+            config_path,
+            env={},
+            as_clock=False,
+            apply=True,
+            alert_command=str(sender),
+            now=BASE_NOW + 60 + scheduler.UNCLAIMED_GRACE_SECONDS,
+        )
+        assert [event["status"] for event in ended] == ["error"]
+    finally:
+        locker.execute("ROLLBACK")
+        locker.close()
+    assert len(_read_sent(log_path)) == 1
     with store.job_transaction(state_dir, initialize=False, read_only=True) as db:
         stored = store.get_run(db, run.run_id)
-    assert stored is not None and stored.state == "starting"
+    assert stored is not None and stored.state == "failed"
+
+    corrupt_state = tmp_path / "corrupt"
+    corrupt_cfg, corrupt_dir, _, _ = _setup_fleet(corrupt_state, with_jobs=False)
+    with store.job_transaction(corrupt_dir, initialize=True) as db:
+        corrupt_run = store.create_run(
+            db, job="corrupt-hist", source="schedule", limit_minutes=5, created_at=BASE_NOW - 7200
+        )
+    (corrupt_dir / history_store.NAME).write_bytes(b"not a sqlite database")
+    assert [
+        e["status"]
+        for e in _recover_watchers(
+            corrupt_dir, corrupt_cfg, env={}, as_clock=False, apply=True, now=BASE_NOW
+        )
+    ] == ["restarted"]
+    assert [
+        e["status"]
+        for e in _recover_watchers(
+            corrupt_dir, corrupt_cfg, env={}, as_clock=False, apply=True, now=BASE_NOW + 60
+        )
+    ] == ["restarted"]
+    assert [
+        e["status"]
+        for e in _recover_watchers(
+            corrupt_dir,
+            corrupt_cfg,
+            env={},
+            as_clock=False,
+            apply=True,
+            now=BASE_NOW + 60 + scheduler.UNCLAIMED_GRACE_SECONDS,
+        )
+    ] == ["error"]
+    with store.job_transaction(corrupt_dir, initialize=False, read_only=True) as db:
+        stored_corrupt = store.get_run(db, corrupt_run.run_id)
+    assert stored_corrupt is not None and stored_corrupt.state == "failed"
+
+
+def test_recover_orphaned_watchers_open_row_and_begin_write_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config_path, state_dir, _, _ = _setup_fleet(tmp_path, with_jobs=False)
+    with store.job_transaction(state_dir, initialize=True) as db:
+        single_open = store.create_run(
+            db, job="single-open", source="schedule", limit_minutes=5, created_at=BASE_NOW - 7200
+        )
+        assert (
+            store.begin_watcher_restart(
+                db, single_open.run_id, requested_at=BASE_NOW, expected_watcher=(None, None)
+            )
+            is not None
+        )
+        after_two = store.create_run(
+            db, job="after-two", source="schedule", limit_minutes=5, created_at=BASE_NOW - 7200
+        )
+        for ts in (BASE_NOW - 120, BASE_NOW - 60):
+            rid = store.begin_watcher_restart(
+                db, after_two.run_id, requested_at=ts, expected_watcher=(None, None)
+            )
+            assert rid is not None and store.complete_watcher_restart(db, rid, spawned_at=ts)
+        assert (
+            store.begin_watcher_restart(
+                db, after_two.run_id, requested_at=BASE_NOW, expected_watcher=(None, None)
+            )
+            is not None
+        )
+
+    assert (
+        _recover_watchers(
+            state_dir, config_path, env={}, as_clock=False, apply=False, now=BASE_NOW + 6
+        )
+        == []
+    )
+    assert (
+        _recover_watchers(
+            state_dir, config_path, env={}, as_clock=False, apply=True, now=BASE_NOW + 6
+        )
+        == []
+    )
+
+    preview = _recover_watchers(
+        state_dir, config_path, env={}, as_clock=False, apply=False, now=BASE_NOW + 15
+    )
+    assert {(e["run_id"], e["status"], e["action"]) for e in preview} == {
+        (single_open.run_id, "planned", "restart"),
+        (after_two.run_id, "planned", "restart"),
+    }
+    applied = _recover_watchers(
+        state_dir, config_path, env={}, as_clock=False, apply=True, now=BASE_NOW + 15
+    )
+    assert {(e["run_id"], e["status"]) for e in applied} == {
+        (single_open.run_id, "restarted"),
+        (after_two.run_id, "restarted"),
+    }
+
+    with store.job_transaction(state_dir, initialize=False, read_only=True) as db:
+        assert store.get_run(db, after_two.run_id) is not None
+        stored_after_two = store.get_run(db, after_two.run_id)
+        assert stored_after_two is not None and stored_after_two.state == "starting"
+
+    def fail_begin(*_a: object, **_k: object) -> int | None:
+        raise sqlite3.OperationalError("database is locked")
+
+    spawned: list[list[str]] = []
+    monkeypatch.setattr(store, "begin_watcher_restart", fail_begin)
+    blocked = {
+        str(e["run_id"]): e
+        for e in _recover_watchers(
+            state_dir,
+            config_path,
+            env={},
+            as_clock=False,
+            apply=True,
+            spawner=lambda argv, _env: spawned.append(list(argv)),
+            now=BASE_NOW + 60,
+        )
+    }
+    assert spawned == []
+    assert blocked[single_open.run_id]["status"] == "error"
+    assert "could not record watcher restart" in str(blocked[single_open.run_id]["reason"])
+    assert blocked[after_two.run_id]["status"] == "error"
+    assert blocked[after_two.run_id]["reason"] == "watcher did not register after 3 starts"
+
+
+def test_recover_orphaned_watchers_preview_matches_apply_for_all_decisions(
+    tmp_path: Path,
+) -> None:
+    config_path, state_dir, _, _ = _setup_fleet(tmp_path, with_jobs=False)
+    with store.job_transaction(state_dir, initialize=True) as db:
+        waiting = store.create_run(
+            db, job="wait-job", source="schedule", limit_minutes=5, created_at=BASE_NOW - 5
+        )
+        restarting = store.create_run(
+            db, job="restart-job", source="schedule", limit_minutes=5, created_at=BASE_NOW - 60
+        )
+        ending = store.create_run(
+            db, job="end-job", source="schedule", limit_minutes=5, created_at=BASE_NOW - 7200
+        )
+        for ts in (BASE_NOW - 120, BASE_NOW - 60):
+            rid = store.begin_watcher_restart(
+                db, ending.run_id, requested_at=ts, expected_watcher=(None, None)
+            )
+            assert rid is not None and store.complete_watcher_restart(db, rid, spawned_at=ts)
+
+    preview = {
+        str(e["run_id"]): e
+        for e in _recover_watchers(
+            state_dir, config_path, env={}, as_clock=False, apply=False, now=BASE_NOW
+        )
+    }
+    assert waiting.run_id not in preview
+    assert preview[restarting.run_id]["status"] == "planned"
+    assert preview[restarting.run_id]["action"] == "restart"
+    assert preview[ending.run_id]["status"] == "planned"
+    assert preview[ending.run_id]["action"] == "end"
+
+    applied = {
+        str(e["run_id"]): e
+        for e in _recover_watchers(
+            state_dir, config_path, env={}, as_clock=False, apply=True, now=BASE_NOW
+        )
+    }
+    assert waiting.run_id not in applied
+    assert applied[restarting.run_id]["status"] == "restarted"
+    assert applied[ending.run_id]["status"] == "error"
+    assert applied[ending.run_id]["reason"] == preview[ending.run_id]["reason"]
+    with store.job_transaction(state_dir, initialize=False, read_only=True) as db:
+        assert (ended := store.get_run(db, ending.run_id)) is not None and ended.state == "failed"
+        assert (
+            restarted := store.get_run(db, restarting.run_id)
+        ) is not None and restarted.state == "starting"
 
 
 def test_recover_orphaned_watchers_retries_ps_and_reports_incomplete_snapshot(

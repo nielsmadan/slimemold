@@ -153,6 +153,20 @@ CREATE TABLE IF NOT EXISTS job_error_alerts (
 ) STRICT
 """
 
+JOB_WATCHER_RESTARTS_SCHEMA = """
+CREATE TABLE IF NOT EXISTS job_watcher_restarts (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    run_id TEXT NOT NULL REFERENCES job_runs(run_id) ON DELETE CASCADE,
+    requested_at INTEGER NOT NULL CHECK (requested_at > 0),
+    spawned_at INTEGER CHECK (spawned_at IS NULL OR spawned_at > 0)
+) STRICT
+"""
+
+JOB_WATCHER_RESTARTS_RUN_INDEX = """
+CREATE INDEX IF NOT EXISTS idx_job_watcher_restarts_run
+    ON job_watcher_restarts(run_id, id)
+"""
+
 _RUN_COLUMNS = (
     "run_id, job, source, slot_minute, state, finish_outcome, end_kind, reason, limit_minutes, "
     "created_at, started_at, ended_at, watcher_pid, watcher_started_at, warned_at, "
@@ -272,6 +286,14 @@ class ErrorAlert:
     text: str
     created_at: int
     emitted: bool
+
+
+@dataclass(frozen=True)
+class WatcherRestart:
+    restart_id: int
+    run_id: str
+    requested_at: int
+    spawned_at: int | None
 
 
 def ensure_schema(db: sqlite3.Connection) -> None:
@@ -670,6 +692,59 @@ def note_unclaimed_watcher_reason(
         "WHERE run_id = ? AND state IN ('starting', 'running', 'finishing') "
         f"AND watcher_pid IS NULL AND watcher_started_at IS NULL{empty_clause}",
         (reason, run_id),
+    )
+    return cursor.rowcount == 1
+
+
+def watcher_restarts_for_run(db: sqlite3.Connection, run_id: str) -> tuple[WatcherRestart, ...]:
+    if not table_exists(db, "job_watcher_restarts"):
+        return ()
+    rows = db.execute(
+        "SELECT id, run_id, requested_at, spawned_at FROM job_watcher_restarts "
+        "WHERE run_id = ? ORDER BY id",
+        (run_id,),
+    ).fetchall()
+    return tuple(
+        WatcherRestart(
+            restart_id=int(row[0]),
+            run_id=str(row[1]),
+            requested_at=int(row[2]),
+            spawned_at=row[3] if isinstance(row[3], int) else None,
+        )
+        for row in rows
+    )
+
+
+def begin_watcher_restart(
+    db: sqlite3.Connection,
+    run_id: str,
+    *,
+    requested_at: int,
+    expected_watcher: tuple[int | None, int | None],
+) -> int | None:
+    row = db.execute(
+        "SELECT 1 FROM job_runs WHERE run_id = ? "
+        "AND state IN ('starting', 'running', 'finishing') "
+        "AND watcher_pid IS ? AND watcher_started_at IS ?",
+        (run_id, expected_watcher[0], expected_watcher[1]),
+    ).fetchone()
+    if row is None:
+        return None
+    db.execute(JOB_WATCHER_RESTARTS_SCHEMA)
+    db.execute(JOB_WATCHER_RESTARTS_RUN_INDEX)
+    cursor = db.execute(
+        "INSERT INTO job_watcher_restarts(run_id, requested_at, spawned_at) VALUES (?, ?, NULL)",
+        (run_id, requested_at),
+    )
+    if cursor.lastrowid is None:
+        raise sqlite3.OperationalError("missing job_watcher_restarts row id")
+    return int(cursor.lastrowid)
+
+
+def complete_watcher_restart(db: sqlite3.Connection, restart_id: int, *, spawned_at: int) -> bool:
+    cursor = db.execute(
+        "UPDATE job_watcher_restarts SET spawned_at = ? WHERE id = ? AND spawned_at IS NULL",
+        (spawned_at, restart_id),
     )
     return cursor.rowcount == 1
 
