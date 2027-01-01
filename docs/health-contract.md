@@ -165,9 +165,19 @@ The checks in version 1:
 | Name | Passes when |
 |---|---|
 | `binary_starts` | The command started; it is always present and passes in any document that is printed at all |
-| `config_parses` | Slime Mold's config, the installed `recipients.toml` if there is one, and the service policy in `/etc/slimemold/clock.toml` load without error; a policy without a list needs the installed `recipients.toml`; when the discovered LaunchAgent is supervised, the protected `clock-service.toml` it uses also loads without error |
-| `store_opens` | The job-run store in the state directory opens for reading and writing |
-| `jobs_loaded` | launchd has loaded every LaunchAgent that should be loaded |
+| `config_parses` | Slime Mold's config, the policy in `/etc/slimemold/clock.toml`, and any installed `recipients.toml` load without error. When the discovered LaunchAgent is supervised, the protected `clock-service.toml` it uses also loads without error. An absent recipient list passes as `not set up` when neither the sync config nor the installed rules manifest expects one and there is no sign of clock setup. Otherwise the policy or the installed recipient file must provide a list. |
+| `store_opens` | The job-run store in the state directory is readable and writable, or it is absent and can be created. |
+| `jobs_loaded` | Launchd has loaded the clock LaunchAgent, or a confirmed pause explains an unloaded job. If no LaunchAgent is found and there is no sign of clock setup, the check passes as `not set up`. |
+
+Signs of clock setup include an explicit `--launchd-label`, a discovered LaunchAgent or an error
+looking for one, an administrator policy with `clock_recipients` or one that cannot be read or parsed,
+a system or user `clock-service.toml`, and a recorded service run. An unreadable history or an invalid
+run-start also counts as evidence. A valid policy with only `pause_marker` and runs made by hand do
+not require a clock. A missing administrator policy still fails `config_parses`.
+
+History pruning keeps the latest service start for each watched job past the ordinary retention
+window. A LaunchAgent deleted before its first run can appear as `not set up` if it left no other
+trace.
 
 ## How the watchdog reads the results
 

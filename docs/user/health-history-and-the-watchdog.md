@@ -77,21 +77,26 @@ slimemold selfcheck --json \
   --state-dir ~/.local/state/slimemold/clock | python3 -m json.tool
 ```
 
-In a fresh Getting started home with no recipient list and no LaunchAgent yet, it exits `1`:
+With the pause policy and example config from [Getting started](getting-started.md) and no
+recipient list or clock service set up, `selfcheck` exits `0`:
 
 ```json
 {
   "schema_version": 1,
-  "version": "0.6.2+c0f6eb8c0251",
+  "version": "0.6.2",
+  "commit": null,
+  "generated_at": 1800000060,
   "checks": [
-    { "name": "binary_starts", "pass": true, "message": "slimemold 0.6.2+c0f6eb8c0251" },
-    { "name": "config_parses", "pass": false, "message": "Damaged: recipients.toml: missing, and the administrator's policy has no list; …" },
+    { "name": "binary_starts", "pass": true, "message": "slimemold 0.6.2" },
+    { "name": "config_parses", "pass": true, "message": "config and service policy loaded; recipients not set up" },
     { "name": "store_opens", "pass": true, "message": "no run history yet; it can be created" },
-    { "name": "jobs_loaded", "pass": false, "message": "ValueError: clock LaunchAgent not configured; pass --launchd-label" }
-  ],
-  "…": "…"
+    { "name": "jobs_loaded", "pass": true, "message": "clock not set up" }
+  ]
 }
 ```
+
+Running `tick --apply` by hand does not change those two results. Once there is evidence of clock
+setup, such as a service run or `clock-service.toml`, a missing LaunchAgent fails the check.
 
 What to do when a check fails:
 
@@ -501,11 +506,11 @@ See [Commands](commands.md#log), [Commands](commands.md#status) and [Commands](c
     `ended`, or `finished` after 6 hours) and verified `pid` / `started_at`. Uses a 120-second
     startup grace and a private scratch copy for nonempty Bellhop WALs. Diagnostic only.
 - **`slimemold selfcheck --json [--config PATH] [--state-dir PATH] [--launchd-label LABEL]`:**
-  - Checks: `binary_starts`, `config_parses` (`config.toml`, `/etc/slimemold/clock.toml`, installed
-    `recipients.toml` — required when `/etc/slimemold/clock.toml` has no `clock_recipients` list —
-    and `clock-service.toml` when supervised), `store_opens` (regular rollback-journal SQLite file,
-    never switches mode, fails on unfinished write), and `jobs_loaded` (passes if loaded, or if
-    missing while a valid pause marker exists in a protected directory).
+  - Checks: `binary_starts`, `config_parses` (sync config, policy, recipient list, and the protected
+    clock service config for a supervised LaunchAgent), `store_opens` (regular rollback-journal
+    SQLite file, never switches mode, fails on unfinished write), and `jobs_loaded` (the clock job
+    is loaded or a confirmed pause explains why it is unloaded). The config and job checks can
+    pass as `not set up` when the optional recipient list and clock have no signs of setup.
   - Checks nothing about actual message delivery.
 
 See [`docs/health-contract.md`](../health-contract.md).
