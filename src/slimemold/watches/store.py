@@ -495,6 +495,14 @@ def record_error_check(
     return get_watch(db, watch.watch_id) if updated == 1 else None
 
 
+def _notice_with_attempt_key(body: str, delivery_key: str, attempt: int) -> str:
+    text, separator, last_line = body.rpartition("\n")
+    key_prefix = f"Key: {delivery_key}"
+    if separator and re.fullmatch(rf"{re.escape(key_prefix)}(?:-[0-9]+)?", last_line):
+        body = text
+    return f"{body}\n{key_prefix}-{attempt}"
+
+
 def persist_verdict(  # noqa: PLR0913
     db: sqlite3.Connection,
     watch: Watch,
@@ -527,7 +535,7 @@ def persist_verdict(  # noqa: PLR0913
             verdict,
             verdict_at,
             verdict_detail,
-            notice_body,
+            _notice_with_attempt_key(notice_body, watch.delivery_key, 1),
             "pending",
             verdict_at,
             verdict_at,
@@ -541,11 +549,19 @@ def persist_verdict(  # noqa: PLR0913
 def reserve_delivery_error(
     db: sqlite3.Connection, watch_id: str, now: int, next_due: int
 ) -> Watch | None:
+    # Once reserved, the body must remain identical for every send under this attempt key.
+    fresh_notice = db.execute(
+        "SELECT notice_body, delivery_key, delivery_attempt FROM watches "
+        "WHERE watch_id = ? AND state = ? AND delivery_errors = 0 AND delivery_message_id IS NULL",
+        (watch_id, NOTIFYING),
+    ).fetchone()
+    body = _notice_with_attempt_key(*fresh_notice) if fresh_notice is not None else None
     updated = db.execute(
         "UPDATE watches SET delivery_errors = delivery_errors + 1, "
-        "last_delivery_attempt_at = ?, next_delivery_at = ?, updated_at = ? "
+        "notice_body = COALESCE(?, notice_body), last_delivery_attempt_at = ?, "
+        "next_delivery_at = ?, updated_at = ? "
         "WHERE watch_id = ? AND state = ?",
-        (now, next_due, now, watch_id, NOTIFYING),
+        (body, now, next_due, now, watch_id, NOTIFYING),
     ).rowcount
     return get_watch(db, watch_id) if updated == 1 else None
 
@@ -593,20 +609,25 @@ def record_delivery_error(
 
 def advance_delivery_attempt(
     db: sqlite3.Connection,
-    watch_id: str,
+    watch: Watch,
     *,
     now: int,
     next_due: int,
     error: str,
 ) -> Watch | None:
+    if watch.notice_body is None:
+        raise ValueError("watch notice body missing before retry")
+    body = _notice_with_attempt_key(
+        watch.notice_body, watch.delivery_key, watch.delivery_attempt + 1
+    )
     updated = db.execute(
         "UPDATE watches SET delivery_state = 'pending', delivery_attempt = delivery_attempt + 1, "
         "delivery_errors = 0, delivery_message_id = NULL, next_delivery_at = ?, "
-        "last_delivery_error = ?, updated_at = ? "
+        "notice_body = ?, last_delivery_error = ?, updated_at = ? "
         "WHERE watch_id = ? AND state = ?",
-        (next_due, error, now, watch_id, NOTIFYING),
+        (next_due, body, error, now, watch.watch_id, NOTIFYING),
     ).rowcount
-    return get_watch(db, watch_id) if updated == 1 else None
+    return get_watch(db, watch.watch_id) if updated == 1 else None
 
 
 def settle_delivery(  # noqa: PLR0913

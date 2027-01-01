@@ -44,6 +44,7 @@ class _ListStore:
     active_by_job: dict[str, list[JobRun]]
     latest: dict[str, JobRun]
     schedule_states: dict[str, ScheduleState]
+    trigger_errors: dict[str, str]
 
 
 @dataclass(frozen=True)
@@ -536,7 +537,7 @@ def _load_definitions_for_query(
 def _read_list_store(state_dir: Path) -> _ListStore:
     def _read(db: sqlite3.Connection | None) -> _ListStore:
         if db is None:
-            return _ListStore({}, {}, {}, {})
+            return _ListStore({}, {}, {}, {}, {})
         if db.execute("PRAGMA user_version").fetchone() != (1,):
             raise ValueError("unsupported dispatch schema")
         runs = store.active_runs(db, include_result_text=False)
@@ -546,7 +547,9 @@ def _read_list_store(state_dir: Path) -> _ListStore:
         active = {run.job: run for run in runs}
         latest = store.latest_runs_by_job(db)
         schedule_states = store.list_schedule_states(db)
-        return _ListStore(active, active_by_job, latest, schedule_states)
+        return _ListStore(
+            active, active_by_job, latest, schedule_states, store.list_trigger_errors(db)
+        )
 
     return _snapshot(state_dir, _read)
 
@@ -640,9 +643,14 @@ def _list_entry_for_job(job: JobDefinition, data: _ListStore, now: float) -> dic
     active = data.active.get(job.name)
     active_runs = data.active_by_job.get(job.name, [])
     last = data.latest.get(job.name)
-    return {
+    trigger_error = (
+        data.trigger_errors.get(job.name)
+        if job.trigger is not None and job.trigger.command is not None
+        else None
+    )
+    entry: dict[str, object] = {
         "name": job.name,
-        "status": "ok",
+        "status": "trigger-error" if trigger_error is not None else "ok",
         "level": job.level,
         "project": job.project,
         "priority": job.priority,
@@ -654,6 +662,9 @@ def _list_entry_for_job(job: JobDefinition, data: _ListStore, now: float) -> dic
         "active_runs": [_run_summary(run) for run in active_runs],
         "last_run": _run_summary(last) if last is not None else None,
     }
+    if trigger_error is not None:
+        entry["trigger_error"] = trigger_error
+    return entry
 
 
 def _list_entry_for_error(err: JobError, data: _ListStore) -> dict[str, object]:
@@ -708,12 +719,14 @@ def run_job_list(args: argparse.Namespace) -> int:
             rows.append(
                 (
                     str(item["name"]),
-                    "ok",
+                    str(item["status"]),
                     _schedule_summary(job_def),
                     _format_ts(next_ts),
                     _format_active(active_runs),
                     last_desc,
-                    f"{job_def.level} / {job_def.project}",
+                    printable(item["trigger_error"])
+                    if "trigger_error" in item
+                    else f"{job_def.level} / {job_def.project}",
                 )
             )
     print(_format_table(("NAME", "STATUS", "SCHEDULE", "NEXT", "ACTIVE", "LAST", "DETAIL"), rows))

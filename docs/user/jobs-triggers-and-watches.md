@@ -300,8 +300,8 @@ with `inbox directory missing` on stderr prints:
 
 The error is also recorded in `slimemold log --json` as `"action": "job-trigger-error"` and sent
 once per distinct error through `alerts.toml` if configured (see
-[Alerts and the daily digest](alerts-and-the-daily-digest.md)). Note that `slimemold job list`
-still shows `STATUS ok` for that job, because `job.toml` itself is valid.
+[Alerts and the daily digest](alerts-and-the-daily-digest.md)). `slimemold job list` shows
+`trigger-error` in `STATUS` and the reason in `DETAIL` until the next successful check.
 
 ### Running a trigger job by hand
 
@@ -405,7 +405,7 @@ Kind: installed-version
 Target: widget==1.2.3
 Outcome: passed
 Detail: Installed version widget matched 1.2.3
-Key: slimemold-watch-b394d04819854f0b89c1d48b0d7e5250
+Key: slimemold-watch-b394d04819854f0b89c1d48b0d7e5250-1
 ```
 
 If the agent is stopped when the notice arrives, `--wake` starts it (respecting pauses, recipient
@@ -418,12 +418,14 @@ output, tokens or external text.
 Watch: b394d04819854f0b89c1d48b0d7e5250   Owner: gardener   Kind: installed-version   Target: widget==1.2.3
 State: settled   Checked: 2026-12-31 21:24:48 (1 checks)
 Verdict: passed (Installed version widget matched 1.2.3)
-Delivery: delivered (attempt=1, errors=1, message=bh_3c16fb7eef5f)
+Delivery: delivered (attempt=1, message=bh_3c16fb7eef5f)
 ```
 
 (Output shortened; each field prints on its own line with `Interval`, `Created` and `Expires`.)
-`errors=1` on a settled `delivered` watch is normal: Slime Mold increments the counter when it
-reserves the delivery attempt before calling Bellhop.
+When there is a delivery error, the latest one appears on a `Delivery error` line.
+In `watch show --json`, read `last_delivery_error` for the recorded error. A first-try
+delivery has `"last_delivery_error": null` and can have `"delivery_errors": 1` because
+`delivery_errors` counts reservations toward the retry limit.
 
 ### Cancel an active watch
 
@@ -644,6 +646,8 @@ max_items = 8
   `dispatch.sqlite3`. In text mode, they show the `ACTIVE` column, `Active:` line, `ITEM` column and
   `Project:` line (in `job show <run_id>`). For valid jobs, JSON output includes `active_runs`
   (each entry with an `item`) beside `active_run`, and omits `"result"` (keeping `"result_path"`).
+  In `job list --json`, a valid job with a failed trigger check has `"status": "trigger-error"`
+  and a `"trigger_error"` field with the reason.
   Error entries in `job list --json` contain only `name`, `status`, `error`, `path` and `last_run`.
   Pass a 32-hex run ID to `job show <run_id> --json` to read `"result"`.
 
@@ -715,7 +719,8 @@ Watches never run custom caller commands or modify external task trackers; for
   `clock_recipients` retires its active watches to `cancelled` and pending notices to `settled`
   (`delivery_state = "failed"`) without sending when next visited on a due check, delivery or
   expiry, releasing live capacity.
-- **Delivery receipt states** (from `bellhop status` for key `slimemold-watch-<id>-<attempt>`):
+- **Delivery receipt states.** Use `bellhop status <message-id>` with the ID from the delivered
+  message or from `watch show`. The key in the notice identifies the delivery attempt in Bellhop.
   - **`delivered`:** `confirmed` or `read` receipt, or normal `sent` without `outcome unknown`.
   - **`unconfirmed`:** Bellhop already holds a message ID that stays `pending`/`sending`, or `sent`
     with detail `outcome unknown` (or `outcome unknown; ...`), past `max_delivery_attempts` status

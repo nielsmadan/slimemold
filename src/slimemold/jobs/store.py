@@ -1247,6 +1247,14 @@ def get_trigger_state(db: sqlite3.Connection, job: str) -> TriggerState | None:
     return TriggerState(row[0], row[1], row[2], row[3]) if row is not None else None
 
 
+def list_trigger_errors(db: sqlite3.Connection) -> dict[str, str]:
+    if not table_exists(db, "job_trigger_state"):
+        return {}
+    return dict(
+        db.execute("SELECT job, last_error FROM job_trigger_state WHERE last_error IS NOT NULL")
+    )
+
+
 def save_trigger_state(db: sqlite3.Connection, state: TriggerState) -> None:
     db.execute(
         "INSERT INTO job_trigger_state(job, last_checked_at, last_error, last_error_at) "
