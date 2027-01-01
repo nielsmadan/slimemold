@@ -335,7 +335,13 @@ def child_environment(
         for name, profile in launch.file.harnesses.items()
         if name != "antigravity" and (name != "opencode" or launch.harness == "opencode")
     }
+    defaults = (
+        {"AGENT_HARNESS": "antigravity", "AGY_CLI_DISABLE_AUTO_UPDATE": "true"}
+        if launch.harness == "antigravity"
+        else {}
+    )
     return {
+        **defaults,
         **handoff.process,
         **passed(launch, env),
         **homes,

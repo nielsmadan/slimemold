@@ -3,13 +3,16 @@ import hashlib
 import json
 import os
 import re
+import shlex
 import stat
+import sys
 import tomllib
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
 from slimemold.config.sandbox_tools import TOOLS
+from slimemold.install.model import hook_runtime
 from slimemold.runtime.child_runs import RUN_LOG
 from slimemold.runtime.layout import valid_name
 
@@ -527,19 +530,31 @@ def _harness(name: str, table: Table, home: Path) -> HarnessProfile:
     )
 
 
+def antigravity_hook_command(module: str = "slimemold.antigravity_hook") -> str:
+    python = hook_runtime(Path(sys.prefix).resolve()) / "bin/python"
+    return shlex.join((str(python), "-I", "-m", module))
+
+
 def _antigravity(table: Table, home: Path) -> AntigravityProfile:
-    if "required_settings" not in table:
-        raise ValueError("antigravity.required_settings: expected a table, empty to require none")
-    permanent = _table(table, "permanent_settings") if "permanent_settings" in table else None
-    if permanent is not None:
-        try:
-            json.dumps(permanent)
-        except (TypeError, ValueError) as error:
-            raise ValueError(f"antigravity.permanent_settings: {error}") from None
+    required = (
+        _table(table, "required_settings")
+        if "required_settings" in table
+        else {"enableTerminalSandbox": True}
+    )
+    permanent = (
+        _table(table, "permanent_settings")
+        if "permanent_settings" in table
+        else {"enableTerminalSandbox": False}
+    )
+    try:
+        json.dumps(permanent)
+    except (TypeError, ValueError) as error:
+        raise ValueError(f"antigravity.permanent_settings: {error}") from None
+    startup = table["startup_hook"] if "startup_hook" in table else antigravity_hook_command()
     return AntigravityProfile(
         _path(table.get("fleet_root"), "antigravity.fleet_root", home),
         _path(table.get("hooklinesinker"), "antigravity.hooklinesinker", home),
-        _text(table.get("startup_hook"), "antigravity.startup_hook"),
-        _table(table, "required_settings"),
+        _text(startup, "antigravity.startup_hook"),
+        required,
         permanent,
     )

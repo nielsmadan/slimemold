@@ -2,10 +2,31 @@ import json
 import os
 from pathlib import Path
 
-from slimemold.config.launcher_file import AntigravityProfile
+from slimemold.config.launcher_file import AntigravityProfile, antigravity_hook_command
 
 EXIT_HOOK_EVENTS = ("PreInvocation", "PreToolUse", "Stop")
 EXIT_HOOK_MODULE = "slimemold.antigravity_exit_hook"
+
+
+def hook_definitions() -> dict[str, object]:
+    startup = {
+        "type": "command",
+        "command": antigravity_hook_command(),
+        "timeout": 15,
+    }
+    exit_hook = {
+        "type": "command",
+        "command": antigravity_hook_command(EXIT_HOOK_MODULE),
+        "timeout": 5,
+    }
+    return {
+        "zz-callboard-autojoin": {"SessionStart": [startup]},
+        "slimemold-exit": {
+            "PreInvocation": [exit_hook],
+            "PreToolUse": [{"matcher": ".*", "hooks": [exit_hook]}],
+            "Stop": [exit_hook],
+        },
+    }
 
 
 def require_antigravity_profile(

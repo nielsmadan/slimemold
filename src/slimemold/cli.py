@@ -54,6 +54,7 @@ def build_parser() -> argparse.ArgumentParser:
     sync.add_sync(commands, config_home)
     self_install.add_self(commands)
     launch.add_launch(commands)
+    launch.add_integration(commands)
     start.add_start(commands)
     clock_service.add_clock(commands)
     clock = commands.add_parser("tick", help="preview due slots or dispatch one scheduler tick")
@@ -201,6 +202,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         cycle,
         diagnostics,
         jobs,
+        launch,
         models_cli,
         pace_cli,
         poll,
@@ -223,6 +225,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     queries: dict[str, Callable[[], int]] = {
         "clock": lambda: clock_service.run_clock_cli(args),
         "sync": partial(sync.run_sync, args),
+        "integration": launch.run_integration,
         "start": partial(start.run_start, args),
         "health": partial(diagnostics.run_health, args),
         "log": partial(diagnostics.run_query, args),
