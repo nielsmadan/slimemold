@@ -1,6 +1,7 @@
 import sqlite3
 from pathlib import Path
 
+from slimemold.runtime.leftover_sessions import retry_store_read
 from slimemold.scheduler.clock_io import JSON
 from slimemold.spores import attempt_origin_acceptance, failed_start, job_links, retirement_record
 from slimemold.spores.attempt_snapshot import snapshot_query
@@ -319,8 +320,9 @@ def read_dispatches(db: sqlite3.Connection) -> list[JSON]:
 
 
 def list_dispatches(directory: Path) -> JSON:
-    _, dispatches = snapshot_query(
-        directory / NAME,
-        lambda db: [] if db is None else read_dispatches(db),
+    _, dispatches = retry_store_read(
+        lambda: snapshot_query(
+            directory / NAME, lambda db: [] if db is None else read_dispatches(db)
+        )
     )
     return {"schema_version": SCHEMA_VERSION, "dispatches": dispatches}

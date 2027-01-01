@@ -1,7 +1,7 @@
 import json
 import sqlite3
 import subprocess
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from contextlib import closing
 from pathlib import Path
 from uuid import uuid4
@@ -11,7 +11,9 @@ import pytest
 from slimemold import cli
 from slimemold.commands import common as _cmd_common
 from slimemold.commands import spores as _cmd_spores
+from slimemold.reviews import work
 from slimemold.runtime.bindings import BINDINGS_FILE
+from slimemold.runtime.leftover_sessions import FileVersion, copy_snapshot_file, retry_store_read
 from slimemold.sessions import terminal
 from slimemold.spores import (
     attempt_accept,
@@ -37,6 +39,59 @@ from slimemold.spores.dispatch import (
     begin_attempt,
     record_request,
 )
+
+
+@pytest.mark.parametrize("view", ["spore", "work"])
+def test_list_retries_database_changed_during_copy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, view: str
+) -> None:
+    record_request(tmp_path, Request("project", "first", "lead", "profile", "Brief"))
+    copies = 0
+
+    def raced(source: Path, target: Path, version: FileVersion) -> None:
+        nonlocal copies
+        copy_snapshot_file(source, target, version)
+        copies += 1
+        if copies == 1:
+            record_request(tmp_path, Request("project", "second", "lead", "profile", "Brief"))
+
+    monkeypatch.setattr(attempt_snapshot, "copy_snapshot_file", raced)
+    monkeypatch.setattr(work, "processes", dict)
+    if view == "spore":
+        rows = spore_list.list_dispatches(tmp_path)["dispatches"]
+        assert len(rows) == 2
+    else:
+        assert work.read_workers(tmp_path, 0).status == "ok"
+    assert copies == 2
+
+
+def test_worker_list_reports_continuously_changing_database_unreadable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    record_request(tmp_path, Request("project", "first", "lead", "profile", "Brief"))
+    copies = 0
+    elapsed = 0.0
+
+    def raced(source: Path, target: Path, version: FileVersion) -> None:
+        nonlocal copies, elapsed
+        copy_snapshot_file(source, target, version)
+        copies += 1
+        elapsed += 0.4
+        record_request(tmp_path, Request("project", f"task-{copies}", "lead", "profile", "Brief"))
+
+    def sleep(seconds: float) -> None:
+        nonlocal elapsed
+        elapsed += seconds
+
+    def retry[T](read: Callable[[], T]) -> T:
+        return retry_store_read(read, clock=lambda: elapsed, sleep=sleep)
+
+    monkeypatch.setattr(attempt_snapshot, "copy_snapshot_file", raced)
+    monkeypatch.setattr(work, "retry_store_read", retry)
+    assert work.read_workers(tmp_path, 0).status == "unreadable"
+    assert copies == 3
+    assert elapsed >= 1.0
+
 
 STARTED = "2026-12-26T10:00:00+00:00"
 MAIN = "/var/run/fleet-tmux-main"
