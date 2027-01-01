@@ -105,6 +105,21 @@ def worker_env(file: LauncherFile, harness: str, env: Mapping[str, str]) -> dict
     }
 
 
+def codex_ca_default(
+    env: Mapping[str, str], *, platform: str, bundle: Path = Path("/etc/ssl/cert.pem")
+) -> dict[str, str]:
+    if platform != "darwin" or any(
+        name in env for name in ("CODEX_CA_CERTIFICATE", "SSL_CERT_FILE", "SSL_CERT_DIR")
+    ):
+        return {}
+    if not bundle.is_file():
+        raise ValueError(
+            f"macOS CA bundle for Codex in nono is missing at {bundle}. "
+            "Set CODEX_CA_CERTIFICATE to an existing CA bundle."
+        )
+    return {"CODEX_CA_CERTIFICATE": str(bundle)}
+
+
 def checked_folders(
     file: LauncherFile, caller: Caller, harness: str, *, saved_codex_login: bool = False
 ) -> Folders:

@@ -650,9 +650,8 @@ def test_codex_history_root_cannot_be_a_write_grant(disk: Disk, history: str) ->
         nono_sandbox.checked_folders(file, disk.caller({}), "codex")
 
 
-@pytest.mark.host_capability
-@pytest.mark.skipif(NONO is None, reason="requires nono on macOS")
-def test_both_codex_processes_get_the_private_sqlite_home(site: Site, runtime: Path) -> None:
+@pytest.fixture
+def codex_site(site: Site) -> Site:
     assert NONO is not None
     site.configure(NONO)
     auth = site.home / "codex-sign-in"
@@ -662,8 +661,20 @@ def test_both_codex_processes_get_the_private_sqlite_home(site: Site, runtime: P
     site.installation.write(
         site.installation.config.read_text().replace(
             "[spore_sandbox.nono.env]\n",
-            'codex_auth_dir = "~/codex-sign-in"\n[spore_sandbox.nono.env]\n'
-            'CODEX_SQLITE_HOME = "~/shared-db"\n',
+            'codex_auth_dir = "~/codex-sign-in"\n[spore_sandbox.nono.env]\n',
+        )
+    )
+    return site
+
+
+@pytest.mark.host_capability
+@pytest.mark.skipif(NONO is None, reason="requires nono on macOS")
+def test_both_codex_processes_get_the_private_sqlite_home(codex_site: Site, runtime: Path) -> None:
+    site = codex_site
+    site.installation.write(
+        site.installation.config.read_text().replace(
+            "[spore_sandbox.nono.env]\n",
+            '[spore_sandbox.nono.env]\nCODEX_SQLITE_HOME = "~/shared-db"\n',
         )
     )
     worker, caller = site.prepare("codex")
@@ -673,6 +684,38 @@ def test_both_codex_processes_get_the_private_sqlite_home(site: Site, runtime: P
         assert result.returncode == 0, result.stderr
         environment = json.loads(result.stdout)["env"]
         assert environment["CODEX_HOME"] == environment["CODEX_SQLITE_HOME"] == private
+
+
+@pytest.mark.host_capability
+@pytest.mark.skipif(NONO is None, reason="requires nono on macOS")
+def test_a_codex_spore_receives_the_macos_ca_bundle(codex_site: Site, runtime: Path) -> None:
+    worker, caller = codex_site.prepare("codex")
+    result = _run_worker_launch(codex_site.installation, runtime, worker, caller, "codex-server")
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout)["env"]["CODEX_CA_CERTIFICATE"] == "/etc/ssl/cert.pem"
+
+
+def test_codex_defaults_to_the_macos_ca_bundle(tmp_path: Path) -> None:
+    bundle = tmp_path / "cert.pem"
+    bundle.touch()
+    assert nono_sandbox.codex_ca_default({}, platform="darwin", bundle=bundle) == {
+        "CODEX_CA_CERTIFICATE": str(bundle),
+    }
+
+
+@pytest.mark.parametrize("name", ["CODEX_CA_CERTIFICATE", "SSL_CERT_FILE", "SSL_CERT_DIR"])
+def test_codex_respects_explicit_ca_settings(tmp_path: Path, name: str) -> None:
+    env = {name: str(tmp_path / "own-trust")}
+    assert nono_sandbox.codex_ca_default(env, platform="darwin", bundle=tmp_path / "missing") == {}
+
+
+def test_codex_reports_a_missing_macos_ca_bundle(tmp_path: Path) -> None:
+    with pytest.raises(ValueError, match="macOS CA bundle for Codex in nono is missing"):
+        nono_sandbox.codex_ca_default({}, platform="darwin", bundle=tmp_path / "missing")
+
+
+def test_codex_makes_no_macos_ca_choice_on_linux(tmp_path: Path) -> None:
+    assert nono_sandbox.codex_ca_default({}, platform="linux", bundle=tmp_path / "missing") == {}
 
 
 def test_codex_auth_lock_files_are_created_next_to_the_login(tmp_path: Path) -> None:
