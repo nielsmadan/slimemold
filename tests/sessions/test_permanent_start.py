@@ -933,6 +933,25 @@ def test_late_finisher_wrong_session_and_sandbox_check(
     assert start_permanent(target, _deps(bh, clock), cause="c" * 600).reason == "invalid_request"
 
 
+def test_sandbox_probe_detects_tmux_socket_denial(
+    short_run: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bind = socket.socket.bind
+
+    def deny_tmux(sock: socket.socket, path: str) -> None:
+        if path.endswith(".tmux"):
+            raise PermissionError("sandbox denied tmux socket")
+        bind(sock, path)
+
+    monkeypatch.setattr(socket.socket, "bind", deny_tmux)
+    assert default_sandbox_check(short_run, {}) is True
+
+
+def test_sandbox_probe_can_bind_and_removes_its_socket(short_run: Path) -> None:
+    assert default_sandbox_check(short_run, {}) is False
+    assert list(short_run.iterdir()) == []
+
+
 def test_fulfill_requested_ignores_forged_fields_and_settles_live(tmp_path: Path) -> None:
     target = _target(tmp_path)
     clock = Clock()

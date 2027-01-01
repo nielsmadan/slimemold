@@ -355,7 +355,8 @@ the Bellhop instance in the same config home (both `sync` and `start` check it b
   `starts/.requests/<agent>.json` (never overwriting `starts/<agent>.json`) and returns `deferred`;
   the clock tick expires old requests first, then fulfills up to 4 active attempts per tick within a
   shared 30 s budget (reserving room when settlements are also running; held requests rotate without
-  counting against the 4).
+  counting against the 4). When a sandboxed worker messages a stopped managed agent, Bellhop's wake
+  call queues the start for the clock. Bellhop keeps the message pending until the agent starts.
 
 `slimemold start --json` returns fixed outcomes (`--wake` always exits `0` and speaks Bellhop's v1
 JSON protocol):
