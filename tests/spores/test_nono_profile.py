@@ -273,5 +273,5 @@ def test_a_folder_below_a_program_folder_is_no_conflict(folder: str, expected: s
 def test_a_refusal_names_the_setting_the_folder_and_the_reason() -> None:
     folders = [("write", Path("/fine")), ("write", Path("/work"))]
     assert refusal(folders, [("the root", Path("/work/root"))], []) == (
-        "write: a worker must not write to /work: it contains the root (/work/root)"
+        "write: a spore must not write to /work: it contains the root (/work/root)"
     )

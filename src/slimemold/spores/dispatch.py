@@ -207,7 +207,7 @@ def _replay(
             raise ValueError(USE_LEVEL)
         raise ValueError(
             "a different request already holds this project and task key; look it up with "
-            "`slimemold spore list`, and only if its worker has exited, dispatch under a new task key"
+            "`slimemold spore list`, and only if its spore has exited, dispatch under a new task key"
         )
     if choice is None or isinstance(request, Request):
         return {"receipt": receipt}

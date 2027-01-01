@@ -164,7 +164,7 @@ def _home(  # noqa: PLR0913
                 _verify_links(home, links)
             rollback.pop_all()
     except OSError as exc:
-        raise ValueError(f"cannot safely open the worker Codex home: {exc.strerror}") from None
+        raise ValueError(f"cannot safely open the spore Codex home: {exc.strerror}") from None
     return paths
 
 

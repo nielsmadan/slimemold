@@ -38,14 +38,14 @@ CLAIM_SECONDS = 0.2
 RELEASE_SECONDS = 5.0
 EXITED = "original terminal processes exited"
 BY_HAND = (
-    "it will not be sent again; if the worker stays open, press Ctrl-D twice in its terminal "
+    "it will not be sent again; if the spore stays open, press Ctrl-D twice in its terminal "
     "and retry"
 )
 type Submission = Literal["pending", "submitting", "submitted"]
 
 NO_TERMINAL = (
     "no original terminal is saved for this attempt; no input sent. If its start has ended, look "
-    "for a leftover worker by hand: this command cannot verify its exit"
+    "for a leftover spore by hand: this command cannot verify its exit"
 )
 ATTEMPTED: Mapping[Submission, str] = {
     "pending": "no input sent; retry",

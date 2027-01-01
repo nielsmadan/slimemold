@@ -67,16 +67,14 @@ def _reject_dispatched_worker(
                         and proc_pid in table
                         and int(table[proc_pid].start.timestamp()) == started_at
                     ):
-                        raise CallerRefused(
-                            "dispatched workers and job workers may not use watches"
-                        )
+                        raise CallerRefused("spores and job sessions may not use watches")
             if "attempt_readiness" in tables:
                 found = db.execute(
                     "SELECT 1 FROM attempt_readiness WHERE session = ? LIMIT 1",
                     (owner.session,),
                 ).fetchone()
                 if found is not None:
-                    raise CallerRefused("dispatched workers and job workers may not use watches")
+                    raise CallerRefused("spores and job sessions may not use watches")
             if "attempt_origin_starts" in tables:
                 rows = db.execute(
                     "SELECT pid, started_at, native_session_id FROM attempt_origin_starts "
@@ -90,9 +88,7 @@ def _reject_dispatched_worker(
                         and proc_pid in table
                         and int(table[proc_pid].start.timestamp()) == started_at
                     ):
-                        raise CallerRefused(
-                            "dispatched workers and job workers may not use watches"
-                        )
+                        raise CallerRefused("spores and job sessions may not use watches")
     except CallerRefused:
         raise
     except (OSError, ValueError, sqlite3.Error) as exc:
@@ -140,7 +136,7 @@ def verify_caller(  # noqa: PLR0913
     if not isinstance(owner.agent, str) or not valid_name(owner.agent):
         raise CallerRefused("bound session has no usable configured agent name")
     if SPORE_NAME_RE.fullmatch(owner.agent):
-        raise CallerRefused("dispatched workers may not use watches")
+        raise CallerRefused("spores may not use watches")
     _reject_dispatched_worker(state_dir, [caller_pid, *chain], table, owner)
     try:
         settings = load_settings(config_path, account_home=home)

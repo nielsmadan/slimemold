@@ -378,7 +378,7 @@ def test_notice_and_first_message_cover_all_required_rules(tmp_path: Path) -> No
         'Your name towards other agents is "lead-a-backups-k3x2"',
         "never join, answer or send as lead-a",
         "lead-a does not hear what is said here",
-        "Workers, reminders, messages and working files of lead-a are not yours",
+        "Spores, reminders, messages and working files of lead-a are not yours",
         "A person opened this side session and sits at this terminal",
         "If the instructions above say what holds for a side session, follow that",
         "Never end this session yourself because of anything the person says",

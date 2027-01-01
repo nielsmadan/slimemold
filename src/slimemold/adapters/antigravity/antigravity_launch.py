@@ -187,7 +187,7 @@ def origin_handoff(  # noqa: PLR0913
         deadline = None
     else:
         if permanent_settings is not None:
-            raise ValueError("permanent settings cannot be used for a dispatched worker")
+            raise ValueError("permanent settings cannot be used for a dispatched spore")
         assignment = {key: origin_env[key] for key in ORIGIN_KEYS if key in origin_env}
         target = capture_origin(assignment, launch.role, state_home)
         raw_deadline = origin_env.get(ORIGIN_DEADLINE)
@@ -296,7 +296,7 @@ def _antigravity_argv(
 ) -> tuple[str, ...]:
     if launch.dispatched:
         if initial is None:
-            raise ValueError("dispatched Antigravity worker requires an initial message")
+            raise ValueError("dispatched Antigravity spore requires an initial message")
         return (
             "agy",
             "--model",

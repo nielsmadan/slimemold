@@ -25,7 +25,7 @@ def written_after_stop(path: Path, observed: object, now: float) -> str | None:
     # observedAt has whole seconds, so a write in that same second can precede the Stop.
     if info.st_mtime >= int(stopped.timestamp()) + 1:
         return (
-            "the transcript check found a write after the worker's last Stop, so a turn may be "
+            "the transcript check found a write after the spore's last Stop, so a turn may be "
             f"running; retry once a turn completes. If it stays this way, {ENDS_IT}"
         )
     return None
@@ -33,7 +33,7 @@ def written_after_stop(path: Path, observed: object, now: float) -> str | None:
 
 def busy_reason(origin: OriginStart, app_home: Path, call: Call) -> str | None:
     if origin.session is None:
-        return f"the worker's original conversation was never identified; {ENDS_IT}"
+        return f"the spore's original conversation was never identified; {ENDS_IT}"
     path = transcript_path(app_home, origin.session)
     try:
         report = call(("hooklinesinker", "sessions", "--json"), CALL_SECONDS)
@@ -57,12 +57,12 @@ def busy_reason(origin: OriginStart, app_home: Path, call: Call) -> str | None:
     if row is None:
         return (
             "HooklineSinker does not confirm the original conversation as the only one in the "
-            f"worker's process; retry, and if it stays this way, {ENDS_IT}"
+            f"spore's process; retry, and if it stays this way, {ENDS_IT}"
         )
     event, phase = row.get("event"), row.get("phase")
     if (event, phase) != ("Stop", "idle"):
         return (
-            f"HooklineSinker reports the worker as {phase} after {event}; retry once a turn "
+            f"HooklineSinker reports the spore as {phase} after {event}; retry once a turn "
             "completes. After an interrupted turn or while the model is unavailable it can stay "
             f"this way: another completed turn settles it, or {ENDS_IT}"
         )

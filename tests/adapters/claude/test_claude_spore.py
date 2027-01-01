@@ -337,7 +337,7 @@ def test_claude_joined_unanswered_timeout_retires_after_idle(claude_fleet: Fleet
         "slimemold spore retire: request saved; no close acknowledged or exit verified. "
         "Retry spore retire with the same attempt ID to check progress. "
         "A host-queued close requires retirement support in the original host or adapter.\n"
-        "slimemold spore retire: HooklineSinker reports the worker is idle; its host closes it "
+        "slimemold spore retire: HooklineSinker reports the spore is idle; its host closes it "
         "after Claude's idle notice, about 60 seconds after the last turn ended, and not while "
         "background tasks or scheduled wakeups are left\n"
     )

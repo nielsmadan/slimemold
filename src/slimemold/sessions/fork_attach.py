@@ -82,7 +82,7 @@ ANSWER_ERRORS = (*READ_ERRORS, subprocess.SubprocessError)
 NOTICE = """\
 - A person opened this fork and sits at this terminal. Ask them directly and wait for the answer. \
 Rules for working unattended do not apply here.
-- Workers, reminders and messages of {original} are not yours. Leave them to {original}.
+- Spores, reminders and messages of {original} are not yours. Leave them to {original}.
 """
 MESSAGE = (
     'You are fork "{name}" of "{original}", not {original} itself, opened by the person at this '

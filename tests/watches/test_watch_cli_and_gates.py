@@ -425,7 +425,7 @@ def test_caller_rejects_attempt_readiness_and_origin_session_and_sandbox(
             "INSERT INTO attempt_readiness VALUES (?, 999, 'ch1', 'sess-alice', 1, 1, NULL)",
             (attempt.id,),
         )
-    with pytest.raises(caller.CallerRefused, match="dispatched workers"):
+    with pytest.raises(caller.CallerRefused, match="spores"):
         caller.verify_caller(env, cfg, state, pid=4, proc_table=lambda: CALLER_TABLE)
 
     # Session or PID recorded in attempt_origin_starts also rejected
@@ -438,5 +438,5 @@ def test_caller_rejects_attempt_readiness_and_origin_session_and_sandbox(
             ") VALUES (?, 'spore-1', 'antigravity', ?, 999, 99, 100, 'sess-alice', NULL)",
             (attempt.id, "c" * 32),
         )
-    with pytest.raises(caller.CallerRefused, match="dispatched workers"):
+    with pytest.raises(caller.CallerRefused, match="spores"):
         caller.verify_caller(env, cfg, state, pid=4, proc_table=lambda: CALLER_TABLE)

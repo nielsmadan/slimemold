@@ -155,9 +155,9 @@ def _validate_args(parser: argparse.ArgumentParser, args: argparse.Namespace) ->
         parser.error("claim --retry requires --attempt")
     if args.command == "spore" and args.spore_action == "finish":
         if args.attempt is None and (args.summary is None or args.retry is not None):
-            parser.error("worker finish requires --summary; --retry requires --attempt")
+            parser.error("spore finish requires --summary; --retry requires --attempt")
         if args.attempt is not None and args.summary is not None:
-            parser.error("finish --attempt observes the worker's report; do not pass --summary")
+            parser.error("finish --attempt observes the spore's report; do not pass --summary")
     if (
         args.command == "waiting"
         and args.waiting_command in ("snooze", "unsnooze", "answer")

@@ -68,7 +68,7 @@ WARNINGS = {
     ("tasks", UNCONFIGURED): "No task source is configured.",
     ("tasks", UNREADABLE): "The task list could not be read.",
     ("pulls", UNREADABLE): "The pull request list could not be read.",
-    ("workers", UNREADABLE): "The dispatched workers could not be read.",
+    ("workers", UNREADABLE): "The dispatched spores could not be read.",
     ("sessions", UNREADABLE): "Session state could not be read.",
 }
 NO_CLOCK = "The clock's LaunchAgent could not be found or read."

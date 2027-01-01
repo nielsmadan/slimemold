@@ -306,7 +306,7 @@ class OriginExchange[R](ABC):
                 self.reply("failed", exchange.failure, None)
                 if exchange.failure is not None
                 else self._waiting(
-                    "waiting for the completed original worker report"
+                    "waiting for the completed original spore report"
                     if exchange.delivered
                     else self._unconfirmed_waiting(exchange)
                 )
@@ -381,13 +381,13 @@ class OriginExchange[R](ABC):
                 when = f" at {observed}" if isinstance(observed, str) and observed else ""
                 return self.reply(
                     "busy",
-                    f"Worker is busy (reported {phase}{when}). "
-                    "If the worker is already idle, send it one message asking for a one-line reply "
-                    "to record a fresh Stop. Run the same command once the worker is idle.",
+                    f"Spore is busy (reported {phase}{when}). "
+                    "If the spore is already idle, send it one message asking for a one-line reply "
+                    "to record a fresh Stop. Run the same command once the spore is idle.",
                     None,
                 )
             if phase != "idle" and warn is not None:
-                warn("Continuing because HooklineSinker could not confirm the worker's activity.")
+                warn("Continuing because HooklineSinker could not confirm the spore's activity.")
             state = self._begin(original, retry)
         return self.stamped(self._advance(state), state.exchange.challenge)
 

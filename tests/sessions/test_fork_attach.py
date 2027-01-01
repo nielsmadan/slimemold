@@ -514,7 +514,7 @@ def test_the_notice_follows_the_role_and_says_who_is_at_the_terminal(orchard: Or
         'Your name towards other agents is "alder-fork-1".',
         "A person opened this fork and sits at this terminal. Ask them directly",
         "Rules for working unattended do not apply here.",
-        "Workers, reminders and messages of alder are not yours.",
+        "Spores, reminders and messages of alder are not yours.",
     ]
     places = [notice.find(text) for text in order]
     assert places == sorted(places)

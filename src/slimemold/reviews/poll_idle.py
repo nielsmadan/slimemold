@@ -280,7 +280,7 @@ def load(path: Path) -> Ledger:
                 raise ValueError
         return Ledger(pending, closed)
     except (ValueError, KeyError, TypeError, AttributeError):
-        raise ValueError(f"{NAME}: unreadable worker idle notices") from None
+        raise ValueError(f"{NAME}: unreadable spore idle notices") from None
 
 
 def save(path: Path, ledger: Ledger) -> None:

@@ -125,7 +125,7 @@ def until_time(text: str, now: float) -> int:
 def check_provider(name: str, fleet: Fleet, record: Record) -> None:
     if name not in fleet.providers and name not in record.out:
         raise ValueError(
-            f"no agent or worker profile uses {name!r}; those in use: {', '.join(fleet.providers)}"
+            f"no agent or spore profile uses {name!r}; those in use: {', '.join(fleet.providers)}"
         )
 
 
@@ -299,7 +299,7 @@ def profile_lines(profiles: Mapping[str, Engine], out: Collection[str], refusal:
     if not refused:
         return []
     left = ", ".join(usable) or "none"
-    return [f"New workers {refusal} on: {', '.join(refused)}. Profiles that can be used: {left}."]
+    return [f"New spores {refusal} on: {', '.join(refused)}. Profiles that can be used: {left}."]
 
 
 def change_line(change: Change, session: Session | None) -> str:

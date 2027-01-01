@@ -124,13 +124,13 @@ def lead_body(task: str, attempt_id: str, entry: Entry, problem: str | None) -> 
     if entry.prompt:
         return (
             f"{task} (attempt {attempt_id}) has been waiting at a permission prompt since "
-            f"{iso_utc(entry.silent_since)}. Answer or decline it in the worker's terminal."
+            f"{iso_utc(entry.silent_since)}. Answer or decline it in the spore's terminal."
         )
     if entry.agents:
         return (
             f"{task} (attempt {attempt_id}) reports a running subagent, but none of its subagents "
             f"has written anything since {iso_utc(entry.silent_since)}. One may be waiting at a "
-            "permission prompt or hang. Please look at the worker's terminal."
+            "permission prompt or hang. Please look at the spore's terminal."
         )
     text = (
         f"{task} (attempt {attempt_id}) has had no activity since {iso_utc(entry.silent_since)}. "

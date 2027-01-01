@@ -19,7 +19,7 @@ def add_parsers(
     commands: "argparse._SubParsersAction[argparse.ArgumentParser]", config_home: Path
 ) -> None:
     parser = commands.add_parser(
-        "models", help="show worker profile intelligence scores and task costs"
+        "models", help="show spore profile intelligence scores and task costs"
     )
     parser.add_argument(
         "--json", action="store_true", help="print one JSON document (not accepted by refresh)"

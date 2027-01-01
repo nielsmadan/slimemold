@@ -96,27 +96,27 @@ def invoke_spore(
     )
 
 
-WORKING = "HooklineSinker reports the worker's turn is still running"
-SUBAGENTS = "HooklineSinker reports the worker has subagents running"
+WORKING = "HooklineSinker reports the spore's turn is still running"
+SUBAGENTS = "HooklineSinker reports the spore has subagents running"
 CLAUDE_IDLE = (
-    "HooklineSinker reports the worker is idle; its host closes it after Claude's idle "
+    "HooklineSinker reports the spore is idle; its host closes it after Claude's idle "
     "notice, about 60 seconds after the last turn ended, and not while background tasks "
     "or scheduled wakeups are left"
 )
 PI_IDLE = (
-    "HooklineSinker reports the worker is idle and its adapter has not taken the request yet; "
+    "HooklineSinker reports the spore is idle and its adapter has not taken the request yet; "
     "retry the same command"
 )
 NO_RECORD = (
-    "HooklineSinker has no record of the worker's session, "
-    "and the worker's host cannot close without one"
+    "HooklineSinker has no record of the spore's session, "
+    "and the spore's host cannot close without one"
 )
 PROBLEMS = (
     "HooklineSinker's session report has problems, "
-    "and the worker's host cannot close until it is clean"
+    "and the spore's host cannot close until it is clean"
 )
 UNREADABLE = (
-    "HooklineSinker's session report cannot be read, and the worker's host cannot close without it"
+    "HooklineSinker's session report cannot be read, and the spore's host cannot close without it"
 )
 
 
@@ -279,11 +279,11 @@ def test_close_gap_returns_none_for_unknown_reference(tmp_path: Path) -> None:
 CLAUDE_WAIT_CASES: list[tuple[JSON, str]] = [
     (
         {"subagents": 0, "backgroundTasks": 1, "backgroundTaskIds": ["bgspfa35n"]},
-        "HooklineSinker reports the worker is idle; its host waits for 1 background task: bgspfa35n",
+        "HooklineSinker reports the spore is idle; its host waits for 1 background task: bgspfa35n",
     ),
     (
         {"subagents": 0, "scheduledWakeups": 1, "scheduledWakeupIds": ["cron-001"]},
-        "HooklineSinker reports the worker is idle; its host waits for 1 scheduled wakeup: cron-001",
+        "HooklineSinker reports the spore is idle; its host waits for 1 scheduled wakeup: cron-001",
     ),
     (
         {
@@ -294,17 +294,17 @@ CLAUDE_WAIT_CASES: list[tuple[JSON, str]] = [
             "scheduledWakeupIds": ["cron-1"],
         },
         (
-            "HooklineSinker reports the worker is idle; its host waits for 2 background tasks and "
+            "HooklineSinker reports the spore is idle; its host waits for 2 background tasks and "
             "1 scheduled wakeup: bg1, bg2, cron-1"
         ),
     ),
     (
         {"subagents": 0, "backgroundTasks": 2, "backgroundTaskIds": ["bg1"]},
-        "HooklineSinker reports the worker is idle; its host waits for 2 background tasks: bg1",
+        "HooklineSinker reports the spore is idle; its host waits for 2 background tasks: bg1",
     ),
     (
         {"subagents": 0, "backgroundTasks": 2},
-        "HooklineSinker reports the worker is idle; its host waits for 2 background tasks",
+        "HooklineSinker reports the spore is idle; its host waits for 2 background tasks",
     ),
     (
         {
@@ -312,7 +312,7 @@ CLAUDE_WAIT_CASES: list[tuple[JSON, str]] = [
             "backgroundTasks": 2,
             "backgroundTaskIds": ["bgspfa35n", "bad id with spaces", "secret\ncmd"],
         },
-        "HooklineSinker reports the worker is idle; its host waits for 2 background tasks: bgspfa35n",
+        "HooklineSinker reports the spore is idle; its host waits for 2 background tasks: bgspfa35n",
     ),
     (
         {
@@ -323,7 +323,7 @@ CLAUDE_WAIT_CASES: list[tuple[JSON, str]] = [
             "scheduledWakeupIds": [f"cr{i}" for i in range(5)],
         },
         (
-            "HooklineSinker reports the worker is idle; its host waits for 8 background tasks and "
+            "HooklineSinker reports the spore is idle; its host waits for 8 background tasks and "
             "5 scheduled wakeups: bg0, bg1, bg2, bg3, bg4, bg5, bg6, bg7, cr0, cr1"
         ),
     ),

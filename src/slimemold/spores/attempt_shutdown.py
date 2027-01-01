@@ -80,7 +80,7 @@ def _submit_opencode_close(  # noqa: PLR0913
     def claim() -> str | None:
         nonlocal claimed
         if caller() != target.lead:
-            return "the calling lead changed before closing the worker"
+            return "the calling lead changed before closing the spore"
         with transaction(directory, initialize=False, timeout=0.5) as db:
             if (
                 attempt_opencode.stored(db, target.attempt_id) != target.start
@@ -97,7 +97,7 @@ def _submit_opencode_close(  # noqa: PLR0913
             if changed == 1:
                 claimed = True
                 return None
-            return "another controller is already closing this worker"
+            return "another controller is already closing this spore"
 
     outcome = opencode_control.request_quit(
         target.start,
@@ -487,7 +487,7 @@ def session_gap(row: JSON, harness: str) -> str | None:
         return None
     phase = row.get("phase")
     if phase == "working":
-        return "HooklineSinker reports the worker's turn is still running"
+        return "HooklineSinker reports the spore's turn is still running"
     activity = row.get("activity")
     if (
         phase != "idle"
@@ -497,20 +497,20 @@ def session_gap(row: JSON, harness: str) -> str | None:
     ):
         return None
     if subagents > 0:
-        return "HooklineSinker reports the worker has subagents running"
+        return "HooklineSinker reports the spore has subagents running"
     if harness == "claude":
         detail = _claude_wait_detail(activity)
         return (
-            f"HooklineSinker reports the worker is idle; its host {detail}"
+            f"HooklineSinker reports the spore is idle; its host {detail}"
             if detail is not None
             else (
-                "HooklineSinker reports the worker is idle; its host closes it after Claude's idle "
+                "HooklineSinker reports the spore is idle; its host closes it after Claude's idle "
                 "notice, about 60 seconds after the last turn ended, and not while background tasks "
                 "or scheduled wakeups are left"
             )
         )
     return (
-        "HooklineSinker reports the worker is idle and its adapter has not taken the request yet; "
+        "HooklineSinker reports the spore is idle and its adapter has not taken the request yet; "
         "retry the same command"
     )
 
@@ -521,21 +521,21 @@ def report_gap(report: JSON, session: str, harness: str = "codex") -> str | None
             None
             if harness == "pi"
             else "HooklineSinker's session report has problems, "
-            "and the worker's host cannot close until it is clean"
+            "and the spore's host cannot close until it is clean"
         )
     matches = [row for row in local_rows(report, harness) if row["session"]["id"] == session]
     if not matches:
         return (
             None
             if harness == "pi"
-            else "HooklineSinker has no record of the worker's session, "
-            "and the worker's host cannot close without one"
+            else "HooklineSinker has no record of the spore's session, "
+            "and the spore's host cannot close without one"
         )
     return session_gap(matches[0], harness)
 
 
 SUBMITTING_GAP = (
-    "a quit may already have been sent; if the worker stays open, exit it manually and retry"
+    "a quit may already have been sent; if the spore stays open, exit it manually and retry"
 )
 
 
@@ -630,5 +630,5 @@ def close_gap(directory: Path, reference: str, env: Mapping[str, str]) -> str | 
             None
             if harness == "pi"
             else "HooklineSinker's session report cannot be read, "
-            "and the worker's host cannot close without it"
+            "and the spore's host cannot close without it"
         )

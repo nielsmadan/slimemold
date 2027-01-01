@@ -115,7 +115,7 @@ class ClaimController(attempt_origin_exchange.OriginExchange[Result]):
     def succeeded(self, state: State) -> Result:
         return Result(
             "claimed",
-            "original worker claim verified with GitHub and recorded",
+            "original spore claim verified with GitHub and recorded",
             decode_report(state.report) if state.report else None,
         )
 

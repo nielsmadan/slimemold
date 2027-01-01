@@ -355,7 +355,7 @@ def _submit_opencode_quit(  # noqa: PLR0913
     def claim() -> str | None:
         nonlocal claimed
         if caller() != target.lead:
-            return "the calling lead changed before retiring the worker"
+            return "the calling lead changed before retiring the spore"
         with transaction(directory, initialize=False, timeout=0.5) as db:
             if _opencode_target(db, target.attempt, target.lead) != target:
                 return "the OpenCode retirement target changed; retry"
@@ -369,7 +369,7 @@ def _submit_opencode_quit(  # noqa: PLR0913
             if changed == 1:
                 claimed = True
                 return None
-            return "another controller is already retiring this worker"
+            return "another controller is already retiring this spore"
 
     def busy() -> str | None:
         if target.is_failed or target.session is None:

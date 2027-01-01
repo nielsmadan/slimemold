@@ -1041,7 +1041,7 @@ def test_a_pull_request_list_with_no_repository_ever_read_is_unreadable(
 
 def unreadable_workers(document: dict[str, Any]) -> None:
     assert document["sources"]["workers"] == {"status": "unreadable", "read_at": None}
-    assert "The dispatched workers could not be read." in document["warnings"]
+    assert "The dispatched spores could not be read." in document["warnings"]
     lead = owners(document)["lead"]
     assert (lead["workers"], lead["counts"]["workers"]) == ([], None)
 
@@ -1067,7 +1067,7 @@ def test_workers_are_unreadable_without_a_process_table(
     document = fleet.run(capsys)
 
     unreadable_workers(document)
-    assert document["warnings"] == ["The dispatched workers could not be read."]
+    assert document["warnings"] == ["The dispatched spores could not be read."]
 
 
 def test_a_request_that_was_never_started_is_no_worker(

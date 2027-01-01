@@ -107,8 +107,8 @@ def add_poll(
     actions = pr.add_subparsers(dest="pr_command", required=True)
     claim = actions.add_parser(
         "claim",
-        help="record a pull request as the calling agent's, or as the calling dispatched "
-        "worker's in a repository that has a lead",
+        help="record a pull request as the calling agent's, or as the calling "
+        "spore's in a repository that has a lead",
     )
     park = actions.add_parser(
         "park", help="say why a pull request of the calling agent waits, so it is not called stale"
@@ -151,14 +151,12 @@ def run_claim(args: argparse.Namespace) -> int:
                 )
                 print(
                     f"slimemold pr claim: {flags} cannot be used for {slug} because it has a lead "
-                    "and worker claims use the installed clock config and state",
+                    "and spore claims use the installed clock config and state",
                     file=sys.stderr,
                 )
                 return 2
             owned = f"slimemold pr claim: pull requests in {slug} belong to {lead}"
-            return _spores.claim_for_attempt(
-                args.url, f"{owned}; only a dispatched worker can claim one"
-            )
+            return _spores.claim_for_attempt(args.url, f"{owned}; only a spore can claim one")
         agent = _common.calling_agent()
         with pull_claims.locked(directory):
             held = pull_claims.load(directory / pull_claims.NAME)
@@ -190,7 +188,7 @@ def parking_agent(settings: PollSettings, repo: PollRepo, number: int, state: Pa
     holder = repo.lead or claimant(settings, repo, number, state)
     rule = (
         f"only {holder}, the agent of {repo.slug}#{number}, may park or unpark it, "
-        f"and a dispatched worker asks {holder}"
+        f"and a spore asks {holder}"
     )
     try:
         agent = _common.calling_agent()
