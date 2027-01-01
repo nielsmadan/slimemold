@@ -116,6 +116,36 @@ def test_an_agent_reassigned_while_away_uses_a_provider_with_room() -> None:
     assert move(agents, {"north": 3, "east": 0, "west": 0}, {"ash": "east"}) == {"ash": "east"}
 
 
+@pytest.mark.parametrize("candidate", [0, 1, 2])
+def test_a_new_place_must_be_above_leave(candidate: float) -> None:
+    room = {"north": 0, "east": candidate, "west": 3}
+    assert move(seats("north", "ash"), room, {}, Move(leave=2)) == {"ash": "west"}
+
+
+@pytest.mark.parametrize("current", [0, 1, 2])
+def test_an_away_agent_leaves_a_place_at_or_below_leave(current: float) -> None:
+    room = {"north": 0, "east": current, "west": 3}
+    assert move(seats("north", "ash"), room, {"ash": "east"}, Move(leave=2)) == {"ash": "west"}
+
+
+def test_an_away_agent_stays_when_no_place_is_above_leave() -> None:
+    room = {"north": 0, "east": 1, "west": 2}
+    assert move(seats("north", "ash"), room, {"ash": "east"}, Move(leave=2)) == {"ash": "east"}
+
+
+@pytest.mark.parametrize("leave", [0, -2])
+@pytest.mark.parametrize("unavailable", [0, -1])
+def test_nonpositive_leave_still_requires_positive_room(leave: float, unavailable: float) -> None:
+    room = {"north": -2, "east": unavailable, "west": 0.1}
+    assert move(seats("north", "ash"), room, {}, Move(leave=leave)) == {"ash": "west"}
+    assert move(seats("north", "ash"), room, {"ash": "east"}, Move(leave=leave)) == {"ash": "west"}
+
+
+def test_an_away_agent_stays_above_leave() -> None:
+    room = {"north": 0, "east": 2.1, "west": 10}
+    assert move(seats("north", "ash"), room, {"ash": "east"}, Move(leave=2)) == {"ash": "east"}
+
+
 def test_an_agent_away_below_back_cannot_take_a_place_on_its_own_provider() -> None:
     agents = [*seats("north", "ash"), *seats("east", "birch")]
     room = {"north": 0, "east": 4, "west": 1}
