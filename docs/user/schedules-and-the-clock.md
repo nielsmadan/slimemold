@@ -283,8 +283,12 @@ when a member is missing, and `sync --rules-commit` refuses to install a list th
 (`recipients.toml: seed-clerk missing but in [nudge] members of the sync config; take it out of
 members first`).
 
-Note that the message text sent by `nudge` is built in and literally says `"every steward"` and
-`group:stewards` regardless of your agents' names. `group:stewards` does not need to exist.
+The default message asks the idle members to look for open work and stop without replying if
+there is none. Set `message` in `[nudge]` to use your own text. The literal `{minutes}` is
+replaced with `idle_minutes`; all other braces stay unchanged. A member missing from the installed
+recipient list, or from `clock_recipients` when there is no installed list, appears in the
+interactive preview's `reason`; interactive runs send nothing until the list is fixed. With
+neither list, interactive runs do not check recipients.
 
 Preview and apply the nudge check:
 
@@ -641,13 +645,14 @@ emits `status: "busy"` (exit `0`) or `status: "overdue"` (exit `1`).
 | `members` | required | Non-empty list of distinct agent names (all must be on `recipients.toml` if installed) |
 | `idle_minutes` | `15` | Positive integer; minutes all members must be idle before nudging |
 | `max_backoff_minutes` | `240` | Positive integer, at least `idle_minutes`; ceiling for doubling backoff |
+| `message` | Neutral built-in text | Non-empty text of at most 2,000 characters; `{minutes}` is replaced by `idle_minutes` |
 
 | `status` | Meaning |
 | --- | --- |
 | `disabled` | No `[nudge]` table in `config.toml` |
 | `restart-window` | A member's restart slot is in its window or recovery time |
 | `busy` | At least one member is `working` |
-| `waiting` | Idle time or backoff interval has not elapsed yet |
+| `waiting` | Idle time or backoff interval has not elapsed yet, or a member is missing from the interactive recipient list (`reason`) |
 | `attached` | Every eligible member has an attached terminal client |
 | `provider-out` | No member left after skipping provider-held (and attached) members |
 | `sent` | Target chosen (preview) or Callboard DM succeeded (`apply: true`) |

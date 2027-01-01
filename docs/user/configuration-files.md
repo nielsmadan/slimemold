@@ -131,7 +131,7 @@ commands included.
 | `schedule_file` | no | Path where `sync` writes `jobs.schedule` (JSONL). |
 | `clock_recipients` | no | List of valid agent names the clock may message when `recipients.toml` is absent. Ignored (with a warning) when `recipients.toml` is installed. |
 | `[homes]` | no | Map from agent program (`claude`, `codex`, `pi`, `antigravity`) to its config directory path. Required for every agent program used by a synced agent. |
-| `[nudge]` | no | Keys: `members`, `idle_minutes`, `max_backoff_minutes`. See [Schedules and the clock](schedules-and-the-clock.md#nudge-keys-and-nudge-event-statuses). |
+| `[nudge]` | no | Keys: `members`, `idle_minutes`, `max_backoff_minutes`, `message`. See [Schedules and the clock](schedules-and-the-clock.md#nudge-keys-and-nudge-event-statuses). |
 | `[antigravity_spore]` | no | Enables [Antigravity workers](../origin-handoff.md#configured-startup). Defaults to `[homes].antigravity`, the runtime Python and `agy` on the launch PATH. Optional pins are `home`, `bootstrap_python`, `python_image`, `native_entry`, `native_image` and `launcher_source`. |
 | `[fork]` | no | Fork helper paths: optional `ringleader`, `verified`. |
 

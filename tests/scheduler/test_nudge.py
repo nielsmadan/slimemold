@@ -21,6 +21,7 @@ from slimemold.scheduler.nudge import (
     State,
     decide,
     members_from,
+    message,
     parse_nudge,
     restart_near,
     trigger_id,
@@ -252,6 +253,30 @@ def test_reads_nudge_settings_with_defaults() -> None:
     assert parse_nudge({"members": ["enki", "lu-ban"]}) == NudgeSettings(("enki", "lu-ban"))
 
 
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("Wait {minutes} minutes; {other} stays.", "Wait 15 minutes; {other} stays."),
+        ("Look for work.", "Look for work."),
+    ],
+)
+def test_custom_message(text: str, expected: str) -> None:
+    assert message(parse_nudge({"members": ["gardener"], "message": text})) == expected
+
+
+def test_default_message() -> None:
+    assert message(parse_nudge({"members": ["gardener"]})) == (
+        "Nudge from the clock: all members have been idle for 15 minutes. "
+        "Please look for open work; if there is none, stop without replying."
+    )
+
+
+@pytest.mark.parametrize("text", ["", "   ", "x" * 2001, 42])
+def test_invalid_message(text: object) -> None:
+    with pytest.raises(ValueError, match=r"nudge\.message"):
+        parse_nudge({"members": ["gardener"], "message": text})
+
+
 def executable(path: Path, body: str) -> None:
     path.write_text(body)
     path.chmod(path.stat().st_mode | stat.S_IXUSR)
@@ -302,6 +327,16 @@ def test_nudge_sends_one_dm_and_remembers_it(
     assert len((tmp_path / "sent").read_text().splitlines()) == 1
     waiting = read(state / NAME).records[-2].entry
     assert (waiting.body["status"], waiting.trigger_id) == ("waiting", None)
+
+
+def test_custom_message_is_sent(
+    board: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    with board.open("a") as config:
+        config.write('message = "Idle {minutes}: {other}"\n')
+    assert main(["nudge", "--config", str(board), "--state-dir", str(tmp_path), "--apply"]) == 0
+    assert json.loads(capsys.readouterr().out)["status"] == "sent"
+    assert (tmp_path / "sent").read_text().strip() == "dm enki Idle 15: {other} --json"
 
 
 def attached_board(tmp_path: Path, first: str, second: str = "0") -> None:
@@ -401,6 +436,29 @@ def test_nudge_preview_sends_nothing(
         "apply": False,
     }
     assert not (tmp_path / "sent").exists()
+
+
+@pytest.mark.parametrize("apply", [False, True])
+def test_missing_recipient_is_reported_without_sending(
+    board: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str], apply: bool
+) -> None:
+    (tmp_path / "recipients.toml").write_text('clock_recipients = ["gardener"]\n')
+    args = ["nudge", "--config", str(board), "--state-dir", str(tmp_path / "state")]
+    assert main(args + (["--apply"] if apply else [])) == 0
+    output = capsys.readouterr().out
+    event = json.loads(output)
+    assert event["status"] == "waiting"
+    assert event["reason"] == "missing from the recipient list but in [nudge] members: enki, brigid"
+    assert "brigid" in output
+    assert not (tmp_path / "sent").exists()
+
+
+def test_preview_checks_sync_recipients_without_installed_list(
+    board: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    board.write_text('clock_recipients = ["enki"]\n' + board.read_text())
+    assert main(["nudge", "--config", str(board), "--state-dir", str(tmp_path)]) == 0
+    assert "brigid" in json.loads(capsys.readouterr().out)["reason"]
 
 
 def test_nudge_is_off_without_a_nudge_table(
