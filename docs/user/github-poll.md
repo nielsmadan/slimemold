@@ -340,6 +340,7 @@ Top-level keys:
 | `review` | when any repo uses `review = "steward"` | GitHub login agents review as |
 | `maintainer` | yes | GitHub login whose review protected changes wait for |
 | `alerts_room` | yes | Room name for alerts sent to `maintainer` |
+| `maintainer_notices` | no | Boolean (default `true`); set `false` to stop sending `maintainer` notices to `alerts_room` while still remembering handled PRs (older builds refuse `poll.toml` as an unknown key on rollback) |
 | `commit_emails` | no | Non-empty list of distinct expected Git commit e-mails (case-insensitive) |
 | `[reviewers]` | when any repo uses `review = "steward"` | Table mapping each agent name to other agents allowed to review its PRs (cannot be empty or include itself) |
 

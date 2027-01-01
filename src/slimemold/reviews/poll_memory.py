@@ -145,7 +145,7 @@ def verdict(
     if notice.kind == "unreachable":
         return YES if outage_since is not None and str(outage_since) == notice.mark else GONE
     repo = next((repo for repo in settings.repos if repo.slug == notice.repo), None)
-    if repo is None:
+    if repo is None or (notice.kind == "maintainer" and not settings.maintainer_notices):
         return GONE
     claimant = claims.get(repo.slug, {}).get(notice.number or 0)
     if not routed(repo, as_event(notice), claimant):
@@ -369,7 +369,11 @@ def advance(  # noqa: PLR0913
     dropped = [n for n in (*found[GONE], *found[MOVED]) if n not in written]
     done.lines.extend(withdrawn(notice) for notice in dropped)
     for notice in dropped:
-        if notice in found[GONE] and notice.repo in done.repos:
+        if (
+            notice in found[GONE]
+            and notice.repo in done.repos
+            and not (notice.kind == "maintainer" and not settings.maintainer_notices)
+        ):
             done.repos[notice.repo] = forgotten(done.repos[notice.repo], as_event(notice))
     pending, ready = (*found[YES], *found[WAIT], *written), found[YES]
     pending = tuple(n for n in waiting if n in pending and n.kind != "commit-identity")
