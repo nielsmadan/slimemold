@@ -683,7 +683,10 @@ INVALID = {
     ),
     "tasks.toml": (TASKS.replace(b'area_field = "area"\n', b""), task_list.EXPECTED),
     "updates.toml": (b"bots = []\n", "bots: expected at least one login"),
-    "usage.toml": (b'at = "06:00"\n', "usage config requires [roots]"),
+    "usage.toml": (
+        b'at = "06:00"\n[roots]\ncodex = ["relative"]\n',
+        "root must be an absolute path without '..'",
+    ),
     waiting.CONFIG: (
         b'maintainer_names = [""]\n',
         "maintainer_names holds something that is not a name",
@@ -1101,6 +1104,14 @@ def test_first_work_install_interrupted_before_final_switch_is_not_dangling(
     assert work.settings(link) is not None
     assert full.pin(revision) == 0
     assert link.read_bytes() == WORK
+
+
+def test_usage_rule_uses_installed_homes_during_validation_and_after_sync(full: Checkout) -> None:
+    revision = publish(full, {usage_config.CONFIG: b'at = "06:00"\n'})
+    assert full.pin(revision) == 0
+    settings = usage_config.load_settings(full.config.with_name(usage_config.CONFIG))
+    assert settings is not None
+    assert settings.roots == {"codex": (full.config.parent / "home",)}
 
 
 def test_first_usage_install_interrupted_before_final_switch_is_not_dangling(
