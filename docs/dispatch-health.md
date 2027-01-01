@@ -30,12 +30,26 @@ changing that projection or making the attempt eligible for workload cleanup thr
 finished-dispatch evidence.
 
 Each row also carries `lead`, the agent that dispatched the task, and `pulls`, the pull requests
-the attempt claimed with `spore claim`, as `{"repo": "owner/widgets", "number": 12}` with the
+the attempt currently holds from `attempt_pulls` (claimed with `spore claim` or transferred from a
+retired or dropped attempt), as `{"repo": "owner/widgets", "number": 12}` with the
 repository in lower case, ordered by repository and number. `pulls` is empty before the first claim,
-and a finished or dropped attempt keeps its claims. They say who holds a pull request, not whether
-that session still runs. A claim with an invalid repository or number, or one whose attempt is
-missing, makes the whole snapshot unavailable. `dropped` is true once the lead recorded a drop for
-the attempt, which the `state` does not show before the attempt finishes.
+and a dropped or finished (without a drop) attempt keeps its claims until a successor attempt
+takes over an eligible claim. They say who currently holds a pull request, not whether that session
+still runs. A claim with an invalid repository or number, or one whose attempt is missing, makes the
+whole snapshot unavailable. `dropped` is true once the lead recorded a drop for the attempt, which
+the `state` does not show before the attempt finishes.
+
+When a pull request claim transfers from an eligible attempt (retired, even while still running, or
+dropped without acceptance) to a successor, the writer deletes the previous row from `attempt_pulls`,
+inserts the successor's row (so existing `BEFORE INSERT` acceptance and retirement triggers continue
+to run), and appends a history row to the additive `STRICT` table `attempt_pull_transfers` (`id`,
+`repo`, `number`, `from_attempt_id`, `to_attempt_id`, `transferred_at`, supporting chained
+transfers). Active routing in
+`attempt_snapshot`, `spore_list`, `accept_merges`, and `poll_worker` reads only `attempt_pulls`,
+keeping transfer history separate. On rollback to a previous build, `user_version` stays `1`, the
+previous build sees the current holder in `attempt_pulls`, and prior drop, finish, and acceptance
+records remain readable (while the superseded holder's earlier claim is no longer shown under the
+single-holder key).
 
 The `start` field is null until a launcher records its intent. It then contains `agent`, `harness`,
 the stored `token`, and `roots` keyed by launcher role. Each recorded root gives the launcher PID

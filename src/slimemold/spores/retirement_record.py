@@ -47,8 +47,11 @@ def source(db: sqlite3.Connection) -> str | None:
     return "(" + " UNION ALL ".join(parts) + ")" if parts else None
 
 
-def requested(db: sqlite3.Connection, attempt: str) -> bool:
-    for table in ("attempt_failed_start_retirements", ORIGIN_TABLE, OPENCODE_TABLE):
+def _requested(db: sqlite3.Connection, attempt: str, *, include_failed: bool) -> bool:
+    tables = (
+        ("attempt_failed_start_retirements", ORIGIN_TABLE) if include_failed else (ORIGIN_TABLE,)
+    )
+    for table in tables:
         if (
             table_exists(db, table)
             and db.execute(
@@ -56,6 +59,14 @@ def requested(db: sqlite3.Connection, attempt: str) -> bool:
                 (attempt,),
             ).fetchone()
         ):
+            return True
+    if table_exists(db, OPENCODE_TABLE):
+        query = (
+            f"SELECT 1 FROM {OPENCODE_TABLE} WHERE attempt_id=?"  # noqa: S608
+            if include_failed
+            else f"SELECT 1 FROM {OPENCODE_TABLE} WHERE attempt_id=? AND failed=0"  # noqa: S608
+        )
+        if db.execute(query, (attempt,)).fetchone():
             return True
     records = source(db)
     return (
@@ -66,6 +77,14 @@ def requested(db: sqlite3.Connection, attempt: str) -> bool:
         ).fetchone()
         is not None
     )
+
+
+def requested(db: sqlite3.Connection, attempt: str) -> bool:
+    return _requested(db, attempt, include_failed=True)
+
+
+def requested_non_failed(db: sqlite3.Connection, attempt: str) -> bool:
+    return _requested(db, attempt, include_failed=False)
 
 
 def require_not_retired(db: sqlite3.Connection, attempt: str) -> None:

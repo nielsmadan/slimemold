@@ -96,7 +96,7 @@ class ClaimController(attempt_origin_exchange.OriginExchange[Result]):
         attempt = original.task.attempt_id
         return (
             "Claim check. Name every open or merged pull request "
-            "you opened for this task. Do not call tools in this reply. "
+            "for this task (opened or taken over by this attempt). Do not call tools in this reply. "
             f"Return one plain-text line: CLAIM_REPORT {attempt} {challenge} "
             "followed by a space and a JSON object with one field, pulls, holding an array of "
             "the full URL of each pull request."

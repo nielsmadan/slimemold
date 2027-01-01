@@ -697,13 +697,35 @@ Keep the store and use a new task key for any replacement worker.
   task's project in `poll.toml`, and duplicate repository names across owners are rejected.
 - If GitHub has no such pull request, the command fails with
   `GitHub found no pull request owner/repo#N`.
-- Repeating an identical claim prints `already-claimed`. Another attempt's claim is refused, and no
-  new claim is accepted after `finish` or `drop`.
+- Repeating an identical claim prints `already-claimed`. No new claim is accepted after `finish`,
+  `drop` or `retire`.
+- A successor attempt can take over a pull request held by an earlier attempt when the earlier holder
+  has no acceptance (across ordinary, OpenCode and Antigravity acceptance tables), has no
+  non-dropped or conflicting finish record, and either has a non-failed retirement request
+  (failed-start retirements, including OpenCode `failed=1`, do not count) or has a drop decision
+  (either before finishing or after a verified dropped finish matching that decision). An active or
+  silently exited holder without a retirement or drop is refused, naming the attempt ID and the
+  retire-or-drop remedy.
+- For a transferred pull request, GitHub still checks author (and `OPEN` or `MERGED` state when
+  checked), while skipping the successor's start-time check because the earlier holder already
+  established it. Fresh pull requests in the same Antigravity claim report still have to pass the
+  successor's start-time check.
+- On a repository with a `lead`, the successor must belong to the current `lead` in `poll.toml`
+  (even if the earlier holder was dispatched under a previous lead). On a shared repository (where
+  `owners` is set and `lead` is not), takeover is allowed when `claims.json` has no holder or holds
+  the successor's lead, and refused if another agent holds it.
+- Each transfer replaces the row in `attempt_pulls` by deleting and re-inserting it (so existing
+  acceptance and retirement triggers still apply to the successor) and appends a record to the
+  additive `attempt_pull_transfers` table, leaving `user_version` at `1`. Active snapshots, lists,
+  merge acceptance and poll routing read only `attempt_pulls`. On rollback, an earlier build sees
+  the successor in `attempt_pulls` and reads prior drop, finish and acceptance records normally
+  (without displaying the earlier superseded claim under the single-holder key).
 - For shared repositories (where `owners` is set in `poll.toml` and `lead` is not), `spore claim`
   also records the dispatching lead in `claims.json`. If interrupted, the worker can retry or the
   lead can run `slimemold pr claim <url>` (using both `--config` and `--state-dir` to write
-  `claims.json`). On a repository with a `lead`, `slimemold pr claim` refuses the lead and lets only
-  a dispatched worker claim the pull request.
+  `claims.json`), which also allows claiming after a transferable retired or dropped attempt. On a
+  repository with a `lead`, `slimemold pr claim` refuses the lead and lets only a dispatched worker
+  claim the pull request.
 - There is no command to unclaim a pull request. Manual repair on a shared repository must update
   both `dispatch.sqlite3` and `claims.json`.
 - For Antigravity workers, the lead runs `slimemold spore claim --attempt ATTEMPT`. When it reports

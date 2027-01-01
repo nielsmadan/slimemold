@@ -1133,6 +1133,78 @@ def test_claim_refused_after_drop_finish_and_retire_and_no_terminal_failed_retir
     assert retired.exited_at is not None
 
 
+def test_opencode_transfer_allows_live_retirement_and_refuses_failed_retirement(
+    oc_pair: tuple[OpenCodeWorker, OpenCodeWorker, dict[int, Process], dict[int, int]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    first, second, table, _ = oc_pair
+    first.start_ready()
+    second.start_ready()
+    monkeypatch.setattr(attempt_pulls, "verify_github", lambda *_, **__: "OPEN")
+    monkeypatch.setattr(
+        accept_merges,
+        "observe_merged",
+        lambda task, required, _s: attempt_finish.PullRequests(
+            frozenset(required), dict.fromkeys(required, MERGE_SHA)
+        ),
+    )
+    monkeypatch.setenv("OPENCODE_SESSION_ID", first.sid)
+    table[os.getpid()] = Process(first.server_pid, STAMP, "slimemold")
+    attempt_pulls.claim_pull(first.directory, ("owner/widgets", 12), POLL_SETTINGS, first.call)
+
+    with transaction(first.directory, initialize=False) as db:
+        db.execute(attempt_opencode.RETIREMENTS_SCHEMA)
+        db.execute(
+            "INSERT INTO attempt_opencode_retirements "
+            "(attempt_id, receipt, session, failed, launch, requested_at) "
+            "VALUES (?, ?, NULL, 1, '[]', 1700000000)",
+            (first.attempt, "1" * 32),
+        )
+    monkeypatch.setenv("OPENCODE_SESSION_ID", second.sid)
+    table[os.getpid()] = Process(second.server_pid, STAMP, "slimemold")
+    with pytest.raises(ValueError, match=f"retire or drop attempt {first.attempt} first"):
+        attempt_pulls.claim_pull(first.directory, ("owner/widgets", 12), POLL_SETTINGS, second.call)
+
+    with transaction(first.directory, initialize=False) as db:
+        db.execute(
+            "UPDATE attempt_opencode_retirements SET failed=0, session=? WHERE attempt_id=?",
+            (first.sid, first.attempt),
+        )
+        db.execute(attempt_opencode.ACCEPTANCES_SCHEMA)
+        db.execute(
+            "INSERT INTO attempt_opencode_acceptances VALUES (?, 'lead', 1700000000, 'merged', '{}')",
+            (first.attempt,),
+        )
+    with pytest.raises(ValueError, match="already accepted and cannot be transferred"):
+        attempt_pulls.claim_pull(first.directory, ("owner/widgets", 12), POLL_SETTINGS, second.call)
+
+    with transaction(first.directory, initialize=False) as db:
+        db.execute("DELETE FROM attempt_opencode_acceptances WHERE attempt_id=?", (first.attempt,))
+    task, created = attempt_pulls.claim_pull(
+        first.directory, ("owner/widgets", 12), POLL_SETTINGS, second.call
+    )
+    assert (task.attempt_id, created) == (second.attempt, True)
+
+    config = first.directory / "poll.toml"
+    config.write_text(
+        'dev = "dev-bot"\nmaintainer = "maint"\nalerts_room = "alerts"\n'
+        '[repo."owner/widgets"]\nlead = "lead"\nreview = "author"\n'
+    )
+    assert (
+        accept_merges.accept_merges(
+            first.directory, second.attempt, [PR_URL], lambda: "lead", config
+        )
+        > 0
+    )
+    receipt = attempt_finish.finish_attempt(
+        first.directory,
+        attempt_finish.FinishReport("merged", "done", {PR_URL: MERGE_SHA}),
+        second.call,
+        attempt_finish.StoredObservation(attempt_accept.observe_merged_acceptance),
+    )
+    assert receipt
+
+
 def test_cleanup_socket_requires_private_directory(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
