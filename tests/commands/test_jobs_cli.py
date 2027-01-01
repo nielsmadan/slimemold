@@ -20,7 +20,7 @@ from slimemold.config import clock_install, service_policy
 from slimemold.jobs import force_end, runner, store
 from slimemold.jobs.definitions import JobDefinition
 from slimemold.jobs.runner import RunnerConfig
-from slimemold.jobs.store import JobBusyError, JobRun, ScheduleState
+from slimemold.jobs.store import JobBusyError, JobRun, ScheduleState, TriggerState
 from slimemold.runtime import store as history_store
 from slimemold.runtime.self_exit import Process
 from slimemold.spores import dispatch, spore_levels
@@ -246,6 +246,38 @@ def test_job_list_does_not_create_db_and_reports_valid_and_bad_jobs(
     assert "broken" in table
     assert "error" in table
     assert not db_file.exists()
+
+
+def test_job_list_reports_trigger_error_until_the_check_recovers(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    config_path, state_dir, agents_dir, _ = _setup_fleet(tmp_path)
+    _write_job(agents_dir, "watcher", trigger_every=1, cron="0 9 * * *")
+    args = ["job", "list", "--config", str(config_path), "--state-dir", str(state_dir)]
+    with store.job_transaction(state_dir, initialize=True) as db:
+        store.save_trigger_state(db, TriggerState("watcher", NOW, "source down", NOW))
+
+    assert main(args) == 0
+    table = capsys.readouterr().out
+    assert table.splitlines()[1].split()[:3] == ["watcher", "trigger-error", "cron"]
+    assert "source down" in table
+    assert main([*args, "--json"]) == 0
+    listed = json.loads(capsys.readouterr().out)["jobs"][0]
+    assert listed["status"] == "trigger-error"
+    assert listed["trigger_error"] == "source down"
+    assert listed["cron"] == "0 9 * * *"
+
+    with store.job_transaction(state_dir, initialize=False) as db:
+        store.save_trigger_state(db, TriggerState("watcher", NOW + 60, None, None))
+
+    assert main(args) == 0
+    table = capsys.readouterr().out
+    assert table.splitlines()[1].split()[:3] == ["watcher", "ok", "cron"]
+    assert "mid / widgets" in table
+    assert main([*args, "--json"]) == 0
+    listed = json.loads(capsys.readouterr().out)["jobs"][0]
+    assert listed["status"] == "ok"
+    assert "trigger_error" not in listed
 
 
 def test_job_list_and_show_job_runs_and_limit(

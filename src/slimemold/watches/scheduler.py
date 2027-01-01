@@ -45,7 +45,6 @@ def format_notice(watch: Watch, verdict: str, detail: str) -> str:
             f"Target: {target_desc}",
             f"Outcome: {verdict}",
             f"Detail: {detail}",
-            f"Key: {watch.delivery_key}",
         ]
     )
 
@@ -397,7 +396,7 @@ def _handle_delivery_state(  # noqa: PLR0913
         with store.write_transaction(ctx.state_dir) as db:
             store.advance_delivery_attempt(
                 db,
-                watch.watch_id,
+                reserved,
                 now=now_int,
                 next_due=now_int + next_delay,
                 error="Bellhop delivery failed",
@@ -435,7 +434,7 @@ def _send_with_receipt(
 ) -> dict[str, object]:
     next_due = reserved.next_delivery_at or now_int + ctx.watch_settings.retry_delay_seconds
     try:
-        raw_reply = _exchange_bellhop(ctx.services, watch, timeout)
+        raw_reply = _exchange_bellhop(ctx.services, reserved, timeout)
         msg_id, state, detail = _verify_receipt(
             raw_reply,
             watch,
