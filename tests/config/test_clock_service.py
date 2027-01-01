@@ -805,7 +805,9 @@ def test_write_plist_writes_atomically_with_0644_and_refuses_symlinks(tmp_path: 
     assert list(target.parent.iterdir()) == [target]
 
     updated = b"<plist>v2</plist>"
+    original = target.stat()
     write_plist(target, updated)
+    assert target.stat().st_ino != original.st_ino
     assert target.read_bytes() == updated
     assert list(target.parent.iterdir()) == [target]
 
@@ -818,6 +820,72 @@ def test_write_plist_writes_atomically_with_0644_and_refuses_symlinks(tmp_path: 
     directory.mkdir()
     with pytest.raises(ValueError, match="refusing to replace non-file"):
         write_plist(directory, updated)
+
+
+def test_write_plist_replaces_identical_file_with_wrong_mode(tmp_path: Path) -> None:
+    target = tmp_path / "clock.plist"
+    write_plist(target, b"plist")
+    target.chmod(0o600)
+    original = target.stat()
+
+    write_plist(target, b"plist")
+
+    assert target.stat().st_ino != original.st_ino
+    assert stat.S_IMODE(target.stat().st_mode) == 0o644
+
+
+def test_write_plist_breaks_hard_link_to_identical_file(tmp_path: Path) -> None:
+    target = tmp_path / "clock.plist"
+    write_plist(target, b"plist")
+    other = tmp_path / "other.plist"
+    other.hardlink_to(target)
+
+    write_plist(target, b"plist")
+
+    assert target.stat().st_nlink == 1
+    assert other.read_bytes() == b"plist"
+
+
+def test_write_plist_replaces_identical_file_owned_by_another_user(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    target = tmp_path / "clock.plist"
+    write_plist(target, b"plist")
+    original = target.stat()
+    monkeypatch.setattr(os, "geteuid", lambda: original.st_uid + 1)
+
+    write_plist(target, b"plist")
+
+    assert target.stat().st_ino != original.st_ino
+
+
+def test_write_plist_checks_path_after_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    target = tmp_path / "clock.plist"
+    write_plist(target, b"plist")
+    other = tmp_path / "other.plist"
+    other.write_bytes(b"stale")
+    read = os.read
+
+    def replace_during_read(fd: int, size: int) -> bytes:
+        data = read(fd, size)
+        other.replace(target)
+        return data
+
+    monkeypatch.setattr(os, "read", replace_during_read)
+    write_plist(target, b"plist")
+
+    assert target.read_bytes() == b"plist"
+
+
+def test_write_plist_refuses_fifo(tmp_path: Path) -> None:
+    target = tmp_path / "clock.plist"
+    os.mkfifo(target)
+
+    with pytest.raises(ValueError, match="refusing to replace non-file"):
+        write_plist(target, b"plist")
+    assert target.is_fifo()
 
 
 def _write_agent_plist(path: Path, label: str, *, supervised: bool) -> None:

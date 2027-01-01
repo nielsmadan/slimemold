@@ -703,11 +703,49 @@ def render_plist(
     )
 
 
-def write_plist(path: Path, data: bytes) -> None:
-    if path.is_symlink():
+def _existing_plist(path: Path) -> os.stat_result | None:
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return None
+    if stat.S_ISLNK(info.st_mode):
         raise ValueError(f"refusing to replace symlink: {path}")
-    if path.exists() and not path.is_file():
+    if not stat.S_ISREG(info.st_mode):
         raise ValueError(f"refusing to replace non-file: {path}")
+    return info
+
+
+def _matches_plist(path: Path, info: os.stat_result, data: bytes) -> bool:
+    def matches(current: os.stat_result) -> bool:
+        return (
+            os.path.samestat(info, current)
+            and stat.S_ISREG(current.st_mode)
+            and current.st_uid == os.geteuid()
+            and current.st_nlink == 1
+            and stat.S_IMODE(current.st_mode) == PLIST_MODE
+            and current.st_size == len(data)
+            and current.st_ctime_ns == info.st_ctime_ns
+            and current.st_mtime_ns == info.st_mtime_ns
+        )
+
+    if not matches(info):
+        return False
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        try:
+            return (
+                matches(fstat(fd)) and os.read(fd, len(data) + 1) == data and matches(path.lstat())
+            )
+        finally:
+            os.close(fd)
+    except OSError:
+        return False
+
+
+def write_plist(path: Path, data: bytes) -> None:
+    info = _existing_plist(path)
+    if info is not None and _matches_plist(path, info, data):
+        return
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, temp_name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
     temp = Path(temp_name)
@@ -722,8 +760,7 @@ def write_plist(path: Path, data: bytes) -> None:
             stream.flush()
             os.fsync(stream.fileno())
             os.fchmod(stream.fileno(), PLIST_MODE)
-        if path.is_symlink():
-            raise ValueError(f"refusing to replace symlink: {path}")
+        _existing_plist(path)
         os.replace(temp, path)
     finally:
         temp.unlink(missing_ok=True)
