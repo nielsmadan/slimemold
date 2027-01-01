@@ -224,6 +224,17 @@ def run_nudge(
         sink.write(stamp({"event": "nudge", "status": "disabled"}, time.time()))
         return 0
     recipients = None if policy is None else recipient_list.permitted(config, settings, policy)
+    if policy is None:
+        installed = recipient_list.installed(config)
+        recipients = installed if installed is not None else settings.config_recipients or None
+    if policy is None and recipients is not None:
+        missing = recipient_list.missing_members(recipients, settings)
+        if missing:
+            reason = f"missing from the recipient list but in [nudge] members: {', '.join(missing)}"
+            sink.write(
+                stamp({"event": "nudge", "status": "waiting", "reason": reason}, time.time())
+            )
+            return 0
     services = Services(paths.env, recipients, config.absolute().parent)
     for member in settings.nudge.members:
         services.check_recipient(member)

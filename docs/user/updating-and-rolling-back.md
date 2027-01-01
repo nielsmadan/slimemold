@@ -431,6 +431,8 @@ past the version that added them:
   need `wrapper_dir` and `fleet-<harness>` wrappers and refuse `launcher_file`, `[fork]`, and
   `program` — remove them, restore wrappers, and run `slimemold sync` first. Keep a runtime on disk
   while a session started from it still runs.
+- **`[nudge].message` (after `0.6.2`):** older builds refuse this key; remove it from
+  `config.toml` before rolling back.
 - **Antigravity (`0.6.2`):** older builds refuse `harness = "antigravity"` and `homes.antigravity`.
 - **`APPROVAL.md` (`0.6.2`):** older builds omit it silently from rendered prompts; check prompts
   after rolling back.
