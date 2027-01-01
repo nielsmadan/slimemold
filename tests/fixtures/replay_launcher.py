@@ -71,7 +71,7 @@ name = Path(sys.argv[0]).name
 root = Path(os.environ['HOME']).parent
 args = sys.argv[1:]
 if name == 'codex' and args == ['--version']:
-    print('codex-cli 0.0.0' if (root / 'unverified-codex').is_file() else 'codex-cli 0.179.0')
+    print('codex-cli 0.0.0' if (root / 'unsupported-codex').is_file() else 'codex-cli 0.179.0')
     sys.exit(0)
 assert os.environ['BELLHOP_RUNTIME_DIR'] == str(root / 'runtime')
 assert os.environ['XDG_STATE_HOME'] == str(root / 'state')
@@ -321,7 +321,7 @@ def replay(root: Path, temp_alias: Path) -> None:
     oversized.write_bytes(b"x" * (os.sysconf("SC_ARG_MAX") + 1))
     stderr = launch(root, ("codex", oversized, server), "allowed", 1, ["check:v1"])
     assert b"Codex launch arguments exceed the platform size limit" in stderr
-    (root / "unverified-codex").touch()
+    (root / "unsupported-codex").touch()
     for tail, role in ((server, "codex-server"), (ui, "codex-ui")):
         stderr = launch(
             root,
@@ -330,8 +330,8 @@ def replay(root: Path, temp_alias: Path) -> None:
             1,
             ["check:v1", f"inject:{role}", "host:v1:slimemold.codex_host"],
         )
-        assert b"unverified Codex version: codex-cli 0.0.0" in stderr
-    (root / "unverified-codex").unlink()
+        assert b"unsupported Codex version: codex-cli 0.0.0" in stderr
+    (root / "unsupported-codex").unlink()
     launch(root, ("pi", standing, pi), "invalid", 69, ["check:v1"])
     stderr = launch(root, ("pi", standing, pi), "invalid-zero", 69, ["check:v1"])
     assert b"start-check exited 0 without a valid reply" in stderr

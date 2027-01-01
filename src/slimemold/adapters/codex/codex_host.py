@@ -22,7 +22,13 @@ from slimemold.adapters.codex.codex_dispatch import (
     native_matches,
 )
 from slimemold.adapters.codex.codex_pane import pane_root
-from slimemold.adapters.codex.codex_start_failure import TESTED, diagnostic, write_failure
+from slimemold.adapters.codex.codex_start_failure import (
+    TESTED,
+    allowed,
+    diagnostic,
+    untested_notice,
+    write_failure,
+)
 from slimemold.adapters.codex.codex_transport import (
     connected_terminal,
     control_path,
@@ -618,12 +624,14 @@ def main(args: Sequence[str]) -> int:
         )
     except (OSError, UnicodeError, subprocess.SubprocessError):
         version = ""
-    if version not in TESTED:
+    if not allowed(version):
         if role == "server":
             with suppress(*IO_ERRORS):
                 write_failure(dict(os.environ), version)
         print(diagnostic(version), file=sys.stderr)
         return 1
+    if role == "server" and version not in TESTED:
+        print(untested_notice(version), file=sys.stderr, flush=True)
     run = run_server if role == "server" else run_terminal
     code = run(binary, args, path, channel)
     return code if code >= 0 else 128 - code

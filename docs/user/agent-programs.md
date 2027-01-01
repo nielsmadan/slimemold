@@ -101,12 +101,15 @@ a leading `-`; the lists in the table are enforced by Slime Mold on forks and si
   authorize the `slimemold.exit` MCP tool (for example **Always allow**) if you want unattended
   restarts.
 - **Self-exit:** call the native no-argument `slimemold.exit` tool, not a shell command.
-  `slimemold.codex_host` wraps both the `app-server` and the remote terminal and refuses unverified
-  Codex versions: only `codex-cli 0.172.0` and `codex-cli 0.179.0` are tested and accepted. See
+  `slimemold.codex_host` wraps both the `app-server` and the remote terminal. It is tested with
+  `codex-cli 0.172.0` and `codex-cli 0.179.0` and starts any version at or above the oldest tested
+  version (`0.172.0`, compared numerically; pre-release or build suffixes count as that base
+  version). Versions not in the tested list log one untested-version line in the server log and
+  start without an alert; older or unreadable versions are refused. See
   [Codex restart isolation](../codex-restart.md) and [Commands](commands.md#exit).
 - **What does not work:** custom sandbox commands accept `{session_dir}` for Claude Code and Pi
-  only. Command-line flags take no `--name` for standing agents. Unverified `codex-cli` versions
-  fail to start through `slimemold.codex_host`.
+  only. Command-line flags take no `--name` for standing agents. `codex-cli` versions older than
+  `0.172.0` or unreadable versions fail to start through `slimemold.codex_host`.
 
 ## Pi
 

@@ -9,15 +9,58 @@ from slimemold.runtime.leftover_sessions import Generation
 from slimemold.runtime.self_exit import ancestors, processes
 
 TESTED = ("codex-cli 0.172.0", "codex-cli 0.179.0")
+LEGACY_TESTED = ("codex-cli 0.172.0", "codex-cli 0.179.0")
 VERSION = r"codex-cli [A-Za-z0-9.+_-]{1,64}"
+VERSION_NUMBER = re.compile(r"codex-cli (\d+)\.(\d+)\.(\d+)(?:[-+][A-Za-z0-9.+_-]+)?")
 DIRECTORY = "codex-start-failures"
 MAX_ANCESTRY = 64
 ATTEMPT = re.compile(r"spore-([0-9a-f]{32})")
 
 
+def parse_version(version: str) -> tuple[int, int, int] | None:
+    if not re.fullmatch(VERSION, version):
+        return None
+    match = VERSION_NUMBER.fullmatch(version)
+    if match is None:
+        return None
+    return (int(match[1]), int(match[2]), int(match[3]))
+
+
+def _minimum_version() -> tuple[int, int, int]:
+    parsed = [value for entry in TESTED if (value := parse_version(entry)) is not None]
+    if not parsed:
+        raise ValueError("TESTED must contain at least one valid Codex version")
+    return min(parsed)
+
+
+MINIMUM = _minimum_version()
+MINIMUM_TEXT = f"codex-cli {'.'.join(str(part) for part in MINIMUM)}"
+MESSAGE = re.compile(
+    rf"slimemold: unsupported Codex version: (?:unavailable|{VERSION}); "
+    rf"minimum: {re.escape(MINIMUM_TEXT)}; "
+    rf"tested: {re.escape(', '.join(TESTED))}"
+)
+LEGACY_MESSAGE = re.compile(
+    rf"slimemold: unverified Codex version: (?:unavailable|{VERSION}); "
+    rf"tested: {re.escape(', '.join(LEGACY_TESTED))}"
+)
+
+
+def allowed(version: str) -> bool:
+    parsed = parse_version(version)
+    return parsed is not None and parsed >= MINIMUM
+
+
+def untested_notice(version: str) -> str:
+    return f"slimemold: untested Codex version: {version}; tested: {', '.join(TESTED)}"
+
+
 def diagnostic(version: str) -> str:
     detected = version if re.fullmatch(VERSION, version) else "unavailable"
-    return f"slimemold: unverified Codex version: {detected}; tested: {', '.join(TESTED)}"
+    return (
+        f"slimemold: unsupported Codex version: {detected}; "
+        f"minimum: {MINIMUM_TEXT}; tested: {', '.join(TESTED)}"
+    )
 
 
 def write_failure(env: dict[str, str], version: str) -> None:
@@ -80,11 +123,7 @@ def read_failure(directory: Path, attempt: str, agent: str, root: Generation | N
             or data["agent"] != agent
             or data["launch"] != attempt[:8]
             or not isinstance(message, str)
-            or not re.fullmatch(
-                rf"slimemold: unverified Codex version: (?:unavailable|{VERSION}); "
-                rf"tested: {re.escape(', '.join(TESTED))}",
-                message,
-            )
+            or (MESSAGE.fullmatch(message) is None and LEGACY_MESSAGE.fullmatch(message) is None)
             or not isinstance(chain, list)
             or len(chain) > MAX_ANCESTRY
             or [root.pid, root.started_at] not in chain

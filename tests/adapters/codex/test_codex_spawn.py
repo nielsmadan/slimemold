@@ -195,7 +195,7 @@ def test_refused_version_reaches_dispatch_readiness(
     payload = f.work / "payload"
     shim(
         bins / "codex",
-        f'if [ "$1" = --version ]; then echo "codex-cli 9.9.9"; exit; fi\ntouch {shlex.quote(str(payload))}',
+        f'if [ "$1" = --version ]; then echo "codex-cli 0.171.9"; exit; fi\ntouch {shlex.quote(str(payload))}',
     )
     shim(
         bins / "fleet-codex",
@@ -284,8 +284,8 @@ attempt_start.start_for_readiness(state, sys.argv[5], lambda *_: launcher, deadl
     assert isinstance(result.status, Readiness)
     assert result.status.state == "failed"
     assert result.status.detail == (
-        "slimemold: unverified Codex version: codex-cli 9.9.9; "
-        "tested: codex-cli 0.172.0, codex-cli 0.179.0"
+        "slimemold: unsupported Codex version: codex-cli 0.171.9; "
+        "minimum: codex-cli 0.172.0; tested: codex-cli 0.172.0, codex-cli 0.179.0"
     )
     retry = advance_startup(
         f.state, receipt, lambda *_: launcher, no_call, deadline=deadline, origin_call=no_call
@@ -479,3 +479,173 @@ def test_reaps_its_own_server_when_pane_setup_fails(
     assert calls[-2:] == ["display-message", "set-option"]
     assert root.poll() is not None and not sock.exists()
     assert list(f.runtime.glob(".pane-*")) == []
+
+
+FAKE_NEWER_CODEX = """import socket
+import sys
+import time
+from pathlib import Path
+
+args = sys.argv[1:]
+if args[3:] == ["--version"]:
+    print("codex-cli 0.180.0")
+    raise SystemExit(0)
+started_server, started_terminal, stop_flag = map(Path, args[:3])
+rest = args[3:]
+listener = None
+accepted = []
+client = None
+if "--listen" in rest:
+    endpoint = Path(rest[rest.index("--listen") + 1].removeprefix("unix://"))
+    listener = socket.socket(socket.AF_UNIX)
+    listener.bind(str(endpoint))
+    listener.listen()
+    listener.setblocking(False)
+    started_server.touch()
+else:
+    endpoint = Path(rest[rest.index("--remote") + 1].removeprefix("unix://"))
+    client = socket.socket(socket.AF_UNIX)
+    client.connect(str(endpoint))
+    started_terminal.touch()
+try:
+    deadline = time.monotonic() + 8
+    while not stop_flag.exists() and time.monotonic() < deadline:
+        if listener is not None:
+            try:
+                conn, _ = listener.accept()
+                accepted.append(conn)
+            except BlockingIOError:
+                pass
+        time.sleep(0.05)
+finally:
+    for conn in accepted:
+        conn.close()
+    if client is not None:
+        client.close()
+    if listener is not None:
+        listener.close()
+        endpoint.unlink(missing_ok=True)
+"""
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="Codex adapter requires macOS")
+@pytest.mark.skipif(shutil.which("tmux") is None, reason="private tmux fixture needs tmux")
+def test_newer_codex_that_never_joins_fails_at_readiness_deadline(
+    fixture: Fixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    f = fixture
+    monkeypatch.setattr(
+        service_policy,
+        "installed_start_decision",
+        lambda: service_policy.StartDecision("allowed", "fixture"),
+    )
+    bins = f.root / "bin"
+    started_server = f.work / "started-server"
+    started_terminal = f.work / "started-terminal"
+    stop_flag = f.work / "stop"
+    server_stderr = f.work / "server.stderr"
+    terminal_stderr = f.work / "terminal.stderr"
+    fake_codex = f.root / "fake_codex.py"
+    fake_codex.write_text(FAKE_NEWER_CODEX)
+    codex_entry = shlex.join(
+        [
+            sys.executable,
+            "-I",
+            "-c",
+            (
+                "import os,sys; from pathlib import Path; "
+                "agent=Path(sys.argv[3]).stem; "
+                "os.environ['SLIMEMOLD_LAUNCH_AGENT']=agent; "
+                "os.environ['SLIMEMOLD_LAUNCH_ID']=agent[-32:-24]; "
+                "from slimemold.adapters.codex.codex_host import main; raise SystemExit(main(sys.argv[4:]))"
+            ),
+        ]
+    )
+    shim(
+        bins / "codex",
+        "exec "
+        + shlex.join(
+            [
+                sys.executable,
+                "-I",
+                str(fake_codex),
+                str(started_server),
+                str(started_terminal),
+                str(stop_flag),
+            ]
+        )
+        + ' "$@"',
+    )
+    shim(
+        bins / "fleet-codex",
+        f'if [ "$4" = app-server ]; then exec {codex_entry} "$@" 2>{shlex.quote(str(server_stderr))}; '
+        f'else exec {codex_entry} "$@" 2>{shlex.quote(str(terminal_stderr))}; fi',
+    )
+    receipt = record_request(f.state, REQUEST)
+    attempt = begin_attempt(f.state, receipt).id
+    role = f.work / f"spore-{attempt}.md"
+    role.write_text("Fixture role.")
+    spawner = CodexSpawner(f.state, f.work, f.env)
+    launcher = FleetLauncher({"normal": PROFILE}, role, f.runtime, spawner)
+
+    def no_origin(*args: object, **kwargs: object) -> dict[str, object]:
+        pytest.fail("a newer Codex launch must not call the origin path")
+
+    calls: list[tuple[str, ...]] = []
+
+    def board_without_join(args: tuple[str, ...]) -> dict[str, object]:
+        calls.append(args)
+        if args == ("callboard", "who", "--json"):
+            return {"schema_version": 1, "status": "ok", "warnings": [], "participants": []}
+        pytest.fail(f"an unjoined newer Codex must not send {args!r}")
+
+    deadline = int(time.time()) + 60
+    try:
+        pending = start_for_readiness(f.state, receipt, lambda *_: launcher, deadline=deadline)
+        assert pending.held is None
+        wait_until(lambda: started_server.is_file() and started_terminal.is_file())
+        wait_until(
+            lambda: (
+                start_for_readiness(f.state, receipt, lambda *_: launcher, deadline=deadline).launch
+                is not None
+            )
+        )
+        server_lines = [
+            line
+            for line in server_stderr.read_text().splitlines()
+            if not line.startswith("slimemold: Codex lifecycle request refused: ")
+        ]
+        assert server_lines == [
+            (
+                "slimemold: untested Codex version: codex-cli 0.180.0; "
+                "tested: codex-cli 0.172.0, codex-cli 0.179.0"
+            )
+        ]
+        assert terminal_stderr.read_text() == ""
+        waiting = advance_startup(
+            f.state,
+            receipt,
+            lambda *_: launcher,
+            board_without_join,
+            deadline=deadline,
+            origin_call=no_origin,
+        )
+        assert waiting.status == Readiness("waiting", "waiting for joined session", None)
+        with transaction(f.state, initialize=False) as db:
+            db.execute("UPDATE attempt_readiness SET deadline=?", (int(time.time()) - 1,))
+        final = advance_startup(
+            f.state,
+            receipt,
+            lambda *_: launcher,
+            board_without_join,
+            deadline=deadline,
+            origin_call=no_origin,
+        )
+        assert final.status == Readiness("failed", "no verified join by deadline", None)
+        assert calls == [("callboard", "who", "--json"), ("callboard", "who", "--json")]
+    finally:
+        stop_flag.touch()
+        with transaction(f.state, initialize=False, read_only=True) as db:
+            roots = recorded_roots(db, (role.stem, "codex", attempt[:8]))
+        if roots is not None:
+            wait_until(lambda: not any(root.live(processes()) for root in roots.values()))
