@@ -3,7 +3,13 @@ from pathlib import Path
 
 from slimemold.runtime.leftover_sessions import retry_store_read
 from slimemold.scheduler.clock_io import JSON
-from slimemold.spores import attempt_origin_acceptance, failed_start, job_links, retirement_record
+from slimemold.spores import (
+    attempt_opencode,
+    attempt_origin_acceptance,
+    failed_start,
+    job_links,
+    retirement_record,
+)
 from slimemold.spores.attempt_snapshot import snapshot_query
 from slimemold.spores.dispatch import NAME
 
@@ -93,12 +99,13 @@ def _worker_harnesses(
 
 def _acceptances(db: sqlite3.Connection, tables: set[str]) -> dict[str, tuple[str, int | None]]:
     found: dict[str, tuple[str, int | None]] = {}
-    if "attempt_acceptances" in tables:
-        for attempt_id, outcome, accepted_at in db.execute(
-            "SELECT attempt_id, outcome, accepted_at FROM attempt_acceptances"
-        ):
-            if text := _optional_text(outcome):
-                found[attempt_id] = (text, _optional_int(accepted_at))
+    for table in ("attempt_acceptances", attempt_opencode.ACCEPTANCES_TABLE):
+        if table in tables:
+            for attempt_id, outcome, accepted_at in db.execute(
+                f"SELECT attempt_id, outcome, accepted_at FROM {table}"  # noqa: S608
+            ):
+                if text := _optional_text(outcome):
+                    found[attempt_id] = (text, _optional_int(accepted_at))
     for outcome, table in attempt_origin_acceptance.TABLES.items():
         if table in tables:
             for attempt_id, accepted_at in db.execute(
@@ -106,6 +113,27 @@ def _acceptances(db: sqlite3.Connection, tables: set[str]) -> dict[str, tuple[st
             ):
                 found[attempt_id] = (outcome, _optional_int(accepted_at))
     return found
+
+
+def _opencode_retirements_and_exits(
+    db: sqlite3.Connection, tables: set[str], retired: set[str], exits: dict[str, int]
+) -> None:
+    if attempt_opencode.RETIREMENTS_TABLE in tables:
+        for attempt_id, failed, exited_at in db.execute(
+            f"SELECT attempt_id, failed, exited_at FROM {attempt_opencode.RETIREMENTS_TABLE}"  # noqa: S608
+        ):
+            if not failed:
+                retired.add(attempt_id)
+            if stamp := _optional_int(exited_at):
+                exits[attempt_id] = stamp
+    if attempt_opencode.SHUTDOWNS_TABLE in tables and attempt_opencode.FINISHES_TABLE in tables:
+        exits.update(
+            db.execute(
+                "SELECT f.attempt_id, s.exited_at FROM attempt_opencode_shutdowns s "
+                "JOIN attempt_opencode_finishes f ON f.receipt=s.finish_receipt "
+                "WHERE s.exited_at IS NOT NULL AND s.exited_at > 0"
+            )
+        )
 
 
 def _retirements_and_exits(
@@ -127,6 +155,7 @@ def _retirements_and_exits(
         ):
             if stamp := _optional_int(exited_at):
                 exits[attempt_id] = stamp
+    _opencode_retirements_and_exits(db, tables, retired, exits)
     if "attempt_exit_times" in tables:
         exits.update(
             db.execute(

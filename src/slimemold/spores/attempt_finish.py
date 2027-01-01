@@ -12,7 +12,7 @@ from uuid import uuid4
 from slimemold.reviews.claims import parse
 from slimemold.runtime.events import printable
 from slimemold.runtime.self_exit import ancestors, processes
-from slimemold.spores import job_links
+from slimemold.spores import attempt_opencode, job_links
 from slimemold.spores.attempt_members import PinnedLaunch, stored
 from slimemold.spores.attempt_readiness import Call, verify_caller_session, verify_process_caller
 from slimemold.spores.dispatch import checked_id, table_exists, transaction
@@ -160,7 +160,7 @@ def origin_finish_attempt(db: sqlite3.Connection, receipt: str) -> str | None:
     if (
         table_exists(db, "attempt_finishes")
         and db.execute("SELECT 1 FROM attempt_finishes WHERE receipt=?", (receipt,)).fetchone()
-    ):
+    ) or attempt_opencode.finish_attempt_for_receipt(db, receipt) is not None:
         raise ValueError("finish receipt identifies more than one attempt")
     return checked_id(row[0], "attempt ID")
 
@@ -168,24 +168,43 @@ def origin_finish_attempt(db: sqlite3.Connection, receipt: str) -> str | None:
 def ready_caller(directory: Path) -> tuple[Task, str, PinnedLaunch]:
     table = processes()
     chain = ancestors(os.getpid(), table)
+    encoded_chain = json.dumps(chain)
     with transaction(directory, initialize=False) as db:
         tables = {r[0] for r in db.execute("SELECT name FROM sqlite_schema WHERE type='table'")}
-        if not {"attempt_readiness", "attempt_processes", "attempt_launches"} <= tables:
+        owners: list[tuple[Task, str]] = []
+        if {"attempt_readiness", "attempt_processes", "attempt_launches"} <= tables:
+            rows = db.execute(
+                "SELECT a.attempt_id, q.project, q.task, q.lead, r.session, p.pid, p.started_at "
+                "FROM attempts a JOIN requests q USING(receipt) JOIN attempt_readiness r USING(attempt_id) "
+                "JOIN attempt_processes p USING(attempt_id) WHERE r.delivered=1 AND r.answered=1 "
+                "AND r.failure IS NULL AND r.session IS NOT NULL AND "
+                "((p.role='pi' AND p.part='owner') OR (p.role IN ('codex-server','claude') AND p.part='child')) "
+                "AND p.pid IN (SELECT value FROM json_each(?))",
+                (encoded_chain,),
+            )
+            owners.extend(
+                (Task(a, project, name, lead), sid)
+                for a, project, name, lead, sid, pid, stamp in rows
+                if table[pid].start.timestamp() == stamp
+            )
+        if "attempt_opencode" in tables:
+            oc_rows = db.execute(
+                "SELECT a.attempt_id, q.project, q.task, q.lead, r.session, r.pid, r.started_at "
+                "FROM attempts a JOIN requests q USING(receipt) JOIN attempt_opencode r USING(attempt_id) "
+                "WHERE r.delivered=1 AND r.answered=1 AND r.failure IS NULL AND r.session IS NOT NULL "
+                "AND r.pid IS NOT NULL AND r.pid IN (SELECT value FROM json_each(?))",
+                (encoded_chain,),
+            )
+            owners.extend(
+                (Task(a, project, name, lead), sid)
+                for a, project, name, lead, sid, pid, stamp in oc_rows
+                if table[pid].start.timestamp() == stamp
+            )
+        if not (
+            {"attempt_readiness", "attempt_processes", "attempt_launches"} <= tables
+            or "attempt_opencode" in tables
+        ):
             raise ValueError("caller does not own a ready dispatch attempt")
-        rows = db.execute(
-            "SELECT a.attempt_id, q.project, q.task, q.lead, r.session, p.pid, p.started_at "
-            "FROM attempts a JOIN requests q USING(receipt) JOIN attempt_readiness r USING(attempt_id) "
-            "JOIN attempt_processes p USING(attempt_id) WHERE r.delivered=1 AND r.answered=1 "
-            "AND r.failure IS NULL AND r.session IS NOT NULL AND "
-            "((p.role='pi' AND p.part='owner') OR (p.role IN ('codex-server','claude') AND p.part='child')) "
-            "AND p.pid IN (SELECT value FROM json_each(?))",
-            (json.dumps(chain),),
-        )
-        owners = [
-            (Task(a, project, name, lead), sid)
-            for a, project, name, lead, sid, pid, stamp in rows
-            if table[pid].start.timestamp() == stamp
-        ]
         if len(owners) != 1:
             raise ValueError("caller does not own exactly one ready dispatch attempt")
         task, session = owners[0]
@@ -220,12 +239,16 @@ def finish_writer(
 
 
 def prior_receipt(db: sqlite3.Connection, attempt: str, encoded: str) -> str | None:
-    if not db.execute(
-        "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='attempt_finishes'"
-    ).fetchone():
+    table = (
+        attempt_opencode.FINISHES_TABLE
+        if attempt_opencode.stored(db, attempt) is not None
+        else "attempt_finishes"
+    )
+    if not table_exists(db, table):
         return None
     row = db.execute(
-        "SELECT report, receipt FROM attempt_finishes WHERE attempt_id=?", (attempt,)
+        f"SELECT report, receipt FROM {table} WHERE attempt_id=?",  # noqa: S608
+        (attempt,),
     ).fetchone()
     if row is None:
         return None
@@ -249,6 +272,13 @@ def record_report(
     require_not_retired(db, task.attempt_id)
     verify_evidence(task, report, observed)
     receipt = uuid4().hex
+    if attempt_opencode.stored(db, task.attempt_id) is not None:
+        db.execute(attempt_opencode.FINISHES_SCHEMA)
+        db.execute(
+            "INSERT INTO attempt_opencode_finishes(attempt_id, receipt, report) VALUES(?,?,?)",
+            (task.attempt_id, receipt, encoded),
+        )
+        return receipt
     db.execute(SCHEMA)
     db.execute(
         "INSERT INTO attempt_finishes(attempt_id, receipt, report) VALUES(?,?,?)",

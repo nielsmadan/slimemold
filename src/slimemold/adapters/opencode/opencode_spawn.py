@@ -42,6 +42,17 @@ class OpenCodeSpawner(PrivateTerminalSpawner):
         )
         Thread(target=terminal.root.wait, daemon=True).start()
         attempt_opencode.record_terminal(
-            self._directory, attempt, self._cwd, terminal.root.pid, terminal.pane_pid
+            self._directory,
+            attempt,
+            self._cwd,
+            terminal.root.pid,
+            terminal.pane_pid,
+            witness=attempt_opencode.TerminalRecord(
+                self._runtime / opencode_socket_name(attempt),
+                terminal.source,
+                terminal.session,
+                terminal.pane,
+                Path(role).stem,
+            ),
         )
         return terminal.root

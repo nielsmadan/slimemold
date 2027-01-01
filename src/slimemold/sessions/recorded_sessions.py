@@ -29,7 +29,13 @@ from slimemold.runtime.self_exit import Process, processes
 from slimemold.sessions import attached_records, side_records
 from slimemold.sessions.attached_records import AttachedRecord
 from slimemold.sessions.launch_retention import SCAN_LIMIT
-from slimemold.spores import attempt_members, attempt_origin, failed_start, retirement_record
+from slimemold.spores import (
+    attempt_members,
+    attempt_opencode,
+    attempt_origin,
+    failed_start,
+    retirement_record,
+)
 from slimemold.spores.attempt_drop import dropped
 from slimemold.spores.attempt_origin_acceptance import TABLES as ORIGIN_ACCEPTANCES
 from slimemold.spores.attempt_readiness import saved_exchange
@@ -158,6 +164,45 @@ def stored_session(db: sqlite3.Connection, attempt: str, harness: str) -> str | 
     return assigned
 
 
+def _opencode_exit(
+    db: sqlite3.Connection,
+    attempt: str,
+    session: str | None,
+    pins: Iterable[Generation],
+) -> int | None:
+    stored: list[tuple[str | None, int]] = []
+    if table_exists(db, attempt_opencode.RETIREMENTS_TABLE):
+        stored.extend(
+            (named, positive_int(at))
+            for named, at in db.execute(
+                "SELECT session,exited_at FROM attempt_opencode_retirements "
+                "WHERE attempt_id=? AND exited_at IS NOT NULL",
+                (attempt,),
+            )
+        )
+    if table_exists(db, attempt_opencode.SHUTDOWNS_TABLE) and table_exists(
+        db, attempt_opencode.FINISHES_TABLE
+    ):
+        stored.extend(
+            (None, positive_int(at))
+            for (at,) in db.execute(
+                "SELECT s.exited_at FROM attempt_opencode_shutdowns s "
+                "JOIN attempt_opencode_finishes f ON f.receipt=s.finish_receipt "
+                "WHERE f.attempt_id=? AND s.exited_at IS NOT NULL",
+                (attempt,),
+            )
+        )
+    started = max((pin.started_at for pin in pins), default=0)
+    allowed = {None, session}
+    if session is None:
+        exchange = saved_exchange(db, attempt)
+        if exchange is not None and exchange.session is not None:
+            allowed.add(exchange.session)
+    if any(named not in allowed or at < started for named, at in stored):
+        raise ValueError("a recorded exit does not belong to this session")
+    return min((at for _, at in stored), default=None)
+
+
 def read_attempt(db: sqlite3.Connection, spore: Spore, *, pinned: bool) -> Attempt:
     attempt = spore.attempt
     origin = attempt_origin.stored(db, attempt)
@@ -179,10 +224,21 @@ def read_attempt(db: sqlite3.Connection, spore: Spore, *, pinned: bool) -> Attem
     launch = attempt_members.stored(db, attempt) if pinned else None
     if launch is not None:
         harness = launch.key[1]
-        pins = frozenset(Generation(pin.pid, pin.started_at) for pin in launch.processes)
+        pin_set = {Generation(pin.pid, pin.started_at) for pin in launch.processes}
+        if launch.terminal is not None:
+            pin_set.add(launch.terminal)
+        pins = frozenset(pin_set)
         session = stored_session(db, attempt, harness)
-        exits = (
-            () if harness == "opencode" else (retirement_record.TABLES[harness], failed_start.TABLE)
+        ended = (
+            _opencode_exit(db, attempt, session, pins)
+            if harness == "opencode"
+            else verified_exit(
+                db,
+                attempt,
+                (retirement_record.TABLES[harness], failed_start.TABLE),
+                session,
+                pins,
+            )
         )
         return Attempt(
             spore,
@@ -190,7 +246,17 @@ def read_attempt(db: sqlite3.Connection, spore: Spore, *, pinned: bool) -> Attem
             session,
             launch.key,
             pins,
-            ended=verified_exit(db, attempt, exits, session, pins),
+            ended=ended,
+        )
+    if (native_oc := attempt_opencode.stored(db, attempt)) is not None:
+        pins = frozenset(attempt_opencode.pinned_generations(native_oc))
+        return Attempt(
+            spore,
+            "opencode",
+            None,
+            (f"spore-{attempt}", "opencode", attempt) if pins else None,
+            pins,
+            ended=_opencode_exit(db, attempt, None, pins),
         )
     started = (
         db.execute("SELECT harness FROM attempt_starts WHERE attempt_id=?", (attempt,)).fetchone()

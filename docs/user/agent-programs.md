@@ -238,7 +238,9 @@ a leading `-`; the lists in the table are enforced by Slime Mold on forks and si
   An optional `--cwd DIR` before `--` sets the working directory.
 - **Self-exit:** none.
 - **Dispatch** uses `harness = "opencode"` in `spores/profiles.toml` and the built-in launcher.
-  Slime Mold starts each worker in a private tmux session.
+  Slime Mold starts each worker in a private tmux session and supports `claim`, `accept`, `drop`,
+  `finish`, `close`, `retire`, and failed-start cleanup via guarded quit input into that terminal.
+  See [OpenCode workers](spores-and-levels.md#opencode-workers).
 
 ## Where to go next
 

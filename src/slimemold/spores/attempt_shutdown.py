@@ -1,3 +1,4 @@
+import os
 import re
 import sqlite3
 import subprocess
@@ -10,7 +11,13 @@ from typing import Literal
 
 from slimemold.runtime.leftover_sessions import Generation
 from slimemold.scheduler.clock_io import JSON
-from slimemold.spores import failed_start, job_links, retirement_record
+from slimemold.spores import (
+    attempt_opencode,
+    failed_start,
+    job_links,
+    opencode_control,
+    retirement_record,
+)
 from slimemold.spores.attempt_exit import has_request_time, verify_exit
 from slimemold.spores.attempt_members import PinnedLaunch, stored
 from slimemold.spores.attempt_pulls import exists
@@ -28,38 +35,233 @@ CREATE TABLE IF NOT EXISTS attempt_shutdowns (
 type ShutdownState = Literal["requested", "accepted", "exited"]
 
 
-def close_spore(directory: Path, finish_receipt: str, caller: Callable[[], str]) -> ShutdownState:
-    checked_id(finish_receipt, "finish receipt")
-    lead = caller()
-    with transaction(directory, initialize=False, read_only=True) as db:
-        if not db.execute(
-            "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='attempt_finishes'"
-        ).fetchone():
-            raise ValueError("unknown dispatch finish receipt")
-        finished = db.execute(
+@dataclass(frozen=True)
+class _OpenCodeCloseTarget:
+    attempt_id: str
+    finish_receipt: str
+    start: attempt_opencode.Start
+    witness: attempt_opencode.TerminalWitness | None
+    lead: str
+
+
+def _record_opencode_close_exit(
+    directory: Path, target: _OpenCodeCloseTarget, caller: Callable[[], str]
+) -> None:
+    if caller() != target.lead:
+        raise ValueError("the calling lead changed before recording exit")
+    with transaction(directory, initialize=False) as db:
+        if (
+            attempt_opencode.stored(db, target.attempt_id) != target.start
+            or attempt_opencode.stored_witness(db, target.attempt_id) != target.witness
+            or attempt_opencode.finish_attempt_for_receipt(db, target.finish_receipt)
+            != target.attempt_id
+        ):
+            raise ValueError("the OpenCode close target changed before recording exit")
+        db.execute(
+            "UPDATE attempt_opencode_shutdowns SET exited_at=? "
+            "WHERE finish_receipt=? AND exited_at IS NULL",
+            (int(time.time()), target.finish_receipt),
+        )
+
+
+def _submit_opencode_close(  # noqa: PLR0913
+    directory: Path,
+    target: _OpenCodeCloseTarget,
+    session: str,
+    caller: Callable[[], str],
+    *,
+    runtime_env: Mapping[str, str],
+    call: Callable[[tuple[str, ...]], JSON] | None,
+    on_refusal: Callable[[str], None] | None,
+) -> tuple[str, bool]:
+    assert target.witness is not None  # noqa: S101
+
+    def claim() -> str | None:
+        if caller() != target.lead:
+            return "the calling lead changed before closing the worker"
+        with transaction(directory, initialize=False, timeout=0.5) as db:
+            if (
+                attempt_opencode.stored(db, target.attempt_id) != target.start
+                or attempt_opencode.stored_witness(db, target.attempt_id) != target.witness
+                or attempt_opencode.finish_attempt_for_receipt(db, target.finish_receipt)
+                != target.attempt_id
+            ):
+                return "the OpenCode close target changed; retry"
+            changed = db.execute(
+                "UPDATE attempt_opencode_shutdowns SET submission='submitting' "
+                "WHERE finish_receipt=? AND submission='pending' AND exited_at IS NULL",
+                (target.finish_receipt,),
+            ).rowcount
+            return None if changed == 1 else "another controller is already closing this worker"
+
+    outcome = opencode_control.request_quit(
+        target.start,
+        target.witness,
+        runtime_env,
+        time.monotonic() + opencode_control.SEND_SECONDS,
+        mode="idle",
+        busy=lambda: opencode_control.opencode_busy_reason(
+            target.attempt_id, target.start, session, runtime_env, call=call
+        ),
+        claim=claim,
+    )
+    with transaction(directory, initialize=False) as db:
+        if outcome.refused is None:
+            db.execute(
+                "UPDATE attempt_opencode_shutdowns SET submission='submitted' "
+                "WHERE finish_receipt=? AND submission='submitting'",
+                (target.finish_receipt,),
+            )
+            submission, sent_now = "submitted", True
+        elif not outcome.exit_started:
+            db.execute(
+                "UPDATE attempt_opencode_shutdowns SET submission='pending' "
+                "WHERE finish_receipt=? AND submission='submitting'",
+                (target.finish_receipt,),
+            )
+            submission, sent_now = "pending", False
+        else:
+            submission, sent_now = "submitting", True
+    if outcome.refused is not None and on_refusal is not None:
+        on_refusal(outcome.refused)
+    return submission, sent_now
+
+
+def _close_opencode(  # noqa: PLR0913
+    directory: Path,
+    attempt_id: str,
+    finish_receipt: str,
+    lead: str,
+    caller: Callable[[], str],
+    *,
+    env: Mapping[str, str] | None,
+    call: Callable[[tuple[str, ...]], JSON] | None,
+    on_refusal: Callable[[str], None] | None,
+) -> ShutdownState:
+    with transaction(directory, initialize=False) as db:
+        retirement_record.require_not_retired(db, attempt_id)
+        if caller() != lead:
+            raise ValueError("the calling lead changed while waiting to close this receipt")
+        start = attempt_opencode.stored(db, attempt_id)
+        ready = attempt_opencode.ready_row(db, attempt_id)
+        witness = attempt_opencode.stored_witness(db, attempt_id)
+        if start is None or ready is None:
+            raise ValueError("finished OpenCode attempt has no ready launch")
+        session = ready[3]
+        db.execute(attempt_opencode.SHUTDOWNS_SCHEMA)
+        db.execute(
+            "INSERT INTO attempt_opencode_shutdowns(finish_receipt, requested_at) VALUES (?, ?) "
+            "ON CONFLICT(finish_receipt) DO NOTHING",
+            (finish_receipt, int(time.time())),
+        )
+        submission, exited_at = db.execute(
+            "SELECT submission, exited_at FROM attempt_opencode_shutdowns WHERE finish_receipt=?",
+            (finish_receipt,),
+        ).fetchone()
+    if exited_at is not None:
+        return "exited"
+    target = _OpenCodeCloseTarget(attempt_id, finish_receipt, start, witness, lead)
+    if not opencode_control.live_generations(start):
+        if witness is not None:
+            opencode_control.cleanup_socket(witness)
+        _record_opencode_close_exit(directory, target, caller)
+        return "exited"
+    if witness is None:
+        if on_refusal is not None:
+            on_refusal(opencode_control.NO_WITNESS)
+        return "accepted" if submission in ("submitting", "submitted") else "requested"
+    sent_now = False
+    if submission == "pending":
+        submission, sent_now = _submit_opencode_close(
+            directory,
+            target,
+            session,
+            caller,
+            runtime_env=os.environ if env is None else env,
+            call=call,
+            on_refusal=on_refusal,
+        )
+    timeout = opencode_control.EXIT_SECONDS if sent_now else 0.0
+    if not opencode_control.wait_for_exit(start, witness, timeout):
+        _record_opencode_close_exit(directory, target, caller)
+        return "exited"
+    return "accepted" if submission in ("submitting", "submitted") else "requested"
+
+
+def _resolve_close_target(
+    db: sqlite3.Connection, finish_receipt: str
+) -> tuple[str, str, str, bool]:
+    oc_attempt = attempt_opencode.finish_attempt_for_receipt(db, finish_receipt)
+    finished = (
+        db.execute(
             "SELECT a.attempt_id, q.lead FROM attempt_finishes f "
             "JOIN attempts a USING(attempt_id) JOIN requests q ON q.receipt=a.receipt "
             "WHERE f.receipt=?",
             (finish_receipt,),
         ).fetchone()
-        if finished is None:
+        if exists(db, "attempt_finishes")
+        else None
+    )
+    if oc_attempt is not None and finished is not None:
+        raise ValueError("finish receipt identifies more than one attempt")
+    if oc_attempt is not None:
+        owner_row = db.execute(
+            "SELECT q.lead FROM attempts a JOIN requests q ON q.receipt=a.receipt "
+            "WHERE a.attempt_id=?",
+            (oc_attempt,),
+        ).fetchone()
+        if owner_row is None:
             raise ValueError("unknown dispatch finish receipt")
-        attempt_id, owner = finished
-        is_job = job_links.link_for_attempt(db, attempt_id) is not None
-        launch_row = (
-            db.execute(
-                "SELECT harness FROM attempt_launches WHERE attempt_id=?", (attempt_id,)
-            ).fetchone()
-            if not is_job and exists(db, "attempt_launches")
-            else None
+        return (
+            oc_attempt,
+            owner_row[0],
+            "opencode",
+            job_links.link_for_attempt(db, oc_attempt) is not None,
         )
+    if finished is None:
+        raise ValueError("unknown dispatch finish receipt")
+    attempt_id, owner = finished
+    is_job = job_links.link_for_attempt(db, attempt_id) is not None
+    launch_row = (
+        db.execute(
+            "SELECT harness FROM attempt_launches WHERE attempt_id=?", (attempt_id,)
+        ).fetchone()
+        if not is_job and exists(db, "attempt_launches")
+        else None
+    )
+    if not is_job and launch_row is None:
+        raise ValueError("unknown dispatch finish receipt")
+    return attempt_id, owner, (launch_row[0] if launch_row is not None else ""), is_job
+
+
+def close_spore(  # noqa: PLR0913
+    directory: Path,
+    finish_receipt: str,
+    caller: Callable[[], str],
+    *,
+    env: Mapping[str, str] | None = None,
+    call: Callable[[tuple[str, ...]], JSON] | None = None,
+    on_refusal: Callable[[str], None] | None = None,
+) -> ShutdownState:
+    checked_id(finish_receipt, "finish receipt")
+    lead = caller()
+    with transaction(directory, initialize=False, read_only=True) as db:
+        attempt_id, owner, harness, is_job = _resolve_close_target(db, finish_receipt)
     if is_job:
         raise ValueError("job attempts cannot be closed with spore close")
-    if launch_row is None:
-        raise ValueError("unknown dispatch finish receipt")
-    harness = launch_row[0]
     if owner != lead:
         raise ValueError("only the dispatching lead can close this receipt")
+    if harness == "opencode":
+        return _close_opencode(
+            directory,
+            attempt_id,
+            finish_receipt,
+            lead,
+            caller,
+            env=env,
+            call=call,
+            on_refusal=on_refusal,
+        )
     if harness not in ("codex", "pi", "claude"):
         raise ValueError("spore close requires a supported harness")
 
@@ -320,10 +522,77 @@ def report_gap(report: JSON, session: str, harness: str = "codex") -> str | None
     return session_gap(matches[0], harness)
 
 
+SUBMITTING_GAP = (
+    "a quit may already have been sent; if the worker stays open, exit it manually and retry"
+)
+
+
+def _opencode_gap(db: sqlite3.Connection, reference: str, env: Mapping[str, str]) -> str | None:
+    attempt_from_receipt = attempt_opencode.finish_attempt_for_receipt(db, reference)
+    attempt = attempt_from_receipt or (
+        reference if attempt_opencode.stored(db, reference) is not None else None
+    )
+    start = attempt_opencode.stored(db, attempt) if attempt is not None else None
+    if attempt is None or start is None:
+        return None
+    if attempt_opencode.stored_witness(db, attempt) is None:
+        return opencode_control.NO_WITNESS
+    if attempt_from_receipt is not None:
+        return _opencode_finish_gap(db, attempt, reference, start, env)
+    return _opencode_retire_gap(db, attempt, start, env)
+
+
+def _opencode_finish_gap(
+    db: sqlite3.Connection,
+    attempt: str,
+    receipt: str,
+    start: attempt_opencode.Start,
+    env: Mapping[str, str],
+) -> str | None:
+    ready = attempt_opencode.ready_row(db, attempt)
+    sub = (
+        db.execute(
+            "SELECT submission FROM attempt_opencode_shutdowns WHERE finish_receipt=?",
+            (receipt,),
+        ).fetchone()
+        if exists(db, attempt_opencode.SHUTDOWNS_TABLE)
+        else None
+    )
+    if sub is not None and sub[0] == "submitting":
+        return SUBMITTING_GAP
+    return opencode_control.opencode_busy_reason(attempt, start, ready[3], env) if ready else None
+
+
+def _opencode_retire_gap(
+    db: sqlite3.Connection,
+    attempt: str,
+    start: attempt_opencode.Start,
+    env: Mapping[str, str],
+) -> str | None:
+    row = (
+        db.execute(
+            "SELECT session, failed, submission FROM attempt_opencode_retirements WHERE attempt_id=?",
+            (attempt,),
+        ).fetchone()
+        if exists(db, attempt_opencode.RETIREMENTS_TABLE)
+        else None
+    )
+    if row is None:
+        return None
+    session, failed, submission = row
+    if submission == "submitting":
+        return SUBMITTING_GAP
+    if not failed and isinstance(session, str):
+        return opencode_control.opencode_busy_reason(attempt, start, session, env)
+    return None
+
+
 def close_gap(directory: Path, reference: str, env: Mapping[str, str]) -> str | None:
     # `reference` is an attempt ID or its finish receipt.
     try:
         with transaction(directory, initialize=False, read_only=True) as db:
+            if (oc_gap := _opencode_gap(db, reference, env)) is not None:
+                return oc_gap
             row = db.execute(
                 "SELECT r.session, l.harness "
                 "FROM attempt_readiness r JOIN attempt_launches l USING(attempt_id) "

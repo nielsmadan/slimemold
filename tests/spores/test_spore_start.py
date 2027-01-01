@@ -863,4 +863,17 @@ def test_opencode_uses_managed_private_terminal(
             Path(runtime) / f"opencode-{attempt}.tmux",
             f"spore-{attempt}",
         )
-        recorded.assert_called_once_with(directory, attempt, tmp_path.resolve(), 345, 678)
+        recorded.assert_called_once_with(
+            directory,
+            attempt,
+            tmp_path.resolve(),
+            345,
+            678,
+            witness=attempt_opencode.TerminalRecord(
+                Path(runtime) / f"opencode-{attempt}.tmux",
+                (10, 20),
+                b"$0",
+                b"%0",
+                f"spore-{attempt}",
+            ),
+        )

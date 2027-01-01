@@ -6,7 +6,7 @@ from collections.abc import Callable, Sequence
 from pathlib import Path
 
 from slimemold.reviews.claims import parse
-from slimemold.spores import job_links
+from slimemold.spores import attempt_opencode, job_links
 from slimemold.spores.attempt_drop import lead_writer
 from slimemold.spores.attempt_finish import Completion, Diagnosis, PullRequests, Task
 from slimemold.spores.attempt_pulls import SCHEMA as PULLS
@@ -74,16 +74,21 @@ def ready_task_session(
 ) -> tuple[Task, str]:
     if job_links.link_for_attempt(db, attempt) is not None:
         raise ValueError(f"job attempts cannot be used with spore {action}")
-    if not exists(db, "attempt_readiness"):
-        raise ValueError("expected a ready dispatch attempt")
-    row = db.execute(
-        "SELECT r.project,r.task,r.lead,v.session FROM attempts a JOIN requests r USING(receipt) "
-        "JOIN attempt_readiness v USING(attempt_id) WHERE a.attempt_id=? AND "
-        "v.session IS NOT NULL AND v.delivered=1 AND v.answered=1 AND v.failure IS NULL",
-        (attempt,),
-    ).fetchone()
-    if row is None:
-        raise ValueError("expected a ready dispatch attempt")
+    if attempt_opencode.stored(db, attempt) is not None:
+        row = attempt_opencode.ready_row(db, attempt)
+        if row is None:
+            raise ValueError("expected a ready dispatch attempt")
+    else:
+        if not exists(db, "attempt_readiness"):
+            raise ValueError("expected a ready dispatch attempt")
+        row = db.execute(
+            "SELECT r.project,r.task,r.lead,v.session FROM attempts a JOIN requests r USING(receipt) "
+            "JOIN attempt_readiness v USING(attempt_id) WHERE a.attempt_id=? AND "
+            "v.session IS NOT NULL AND v.delivered=1 AND v.answered=1 AND v.failure IS NULL",
+            (attempt,),
+        ).fetchone()
+        if row is None:
+            raise ValueError("expected a ready dispatch attempt")
     project, name, owner, session = row
     if owner != lead:
         raise ValueError(f"only the dispatching lead can {action} this attempt")
@@ -91,12 +96,21 @@ def ready_task_session(
 
 
 def prior_acceptance(db: sqlite3.Connection, task: Task) -> tuple[str, str, int] | None:
-    if not exists(db, "attempt_acceptances"):
-        return None
-    row = db.execute(
-        "SELECT lead,outcome,evidence,accepted_at FROM attempt_acceptances WHERE attempt_id=?",
-        (task.attempt_id,),
-    ).fetchone()
+    if attempt_opencode.stored(db, task.attempt_id) is not None:
+        if not exists(db, attempt_opencode.ACCEPTANCES_TABLE):
+            return None
+        row = db.execute(
+            "SELECT lead,outcome,evidence,accepted_at FROM attempt_opencode_acceptances "
+            "WHERE attempt_id=?",
+            (task.attempt_id,),
+        ).fetchone()
+    else:
+        if not exists(db, "attempt_acceptances"):
+            return None
+        row = db.execute(
+            "SELECT lead,outcome,evidence,accepted_at FROM attempt_acceptances WHERE attempt_id=?",
+            (task.attempt_id,),
+        ).fetchone()
     if row is None:
         return None
     if row[0] != task.lead:
@@ -105,10 +119,19 @@ def prior_acceptance(db: sqlite3.Connection, task: Task) -> tuple[str, str, int]
 
 
 def save_acceptance(db: sqlite3.Connection, task: Task, outcome: str, evidence: str) -> int:
+    when = int(time.time())
+    if attempt_opencode.stored(db, task.attempt_id) is not None:
+        db.execute(attempt_opencode.ACCEPTANCES_SCHEMA)
+        db.execute(PULLS)
+        db.execute(attempt_opencode.FREEZE_CLAIMS)
+        db.execute(
+            "INSERT INTO attempt_opencode_acceptances VALUES (?,?,?,?,?)",
+            (task.attempt_id, task.lead, when, outcome, evidence),
+        )
+        return when
     db.execute(SCHEMA)
     db.execute(PULLS)
     db.execute(FREEZE_CLAIMS)
-    when = int(time.time())
     db.execute(
         "INSERT INTO attempt_acceptances VALUES (?,?,?,?,?)",
         (task.attempt_id, task.lead, when, outcome, evidence),
@@ -134,10 +157,15 @@ def accept_diagnosis(
 
 
 def _accepted_evidence(db: sqlite3.Connection, task: Task, outcome: str) -> str | None:
-    if not exists(db, "attempt_acceptances"):
+    table = (
+        attempt_opencode.ACCEPTANCES_TABLE
+        if attempt_opencode.stored(db, task.attempt_id) is not None
+        else "attempt_acceptances"
+    )
+    if not exists(db, table):
         return None
     row = db.execute(
-        "SELECT c.evidence FROM attempt_acceptances c JOIN attempts a USING(attempt_id) "
+        f"SELECT c.evidence FROM {table} c JOIN attempts a USING(attempt_id) "  # noqa: S608
         "JOIN requests r USING(receipt) WHERE c.attempt_id=? AND c.lead=r.lead "
         "AND r.lead=? AND r.project=? AND r.task=? AND c.outcome=?",
         (task.attempt_id, task.lead, task.project, task.task, outcome),
