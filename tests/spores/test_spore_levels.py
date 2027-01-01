@@ -695,3 +695,73 @@ def test_sync_accepts_session_dir_for_claude_and_pi_and_refuses_long_claude_root
     )
     assert cli.main(["sync", "--config", str(config)]) == 1
     assert "spore_sandbox.root" in capsys.readouterr().err
+
+
+def using_up(name: str, used: float, reset: int) -> Standing:
+    return replace(figure(name, 100 - used, reset=reset), used=used, use_up=True)
+
+
+@pytest.mark.parametrize("priority", ["normal", "high"])
+def test_a_subscription_being_used_up_goes_before_more_room_and_the_last_choice(
+    priority: str,
+) -> None:
+    selected = pick(
+        figure("google", 40),
+        using_up("openai", 95, NOW + 3 * 3600),
+        previous="google",
+        priority=priority,
+    )
+    assert selected == Choice("oak", "openai", "resets in 3 h, 5% left")
+
+
+def test_an_old_figure_keeps_the_first_place_and_names_its_age() -> None:
+    old = replace(
+        using_up("openai", 95, NOW + 3 * 3600), known=False, room=None, fetched_at=NOW - 80 * 60
+    )
+    assert pick(figure("google", 40), old).reason == "resets in 3 h, 5% left 80 min ago"
+
+
+def test_the_rest_is_kept_from_high_priority_too() -> None:
+    settings = pace_config.parse_settings(PACE + "[use_up]\nhours = 6\nleave = 1\n")
+    at_rest = replace(
+        figure("openai", 1, level="stop", reset=NOW + 7200), used=99, kept_until=NOW + 7200
+    )
+
+    def chosen(profiles: dict[str, str]) -> Choice:
+        return spore_levels.choose(
+            profiles,
+            {"openai": at_rest, "google": figure("google", -20, level="stop")},
+            {},
+            previous=None,
+            priority="high",
+            now=NOW,
+            settings=settings,
+        )
+
+    assert chosen({"openai": "oak", "google": "maple"}).subscription == "google"
+    with pytest.raises(spore_levels.Deferred, match=r"openai: 1% kept until the reset in 2 h"):
+        chosen({"openai": "oak"})
+
+
+def test_a_refusal_names_the_start_of_using_up() -> None:
+    slow = replace(figure("openai", 6, level="slow", reset=NOW + 7 * 3600), opens_at=NOW + 1800)
+    with pytest.raises(spore_levels.Deferred, match="Try again at 2026-08-01 04:30 UTC"):
+        pick(slow, figure("google", -20, level="stop"), figure("anthropic", -20, level="stop"))
+
+
+def test_a_refusal_names_the_reset_that_frees_the_rest() -> None:
+    at_rest = replace(
+        figure("openai", 1, level="stop", reset=NOW + 1800), used=99, kept_until=NOW + 1800
+    )
+    with pytest.raises(spore_levels.Deferred, match="Try again at 2026-08-01 04:30 UTC"):
+        pick(at_rest, figure("google", -20, level="stop"), figure("anthropic", -20, level="stop"))
+
+
+def test_the_earlier_reset_goes_first_when_two_are_being_used_up() -> None:
+    selected = pick(using_up("google", 60, NOW + 3 * 3600), using_up("openai", 97.5, NOW + 40 * 60))
+    assert selected == Choice("oak", "openai", "resets in 40 min, 2.5% left")
+
+
+def test_a_full_short_window_holds_a_subscription_being_used_up() -> None:
+    full = replace(using_up("openai", 95, NOW + 3 * 3600), full_until=NOW + 60)
+    assert pick(figure("google", 1), full).profile == "maple"

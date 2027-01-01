@@ -325,13 +325,16 @@ profile exists in `profiles.toml` and belongs to that provider.
 When a lead runs `slimemold dispatch ... --level mid`:
 
 1. Slime Mold removes any profile disallowed by `spores/projects.toml` (if configured).
-2. It skips providers marked out and subscriptions whose short window is full.
+2. It skips providers marked out and subscriptions whose short window is full, or
+   that have only the `[use_up]` rest left before their reset.
 3. At `slow` or `stop`, a subscription waits. If no usable subscription remains and `--priority` is
    `normal` (the default), `dispatch` exits `3` without recording a request. With `--priority high`,
    it chooses among the remaining non-out, non-full subscriptions.
-4. Among candidates with known pacing figures, it finds the one with the most room. It keeps the
-   previous subscription chosen for that flow if it is within 5 percentage points of the best;
-   otherwise it picks the one that resets soonest among those within 5 points.
+4. A subscription being used up before its reset (`[use_up]` in `pace.toml`) goes first, the
+   earliest reset before the others. Otherwise, among candidates with known pacing figures, it finds
+   the one with the most room. It keeps the previous subscription chosen for that flow if it is
+   within 5 percentage points of the best; otherwise it picks the one that resets soonest among
+   those within 5 points.
 5. An unknown figure ranks last. Without `pace.toml` or any known figures, it picks the first
    available subscription in the file's order. (See [Usage and limits](usage-and-limits.md) for
    pacing levels `ok`/`slow`/`stop`, `out`/`full` and `pace.toml`.)

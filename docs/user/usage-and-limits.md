@@ -119,6 +119,8 @@ only reads saved figures; it shows `unknown` until the clock service has fetched
 - **Reserve:** there is no `reserve` key. Raise `slow` and `stop` above `0` (for example `slow = 10`,
   `stop = 5`) to hold back a margin inside today's share.
 - **Surplus:** optional `surplus` and `surplus_end` mark subscriptions with plenty of room left.
+- **Use up:** optional `[use_up]` spends what is left of a window in the last hours before its
+  reset instead of holding it back.
 
 ### Worked example
 
@@ -164,17 +166,18 @@ anthropic  unknown
 
 Once fetched (for the three-subscription worked example above, see
 [Subscription pacing in full](#subscription-pacing-in-full)), each line shows level, optional
-`surplus`, percentage used, room, reset time and age. Add `--json` for the same fields as JSON
+`surplus` or `use up`, percentage used, room, reset time and age. Add `--json` for the same fields as JSON
 (note that when `known` is `false`, `--json` still prints `"level": "ok"` until a reading arrives).
 
 ### What each level holds back
 
 | Level | Dispatched spores (`slimemold dispatch --level`) | Running agents (with `[notices]`) | Scheduled launches (with `skip_at_stop`) |
 | --- | --- | --- | --- |
-| `ok` | Eligible; most room wins (within 5 points: last choice, else earliest reset) | Told to resume on change from `slow` or `stop` | Launched as scheduled |
+| `ok` | Eligible; one being used up before its reset goes first, then most room wins (within 5 points: last choice, else earliest reset) | Told to resume on change from `slow` or `stop` | Launched as scheduled |
 | `slow` | Skipped for ordinary work; eligible only with `--priority high` **and** no `ok` (or unpinned `unknown`) available subscription | Told to slow down | Launched as scheduled |
 | `stop` | Skipped for ordinary work; eligible only with `--priority high` **and** no `ok` (or unpinned `unknown`) available subscription | Told to take high priority work only | Recorded as `deferred` with reason `<provider> subscription is at stop` (then `skipped` if the window expires) |
 | `unknown` (unpinned) | Treated as usable | Left alone | Launched as scheduled |
+| `[use_up]` rest reached | Skipped until the reset, even with `--priority high` | Follow the weekly/monthly level | Follow the weekly/monthly level |
 | full short window | Skipped until `full_until`, even with `--priority high` | Follow the weekly/monthly level | Follow the weekly/monthly level |
 
 ### Pin, notify and move
@@ -509,6 +512,28 @@ Window and calculation rules:
 - **Surplus:** turns on at `room >= surplus`, stays on while `room >= surplus_end`, and turns off
   below `surplus_end` (or if the level is no longer `ok`, the reading is missing/stale/incomplete,
   or the short window is full). `surplus_end` defaults to `surplus` and cannot exceed it.
+- **Use up:** with a `[use_up]` table, a weekly or monthly window that resets within `hours` no
+  longer follows its share. It is `ok` while less than `100 - leave` percent is used, and `stop` from
+  there until the reset:
+
+  ```toml
+  [use_up]
+  hours = 6
+  leave = 1
+  ```
+
+  With both windows configured, the stricter level still counts, and its window supplies `used`,
+  `room` and `resets_at`. Pins, a full short window and a window at 100% work as before. While the
+  window that supplies `used` is being used up at level `ok`, without a pin, `slimemold pace` shows
+  `use up` (`use_up` in `--json`), `dispatch --level` takes the subscription before every other one
+  that fits (the earliest reset first), and the nightly move leaves its agents where they are. This
+  also holds for a reading older than `max_age_minutes` from before the same reset: the level is
+  `unknown` as usual.
+
+  From `100 - leave` percent until the reset, `dispatch --level` starts nothing on the subscription,
+  not even with `--priority high`, and a refusal names it
+  (`anthropic: 1% kept until the reset in 2 h`). One window at its rest is enough for that. Running
+  work can go past `leave`.
 - `weekly`, `monthly` and `short` match window keys in `data.windows` (exact key, or prefix ending
   in `*`). Wildcard keys select the unique match by duration: `weekly` takes `duration_minutes`
   equal to `10080` (7 days); `monthly` takes `null` or `40320`–`44640` (28–31 days); `short` takes
@@ -531,7 +556,7 @@ google  stop  75% used  -17.9 points  resets 2027-01-04 05:00  0m 1s old  short 
 With `--json` (the same list appears in `slimemold work --json`):
 
 ```json
-{"schema_version": 1, "generated_at": 1798741521, "subscriptions": [{"subscription": "anthropic", "level": "ok", "known": true, "used": 28.0, "room": 29.142857142857146, "resets_at": 1799038800, "fetched_at": 1798741520, "full_until": null, "pinned_until": null, "window": "weekly", "surplus": true}, {"subscription": "openai", "level": "slow", "known": true, "used": 63.0, "room": -5.857142857142854, "resets_at": 1799038800, "fetched_at": 1798741520, "full_until": null, "pinned_until": null, "window": "weekly", "surplus": false}, {"subscription": "google", "level": "stop", "known": true, "used": 75.0, "room": -17.857142857142854, "resets_at": 1799038800, "fetched_at": 1798741520, "full_until": 1798752320, "pinned_until": null, "window": "weekly", "surplus": false}]}
+{"schema_version": 1, "generated_at": 1798741521, "subscriptions": [{"subscription": "anthropic", "level": "ok", "known": true, "used": 28.0, "room": 29.142857142857146, "resets_at": 1799038800, "fetched_at": 1798741520, "full_until": null, "pinned_until": null, "window": "weekly", "surplus": true, "use_up": false}, {"subscription": "openai", "level": "slow", "known": true, "used": 63.0, "room": -5.857142857142854, "resets_at": 1799038800, "fetched_at": 1798741520, "full_until": null, "pinned_until": null, "window": "weekly", "surplus": false, "use_up": false}, {"subscription": "google", "level": "stop", "known": true, "used": 75.0, "room": -17.857142857142854, "resets_at": 1799038800, "fetched_at": 1798741520, "full_until": 1798752320, "pinned_until": null, "window": "weekly", "surplus": false, "use_up": false}]}
 ```
 
 In `pace --json`, `surplus` is a boolean and `level` stays `"ok"`. When `known` is `false`, `level`
@@ -556,7 +581,8 @@ Dispatch refusal behavior:
 
 - With `--priority high` in that situation, Slime Mold picks the available subscription with the
   most room (across both `slow` and `stop`).
-- If every subscription is out or has a full short window, `slimemold dispatch` refuses with exit
+- If every subscription is out, has a full short window or has reached its `[use_up]` rest,
+  `slimemold dispatch` refuses with exit
   `3` even with `--priority high` and says when the earliest one opens again.
 
 ### Notices and nightly moves in full
@@ -819,6 +845,7 @@ Failover state file errors:
 | `short_limit` | no | `90` | `0`–`100`; short window counts as full at or above this percent (requires `short`) |
 | `slow`, `stop` | no | `0`, `-14` | Room thresholds in percentage points (`stop <= slow`) |
 | `surplus`, `surplus_end` | no | off, `surplus` | Room thresholds to enter and stay in surplus (`surplus_end <= surplus`; requires `surplus`) |
+| `[use_up]` | no | off | Uses up a window before its reset; needs both `hours` (above 0, below 24) and `leave` (percent to leave, 0 to below 100) |
 | `[notices]` | no | off | Enables level-change notices; optional `slow`, `stop`, `ok` texts, `exempt` and `skip_at_stop` name lists |
 | `[move]` | no | off | Enables nightly moves and automatic 100% outages; defaults `at = "03:50"`, `latest = "05:00"`, `leave = 0`, `back = 5`, `stay = []` (`at != latest`, `back > max(0, leave)`) |
 
@@ -829,7 +856,7 @@ Failover state file errors:
 
 `subscription`, `level` (`"ok"`, `"slow"`, `"stop"`), `known` (boolean), `used`, `room`,
 `resets_at`, `fetched_at`, `full_until`, `pinned_until` (Unix seconds or `null`), `window`
-(`"weekly"`, `"monthly"` or `null`), and `surplus` (boolean).
+(`"weekly"`, `"monthly"` or `null`), `surplus` (boolean), and `use_up` (boolean).
 
 #### Commands and exit codes
 

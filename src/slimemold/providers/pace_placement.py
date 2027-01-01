@@ -60,13 +60,14 @@ def spread(
     return places
 
 
-def move(
+def move(  # noqa: PLR0913
     seats: Sequence[Seat],
     room: Mapping[str, float | None],
     previous: Mapping[str, str],
     limits: Move = Move(),
     *,
     out: Collection[str] = (),
+    use_up: Collection[str] = (),
 ) -> dict[str, str]:
     """Return only the agents away from home, using room after the coming day's share."""
     open_ = {
@@ -92,6 +93,8 @@ def move(
         current = kept.get(name, own)
         home, here = room.get(own), room.get(current)
         if home is None or here is None or (name in kept and current in out):
+            continue
+        if current in use_up and current not in out:
             continue
         if name in kept and home >= limits.back and own not in out:
             del kept[name]

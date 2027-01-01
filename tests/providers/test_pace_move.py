@@ -30,6 +30,7 @@ from slimemold.providers import (
     provider_return,
     provider_started,
 )
+from slimemold.providers.placement import Seat
 from slimemold.reviews import work
 from slimemold.scheduler.clock_io import BOARD_SECONDS, CLOCK, JSON, Services
 from slimemold.scheduler.tick import TickClock, tick
@@ -599,3 +600,13 @@ monthly = "monthly"
     tonight = pace_move.tonight(settings, tmp_path, now, preview=True)
     assert tonight is not None
     assert tonight.room["gold"] == pytest.approx(15 * 100 / 31 - 49.0)
+
+
+def test_the_nightly_move_leaves_agents_on_a_subscription_being_used_up(clock: Clock) -> None:
+    clock.set(4, 99)
+    clock.readings["anthropic"] = replace(clock.readings["anthropic"], use_up=True)
+    tonight = pace_move.tonight(clock.settings, clock.state, clock.now)
+    assert tonight is not None
+    seat = Seat("alder", "anthropic", "low", ("anthropic", "openai"))
+    _, event = tonight.decide([seat], pace_move.State(), ())
+    assert event["changes"] == {}

@@ -10,7 +10,7 @@ from typing import Any
 from uuid import uuid4
 
 from slimemold.diagnostics.alerts import Alert, lock
-from slimemold.providers.pace_config import PERCENT, Settings, Subscription, load_settings
+from slimemold.providers.pace_config import PERCENT, Settings, Subscription, UseUp, load_settings
 from slimemold.reviews import task_list
 from slimemold.runtime.files import read_file, replace_file
 
@@ -41,9 +41,12 @@ class Standing:
     pinned_until: int | None
     window: str | None = None
     surplus: bool = False
+    use_up: bool = False
     complete: bool = field(default=True, compare=False, repr=False)
     current: bool = field(default=True, compare=False, repr=False)
     tomorrow_room: object = field(default=_UNSET, compare=False, repr=False)
+    kept_until: int | None = field(default=None, compare=False, repr=False)
+    opens_at: int | None = field(default=None, compare=False, repr=False)
 
 
 PUBLIC_FIELDS = (
@@ -58,6 +61,7 @@ PUBLIC_FIELDS = (
     "pinned_until",
     "window",
     "surplus",
+    "use_up",
 )
 
 
@@ -90,6 +94,8 @@ class WindowStanding:
     tomorrow_room: float | None = None
     assumed: bool = False
     current: bool = False
+    use_up: bool = False
+    kept_until: int | None = None
 
 
 @dataclass(frozen=True)
@@ -314,6 +320,14 @@ def level(share: float, used: float, sub: Subscription) -> str:
     return "slow" if used >= share - sub.slow else "ok"
 
 
+def window_level(
+    usual: str, used: float, rule: UseUp | None, seconds_left: float
+) -> tuple[str, bool]:
+    if rule is None or not 0 < seconds_left <= rule.hours * 3600:
+        return usual, False
+    return "ok" if used < PERCENT - rule.leave else "stop", True
+
+
 def window_standing(
     kind: str,
     name: str,
@@ -375,9 +389,11 @@ def window_standing(
     start = sample.started_at if kind == "monthly" else None
     share = window_share(kind, settings, now, reset, start=start)
     tomorrow = next_day_share(kind, settings, now, reset, start=start) - used
+    usual = level(share, used, settings.subscriptions[name])
+    level_, last_hours = window_level(usual, used, settings.use_up, reset - now)
     return WindowStanding(
         kind,
-        level(share, used, settings.subscriptions[name]),
+        level_,
         True,
         used,
         share - used,
@@ -387,6 +403,8 @@ def window_standing(
         start=start,
         tomorrow_room=tomorrow,
         current=True,
+        use_up=last_hours and level_ == "ok",
+        kept_until=reset if last_hours and level_ == "stop" else None,
     )
 
 
@@ -402,6 +420,7 @@ def single_standing(name: str, one: WindowStanding) -> Standing:
         one.full_until,
         None,
         one.window if one.fetched_at is not None else None,
+        use_up=one.use_up,
         complete=one.known,
         current=one.current,
         tomorrow_room=one.tomorrow_room,
@@ -493,7 +512,9 @@ def combine_standings(
     elif weekly_full:
         chosen = weekly
     else:
-        chosen = monthly if monthly.room < weekly.room else weekly
+        stricter = LEVELS.index(monthly.level) - LEVELS.index(weekly.level)
+        tighter = monthly.room < weekly.room
+        chosen = monthly if stricter > 0 or (stricter == 0 and tighter) else weekly
     strictest = max(weekly.level, monthly.level, key=LEVELS.index)
     tomorrow = (
         min(weekly.tomorrow_room, monthly.tomorrow_room)
@@ -511,6 +532,7 @@ def combine_standings(
         full,
         None,
         chosen.window,
+        use_up=chosen.use_up,
         complete=True,
         current=weekly.current and monthly.current,
         tomorrow_room=tomorrow,
@@ -744,14 +766,75 @@ def has_surplus(
     return was_surplus and current.room >= end
 
 
+def rest_until(name: str, entry: Entry, settings: Settings, now: float) -> int | None:
+    any_age = replace(settings, max_age_minutes=MAX_MONTH_MINUTES)
+    pairs = zip(
+        window_standings(name, entry, settings, now),
+        window_standings(name, entry, any_age, now),
+        strict=True,
+    )
+    windows_ = [fresh if fresh is not None and fresh.known else last for fresh, last in pairs]
+    return max((w.kept_until for w in windows_ if w is not None and w.kept_until), default=None)
+
+
+def use_up_start(name: str, entry: Entry, settings: Settings, now: float) -> int | None:
+    if settings.use_up is None:
+        return None
+    any_age = replace(settings, max_age_minutes=MAX_MONTH_MINUTES)
+    starts = [
+        math.ceil(w.resets_at - settings.use_up.hours * 3600)
+        for w in window_standings(name, entry, any_age, now)
+        if w is not None and w.resets_at is not None
+    ]
+    return min(
+        (at for at in starts if at > now and standing(name, entry, any_age, at).level == "ok"),
+        default=None,
+    )
+
+
+def with_old_figure(current: Standing, entry: Entry, settings: Settings, now: float) -> Standing:
+    any_age = replace(settings, max_age_minutes=MAX_MONTH_MINUTES)
+    last = standing(current.subscription, entry, any_age, now)
+    if not last.use_up:
+        return current
+    return replace(
+        current,
+        use_up=True,
+        used=last.used,
+        resets_at=last.resets_at,
+        fetched_at=last.fetched_at,
+        window=last.window,
+    )
+
+
+def with_use_up(current: Standing, entry: Entry, settings: Settings, now: float) -> Standing:
+    if settings.use_up is None:
+        return current
+    name = current.subscription
+    found = current if current.known else with_old_figure(current, entry, settings, now)
+    return replace(
+        found,
+        kept_until=rest_until(name, entry, settings, now),
+        opens_at=use_up_start(name, entry, settings, now),
+    )
+
+
 def standings_for(state: State, settings: Settings, now: float) -> dict[str, Standing]:
     found = {}
     for name, sub in settings.subscriptions.items():
         entry = entry_for(state, name, sub)
-        current = standing(name, entry or Entry(source(sub)), settings, now)
+        figures = entry or Entry(source(sub))
+        current = with_use_up(standing(name, figures, settings, now), figures, settings, now)
         pin = state.pins.get(name)
         if pin is not None and now < pin.until:
-            current = replace(current, level=pin.level, pinned_until=pin.until)
+            current = replace(
+                current,
+                level=pin.level,
+                pinned_until=pin.until,
+                use_up=False,
+                kept_until=None,
+                opens_at=None,
+            )
         was_surplus = entry is not None and name in state.surplus
         if has_surplus(current, sub, was_surplus=was_surplus):
             current = replace(current, surplus=True)
