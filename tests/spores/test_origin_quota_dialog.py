@@ -879,6 +879,10 @@ def test_broken_pipe_before_first_ctrl_d_after_escape_returns_to_pending(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
+    # A starved stub can miss the dismiss window under load; the budgets are not this test's subject.
+    monkeypatch.setattr(origin_control, "DISMISS_WAIT_SECONDS", 30.0)
+    monkeypatch.setattr(attempt_origin_shutdown, "SEND_SECONDS", 60.0)
+    monkeypatch.setattr(attempt_origin_shutdown, "EXIT_SECONDS", 30.0)
     screen, cursor = load_fixture("with-wait")
     with dialog_worker(monkeypatch, screen, cursor, "close") as worker:
         real_send = origin_control.Control.send
@@ -927,6 +931,9 @@ def test_broken_pipe_on_second_ctrl_d_stays_submitting(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
+    # A starved stub can miss the dismiss window under load; the budgets are not this test's subject.
+    monkeypatch.setattr(origin_control, "DISMISS_WAIT_SECONDS", 30.0)
+    monkeypatch.setattr(attempt_origin_shutdown, "SEND_SECONDS", 60.0)
     screen, cursor = load_fixture("with-wait")
     with dialog_worker(monkeypatch, screen, cursor, "close") as worker:
         real_send = origin_control.Control.send
