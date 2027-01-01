@@ -50,7 +50,7 @@ Most of them are commands of one program, `slimemold`. Several stay off until yo
   factory.
 - **Launchers:** start an agent on Claude Code, Codex, Pi or Antigravity, all through
   `slimemold launch` and one [configuration file](docs/user/configuration-files.md#launchertoml). You can also launch
-  OpenCode by hand or [dispatch a spore](docs/user/spores-and-levels.md#opencode-workers).
+  OpenCode by hand or [dispatch a spore](docs/user/spores-and-levels.md#opencode-spores).
 
 **Who does the work**
 
@@ -66,7 +66,7 @@ Most of them are commands of one program, `slimemold`. Several stay off until yo
 
 **What starts work**
 
-- **Jobs:** work that a fresh spore does on a schedule or when a trigger fires, such as a weekly
+- **Jobs:** work that a fresh agent session does on a schedule or when a trigger fires, such as a weekly
   check. Each is a folder with a `job.toml` and a brief. `slimemold job list` shows them.
 - **Triggers:** start a job when there is something to do: a command you supply reports new items,
   or another job has finished. They are set in `job.toml`.

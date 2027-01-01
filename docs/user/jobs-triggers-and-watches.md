@@ -27,13 +27,13 @@ session.
 - the setup from steps 1 to 6 of [Getting started](getting-started.md), with `~/first-fleet` in
   place, `slimemold` on your `PATH`, and `/etc/slimemold/clock.toml` created (and `gardener` started
   as in step 7 for step 4);
-- room on your Claude subscription for one short `haiku` job worker in step 2;
+- room on your Claude subscription for one short `haiku` job session in step 2;
 - for step 4, a recipient list that includes `gardener` (either `rules/recipients.toml` from
   [Schedules and the clock](schedules-and-the-clock.md#2-set-the-recipient-list) or
   `clock_recipients = ["gardener"]` in `~/.config/slimemold/config.toml`).
 
 If `~/.config/slimemold` belongs to a fleet you depend on rather than the Getting started example,
-do not follow these steps there: `slimemold job run` starts a real worker session and writes to its
+do not follow these steps there: `slimemold job run` starts a real job session and writes to its
 `dispatch.sqlite3`, and `slimemold tick --apply` acts on every due schedule, job and watch in that
 home.
 
@@ -42,7 +42,7 @@ home.
 > Bellhop `0.7.0`, Callboard `0.8.0` and Hooklinesinker `1.10.0` in an empty throwaway home.
 > These parts were **not** run and are described from the code:
 >
-> - trigger jobs firing a real worker through `slimemold tick --apply`, `at_once` concurrent item
+> - trigger jobs firing a real job session through `slimemold tick --apply`, `at_once` concurrent item
 >   runs (only empty `at_once` manual `job run` was run), and `after_job` batching;
 > - `slimemold job run plant-count` in the second reader pass (run once by the author);
 > - `slimemold job run --as-clock`, time-limit warnings, forced ends, start retries and
@@ -54,8 +54,8 @@ home.
 ## 1. Which one do I need?
 
 A **schedule** starts, restarts or keeps a permanent agent running at set times (see
-[Schedules and the clock](schedules-and-the-clock.md)). A **job** starts a short-lived worker
-(a spore on a chosen level; see [Spores and levels](spores-and-levels.md)) for one self-contained
+[Schedules and the clock](schedules-and-the-clock.md)). A **job** starts a short-lived agent session
+(on a model chosen by level; see [Spores and levels](spores-and-levels.md)) for one self-contained
 task, waits for its result file and closes it. A **watch** is a temporary one-shot check registered
 by a named agent that sends that agent one Bellhop notice when a built-in condition matches, expires
 or fails.
@@ -63,8 +63,8 @@ or fails.
 | You want… | Use | Example |
 | --- | --- | --- |
 | the same permanent agent awake or restarted at a fixed time | **schedule** (`agent.toml`) | wake `gardener` at `09:00` on weekdays |
-| a fresh worker to do the same task on a timetable | **job** (`cron`) | count rows in `plants.csv` every Monday at `09:00` |
-| a fresh worker only when a check script finds new items | **job with a trigger** (`[trigger]`) | summarize each new `.txt` file dropped into `work/inbox/` |
+| a fresh job session to do the same task on a timetable | **job** (`cron`) | count rows in `plants.csv` every Monday at `09:00` |
+| a fresh job session only when a check script finds new items | **job with a trigger** (`[trigger]`) | summarize each new `.txt` file dropped into `work/inbox/` |
 | a named agent woken once when a pull request merges, a release publishes or an installed tool reaches a version | **watch** (`slimemold watch add`) | wake `gardener` when `widget` reports version `1.2.3` |
 
 ## 2. The same work every week
@@ -83,7 +83,7 @@ job needs:
 ```sh
 mkdir -p ~/first-fleet/definitions/jobs/plant-count
 cat <<'EOF' > ~/first-fleet/definitions/jobs/AGENTS.md
-You are a job worker. Do one job, file its result and end your turn.
+You are the agent running a job. Do that one job, file its result and end your turn.
 
 1. Run `callboard join HANDLE` with the handle you were given, then end your turn.
 2. A startup check arrives as a message. Run `slimemold spore answer ATTEMPT CHALLENGE` with its
@@ -148,12 +148,12 @@ slimemold job run plant-count
 Job plant-count succeeded (run e63dac5cc01c4d0ea24ef53a74841de3): result ~/.local/state/slimemold/clock/jobs/plant-count/results/e63dac5cc01c4d0ea24ef53a74841de3.md
 ```
 
-(If the run fails to start before the worker joins Callboard, it prints `Job plant-count failed (run ...): start failed on try 1 (no verified join by deadline); start deadline elapsed` and exits `1`.)
+(If the run fails to start before the job session joins Callboard, it prints `Job plant-count failed (run ...): start failed on try 1 (no verified join by deadline); start deadline elapsed` and exits `1`.)
 
-Behind the scenes, Slime Mold dispatches a worker under `job-plant-count`, starts it, waits for its
-startup check, sends it `brief.md` with instructions to run `slimemold job finish --result FILE`,
+Behind the scenes, Slime Mold dispatches a job session under `job-plant-count`, starts it, waits for
+its startup check, sends it `brief.md` with instructions to run `slimemold job finish --result FILE`,
 saves the result file under `~/.local/state/slimemold/clock/jobs/plant-count/results/`, and closes
-the worker. **The job worker** is the only one allowed to run `slimemold job finish`.
+the job session. **The job session** is the only one allowed to run `slimemold job finish`.
 
 ### Look at the result
 
@@ -346,7 +346,7 @@ process ancestry (`/bin/ps`).
   sandbox disabled) that is listed in `clock_recipients` (`recipients.toml` or `config.toml`).
 - **Refused:** your own terminal shell, unbound callers, forks, side sessions
   (`SLIMEMOLD_SIDE_SESSION`), unknown agents, agents outside `clock_recipients`, spores and job
-  workers.
+  sessions.
 
 If **you** run `slimemold watch list` from your own terminal:
 
@@ -476,7 +476,7 @@ nothing changes. Jobs reuse existing spore levels, the launcher, sandboxed check
 close, alerts and run history without adding a separate daemon or changing the clock script.
 
 - `jobs/AGENTS.md` is required whenever `jobs/` exists and supplies the shared role layer for every
-  job worker. It must be a non-empty regular UTF-8 file (not a symlink, up to 256 KiB).
+  job session. It must be a non-empty regular UTF-8 file (not a symlink, up to 256 KiB).
 - Each subdirectory `<name>` is a lowercase fleet name up to 60 characters and cannot collide with
   a permanent agent named `job-<name>`. Job directories cannot be symlinks.
 - `brief.md` is a non-empty regular UTF-8 file (not a symlink, up to 16,384 bytes).
@@ -521,8 +521,8 @@ Job attempts record `requests.lead = "job-<name>"` and are hidden from lead-faci
   stays unchanged). For `at_once`, per-item prior-process checks skip only that item, not the
   trigger command.
 - New items are written to `<state_dir>/jobs/<name>/inputs/<run_id>.json` and passed in the
-  worker's start prompt as `Trigger input file: ...`.
-- Items are marked handed over in `job_trigger_items` only when the worker files a result via
+  job session's start prompt as `Trigger input file: ...`.
+- Items are marked handed over in `job_trigger_items` only when the job session files a result via
   `slimemold job finish` (including with `--failed`), which also clears prior failure counts. If
   two runs carrying an item end `failed` or `forced` without filing a result, the item is recorded
   in `job_trigger_items` and given up (`gave up trigger items after 2 runs without a result: ...`),
@@ -569,7 +569,7 @@ project = "widgets"
 limit = 30
 
 [trigger]
-after_job = "worker-queue"
+after_job = "build-queue"
 every = 5
 min_items = 4
 max_wait_minutes = 60
@@ -595,23 +595,23 @@ max_items = 8
 
 ### Results, auto-close, limits and recovery
 
-- **Filing a result:** the job worker writes a non-empty regular UTF-8 file (not a symlink, up to
+- **Filing a result:** the job session writes a non-empty regular UTF-8 file (not a symlink, up to
   512 KiB, outside the git checkout if sandboxed) and runs
   `slimemold job finish --result FILE [--failed] [--state-dir PATH] [--json]`.
-- If sandboxed, grant the worker read access to `<state_dir>/jobs/` so it can read
+- If sandboxed, grant the job session read access to `<state_dir>/jobs/` so it can read
   `Trigger input file` and `Last result file`.
 - `job finish` records the result and close request in `dispatch.sqlite3`. The watcher writes
-  `<state_dir>/jobs/<name>/results/<run_id>.md`, waits for exit (nudging a Claude worker after 30
+  `<state_dir>/jobs/<name>/results/<run_id>.md`, waits for exit (nudging a Claude job session after 30
   seconds; wait ends at `min(finishing_start + 120, warned_at + 60)` when already warned, or
   `min(finishing_start + 120, max(limit_deadline, finishing_start) + 60)` otherwise), cleans up the
   checkout (`accepted = true` only on success), and passes that path to the next run as
   `Last result file`.
 - **Result always stands:** a filed result stays `succeeded` or `failed` even if close must
-  force-end the worker (`"forced_close": true`, `"end_kind": "forced_close"`, no alert on
+  force-end the job session (`"forced_close": true`, `"end_kind": "forced_close"`, no alert on
   `succeeded`) or leaves trouble behind (`still_running`, `not_observed`, `refused`, which skip
   checkout cleanup and alert even on `succeeded`).
 - **Time limit & forced end:** once `started_at + limit * 60` passes, the watcher sends one
-  warning giving the worker 60 seconds to finish. After grace, it verifies process ownership and
+  warning giving the job session 60 seconds to finish. After grace, it verifies process ownership and
   Bellhop bindings, closes the private tmux pane and terminates the detached Codex app-server and
   surviving verified `(pid, started_at)` processes (`SIGTERM`, then `SIGKILL` after grace). Any
   uncertainty fails closed and terminates nothing.
@@ -700,7 +700,7 @@ Watches never run custom caller commands or modify external task trackers; for
   `agents_dir` and the recipient list (`recipients.toml` or `clock_recipients`). Accepts Claude
   Code, Codex (`app_server_pid`), Pi and Antigravity (sandbox disabled). Rejects unbound callers,
   forks, side sessions (`SLIMEMOLD_SIDE_SESSION`), stale/ambiguous bindings, unknown agents, agents
-  outside `clock_recipients`, spores and job workers recorded in `dispatch.sqlite3`, writing no
+  outside `clock_recipients`, spores and job sessions recorded in `dispatch.sqlite3`, writing no
   state. This is a same-user trust boundary, not OS-user isolation.
 - **`pr-merged`:** run by `slimemold poll --apply`. `OPEN` and unmerged `CLOSED` stay `pending`; a
   missing/null pull request is a check error (`not_found`). `MERGED` passes only with a matching
@@ -749,7 +749,7 @@ Watches never run custom caller commands or modify external task trackers; for
 | `slimemold job list [--config PATH] [--state-dir PATH] [--json]` | `0`, `1` error | you or an agent |
 | `slimemold job show <name\|run_id> [--limit N] [--config PATH] [--state-dir PATH] [--json]` | `0`, `1` error | you or an agent |
 | `slimemold job run <name> [--config PATH] [--state-dir PATH] [--json] [--resume RUN_ID] [--as-clock]` | `0` `succeeded` (or `already_watched` on `--resume`), `1` `failed`/`forced`/error, `2` `busy`/`skipped`/`paused`/`unavailable`, `3` pacing deferred, `130` interrupted | you (clock service also spawns `--resume`, and uses `--as-clock`) |
-| `slimemold job finish --result FILE [--failed] [--state-dir PATH] [--json]` | `0` filed, `1` refused/error | the job worker only |
+| `slimemold job finish --result FILE [--failed] [--state-dir PATH] [--json]` | `0` filed, `1` refused/error | the job session only |
 | `slimemold watch add pr-merged --repo OWNER/NAME --pr NUMBER [--interval S] (--expires-in S \| --expires-at TS) [--json]` | `0`, `1` refused/error | named agent session |
 | `slimemold watch add release-published --repo OWNER/NAME --tag TAG [--interval S] (--expires-in S \| --expires-at TS) [--json]` | `0`, `1` refused/error | named agent session |
 | `slimemold watch add installed-version --source NAME --version VER [--interval S] (--expires-in S \| --expires-at TS) [--json]` | `0`, `1` refused/error | named agent session |

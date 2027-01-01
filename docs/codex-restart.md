@@ -41,7 +41,7 @@ The check used real Codex servers and terminals, Bellhop, Callboard, tmux and an
 
 ## Private-board check (Codex 0.179.0)
 
-An isolated launch with a local scripted model reached dispatch readiness on its original thread and recorded both launch members with matching live process generations. A synthetic finished-worker record then drove the managed close from request through exit of all four pinned processes. The fixture supplied that finish record; it did not exercise the worker's finish-report path.
+An isolated launch with a local scripted model reached dispatch readiness on its original thread and recorded both launch members with matching live process generations. A synthetic finished-spore record then drove the managed close from request through exit of all four pinned processes. The fixture supplied that finish record; it did not exercise the spore's finish-report path.
 
 A separate private board ran two named sessions. A native `slimemold.exit` call on the first returned `requested`; its server, socket and pane disappeared. The witness retained its server generation and answered on its original thread. The provider responses were scripted over loopback, and the fixture closed only its own board.
 

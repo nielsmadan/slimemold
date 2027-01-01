@@ -1,6 +1,6 @@
 # Dispatch snapshots and lifecycle helpers (contributors)
 
-This document keeps the contributor Python APIs for reading dispatched worker attempts from
+This document keeps the contributor Python APIs for reading spore attempts from
 `dispatch.sqlite3` and for drop/shutdown lifecycle hooks called outside `src/slimemold/spores/`. For
 user-facing instructions and commands, see [Spores and levels](user/spores-and-levels.md) and
 [Commands](user/commands.md).
@@ -63,14 +63,14 @@ full attempt ID, `roots.opencode` identifies the private tmux server, and the `o
 identifies the pane as owner and the standalone OpenCode server as child. The server must have
 an OpenCode parent in that pane's process tree. An injector can sit between the pane and the
 OpenCode parent. The native root is `ses_ATTEMPT`. Additive optional tables keep `user_version`
-at `1` so earlier readers can still load the store and see other workers (and see an OpenCode
+at `1` so earlier readers can still load the store and see other spores (and see an OpenCode
 attempt as unobserved):
 
 - `attempt_opencode_terminals` pins the private tmux socket path, device/inode, microsecond birth
   times for the tmux server, pane and OpenCode server, tmux session/pane IDs, and session name.
 - `attempt_opencode_acceptances` stores accepted `--merged` / `--diagnosed` outcomes and installs
   `freeze_opencode_accepted_claims` on `attempt_pulls`.
-- `attempt_opencode_finishes` stores the worker's finish receipt and report and installs
+- `attempt_opencode_finishes` stores the spore's finish receipt and report and installs
   `freeze_opencode_finished_drops` on `attempt_drops`.
 - `attempt_opencode_shutdowns` tracks close requests (`submission` state `pending`, `submitting`,
   or `submitted`) and verified `exited_at`.
@@ -115,7 +115,7 @@ and its matching sidecars together with writers stopped.
 ## Spore lifecycle helpers
 
 - **`slimemold.spores.attempt_drop.observe_drop(directory, task)`:** matches the attempt, project,
-  task and lead to verify a drop decision referenced by a worker's `dropped` finish report.
+  task and lead to verify a drop decision referenced by a spore's `dropped` finish report.
 - **`slimemold.spores.attempt_shutdown.accept_pinned_shutdown`:** accepts a stored close request
   inside the launcher host's owner process. Its callback queues the close with the finish receipt
   as the idempotency key, coalesces repeats if the acknowledgment was lost, runs under the dispatch

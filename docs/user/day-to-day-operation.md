@@ -55,7 +55,7 @@ binding, and the state comes from Hooklinesinker.
 | `SINCE` | How long ago that state was observed (`s`, `m`, `h` or `d`) |
 | `CONTEXT` | How full the context window is, when the agent program reports it |
 | `TMUX` | `yes` when the bound pane can be attached to, blank when it cannot, or `?` when tmux could not be checked |
-| `KIND` | `managed` (configured agent), `spore` (verified worker), `side` (side session), `fork` (copy), or `unmanaged` (anything else) |
+| `KIND` | `managed` (configured agent), `spore` (verified against its dispatch record), `side` (side session), `fork` (copy), or `unmanaged` (anything else) |
 | `TITLE` | The conversation title, or the fork or side-session name and topic |
 
 What `STATE` means for you:

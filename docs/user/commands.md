@@ -32,9 +32,9 @@ the shell reports the exit code of the last program, not `slimemold`.
 | Ask your own bound session to exit | `slimemold exit` | an agent in its session |
 | Restart one or all agents now | `slimemold restart` | you (preview: anyone; `--apply`: you at a terminal, never an agent) |
 | Inspect, shut down, or restart the whole fleet | `slimemold cycle status`, `shutdown`, `start` | you (`status`: anyone; `shutdown`/`start`: you at a terminal, never an agent) |
-| Hand out a task to a short-lived worker | `slimemold dispatch` | an agent in its session |
-| Drive a dispatched worker through its lifecycle | `slimemold spore start`, `answer`, `claim`, `finish`, `drop`, `accept`, `close`, `retire`, `list` | lead agent, worker, or you (`list`) |
-| List, inspect, run or finish scheduled/triggered jobs | `slimemold job list`, `show`, `run`, `finish` | you, clock, or job worker (`finish`) |
+| Hand out a task to a spore | `slimemold dispatch` | an agent in its session |
+| Drive a spore through its lifecycle | `slimemold spore start`, `answer`, `claim`, `finish`, `drop`, `accept`, `close`, `retire`, `list` | lead agent, spore, or you (`list`) |
+| List, inspect, run or finish scheduled/triggered jobs | `slimemold job list`, `show`, `run`, `finish` | you, clock, or job session (`finish`) |
 | Register, list, show or cancel one-shot watches | `slimemold watch add`, `list`, `show`, `cancel` | a named agent in its session |
 | Poll GitHub, inspect PRs, or claim/park a PR | `slimemold poll`, `pulls`, `pr claim`, `park`, `unpark` | clock, you, or an agent |
 | See open work, refresh/collect/serve or answer waits | `slimemold work`, `waiting` | you, view, or clock |
@@ -203,7 +203,7 @@ Show pause state, bound/ended/unmanaged sessions, leftovers and unsaved worktree
 
 ## `dispatch`
 
-Record a task dispatch request for a short-lived worker and return a receipt.
+Record a task dispatch request for a spore and return a receipt.
 
 - **Who runs it:** a live bound fleet agent session (becomes the request's `lead`).
 - **Call:** `slimemold dispatch --project NAME --task KEY (--level NAME | --profile NAME) [--priority {normal,high}] --brief FILE [--state-dir DIR]`
@@ -285,9 +285,9 @@ List, inspect, run, or finish scheduled and command-triggered autonomous jobs.
 
 ### `job finish`
 
-Record the calling job worker's result file and close its attempt.
+Record the calling job session's result file and close its attempt.
 
-- **Who runs it:** the job worker only (must be a ready bound worker linked to an active job run).
+- **Who runs it:** the job session only (must be ready, bound and linked to an active job run).
 - **Call:** `slimemold job finish --result FILE [--failed] [--state-dir DIR] [--json]`
 - **Options:** `--result` (required), `--failed`, `--state-dir`, `--json`.
 - **Output:** `--json` top-level fields: `schema_version`, `status` (`"ok"` or `"error"`),
@@ -471,7 +471,7 @@ Check whether `/etc/slimemold/clock.toml` and its pause marker allow new agent s
 
 ## `poll`
 
-Preview or run one GitHub poll round (plus configured task, update, idle/silent worker, waiting and
+Preview or run one GitHub poll round (plus configured task, update, idle/silent spore, waiting and
 GitHub watch rounds).
 
 - **Who runs it:** you (preview/interactive), or the clock service (`--as-clock --apply`).
@@ -493,13 +493,13 @@ Claim a pull request for work, or park/unpark an open pull request from stale-PR
 
 ### `pr claim`
 
-Claim a pull request URL for the calling agent or dispatched worker.
+Claim a pull request URL for the calling agent or spore.
 
-- **Who runs it:** a live bound agent session (repos without `lead`), or a dispatched worker
+- **Who runs it:** a live bound agent session (repos without `lead`), or a spore
   (repos with `lead`).
 - **Call:** `slimemold pr claim URL [--config FILE] [--state-dir DIR]`
 - **Options:** `--config`, `--state-dir` (for repositories without a `lead`; refused with exit `2`
-  when the repository has a `lead`, where worker claims use the installed clock config and state).
+  when the repository has a `lead`, where spore claims use the installed clock config and state).
 - **Output:** always JSON (no `--json` flag). Leadless repo: `event` (`"claim"`), `status`, `repo`,
   `number`, `agent`, `at`. Lead-owned repo: `attempt`, `repo`, `number`, `status`.
 - **Exit codes:** `0` claimed or already claimed, `1` refused/error, `2` missing URL or
@@ -509,7 +509,7 @@ Claim a pull request URL for the calling agent or dispatched worker.
 
 Temporarily suppress stale-PR notices for an open pull request.
 
-- **Who runs it:** the PR's `lead` or claimant (never a dispatched worker).
+- **Who runs it:** the PR's `lead` or claimant (never a spore).
 - **Call:** `slimemold pr park URL --reason TEXT`
 - **Options:** `--reason` (required, one line, cut at 200 chars). Uses default XDG config/state
   paths; requires `stale-pulls.toml`.
@@ -521,7 +521,7 @@ Temporarily suppress stale-PR notices for an open pull request.
 
 Remove a park from a pull request.
 
-- **Who runs it:** the PR's `lead` or claimant (never a dispatched worker).
+- **Who runs it:** the PR's `lead` or claimant (never a spore).
 - **Call:** `slimemold pr unpark URL`
 - **Options:** `-h`/`--help` only. Uses default XDG config/state paths; requires `stale-pulls.toml`.
 - **Output:** always JSONL: `event` (`"unpark"`), `status` (`"unparked"` or `"not-parked"`), `repo`,
@@ -806,7 +806,7 @@ List live agent sessions (or recorded sessions from launch records and dispatche
 
 ## `spore`
 
-Start, verify, claim, finish, accept, drop, close, retire and list dispatched workers. All
+Start, verify, claim, finish, accept, drop, close, retire and list spores. All
 subcommands always print one JSON object (only `list` exposes `--json`).
 
 - **Guide:** [Spores and levels](spores-and-levels.md).
@@ -814,7 +814,7 @@ subcommands always print one JSON object (only `list` exposes `--json`).
 
 ### `spore accept`
 
-Accept a finished worker's pull requests or diagnostic findings.
+Accept a finished spore's pull requests or diagnostic findings.
 
 - **Who runs it:** the request's `lead` agent session.
 - **Call:** `slimemold spore accept ATTEMPT (--merged PR_URL... | --diagnosed ID RESULT SOURCE...)`
@@ -823,32 +823,32 @@ Accept a finished worker's pull requests or diagnostic findings.
 
 ### `spore answer`
 
-Answer a worker's startup challenge from inside the worker session.
+Answer a spore's startup challenge from inside the spore session.
 
 If reading the process list times out, Slime Mold checks it once more while the startup
 deadline still allows it. A timeout on that check leaves the answer unrecorded.
 
-- **Who runs it:** the dispatched worker session.
+- **Who runs it:** the spore session.
 - **Call:** `slimemold spore answer ATTEMPT CHALLENGE`
-- **Output:** JSON: `state`, `detail`, `session`. [OpenCode workers](spores-and-levels.md#opencode-workers)
+- **Output:** JSON: `state`, `detail`, `session`. [OpenCode spores](spores-and-levels.md#opencode-spores)
   receive a `brief` string only on `ready`. On `waiting`, they repeat the command when the keyed
   start notice arrives.
 - **Exit codes:** `0` state is not `"failed"`, `1` failed or error.
 
 ### `spore claim`
 
-Claim a pull request from a worker session, or advance an Antigravity claim exchange from its lead.
+Claim a pull request from a spore session, or advance an Antigravity claim exchange from its lead.
 
-- **Who runs it:** the worker session (URL form), or its `lead` (`--attempt` form).
+- **Who runs it:** the spore session (URL form), or its `lead` (`--attempt` form).
 - **Call:** `slimemold spore claim (URL | --attempt ATTEMPT [--retry CHALLENGE])`
 - **Options:** `--attempt`, `--retry` (requires `--attempt`).
-- **Output:** worker JSON: `attempt`, `repo`, `number`, `status`. Lead JSON: `attempt`, `state`,
+- **Output:** spore JSON: `attempt`, `repo`, `number`, `status`. Lead JSON: `attempt`, `state`,
   `detail`, `pulls`, `challenge`.
 - **Exit codes:** `0` ok (not `"failed"`), `1` failed or error, `2` `--retry` without `--attempt`.
 
 ### `spore close`
 
-Request shutdown of an accepted/finished worker and verify exit (and checkout cleanup).
+Request shutdown of an accepted/finished spore and verify exit (and checkout cleanup).
 
 - **Who runs it:** the request's `lead` agent session.
 - **Call:** `slimemold spore close FINISH_RECEIPT`
@@ -868,13 +868,13 @@ Record a lead's decision to drop a task attempt.
 
 ### `spore finish`
 
-File a worker's completion report, or advance an Antigravity finish exchange from its lead.
+File a spore's completion report, or advance an Antigravity finish exchange from its lead.
 
-- **Who runs it:** the worker session (report flags + `--summary`), or its `lead` (`--attempt`).
+- **Who runs it:** the spore session (report flags + `--summary`), or its `lead` (`--attempt`).
 - **Call:** `slimemold spore finish (--dropped DECISION | --diagnosed ID RESULT... | --merged URL SHA... | --attempt ATTEMPT) [--retry CHALLENGE] [--summary TEXT]`
-- **Options:** `--summary` (required for worker finish; forbidden with `--attempt`), `--retry`
+- **Options:** `--summary` (required for spore finish; forbidden with `--attempt`), `--retry`
   (only with `--attempt`).
-- **Output:** worker JSON: `receipt`. Lead JSON: `attempt`, `state`, `detail`, `receipt`, `report`,
+- **Output:** spore JSON: `receipt`. Lead JSON: `attempt`, `state`, `detail`, `receipt`, `report`,
   `challenge`.
 - **Exit codes:** `0` ok, `1` failed or error, `2` invalid flag combination.
 
@@ -890,7 +890,7 @@ List recorded dispatches and attempts from `dispatch.sqlite3`.
 
 ### `spore retire`
 
-Retire an unfinished or dropped attempt and verify its worker exited.
+Retire an unfinished or dropped attempt and verify its spore exited.
 
 - **Who runs it:** the request's `lead` agent session.
 - **Call:** `slimemold spore retire ATTEMPT_ID`
@@ -900,12 +900,12 @@ Retire an unfinished or dropped attempt and verify its worker exited.
 
 ### `spore start`
 
-Start a dispatched worker from its receipt (and optionally wait for readiness).
+Start a spore from its receipt (and optionally wait for readiness).
 
 - **Who runs it:** the request's `lead` agent session.
 - **Call:** `slimemold spore start [--wait] RECEIPT`
 - **Options:** `--wait` waits for startup. OpenCode uses the original five-minute deadline.
-  For other workers, `--wait` can retry unreadable reports for up to 15 s past the deadline.
+  For other spores, `--wait` can retry unreadable reports for up to 15 s past the deadline.
 - **Output:** JSON: `attempt`, `state`, `detail`, `session`.
 - **Exit codes:** `0` ready/waiting/paused, `1` failed/unavailable/error, `3` unreadable past
   `--wait` deadline, `130` interrupted.
@@ -1140,8 +1140,8 @@ Show a snoozed waiting item again before its snooze expires.
 ## `watch`
 
 Register, list, inspect, or cancel one-shot watches. Every subcommand requires a verified bound
-named agent session on the recipient list (refuses side sessions, workers and disabled
-`watches.toml`). Uses fixed default paths (no `--config`/`--state-dir`).
+named agent session on the recipient list (refuses side sessions, spores, job sessions
+and disabled `watches.toml`). Uses fixed default paths (no `--config`/`--state-dir`).
 
 - **Guide:** [Jobs, triggers and watches](jobs-triggers-and-watches.md#4-once-an-event-has-happened).
 
@@ -1190,7 +1190,7 @@ Show one watch owned by the calling agent.
 
 ## `work`
 
-Print the read-only snapshot of open tasks, pull requests, workers, sessions, providers and items
+Print the read-only snapshot of open tasks, pull requests, spores, sessions, providers and items
 waiting for the maintainer.
 
 - **Who runs it:** you, or a view (read-only).

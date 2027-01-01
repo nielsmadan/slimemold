@@ -24,7 +24,7 @@ use it and look up every command and configuration file. Contributor and wrapper
 | start, watch, talk to, restart and stop an agent from the terminal, or talk to a copy while it works on | [Day-to-day operation](day-to-day-operation.md) |
 | stop everything, keep it stopped, and start it again | [Pausing and stopping](pausing-and-stopping.md) |
 | have agents start, restart and wake at fixed times, for unread messages or when a team goes quiet, with the clock as a service and its rules installed | [Schedules and the clock](schedules-and-the-clock.md) |
-| hand out single tasks to short-lived workers, and choose and compare the models they run on | [Spores and levels](spores-and-levels.md) |
+| hand out single tasks to spores, and choose and compare the models they run on | [Spores and levels](spores-and-levels.md) |
 | limit what a spore can read and write, and which projects a model may see | [Sandboxes and private projects](sandboxes-and-private-projects.md) |
 | run the same work every week, when something new turns up, or once an event has happened | [Jobs, triggers and watches](jobs-triggers-and-watches.md) |
 | see what each agent uses, stay within my subscriptions, and keep working when one is used up | [Usage and limits](usage-and-limits.md) |

@@ -50,7 +50,7 @@ a leading `-`; the lists in the table are enforced by Slime Mold on forks and si
   account's home.
 - **Login:** kept separately inside `CLAUDE_CONFIG_DIR`, or supplied via a token (such as
   `CLAUDE_CODE_OAUTH_TOKEN` from `claude setup-token`). Inside the `nono` sandbox, macOS's keychain
-  is closed, so a sandboxed worker needs an injected token.
+  is closed, so a sandboxed spore needs an injected token.
 - **Permissions:** controlled by `settings.json` inside `CLAUDE_CONFIG_DIR` (for example
   `defaultMode: "acceptEdits"` and explicit `allow` rules for `bellhop`, `callboard` and
   `slimemold`). `acceptEdits` covers only the agent's working directory; add extra folders to
@@ -76,13 +76,13 @@ a leading `-`; the lists in the table are enforced by Slime Mold on forks and si
 
 - **Home:** set `[homes].codex` in `config.toml` and `[codex].home` in `launcher.toml` to the same
   directory. The launcher sets `CODEX_HOME` and keeps `HOME` as your account's home.
-- **Login:** ordinary Codex sessions use their usual sign-in. Sandboxed workers use a key for the
-  active custom provider or a worker-only file-store sign-in. Only their app-server receives
-  injected secrets. See [sign-in for sandboxed Codex workers](secrets.md#sign-in-for-sandboxed-codex-workers).
-- **Worker sandbox.** Choose `"nono"` for the worker profile under `[spore_sandbox.profiles]`. The
+- **Login:** ordinary Codex sessions use their usual sign-in. Sandboxed spores use a key for the
+  active custom provider or a spore-only file-store sign-in. Only their app-server receives
+  injected secrets. See [sign-in for sandboxed Codex spores](secrets.md#sign-in-for-sandboxed-codex-spores).
+- **Spore sandbox.** Choose `"nono"` for the spore profile under `[spore_sandbox.profiles]`. The
   app-server and remote terminal share a private `CODEX_HOME` beside the checkout. `nono` confines
   both processes and their tools. See
-  [Add a Codex worker](sandboxes-and-private-projects.md#add-a-codex-worker).
+  [Add a Codex spore](sandboxes-and-private-projects.md#add-a-codex-spore).
 - **Permissions:** `claude/settings.json` has no effect on Codex. For Git worktrees, Codex keys
   folder trust to the main clone's `[projects."<clone_root>"]` entry in `CODEX_HOME/config.toml`;
   optional `trusted_clone_roots` under `[codex]` in `launcher.toml` lists parent directories whose
@@ -90,7 +90,7 @@ a leading `-`; the lists in the table are enforced by Slime Mold on forks and si
   starts without overwriting existing entries. The launcher passes
   `--dangerously-bypass-hook-trust` on both the remote terminal (`codex-ui`) and Codex forks/side
   sessions so enabled hooks run without a review screen; vet hooks in `CODEX_HOME` before opting in.
-  The launcher trusts a `nono` worker's checkout for its own launch.
+  The launcher trusts a `nono` spore's checkout for its own launch.
 - **Hooks:** Hooklinesinker writes Codex hooks to `~/.codex` only, so name `~/.codex` as `home` when
   using it. When running Codex outside the launcher, approve them once under `/hooks`.
 - **Model names and effort:** passed as `-c model=<model> -c model_reasoning_effort=<effort>`, with
@@ -116,7 +116,7 @@ a leading `-`; the lists in the table are enforced by Slime Mold on forks and si
 - **Home:** set `[homes].pi` in `config.toml` and `[pi].home` in `launcher.toml` (for example
   `~/.pi/agent`). The launcher sets `PI_CODING_AGENT_DIR` and keeps `HOME` as your account's home.
 - **Login:** stored in `auth.json` inside `PI_CODING_AGENT_DIR`. In the `nono` sandbox, `auth.json`
-  is read-only by default; setting `save_login = true` on a `nono` worker profile lets it write
+  is read-only by default; setting `save_login = true` on a `nono` spore profile lets it write
   `auth.json` to save refreshed tokens, which carries the risk that a key starting with `!` is
   executed as a command by your next Pi session outside the sandbox.
 - **Permissions:** configured in Pi's own directory (`claude/settings.json` has no effect).
@@ -154,7 +154,7 @@ a leading `-`; the lists in the table are enforced by Slime Mold on forks and si
   `"enableTerminalSandbox": true`. Launch fails if a required setting differs or if
   `.gemini/config` or the settings file leaves the home via symlinks. Permanent agents get
   `agy --settings '{"enableTerminalSandbox": false}'` so self-exit can see the process list.
-  Dispatched workers use their own sandbox policy. If you previously omitted
+  Spores use their own sandbox policy. If you previously omitted
   `permanent_settings`, set `permanent_settings = {}` under `[antigravity]` to keep the profile's
   sandbox setting. See [launcher.toml](configuration-files.md#launchertoml) for overrides.
 - **Hook export:** run `slimemold integration export antigravity` and merge its two named groups
@@ -239,7 +239,7 @@ a leading `-`; the lists in the table are enforced by Slime Mold on forks and si
 - **Login:** handled by your OpenCode configuration inside `OPENCODE_CONFIG_DIR`.
 - **Permissions:** left to your OpenCode configuration; Slime Mold passes no permission flags.
 - **Hooks** for spores require the Hooklinesinker and Bellhop plugins. See
-  [OpenCode workers](spores-and-levels.md#opencode-workers).
+  [OpenCode spores](spores-and-levels.md#opencode-spores).
 - **Model names and effort:** `model` must be `provider/model` (printable, non-empty halves, no
   whitespace, `#`, NUL, or leading `-`). `effort` must be a printable non-empty token without
   whitespace, `#`, NUL, or leading `-`; `none` selects `MODEL` as written, and any other value
@@ -256,9 +256,9 @@ a leading `-`; the lists in the table are enforced by Slime Mold on forks and si
   An optional `--cwd DIR` before `--` sets the working directory.
 - **Self-exit:** none.
 - **Dispatch** uses `harness = "opencode"` in `spores/profiles.toml` and the built-in launcher.
-  Slime Mold starts each worker in a private tmux session and supports `claim`, `accept`, `drop`,
+  Slime Mold starts each spore in a private tmux session and supports `claim`, `accept`, `drop`,
   `finish`, `close`, `retire`, and failed-start cleanup via guarded quit input into that terminal.
-  See [OpenCode workers](spores-and-levels.md#opencode-workers).
+  See [OpenCode spores](spores-and-levels.md#opencode-spores).
 
 ## Where to go next
 

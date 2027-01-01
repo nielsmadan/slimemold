@@ -140,18 +140,18 @@ installed wheel build. `scripts/migrate_layout.py` converts open branches using
 - `spores/`: dispatch store (`dispatch.py`, `dispatch_observation.py`), `spore_levels.py`,
   `spore_start.py`, `spore_list.py`, `accept_merges.py`, `failed_start.py`, `retirement_record.py`, the `attempt_*.py`
   lifecycle controllers and Antigravity origin handoff (`origin_observer.py`, `origin_terminal.py`,
-  `origin_control.py` — the only code that types into a worker's private terminal;
+  `origin_control.py` — the only code that types into a spore's private terminal;
   `attempt_origin_shutdown.py` is `spore close` and `spore retire` for a configured attempt, and
-  `attempt_origin_idle.py` decides whether the worker is idle; [docs](docs/origin-handoff.md)).
-  `spore_sandbox.py` starts a worker in its sandbox. `nono_profile.py` decides, without I/O, what a
-  worker in nono may do; `nono_sandbox.py` finds and checks its folders and hands the profile over in
-  a pipe, never as a file, because a worker running at the same time could change a file.
+  `attempt_origin_idle.py` decides whether the spore is idle; [docs](docs/origin-handoff.md)).
+  `spore_sandbox.py` starts a spore in its sandbox. `nono_profile.py` decides, without I/O, what a
+  spore in nono may do; `nono_sandbox.py` finds and checks its folders and hands the profile over in
+  a pipe, never as a file, because a spore running at the same time could change a file.
 - `reviews/`: `poll.py` holds the GitHub poll's config and rules; `github.py` fetches the snapshot;
   `claims.py` records PR ownership; `poll_memory.py` carries findings across runs (`poll.json`);
   `pull_list.py` builds `pulls.json`; `stale_pulls.py` holds stale-PR rules and parking
   (`parked.json`); `poll_stale.py` words stale-PR notices (`poll-stale.json`, sent from
   `commands/poll_rounds.py`); `poll_worker.py`, `poll_worker_live.py` and `poll_worker_send.py`
-  route worker PR findings; `poll_delivery.py`, `poll_idle.py`, `poll_silent.py`, `poll_ready.py`, `poll_red_reminders.py`, `poll_stalled.py`, `poll_tasks.py`,
+  route spore PR findings; `poll_delivery.py`, `poll_idle.py`, `poll_silent.py`, `poll_ready.py`, `poll_red_reminders.py`, `poll_stalled.py`, `poll_tasks.py`,
   `poll_updates.py`, `poll_workflows.py`, `stalled_probe.py`, `reviewed_merges.py`, `task_list.py` and `updates.py`
   handle the remaining poll rounds. `work.py` builds read-only `slimemold work`; `waiting.py` holds
   what waits for the maintainer (`waiting.json`), read by both `work` and the digest.
@@ -196,7 +196,7 @@ installed wheel build. `scripts/migrate_layout.py` converts open branches using
 - `watches/`: default-off temporary built-in watches (`pr-merged`, `release-published`, and
   `installed-version`) over dedicated private `<state_dir>/watches.sqlite3` + `watches.lock`:
   `config.py` parses local `watches.toml`, `caller.py` verifies live Bellhop bindings, process
-  ancestry, configured named agents, and non-worker status, `store.py` manages the private watch
+  ancestry, configured named agents, and non-spore status, `store.py` manages the private watch
   registry and terminal verdicts, `checks.py` runs bounded `installed-version` commands and direct
   GraphQL GitHub reads via `reviews/github.py` without raw output or ambient credentials, and
   `scheduler.py` wires `installed-version`/expiry/keyed Bellhop delivery into `commands/clock.py`
@@ -220,7 +220,7 @@ installed wheel build. `scripts/migrate_layout.py` converts open branches using
   `test_release.py`, `test_tool_isolation.py`). `tests/adapters/pi/pi-adapter.test.mjs` and
   `tests/adapters/pi/pi-join.test.mjs` run from `tests/adapters/test_lifecycle_recovery.py` and are
   skipped without Node 22.18+. `tests/install/test_cli_and_units.py` requires the `openssl` CLI on
-  `PATH` for its private TLS verification fixture. `tests/spores/test_nono_sandbox.py` starts workers
+  `PATH` for its private TLS verification fixture. `tests/spores/test_nono_sandbox.py` starts spores
   in a real nono and skips that test without one, so run it on a Mac with nono after a change there. `tests/fixtures/pty_driver.py` runs code on a pseudo-terminal and
   reads the screen through a small emulator that fails on any text written past the last column.
 

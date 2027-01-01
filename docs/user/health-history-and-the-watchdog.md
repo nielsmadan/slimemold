@@ -178,7 +178,7 @@ What to do about each finding:
 - `leftover_sessions.status` is `"unavailable"` with `"launch_records_unavailable"`: normal before
   any agent has launched with a launch record; once agents run, check `leftover_sessions.findings`.
 - `leftover_sessions.findings` non-empty: check the reported PIDs and launch records. For a
-  `finished` worker, its lead runs `slimemold spore close <finish_receipt>` using the
+  `finished` spore, its lead runs `slimemold spore close <finish_receipt>` using the
   `finish_receipt` field printed inside that finding (see
   [Spores and levels](spores-and-levels.md)).
 - Exit `2` with `store_unreadable`: `history.sqlite3` is missing permissions, corrupt, a symlink,

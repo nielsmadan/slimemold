@@ -92,7 +92,7 @@ slimemold usage report --json
 
 How to read one row:
 
-- `agent`, `project`, `group`: who used the tokens (`group` is `"spore"` for dispatched workers;
+- `agent`, `project`, `group`: who used the tokens (`group` is `"spore"` for spores;
   unmatched sessions like this example show `null`).
 - `harness`, `model`: which agent program and model ran.
 - `input`, `output`, `cache_read`, `cache_write`: non-overlapping token counts from Ringleader.
@@ -275,7 +275,7 @@ slimemold provider out openai --until "2027-01-28 10:20" --yes  # apply
 slimemold provider back openai --yes                            # end early
 ```
 
-When the outage time passes, worker profiles open immediately and the next clock tick restores
+When the outage time passes, spore profiles open immediately and the next clock tick restores
 Bellhop entries and starts waiting agents that have queued messages (agents on another provider
 switch back at their next start). `provider back --yes` does the same early. For matching rules,
 Pi tracking, `--force` and interrupted runs, see
@@ -365,8 +365,8 @@ Optional keys in `usage.toml`:
 - `ringleader`: command name, `~/…`, or absolute path (default `"rl"`).
 - `[agent_groups]`: maps exact permanent agent names (`agent` set, `project` `null`) to printable
   display labels (no leading or trailing space, at most 64 characters, not `"spore"` in any case,
-  and not a worker handle `spore-<32 hex>`) shown in `usage report`'s `group` field in place of
-  the agent's folder. Keys cannot be worker handles either.
+  and not a spore handle `spore-<32 hex>`) shown in `usage report`'s `group` field in place of
+  the agent's folder. Keys cannot be spore handles either.
 
 Slime Mold reads `[homes]` from the `config.toml` beside the usage file, including when you pass
 `--config`. Each configured home supplies one default root.
@@ -427,7 +427,7 @@ Where the numbers come from:
   names or working directories.
   - Permanent agents get `agent = <name>`, `project = null`, and `group` from `[agent_groups]` or
     the agent's parent folder under `agents_dir`.
-  - Dispatched workers (spores) get `agent = <dispatching lead>`, `project = <project>`, and
+  - Spores get `agent = <dispatching lead>`, `project = <project>`, and
     `group = "spore"`.
   - Side sessions, forks and one-shot child runs (recorded in `child-runs/`) inherit the agent (or
     lead and project) they came from; sub-agents inherit from the session that started them.
@@ -696,7 +696,7 @@ calling session.
 
 How agents come back:
 
-- When the outage time passes, worker profiles become usable immediately.
+- When the outage time passes, spore profiles become usable immediately.
 - On the next `slimemold tick --as-clock --apply` (using `provider-out.sides.json`, so changed or
   broken definitions are not applied unseen), Slime Mold puts Bellhop entries back and records
   `provider-return` events in `slimemold log`.
@@ -774,7 +774,7 @@ google  unknown
 
 Failover state file errors:
 
-- **`provider-out.json` unreadable:** `sync` changes nothing and no agent or worker starts. Fix the
+- **`provider-out.json` unreadable:** `sync` changes nothing and no agent, spore or job session starts. Fix the
   file, or delete it and run `slimemold sync` right away to restore agents to their nightly places
   or own engines.
 - **`provider-out.sides.json` missing or damaged:** the clock cannot put agents back automatically
@@ -801,7 +801,7 @@ Failover state file errors:
 | `timeout_seconds` | no | `300` | Integer `1`–`1800` limit for `rl` |
 | `max_output_bytes` | no | `268435456` (256 MiB) | Integer `1 MiB`–`512 MiB` limit for `rl` stdout |
 | `ringleader` | no | `"rl"` | Command name, `~/…`, or absolute path |
-| `[agent_groups]` | no | `{}` | Exact permanent agent name to printable display label (max 64 chars, not `"spore"` or worker handle) |
+| `[agent_groups]` | no | `{}` | Exact permanent agent name to printable display label (max 64 chars, not `"spore"` or spore handle) |
 
 #### `pace.toml`
 

@@ -246,7 +246,7 @@ does not fail exit code `0`). Each `sessions[]` object:
 | `model`, `tool`, `problem` | string | `null` if absent | Model, active tool, or last failed turn problem |
 | `context_percent` | integer | `null` if absent | Context window usage percentage |
 | `managed` | boolean | never | `true` only for configured permanent agent rows |
-| `task` | string | `null` unless spore | Verified `project/task` for a dispatched worker |
+| `task` | string | `null` unless spore | Verified `project/task` for a spore |
 | `side_of` | string | `null` unless side session | Owning configured agent name |
 | `fork_of` | string | `null` unless fork | Owning configured agent name |
 
@@ -259,10 +259,10 @@ Top-level: `schema_version` (`1`), `sessions` (array), `problems` (array). Each 
 | Field | Type | Null / omitted | Meaning |
 | --- | --- | --- | --- |
 | `harness` | string | never | `"claude"`, `"codex"`, `"pi"`, `"antigravity"`, or `"opencode"` (spores only) |
-| `session_id` | string | never | Native session ID stored by Slime Mold. For an OpenCode worker, this is `ses_<attempt>` once startup reaches `ready`. |
+| `session_id` | string | never | Native session ID stored by Slime Mold. For an OpenCode spore, this is `ses_<attempt>` once startup reaches `ready`. |
 | `home` | string | `null` if unrecorded | Harness home variable value at launch (do not assume default home) |
 | `agent` | string | `null` for spores | Owning agent name for permanent agents, side sessions, and forks |
-| `spore` | object | `null` unless worker | `{"attempt", "project", "task", "outcome"}`; `outcome` is `"accepted"`, `"dropped"`, or `"open"` (including retired without accept/drop) |
+| `spore` | object | `null` unless spore | `{"attempt", "project", "task", "outcome"}`; `outcome` is `"accepted"`, `"dropped"`, or `"open"` (including retired without accept/drop) |
 | `kind` | string | never | `"agent"`, `"spore"`, `"side"`, or `"fork"` |
 | `running` | boolean | `null` if uncertain | `true` if recorded process or Hooklinesinker shows it alive; `false` only when both read clean and neither does |
 | `ended_at` | string | `null` unless ended and `running == false` | UTC RFC 3339 recorded exit time (or observation time for permanent Antigravity, side, or fork sessions) |
@@ -363,7 +363,7 @@ Read-only snapshot for views (`schema_version`: `1`, `generated_at`, `stale_afte
     `pulls.json`, or `null`).
   - `pulls[]`: that owner's `"open"` and `"draft"` rows from [`pulls --json`](#pulls---json), each
     with `repo`.
-  - `workers[]`: live/closing dispatched workers (`project`, `task`, `profile`, `state`:
+  - `workers[]`: live/closing spores (`project`, `task`, `profile`, `state`:
     `"starting"` / `"running"` / `"closing"`, `since`).
 - **`unowned`**: `{"count", "counts", "tasks"}` (at most 50 tasks; maintainer first, then blocked;
   `counts.pulls` and `counts.workers` are `null`).

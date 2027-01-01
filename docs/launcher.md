@@ -22,11 +22,11 @@ A standing agent on Claude or Pi starts with `--name AGENT`. A dispatched spore 
 
 ## OpenCode dispatch argument contract
 
-For user configuration and standalone OpenCode starts, see [Agent programs](user/agent-programs.md#opencode) and [OpenCode spores](user/spores-and-levels.md#opencode-workers).
+For user configuration and standalone OpenCode starts, see [Agent programs](user/agent-programs.md#opencode) and [OpenCode spores](user/spores-and-levels.md#opencode-spores).
 
 The built-in launcher expects `opencode MODEL EFFORT PROMPT_FILE [--cwd DIR] -- MESSAGE`, validates `MODEL` (`provider/model`), `EFFORT`, regular UTF-8 `PROMPT_FILE` (`O_NOFOLLOW`), optional absolute `--cwd DIR` without `..`, and non-empty NUL-free `MESSAGE`, and executes `opencode --standalone --prompt MESSAGE [DIR]`.
 
-For [OpenCode spores](user/spores-and-levels.md#opencode-workers), the built-in launcher accepts `--session ses_<attempt> --cwd DIR -- STARTUP_PROMPT` after `PROMPT_FILE`. The root session ID must name the same attempt as `spore-<attempt>.md`. Slime Mold runs `opencode --standalone --prompt STARTUP_PROMPT --session ses_<attempt> DIR` in a private tmux session. See [Dispatch snapshots](dispatch-health.md#reading-dispatch-attempts-for-health).
+For [OpenCode spores](user/spores-and-levels.md#opencode-spores), the built-in launcher accepts `--session ses_<attempt> --cwd DIR -- STARTUP_PROMPT` after `PROMPT_FILE`. The root session ID must name the same attempt as `spore-<attempt>.md`. Slime Mold runs `opencode --standalone --prompt STARTUP_PROMPT --session ses_<attempt> DIR` in a private tmux session. See [Dispatch snapshots](dispatch-health.md#reading-dispatch-attempts-for-health).
 
 ## Fork and side session forms (`plan_launch`)
 
@@ -69,7 +69,9 @@ When a Codex role (`codex`, `codex-server`, `codex-ui`) uses the shared home and
 - When entries must be added, concurrent launches serialize on `.codex-trust.lock` in `[codex].home`, re-read `config.toml` under the lock, and write atomically (`fsync` + publish, preserving existing mode or `0o600` for a new file). First-time creation publishes with atomic `os.link`. Updates to an existing file re-verify stat identity and raw bytes right before `os.replace` and retry up to three times on concurrent changes before failing closed. Because POSIX has no atomic compare-and-replace against unrelated writers that do not take `.codex-trust.lock`, a narrow race window remains between the pre-replace check and `os.replace`.
 - A symlinked or unparseable `config.toml` is refused rather than overwritten. If `config.toml` defines `projects` as an inline table (`projects = { ... }`), TOML forbids extending it with `[projects."..."]` sub-tables and the launcher fails asking for a standard `[projects]` table.
 
-## Sandbox dispatched workers
+<a id="sandbox-dispatched-workers"></a>
+
+## Sandbox spores
 
 User setup, `tools`, path/symlink guards, known limits, custom sandbox commands, and rollback are in [Sandboxes and private projects](user/sandboxes-and-private-projects.md).
 
@@ -77,11 +79,13 @@ The sandbox starts after credential injection and executes the agent program in 
 
 ### The sandbox with nono
 
-Slime Mold generates a `nono` profile per Claude Code, Codex or Pi spore on macOS and passes it over an anonymous pipe. See [Sandboxes and private projects](user/sandboxes-and-private-projects.md#2-turn-on-the-built-in-nono-sandbox) for setup, limits and rollback, and [Secrets](user/secrets.md#sign-in-for-sandboxed-codex-workers) for sign-in.
+Slime Mold generates a `nono` profile per Claude Code, Codex or Pi spore on macOS and passes it over an anonymous pipe. See [Sandboxes and private projects](user/sandboxes-and-private-projects.md#2-turn-on-the-built-in-nono-sandbox) for setup, limits and rollback, and [Secrets](user/secrets.md#sign-in-for-sandboxed-codex-spores) for sign-in.
 
-#### Codex workers in nono
+<a id="codex-workers-in-nono"></a>
 
-User setup and transcript locations are in [Sandboxes and private projects](user/sandboxes-and-private-projects.md#add-a-codex-worker) and [Secrets](user/secrets.md#sign-in-for-sandboxed-codex-workers).
+#### Codex spores in nono
+
+User setup and transcript locations are in [Sandboxes and private projects](user/sandboxes-and-private-projects.md#add-a-codex-spore) and [Secrets](user/secrets.md#sign-in-for-sandboxed-codex-spores).
 
 - Both Codex processes run under `nono`, which confines them and their tools; the launcher sets `sandbox_mode = "danger-full-access"` inside `nono` to turn off Codex's inner sandbox.
 - With saved sign-in, `auth.lock` and `auth.json.lock` both live in `codex_auth_dir`. The private home links to `auth.json` and `auth.lock` there. The `auth.json.lock` path follows the resolved `auth.json` path, so spores use the same locks and Codex can atomically replace `auth.json` there on renewal. The locks serialize file updates; the provider can still receive concurrent renewal requests.
@@ -148,7 +152,9 @@ Prompt validation is point-in-time. Claude and Pi reopen the prompt path at star
 
 If injection requires a second process, carry the prepared argv, role and metadata through the wrapper's private handoff. The handoff isn't a Bellhop argument or an entry point for callers. Don't resolve the runtime pointer again, rerun the policy check, or accept replacements for the captured metadata from the injector. Codex server argv contains the developer prompt; do not log that argv or write the plan to a persistent file. The core rejects a Codex server vector that already exceeds the platform argument budget; leave room for the wrapper's own handoff, the adapter's arguments and the final child environment.
 
-## Antigravity worker wrappers
+<a id="antigravity-worker-wrappers"></a>
+
+## Antigravity spore wrappers
 
 Antigravity uses a separate two-stage API because the injected process must be observed before it execs `agy`. It supports dispatched spore roles and permanent agents (without `--require-origin-ack` or a dispatch origin, writing `.gemini/config/agents/<name>.md`, running `agy --agent <name>`, and passing `permanent_settings` via `agy --settings`), not Slime Mold resume or forks. `slimemold.launch` also calls `require_antigravity_profile` to require the `slimemold.antigravity_exit_hook` events in `hooks.json`; custom wrappers using the two-stage API directly must run that check themselves. It does not establish readiness; the dispatcher still verifies the original conversation, delivery and answer.
 
@@ -191,7 +197,7 @@ uv run --locked python tests/fixtures/replay_launcher.py dist/slimemold-$(uv ver
 uv run --locked python tests/fixtures/replay_launcher.py dist/slimemold-$(uv version --short).tar.gz
 ```
 
-For the installed Antigravity worker and hook:
+For the installed Antigravity spore and hook:
 
 ```sh
 uv run --locked python tests/fixtures/replay_antigravity.py dist/slimemold-$(uv version --short)-py3-none-any.whl

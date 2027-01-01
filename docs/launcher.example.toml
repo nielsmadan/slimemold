@@ -51,7 +51,7 @@ EXAMPLE_REQUIRE_SECRETS = "1"
 # Uncomment these tables to confine specific dispatch profiles in full clones.
 # Create the checkout root with mode 0700, outside /tmp and $TMPDIR.
 # [spore_sandbox]
-# root = "~/example/worker-checkouts"
+# root = "~/example/spore-checkouts"
 #
 # The sandbox that comes with Slime Mold, for Claude Code, Codex and Pi. It needs nono.
 # Builds before Codex nono support refuse codex_auth_dir and Codex "nono" profiles. Stop dispatching
@@ -59,29 +59,29 @@ EXAMPLE_REQUIRE_SECRETS = "1"
 # starts unsandboxed. See docs/user/updating-and-rolling-back.md for rollback steps.
 # [spore_sandbox.nono]
 # program = "/opt/example/bin/nono"
-# The tools these workers use: cargo, npm, pnpm, swift, mise, gh, uv, browser, caches.
+# The tools these spores use: cargo, npm, pnpm, swift, mise, gh, uv, browser, caches.
 # tools = ["cargo", "npm", "browser"]
 # Folders of your own they may write to besides, and files nono protects that they may read.
 # write = ["~/example/notes"]
 # read_protected = ["~/.npmrc"]
 # What they can neither read nor write: the key of your secrets store, saved logins of other tools.
 # deny_read = ["~/Library/Application Support/sops", "~/.config/sops", "~/example/keys"]
-# Optional Codex worker sign-in. Use an existing mode 0700 directory with its own file-store auth.json.
+# Optional Codex spore sign-in. Use an existing mode 0700 directory with its own file-store auth.json.
 # Keep it separate from the shared Codex home, checkout root and other write grants.
 # codex_auth_dir = "~/example/codex-worker-auth"
 #
-# Fixed values for these workers, never a secret.
+# Fixed values for these spores, never a secret.
 # [spore_sandbox.nono.env]
 # EXAMPLE_SANDBOX = "1"
 #
 # [spore_sandbox.profiles]
 # claude-small = "nono"
 # codex-small = "nono"
-# secrets names those of the harness's secrets that these workers get. Without it they get all.
+# secrets names those of the harness's secrets that these spores get. Without it they get all.
 # save_login lets the spore write Pi's own sign-in file, which can hold commands (docs/user/sandboxes-and-private-projects.md).
 # pi-small = { sandbox = "nono", secrets = ["EXAMPLE_GIT_TOKEN"], save_login = true }
 # A list is any other sandbox command. {workdir} is required. {session_dir} is optional and limits a
-# Claude Code or Pi worker to its own per-checkout session directory (refused for Codex, Antigravity
+# Claude Code or Pi spore to its own per-checkout session directory (refused for Codex, Antigravity
 # and OpenCode). Install a Slime Mold build that supports {session_dir} before adding it here, and
 # remove it here before rolling back. For sandboxed Claude Code with read-only settings, passing
 # CLAUDE_CODE_SANDBOXED=1 (undocumented by Anthropic) avoids the fresh-clone folder trust prompt.
@@ -99,7 +99,7 @@ optional_secrets = ["EXAMPLE_SEARCH_KEY"]
 
 # These secrets reach the Codex server. The remote Codex UI never gets any.
 # Match [homes].codex in the sync config. For a profile using a custom provider key, list its env_key
-# here and in the profile's secrets list if set. Otherwise set codex_auth_dir above for the workers.
+# here and in the profile's secrets list if set. Otherwise set codex_auth_dir above for the spores.
 [codex]
 home = "~/example/homes/codex"
 required_secrets = ["EXAMPLE_GIT_TOKEN"]
@@ -119,7 +119,7 @@ EXAMPLE_PI_MODE = "worker"
 [antigravity]
 home = "~/example/homes/antigravity"
 required_secrets = ["EXAMPLE_GIT_TOKEN"]
-# The folder that ~/<its name> means in the text of a worker's role.
+# The folder that ~/<its name> means in the text of a spore's role.
 fleet_root = "~/example"
 hooklinesinker = "/opt/example/bin/hooklinesinker"
 # Merge the groups from `slimemold integration export antigravity` into .gemini/config/hooks.json.

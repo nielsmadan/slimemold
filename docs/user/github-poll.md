@@ -159,7 +159,7 @@ When `slimemold poll --apply` sends findings, it delivers Callboard direct messa
   ```
 
 - **A red default branch** (`red-main`) arrives as its own standalone DM, so the recipient can pass
-  it straight to a worker:
+  it straight to a spore:
 
   ```text
   From the clock. You can pass this message on unchanged.
@@ -232,7 +232,7 @@ slimemold pr claim https://github.com/owner/garden/pull/16
 
 Slime Mold identifies the caller from its live Bellhop binding and writes the claim to `claims.json`
 in the clock state directory. A claim routes findings; it approves nothing. In a repository with a
-`lead`, a dispatched worker runs `slimemold pr claim <url>` (or `slimemold spore claim <url>`) to
+`lead`, a spore runs `slimemold pr claim <url>` (or `slimemold spore claim <url>`) to
 link the pull request to its attempt; see [Spores and levels](spores-and-levels.md).
 
 ## 4. Reminders and making it quieter
@@ -314,7 +314,7 @@ poll back on later.
 
 ### Related pages and sections not repeated here
 
-- Idle workers and silent workers (`worker-idle`, `worker-silent`) are covered in
+- Idle spores and silent spores (`worker-idle`, `worker-silent`) are covered in
   [Spores and levels](spores-and-levels.md#2-when-a-spore-stalls-stays-quiet-or-has-to-be-dropped).
 - Waiting tasks, ready tasks and stalled tasks (`task-pickup`, `ready-task`, `stalled-task`) are on
   [Tasks and open work](tasks-and-open-work.md).
@@ -329,9 +329,9 @@ poll back on later.
 | --- | --- | --- |
 | `slimemold poll` | you, or the clock service | `--as-clock`, `--apply`, `--config FILE`, `--state-dir DIR` |
 | `slimemold pulls` | you, or a view | `--json` (always on), `--as-clock`, `--config FILE`, `--state-dir DIR` |
-| `slimemold pr claim <url>` | the calling agent (or dispatched worker in a `lead` repo) | `--config FILE`, `--state-dir DIR` |
-| `slimemold pr park <url> --reason TEXT` | the PR's agent (`lead` or claimant; never a worker) | none (reads `XDG_CONFIG_HOME` / `XDG_STATE_HOME` defaults) |
-| `slimemold pr unpark <url>` | the PR's agent (`lead` or claimant; never a worker) | none (reads `XDG_CONFIG_HOME` / `XDG_STATE_HOME` defaults) |
+| `slimemold pr claim <url>` | the calling agent (or spore in a `lead` repo) | `--config FILE`, `--state-dir DIR` |
+| `slimemold pr park <url> --reason TEXT` | the PR's agent (`lead` or claimant; never a spore) | none (reads `XDG_CONFIG_HOME` / `XDG_STATE_HOME` defaults) |
+| `slimemold pr unpark <url>` | the PR's agent (`lead` or claimant; never a spore) | none (reads `XDG_CONFIG_HOME` / `XDG_STATE_HOME` defaults) |
 
 ### `poll.toml` keys
 
@@ -386,7 +386,7 @@ updates. One line of JSON is printed per finding (`kind`, `repo`, `number`, `to`
 | `update-red` | configured bot's open, non-draft update has failed checks (`updates.toml`, `notify = true`) | head commit | `lead` or one owner |
 | `update-stuck` | configured bot's open, non-draft update passed checks, has auto-merge on, and opened >= 24 hours ago (`updates.toml`, `notify = true`) | head commit | `lead` or one owner |
 | `task-pickup` | waiting task listed by `tasks.toml` | task UID and recipient until removed | area recipient or triage (see [Tasks and open work](tasks-and-open-work.md)) |
-| `worker-idle` / `worker-silent` | idle or silent live worker (`worker-idle.toml`) | idle/silent period | dispatching agent (see [Spores and levels](spores-and-levels.md#2-when-a-spore-stalls-stays-quiet-or-has-to-be-dropped)) |
+| `worker-idle` / `worker-silent` | idle or silent live spore (`worker-idle.toml`) | idle/silent period | dispatching agent (see [Spores and levels](spores-and-levels.md#2-when-a-spore-stalls-stays-quiet-or-has-to-be-dropped)) |
 | `stale` | PR untouched for `quiet_days`, unparked, not waiting for `maintainer` (`stale-pulls.toml`) | last update and agent, then every `quiet_days` | PR's agent (one DM per agent) |
 | `no-reviewer` | review wanted but `[reviewers]` has no entry for the PR's agent | every run | nobody |
 | `unclaimed` | PR in `owners` repo has no known agent | 3rd run (DM to all `owners`) | nobody until claimed (unless a retired claim routes PR findings) |
@@ -571,7 +571,7 @@ or draft PR is **quiet** once `quiet_days` full days pass between its last GitHu
 poll's last read of that repository, and **stale** when quiet, unparked and not waiting for
 `maintainer`.
 
-- **Parking:** only the PR's agent (`lead` or standing claimant; never a dispatched worker) runs
+- **Parking:** only the PR's agent (`lead` or standing claimant; never a spore) runs
   `slimemold pr park <url> --reason "<text>"` or `slimemold pr unpark <url>`. Reason is collapsed to
   one line and cut to 200 characters. Returns JSON with `status` (`parked`, `already-parked`,
   `unparked`, `not-parked`), `agent` and `parked`. No expiry; cleared when closed/merged, gone from
@@ -663,7 +663,7 @@ notify = true
 ### A spore's own pull request
 
 In a watched repository, author findings (`changes`, `red`, `conflict`, `commit-identity`) are
-checked against the dispatch store. For Pi and Codex workers, the clock can send
+checked against the dispatch store. For Pi and Codex spores, the clock can send
 `bellhop send --session-only` straight to the live session (Claude and Antigravity findings go to
 the lead/claimant instead). All must hold in the same run:
 
@@ -673,7 +673,7 @@ the lead/claimant instead). All must hold in the same run:
 - unique Callboard handle route matching `hooklinesinker sessions`, no colliding agent in
   `bellhop agents --read-only`, and
   `bellhop sessions --read-only --session <id>` shows it reachable and unbound on its own transport;
-- dispatch store and Callboard route unchanged; not paused; within the worker share (1/4 of the 60 s
+- dispatch store and Callboard route unchanged; not paused; within the spore share (1/4 of the 60 s
   send budget, 5 s per command).
 
 Ledger and keys live in `poll-workers.json` (an entry goes when its finding leaves the queue, and
@@ -697,10 +697,10 @@ the file goes with the last entry).
   finding may be offered once more or sent again under a new key). If the key cannot be saved, the
   finding goes to the lead unsent; an unwritable file at the end fails the run as
   `worker-ledger-unwritten`.
-- **Limits:** both the lead and the worker may hear if the lead is told while Bellhop still holds
-  the message or the holder exits around the push; a finding delivered to a worker that later ends
+- **Limits:** both the lead and the spore may hear if the lead is told while Bellhop still holds
+  the message or the holder exits around the push; a finding delivered to a spore that later ends
   without acting is not handed back to the lead; a finding withdrawn while Bellhop held its message
-  can still reach the worker.
+  can still reach the spore.
 
 ## Where to go next
 
@@ -708,7 +708,7 @@ the file goes with the last entry).
   task list, and notify agents about waiting, ready and stalled tasks.
 - [Schedules and the clock](schedules-and-the-clock.md): install `recipients.toml` and run the
   clock service.
-- [Spores and levels](spores-and-levels.md): idle/silent workers, spore claims, and the
+- [Spores and levels](spores-and-levels.md): idle/silent spores, spore claims, and the
   [Project leads](../../examples/project-leads) example with `poll.toml`.
 - [Sandboxes and private projects](sandboxes-and-private-projects.md): limit what a spore can touch.
 - [Secrets](secrets.md): supply `GH_TOKEN` safely through an injector.

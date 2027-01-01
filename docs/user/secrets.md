@@ -165,7 +165,7 @@ The command exits with `1`. Setting `EXAMPLE_API_KEY=""` produces the same refus
 
 Without an `[injector]` table, `slimemold launch` takes those named secrets from the caller's
 environment. That works for a manual test or a standing agent started from a shell that already
-holds the variable, but a worker started by `slimemold dispatch` inherits no secrets: any secret a
+holds the variable, but a spore started by `slimemold dispatch` inherits no secrets: any secret a
 spore needs must come from an `[injector]`.
 
 Now run it with a made-up value:
@@ -291,17 +291,19 @@ With a `store`, Slime Mold also accepts two optional guards:
   same store. Leave it `false` (the default) if a launched agent may start another agent, because
   the launched agent inherits `store_variable`.
 
-For workers running in the built-in `nono` sandbox, you can narrow an agent program's secrets per
-worker profile with `secrets = ["NAME"]` under `[spore_sandbox.profiles.<name>]`. Without
-`secrets`, a `nono` worker gets every secret listed for its agent program; `secrets = []` gives it
+For spores running in the built-in `nono` sandbox, you can narrow an agent program's secrets per
+spore profile with `secrets = ["NAME"]` under `[spore_sandbox.profiles.<name>]`. Without
+`secrets`, a `nono` spore gets every secret listed for its agent program; `secrets = []` gives it
 none (accepted only when `required_secrets` is empty, because every name in `required_secrets` must
 still be included). See [Sandboxes and private projects](sandboxes-and-private-projects.md#2-turn-on-the-built-in-nono-sandbox).
 
-### Sign-in for sandboxed Codex workers
+<a id="sign-in-for-sandboxed-codex-workers"></a>
+
+### Sign-in for sandboxed Codex spores
 
 - **Provider key.** If the active custom model provider in Codex names an `env_key`, list that
   variable in `[codex].required_secrets` or `[codex].optional_secrets`. Include it in the profile's
-  `secrets` list if you set one. The app-server uses the injected key and the worker's saved
+  `secrets` list if you set one. The app-server uses the injected key and the spore's saved
   sign-in stays closed. If the allowed key is empty or missing after injection, the start fails
   and names the variable.
 - **Saved sign-in.** For a profile without an allowed provider key, set `codex_auth_dir` under
@@ -309,13 +311,13 @@ still be included). See [Sandboxes and private projects](sandboxes-and-private-p
   `0700`. Choose a directory that neither contains nor lies inside the shared Codex home, the
   checkout root or another write grant. Use a separate Codex sign-in there with
   `cli_auth_credentials_store = "file"`. `auth.json` must be an owned regular file with a single
-  link, writable only by its owner. Codex can renew this sign-in for workers in that directory. If
+  link, writable only by its owner. Codex can renew this sign-in for spores in that directory. If
   `codex_auth_dir` is missing, the start refuses and names the setting.
 
-The ordinary Codex sign-in is closed to sandboxed Codex workers. Only the app-server receives
+The ordinary Codex sign-in is closed to sandboxed Codex spores. Only the app-server receives
 injected secrets. `save_login` is for Pi. See
-[Add a Codex worker](sandboxes-and-private-projects.md#add-a-codex-worker) (and
-[Codex workers in nono](../launcher.md#codex-workers-in-nono) for locking internals).
+[Add a Codex spore](sandboxes-and-private-projects.md#add-a-codex-spore) (and
+[Codex spores in nono](../launcher.md#codex-spores-in-nono) for locking internals).
 
 ## 4. Check that a key arrived without printing it
 
@@ -424,7 +426,7 @@ Work through the matching symptom:
 
 Everything else is dropped, including `SSH_AUTH_SOCK` and any key sitting in your shell that you
 did not name. The remote Codex UI never receives secrets and never runs the injector command.
-For `nono` workers, both Codex processes get the same private `CODEX_HOME`.
+For `nono` spores, both Codex processes get the same private `CODEX_HOME`.
 
 You cannot configure any of the 12 named always-passed caller variables, `HOME`, `PATH`,
 `SSH_AUTH_SOCK`, `OPENCODE_CONFIG_CONTENT`, `PRATFALL_RUN_LOG`, `TMUX`, `TMUX_PANE`, the five home
