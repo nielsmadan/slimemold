@@ -152,9 +152,7 @@ def checked_folders(
     chosen = (*((f"{WHERE}.write", folder) for folder in write), *tools)
     auth = _codex_auth_folder(nono, file, account, (*kept, *closed), (*programs, *searched))
     if saved_codex_login and auth is None:
-        raise ValueError(
-            f"set {CODEX_AUTH_DIR} to a directory with a saved login for Codex workers"
-        )
+        raise ValueError(f"set {CODEX_AUTH_DIR} to a directory with a saved login for Codex spores")
     auth_place = ((CODEX_AUTH_DIR, auth),) if auth is not None else ()
     if reason := (
         refusal(own, (*kept, *auth_place), programs)
@@ -282,7 +280,7 @@ def prepare_codex_login(folder: Path, *, create: bool) -> None:
     try:
         info = folder.lstat()
     except FileNotFoundError:
-        raise ValueError(f"{CODEX_AUTH_DIR}: the worker sign-in directory is missing") from None
+        raise ValueError(f"{CODEX_AUTH_DIR}: the spore sign-in directory is missing") from None
     if (
         not stat.S_ISDIR(info.st_mode)
         or info.st_uid != os.getuid()
@@ -300,7 +298,7 @@ def prepare_codex_login(folder: Path, *, create: bool) -> None:
         except FileNotFoundError:
             if name == "auth.json" or create:
                 raise ValueError(
-                    f"{CODEX_AUTH_DIR}: missing {name} in the worker sign-in directory"
+                    f"{CODEX_AUTH_DIR}: missing {name} in the spore sign-in directory"
                 ) from None
             continue
         if (
@@ -382,7 +380,7 @@ def _hidden(denied: Iterable[tuple[str, Path]], needed: Iterable[tuple[str, Path
     places = tuple((label, place) for label, path in needed for place in _route(path))
     return next(
         (
-            f"{source}: a worker needs {label} ({place}), so {path} cannot be closed"
+            f"{source}: a spore needs {label} ({place}), so {path} cannot be closed"
             for source, path in denied
             for label, place in places
             if place.is_relative_to(path)
@@ -467,7 +465,7 @@ def _readable_file(path: Path, writable: Iterable[Path]) -> Path | None:
     for folder in writable:
         if any(place.is_relative_to(folder) for place in _route(path)):
             raise ValueError(
-                f"{WHERE}.read_protected: a worker could replace {path}: "
+                f"{WHERE}.read_protected: a spore could replace {path}: "
                 f"it lies in or leads through {folder}"
             )
     return named

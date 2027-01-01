@@ -467,7 +467,7 @@ def test_worker_at_permission_prompt_is_reported_once_without_wake(
     assert to == "lead"
     assert text == (
         f"project/task (attempt {ATTEMPT}) has been waiting at a permission prompt since "
-        f"{poll_silent.iso_utc(NOW - 899)}. Answer or decline it in the worker's terminal."
+        f"{poll_silent.iso_utc(NOW - 899)}. Answer or decline it in the spore's terminal."
     )
     assert sclock.bellhop_sends == []
 
@@ -629,7 +629,7 @@ def test_subagent_prompt_hidden_by_later_main_turns_is_reported_once(
     assert text == (
         f"project/task (attempt {ATTEMPT}) reports a running subagent, but none of its "
         f"subagents has written anything since {poll_silent.iso_utc(NOW)}. One may be waiting "
-        "at a permission prompt or hang. Please look at the worker's terminal."
+        "at a permission prompt or hang. Please look at the spore's terminal."
     )
     assert sclock.bellhop_sends == []
 

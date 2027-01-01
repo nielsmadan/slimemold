@@ -1033,15 +1033,15 @@ def session_report(*sessions: JSON, problems: tuple[JSON, ...] = ()) -> str:
 
 
 NO_RECORD = (
-    "HooklineSinker has no record of the worker's session, "
-    "and the worker's host cannot close without one"
+    "HooklineSinker has no record of the spore's session, "
+    "and the spore's host cannot close without one"
 )
 PROBLEMS = (
     "HooklineSinker's session report has problems, "
-    "and the worker's host cannot close until it is clean"
+    "and the spore's host cannot close until it is clean"
 )
 UNREADABLE = (
-    "HooklineSinker's session report cannot be read, and the worker's host cannot close without it"
+    "HooklineSinker's session report cannot be read, and the spore's host cannot close without it"
 )
 
 GAPS: dict[str, tuple[Callable[[JSON], str], str]] = {

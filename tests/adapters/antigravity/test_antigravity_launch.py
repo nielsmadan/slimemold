@@ -289,7 +289,7 @@ def test_permanent_agent_rejects_origin_and_worker_refuses_permanent_settings(
             hooklinesinker=site.hls,
             origin_env=site.assignment,
         )
-    with pytest.raises(ValueError, match="cannot be used for a dispatched worker"):
+    with pytest.raises(ValueError, match="cannot be used for a dispatched spore"):
         launcher.prepare_antigravity(
             site.arguments,
             account_home=site.base,

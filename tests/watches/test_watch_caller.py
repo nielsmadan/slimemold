@@ -202,7 +202,7 @@ def test_unconfigured_and_disabled_refuse_without_writing_state(
             _table(),
             {},
             "4",
-            "dispatched workers",
+            "spores",
         ),
         (
             [("stranger", "pi", "s1", 2, None, NOW.isoformat(), "live")],
@@ -271,7 +271,7 @@ def test_spore_and_job_worker_pinned_in_dispatch_are_refused(
     cfg, state = _setup_env(tmp_path, monkeypatch)
     _seed_dispatch_worker(state, lead=lead, pid=2, session="sess-alice")
     env = {"HOME": str(tmp_path / "home"), "XDG_STATE_HOME": str(tmp_path / "state")}
-    with pytest.raises(caller.CallerRefused, match="dispatched workers and job workers"):
+    with pytest.raises(caller.CallerRefused, match="spores and job sessions"):
         caller.verify_caller(env, cfg, state, pid=4, proc_table=_table)
     assert not (state / store.DB_NAME).exists()
 

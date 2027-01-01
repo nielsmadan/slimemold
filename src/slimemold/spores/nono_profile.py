@@ -133,7 +133,7 @@ def refusal(folders: Places, places: Places, programs: Places) -> str | None:
     kept, run = tuple(places), tuple(programs)
     return next(
         (
-            f"{source}: a worker must not write to {folder}: {reason}"
+            f"{source}: a spore must not write to {folder}: {reason}"
             for source, folder in folders
             if (reason := conflict(folder, kept, run))
         ),
@@ -150,7 +150,7 @@ def profile(folders: Folders, worker: WorkerPaths) -> dict[str, object]:
     granted = (*folders.all_granted, *worker.writable)
     read_protected = [_plain(path) for path in folders.read_protected]
     return {
-        "meta": {"name": NAME, "description": "Written by Slime Mold for one worker"},
+        "meta": {"name": NAME, "description": "Written by Slime Mold for one spore"},
         # They only stop nono from starting such a command itself.
         "groups": {"exclude": ["dangerous_commands", "dangerous_commands_macos"]},
         "allow_parent_of_protected": True,

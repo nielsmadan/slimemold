@@ -36,24 +36,24 @@ BOTTOM_BORDER = re.compile(r"  ╹▀{20,}")
 
 REASONS: Mapping[Ownership, str] = {
     "mismatch": (
-        "the OpenCode worker's terminal, socket or process was replaced; no input sent; "
-        "exit the worker manually and retry"
+        "the OpenCode spore's terminal, socket or process was replaced; no input sent; "
+        "exit the spore manually and retry"
     ),
     "native-exited": (
-        "the OpenCode worker exited but its terminal has not; retry, and if it stays open, "
+        "the OpenCode spore exited but its terminal has not; retry, and if it stays open, "
         "close that terminal manually"
     ),
     "unverified": (
-        "the OpenCode worker's terminal could not be verified; no input sent; retry, "
-        "or exit the worker manually"
+        "the OpenCode spore's terminal could not be verified; no input sent; retry, "
+        "or exit the spore manually"
     ),
 }
 NO_WITNESS = (
     "no private terminal witness is saved for this OpenCode attempt; no input sent. "
-    "Exit the worker manually and retry to record its exit"
+    "Exit the spore manually and retry to record its exit"
 )
 PROMPT_REFUSED = (
-    "the OpenCode worker's prompt is busy, holds a draft, or is not recognized; "
+    "the OpenCode spore's prompt is busy, holds a draft, or is not recognized; "
     "wait for it to go idle or clear the draft and retry"
 )
 
@@ -340,7 +340,7 @@ def _send_key(  # noqa: PLR0913
             if exit_started:
                 reason = (
                     f"first Ctrl-C was sent, then refused before the second Ctrl-C: {reason}; "
-                    "it will not be sent again; if the worker stays open, exit it manually"
+                    "it will not be sent again; if the spore stays open, exit it manually"
                 )
                 raise Refused(reason)
             raise _RefusedUnsent(reason)
@@ -426,10 +426,10 @@ def request_quit(  # noqa: PLR0913
 
 def _idle_problem(row: dict[str, object] | None) -> str | None:
     if row is None:
-        return "HooklineSinker has no record of the OpenCode worker's session"
+        return "HooklineSinker has no record of the OpenCode spore's session"
     phase = row.get("phase")
     if phase != "idle":
-        return f"HooklineSinker reports the OpenCode worker as {phase}; retry when idle"
+        return f"HooklineSinker reports the OpenCode spore as {phase}; retry when idle"
     activity = row.get("activity")
     if (
         not isinstance(activity, dict)
@@ -438,7 +438,7 @@ def _idle_problem(row: dict[str, object] | None) -> str | None:
     ):
         return "HooklineSinker reports incomplete OpenCode activity"
     if subagents > 0:
-        return "HooklineSinker reports the OpenCode worker has subagents running"
+        return "HooklineSinker reports the OpenCode spore has subagents running"
     return None
 
 

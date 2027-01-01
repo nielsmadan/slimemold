@@ -42,7 +42,7 @@ other instruction disagree, this notice counts.
 - Your name towards other agents is "{name}". Use that name if you join or message other agents, \
 and never join, answer or send as {original}.
 - {original} does not hear what is said here.
-- Workers, reminders, messages and working files of {original} are not yours. Leave them to \
+- Spores, reminders, messages and working files of {original} are not yours. Leave them to \
 {original}.
 - A person opened this side session and sits at this terminal. Ask them directly and wait for \
 the answer. Rules for working unattended do not apply here.

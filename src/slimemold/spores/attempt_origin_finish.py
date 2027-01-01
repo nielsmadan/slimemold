@@ -91,7 +91,7 @@ def _require_open_for_finish(db: sqlite3.Connection, task: Task) -> None:
         return
     if reason == DROPPED:
         raise ValueError(
-            f"this attempt {reason}; end the worker with slimemold spore retire {task.attempt_id}"
+            f"this attempt {reason}; end the spore with slimemold spore retire {task.attempt_id}"
         )
     raise ValueError(f"this attempt {reason}")
 
@@ -136,7 +136,7 @@ class Result:
 
 
 def finished(receipt: str) -> Result:
-    return Result("finished", "original worker report and lead evidence verified", receipt)
+    return Result("finished", "original spore report and lead evidence verified", receipt)
 
 
 def resolve_report(db: sqlite3.Connection, task: Task, report: FinishReport) -> Result:

@@ -976,7 +976,7 @@ def _handle_exited_worker(
         ctx,
         run.run_id,
         state="failed",
-        reason="worker exited without filing a result",
+        reason="job session exited without filing a result",
         allowed_states=frozenset({"running"}),
     )
     return result
@@ -1096,7 +1096,7 @@ def _finalize_exited_finish(  # noqa: PLR0913
         accepted=outcome == "succeeded",
         exited=lambda _path: bool(ctx.config.verify_exit(ctx.directory, finish_receipt).exited),
     )
-    reason = None if outcome == "succeeded" else "worker reported failure"
+    reason = None if outcome == "succeeded" else "job session reported failure"
     result, _ = _mark_terminal(
         ctx,
         current.run_id,
@@ -1134,7 +1134,7 @@ def _finalize_forced_finish(  # noqa: PLR0913
     reason = (
         "result stood; processes were ended by force after failing to exit"
         if outcome == "succeeded"
-        else "worker reported failure; processes were ended by force after failing to exit"
+        else "job session reported failure; processes were ended by force after failing to exit"
     )
     result, _ = _mark_terminal(
         ctx,
@@ -1157,7 +1157,7 @@ def _finalize_leftover_finish(
     allowed_states: frozenset[str],
 ) -> JobRun:
     outcome = _decode_finish_outcome(current, report_json)
-    prefix = "result stood" if outcome == "succeeded" else "worker reported failure"
+    prefix = "result stood" if outcome == "succeeded" else "job session reported failure"
     labels = {
         "refused": "force-end refused",
         "still_running": "processes still running after forced close",

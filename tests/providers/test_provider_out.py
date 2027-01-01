@@ -869,7 +869,7 @@ def test_status_names_what_each_affected_agent_starts_on_and_which_profiles_are_
         f"openai is out until {SHOWN} (since {SINCE}, recorded by alder).",
         "alder (not running): starts on claude opus max",
         "birch (running on claude): cannot start, waits for openai",
-        "New workers are refused on: small. Profiles that can be used: large, native.",
+        "New spores are refused on: small. Profiles that can be used: large, native.",
     ]
     assert provider(staffed, "status", "--json") == 0
     assert json.loads(capsys.readouterr().out) == {
@@ -989,7 +989,7 @@ def test_the_preview_shows_who_would_move_or_wait_and_changes_nothing(
         "  alder (not running): codex gpt high -> claude opus max",
         "Could not start until a provider is back:",
         "  birch (running on claude): has no row in strengths.toml; its session is left alone",
-        "New workers would be refused on: small. Profiles that can be used: large, native.",
+        "New spores would be refused on: small. Profiles that can be used: large, native.",
         f"--yes would be refused now: {NO_SYNC}.",
         "This is a preview; nothing was done. Add --yes to do it.",
     ]
@@ -1047,7 +1047,7 @@ def test_the_preview_counts_a_provider_that_is_already_out(
     [
         (
             ("opnai", "--until", SHOWN),
-            "no agent or worker profile uses 'opnai'; those in use: anthropic, google, openai",
+            "no agent or spore profile uses 'opnai'; those in use: anthropic, google, openai",
         ),
         (("openai", "--until", "tomorrow"), "expected local time as YYYY-MM-DD HH:MM"),
         (("openai", "--until", "2020-01-01 10:00"), "2020-01-01 10:00 has passed"),

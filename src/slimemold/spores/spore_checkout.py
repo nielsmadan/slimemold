@@ -157,28 +157,28 @@ def opened_directory(path: Path | str, *, parent: int | None = None) -> Iterator
 def owned(checkout: Checkout) -> Iterator[tuple[int, int]]:
     root = checkout.path.parent
     if not root.is_absolute() or root.resolve(strict=True) != root:
-        raise ValueError("worker checkout root changed identity")
+        raise ValueError("spore checkout root changed identity")
     with opened_directory(root) as parent:
         info = os.fstat(parent)
         require_private_directory(info)
         if identity(info) != checkout.root_identity:
-            raise ValueError("worker checkout root changed identity")
+            raise ValueError("spore checkout root changed identity")
         with opened_directory(checkout.path.name, parent=parent) as fd:
             info = os.fstat(fd)
             require_private_directory(info)
             if identity(info) != checkout.identity:
-                raise ValueError("worker checkout changed identity")
+                raise ValueError("spore checkout changed identity")
             yield parent, fd
 
 
 def verify(checkout: Checkout) -> None:
     if checkout.state != "ready":
-        raise ValueError("worker checkout is not ready")
+        raise ValueError("spore checkout is not ready")
     try:
         with owned(checkout):
             pass
     except OSError:
-        raise ValueError("worker checkout identity could not be verified") from None
+        raise ValueError("spore checkout identity could not be verified") from None
 
 
 @contextmanager
@@ -205,7 +205,7 @@ def locked(
         try:
             info = os.fstat(lock)
             if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_nlink != 1:
-                raise ValueError("worker checkout lock is not private")
+                raise ValueError("spore checkout lock is not private")
             try:
                 acquire_lock(lock, lock_wait)
             except BlockingIOError:
@@ -265,21 +265,21 @@ def git(
         if result.returncode == 0:
             return result.stdout
         detail = spore_diagnostics.last_line(result.stderr, effective)
-        reason = "Git could not verify the worker checkout or its configured origin"
+        reason = "Git could not verify the spore checkout or its configured origin"
     except BoundedTimeoutError as exc:
         if deadline is not None and (deadline.expired() or limit < default_timeout):
             raise BudgetExpired("checkout cleanup time budget expired") from None
         detail = spore_diagnostics.last_line(exc.stderr, effective)
-        reason = "Git timed out while checking the worker checkout or its configured origin"
+        reason = "Git timed out while checking the spore checkout or its configured origin"
     except BoundedOutputLimitError:
         detail = None
-        reason = "Git output exceeded its size limit while checking the worker checkout"
+        reason = "Git output exceeded its size limit while checking the spore checkout"
     except BoundedUnavailableError:
         detail = None
         reason = "Git could not start"
     except BoundedRunError:
         detail = None
-        reason = "Git could not verify the worker checkout or its configured origin"
+        reason = "Git could not verify the spore checkout or its configured origin"
     raise ValueError(f"{reason} ({detail})" if detail else reason) from None
 
 
@@ -310,7 +310,7 @@ def clone(  # noqa: PLR0913
             deadline=deadline,
         )
     except ValueError as exc:
-        raise ValueError(f"Git could not clone the configured worker repository. {exc}") from None
+        raise ValueError(f"Git could not clone the configured spore repository. {exc}") from None
 
 
 def configured_origin(repository: str) -> str:
@@ -319,18 +319,18 @@ def configured_origin(repository: str) -> str:
     try:
         source = urlsplit(repository)
     except ValueError:
-        raise ValueError("invalid configured worker repository URL") from None
+        raise ValueError("invalid configured spore repository URL") from None
     if source.scheme not in {"http", "https", "ssh", "git", "file"} or not repository.startswith(
         f"{source.scheme}://"
     ):
-        raise ValueError("worker repository must be an absolute path or Git URL")
+        raise ValueError("spore repository must be an absolute path or Git URL")
     if (
         source.password is not None
         or (source.scheme != "ssh" and source.username is not None)
         or source.query
         or source.fragment
     ):
-        raise ValueError("worker repository URL must use credentials from Git configuration")
+        raise ValueError("spore repository URL must use credentials from Git configuration")
     return repository
 
 
@@ -347,10 +347,10 @@ def repository_source(
         url = origin.decode("utf-8").rstrip("\n")
     except (OSError, ValueError):
         raise ValueError(
-            "could not read origin from the configured local worker repository"
+            "could not read origin from the configured local spore repository"
         ) from None
     if not url or not url.isprintable() or (single_origin and origin.count(b"\n") != 1):
-        raise ValueError("expected a single origin for the configured local worker repository")
+        raise ValueError("expected a single origin for the configured local spore repository")
     if ":" not in url and not Path(url).is_absolute():
         url = str(seed / url)
     return configured_origin(url), seed
@@ -400,17 +400,17 @@ def prepare(  # noqa: PLR0913, PLR0917
 ) -> Checkout:
     checked_id(attempt, "attempt ID")
     if not root.is_absolute():
-        raise ValueError("worker checkout root must be absolute")
+        raise ValueError("spore checkout root must be absolute")
     root = root.resolve(strict=True)
     temp = Path(env.get("TMPDIR") or tempfile.gettempdir()).resolve()
     if root.is_relative_to(Path("/tmp").resolve()) or root.is_relative_to(temp):  # noqa: S108
-        raise ValueError("worker checkout root must be outside temporary directories")
+        raise ValueError("spore checkout root must be outside temporary directories")
     repository, reference = repository_source(
         repository, env, single_origin=checked_origin is not None
     )
     if checked_origin is not None:
         if repository != checked_origin:
-            raise ValueError("the worker repository changed after the public access check")
+            raise ValueError("the spore repository changed after the public access check")
         # A Git insteadOf rule could redirect a verified public URL to another repository.
         env = {**env, "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}
     with locked(directory, attempt):
@@ -432,7 +432,7 @@ def prepare(  # noqa: PLR0913, PLR0917
                     repository,
                     launcher_digest,
                 ):
-                    raise ValueError("worker checkout settings changed for this attempt")
+                    raise ValueError("spore checkout settings changed for this attempt")
                 verify(previous)
                 return previous
             path = root / f"spore-{attempt}"
@@ -469,10 +469,10 @@ def read_metadata(parent: int, name: str) -> bytes:
     fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
     with os.fdopen(fd, "rb") as stream:
         if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
-            raise ValueError("worker Git metadata is not a regular file")
+            raise ValueError("spore Git metadata is not a regular file")
         raw = stream.read(MAX_METADATA + 1)
     if len(raw) > MAX_METADATA:
-        raise ValueError("worker Git metadata exceeds its size limit")
+        raise ValueError("spore Git metadata exceeds its size limit")
     return raw
 
 
@@ -491,7 +491,7 @@ def metadata_tree(
                 not stat.S_ISDIR(os.stat(name, dir_fd=current, follow_symlinks=False).st_mode)
                 for name in directories
             ):
-                raise ValueError("worker Git metadata includes a symlink directory")
+                raise ValueError("spore Git metadata includes a symlink directory")
             relative = prefix + folder[1:] + b"/"
             files.update(
                 {relative + name: read_metadata(current, os.fsdecode(name)) for name in names}
@@ -501,7 +501,7 @@ def metadata_tree(
 
 def oid(raw: bytes) -> bytes:
     if OID.fullmatch(raw) is None:
-        raise ValueError("worker Git metadata has an invalid object ID")
+        raise ValueError("spore Git metadata has an invalid object ID")
     return raw
 
 
@@ -510,7 +510,7 @@ def pointed_ref(raw: bytes, local: Mapping[bytes, bytes]) -> bytes:
     while raw.startswith(b"ref: "):
         target = raw.removeprefix(b"ref: ")
         if target in seen or target not in local:
-            raise ValueError("worker Git metadata has an unresolved ref")
+            raise ValueError("spore Git metadata has an unresolved ref")
         seen.add(target)
         raw = local[target]
     return oid(raw)
@@ -523,7 +523,7 @@ def packed(raw: bytes) -> dict[bytes, bytes]:
             continue
         value, sep, name = line.partition(b" ")
         if not sep or not name.startswith(b"refs/") or name in local:
-            raise ValueError("worker Git metadata has an invalid packed ref")
+            raise ValueError("spore Git metadata has an invalid packed ref")
         local[name] = oid(value)
     return local
 
@@ -535,7 +535,7 @@ def log_objects(log: bytes, *, include_old: bool) -> set[bytes]:
             continue
         fields = line.split(b" ", 2)
         if len(fields) != REFLOG_FIELDS:
-            raise ValueError("worker Git metadata has an invalid reflog")
+            raise ValueError("spore Git metadata has an invalid reflog")
         objects.update(
             oid(value) for value in fields[0 if include_old else 1 : 2] if value.strip(b"0")
         )
@@ -588,7 +588,7 @@ def refs(metadata: int, *, strict: bool = False) -> tuple[bytes, dict[bytes, set
         raise ValueError(f"checkout has a Git operation in progress ({', '.join(sorted(active))})")
     if unknown := unsupported(metadata, names):
         raise ValueError(
-            "worker Git metadata includes unsupported repository state "
+            "spore Git metadata includes unsupported repository state "
             f"({printable(', '.join(sorted(unknown)[:3]))})"
         )
     local = packed(read_metadata(metadata, "packed-refs")) if "packed-refs" in names else {}
@@ -694,7 +694,7 @@ def check_work(
             refs(metadata, strict=not accepted) != (head, required)
             or read_metadata(metadata, "index") != index
         ):
-            raise ValueError("worker Git metadata changed during verification")
+            raise ValueError("spore Git metadata changed during verification")
 
 
 def remove(checkout: Checkout, parent: int) -> None:
@@ -703,13 +703,13 @@ def remove(checkout: Checkout, parent: int) -> None:
 
 def remove_directory(parent: int, name: str, expected: tuple[int, int]) -> None:
     if not shutil.rmtree.avoids_symlink_attacks:
-        raise ValueError("safe worker checkout deletion is unavailable")
+        raise ValueError("safe spore checkout deletion is unavailable")
     holding = f".remove-spore-{uuid4().hex}"
     os.mkdir(holding, mode=0o700, dir_fd=parent)
     try:
         with opened_directory(holding, parent=parent) as target:
             if identity(os.stat(name, dir_fd=parent, follow_symlinks=False)) != expected:
-                raise ValueError("worker checkout changed before removal")
+                raise ValueError("spore checkout changed before removal")
             os.rename(name, name, src_dir_fd=parent, dst_dir_fd=target)
             if identity(os.stat(name, dir_fd=target, follow_symlinks=False)) != expected:
                 raise ValueError(
@@ -733,11 +733,11 @@ def _remove_codex_home(parent: int, name: str, expected: tuple[int, int]) -> Non
         info = os.fstat(home)
         require_private_directory(info)
         if identity(info) != expected:
-            raise ValueError("worker Codex home changed before removal")
+            raise ValueError("spore Codex home changed before removal")
         for history in ("sessions", "archived_sessions"):
             entry = os.stat(history, dir_fd=home, follow_symlinks=False)
             if not stat.S_ISLNK(entry.st_mode):
-                raise ValueError(f"worker Codex home contains local {history}")
+                raise ValueError(f"spore Codex home contains local {history}")
         remove_directory(parent, name, expected)
 
 
@@ -799,7 +799,7 @@ def cleanup(  # noqa: PLR0913
             return {
                 **result,
                 "state": "retained",
-                "detail": "worker checkout could not be inspected or removed safely",
+                "detail": "spore checkout could not be inspected or removed safely",
             }
         with transaction(directory, initialize=False) as db:
             db.execute(

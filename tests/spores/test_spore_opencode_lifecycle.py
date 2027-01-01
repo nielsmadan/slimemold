@@ -1435,7 +1435,7 @@ def test_concurrent_close_does_not_clobber_active_claim(
         assert callable(claim)
         _claim_close_submitting(first.directory, r1)
         reason = claim()
-        assert reason == "another controller is already closing this worker"
+        assert reason == "another controller is already closing this spore"
         return opencode_control.QuitOutcome(reason, exit_started=False)
 
     refusals: list[str] = []
@@ -1447,7 +1447,7 @@ def test_concurrent_close_does_not_clobber_active_claim(
         == "accepted"
     )
     assert calls == 1
-    assert refusals == ["another controller is already closing this worker"]
+    assert refusals == ["another controller is already closing this spore"]
     with transaction(first.directory, initialize=False, read_only=True) as db:
         assert db.execute(
             "SELECT submission FROM attempt_opencode_shutdowns WHERE finish_receipt=?", (r1,)
@@ -1510,7 +1510,7 @@ def test_concurrent_retire_does_not_clobber_active_claim(
         assert callable(claim)
         _claim_retire_submitting(first.directory, first.attempt, claimed_at)
         reason = claim()
-        assert reason == "another controller is already retiring this worker"
+        assert reason == "another controller is already retiring this spore"
         return opencode_control.QuitOutcome(reason, exit_started=False)
 
     refusals: list[str] = []
@@ -1521,7 +1521,7 @@ def test_concurrent_retire_does_not_clobber_active_claim(
     assert calls == 1
     assert retired.state == "accepted"
     assert retired.queued_at == claimed_at
-    assert refusals == ["another controller is already retiring this worker"]
+    assert refusals == ["another controller is already retiring this spore"]
     with transaction(first.directory, initialize=False, read_only=True) as db:
         assert db.execute(
             "SELECT submission, queued_at FROM attempt_opencode_retirements WHERE attempt_id=?",

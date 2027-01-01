@@ -73,7 +73,7 @@ def add_jobs(commands: "argparse._SubParsersAction[argparse.ArgumentParser]") ->
         help="use installed service config, state directory, PATH, and alert command",
     )
 
-    finished = actions.add_parser("finish", help="file the calling job worker's result")
+    finished = actions.add_parser("finish", help="file the calling job session's result")
     finished.add_argument(
         "--result",
         type=Path,

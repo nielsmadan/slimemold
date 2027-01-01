@@ -32,8 +32,8 @@ SWEEP_LOCK = "checkout-cleanup.lock"
 STEP_TIMEOUT = 30.0
 POST_DEADLINE_TIMEOUT = 1.0
 MAX_TRANSIENT_ATTEMPTS = 3
-TRANSIENT_CLONE_PREFIX = "Git could not clone the configured worker repository."
-TIMEOUT_REASON = "checking the worker checkout exceeded the clock tick time limit"
+TRANSIENT_CLONE_PREFIX = "Git could not clone the configured spore repository."
+TIMEOUT_REASON = "checking the spore checkout exceeded the clock tick time limit"
 ACCEPTED_OUTCOMES = frozenset({"merged", "diagnosed"})
 STANDARD_HARNESSES = ("codex", "pi", "claude")
 
@@ -451,7 +451,7 @@ def _handle_result(
         if path is not None:
             event["path"] = path
         return _emit(ctx.sink, event, ctx.now)
-    detail = result.get("detail") or "worker checkout could not be inspected or removed safely"
+    detail = result.get("detail") or "spore checkout could not be inspected or removed safely"
     return _report_refusal(
         ctx, attempt_id, path, detail, transient=_is_transient_clone_failure(detail)
     )

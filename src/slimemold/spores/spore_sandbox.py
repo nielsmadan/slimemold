@@ -201,7 +201,7 @@ def repository_for(sandbox: SporeSandbox | None, project: str, profile: str) -> 
         return None
     if (repository := sandbox.repositories.get(project)) is None:
         raise ValueError(
-            f"missing spore_sandbox.repositories.{project} for worker profile {profile}"
+            f"missing spore_sandbox.repositories.{project} for spore profile {profile}"
         )
     return repository
 
@@ -238,7 +238,7 @@ def prepare_worker(  # noqa: PLR0913, PLR0917
         if (directory / NAME).exists():
             with transaction(directory, initialize=False, read_only=True) as db:
                 if spore_checkout.recorded(db, attempt) is not None:
-                    raise ValueError("the launcher file no longer selects this worker's sandbox")
+                    raise ValueError("the launcher file no longer selects this spore's sandbox")
         return None
     selected = sandbox.profiles[request.profile]
     notes: tuple[str, ...] = ()
@@ -401,9 +401,9 @@ def _assigned(
         case (_, _, prompt, *_):
             role = Path(prompt)
         case _:
-            raise ValueError("sandbox attempt is missing the worker role")
+            raise ValueError("sandbox attempt is missing the spore role")
     if role.stem != f"spore-{attempt}" or role.parent.parent != directory / "spores":
-        raise ValueError("sandbox attempt does not match the worker role")
+        raise ValueError("sandbox attempt does not match the spore role")
     with transaction(directory, initialize=False, read_only=True) as db:
         checkout = spore_checkout.recorded(db, attempt)
         row = db.execute(

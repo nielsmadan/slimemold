@@ -294,7 +294,7 @@ def finish(harness: str, params: Sequence[str], env: Mapping[str, str]) -> Never
     )
     if codex is not None:
         if codex.key and plan.role == "codex-server" and not child.get(codex.key, "").strip():
-            raise ValueError(f"the Codex worker needs the configured provider secret {codex.key}")
+            raise ValueError(f"the Codex spore needs the configured provider secret {codex.key}")
         child.update(CODEX_HOME=str(codex.home), CODEX_SQLITE_HOME=str(codex.home))
     child.pop(CODEX_PERMANENT, None)
     if (

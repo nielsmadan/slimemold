@@ -61,7 +61,7 @@ def add_dispatch(commands: "argparse._SubParsersAction[argparse.ArgumentParser]"
     dispatch.add_argument("--project", required=True, help="project name")
     dispatch.add_argument("--task", required=True, help="stable task key within the project")
     model = dispatch.add_mutually_exclusive_group(required=True)
-    model.add_argument("--level", help="worker level in spores/levels.toml")
+    model.add_argument("--level", help="spore level in spores/levels.toml")
     model.add_argument("--profile", help="model profile when spores/levels.toml is absent")
     dispatch.add_argument(
         "--priority",
@@ -88,7 +88,7 @@ def add_dispatch(commands: "argparse._SubParsersAction[argparse.ArgumentParser]"
     )
     claimed = claim.add_mutually_exclusive_group(required=True)
     claimed.add_argument("url", nargs="?", help="https://github.com/<owner>/<repo>/pull/<number>")
-    claimed.add_argument("--attempt", help="ask an Antigravity worker, as the dispatching lead")
+    claimed.add_argument("--attempt", help="ask an Antigravity spore, as the dispatching lead")
     claim.add_argument(
         "--retry", metavar="CHALLENGE", help="replace a settled or expired Antigravity exchange"
     )
@@ -113,7 +113,7 @@ def add_dispatch(commands: "argparse._SubParsersAction[argparse.ArgumentParser]"
         nargs=2,
         action="append",
         metavar=("ID", "RESULT"),
-        help="repeat for every finding reported by the worker",
+        help="repeat for every finding reported by the spore",
     )
     outcome.add_argument(
         "--merged",
@@ -128,14 +128,14 @@ def add_dispatch(commands: "argparse._SubParsersAction[argparse.ArgumentParser]"
     )
     finish.add_argument(
         "--summary",
-        help="worker outcome summary including harness, provider and model (required for a worker; forbidden with --attempt)",
+        help="spore outcome summary including harness, provider and model (required for a spore; forbidden with --attempt)",
     )
     close = actions.add_parser(
         "close",
         help="request and verify a spore's graceful exit",
         description=(
             "Request exit of a finished spore and verify it. For a configured Antigravity or "
-            "OpenCode attempt the command itself sends quit input into the idle worker's private "
+            "OpenCode attempt the command itself sends quit input into the idle spore's private "
             "terminal. Retry with the same receipt to check progress."
         ),
     )
@@ -150,7 +150,7 @@ def add_dispatch(commands: "argparse._SubParsersAction[argparse.ArgumentParser]"
             "Antigravity or OpenCode attempt, after readiness or terminal startup failure. "
             "Recording it blocks new finish, drop, acceptance and claim records. The running host "
             "or adapter must support retirement to queue the close. For a configured Antigravity "
-            "or OpenCode attempt the command itself sends quit input into the worker's private "
+            "or OpenCode attempt the command itself sends quit input into the spore's private "
             "terminal. Retry with the same attempt ID to check progress."
         ),
     )
@@ -172,7 +172,7 @@ def _spore_start_output(progress: attempt_start.StartupProgress) -> tuple[str, s
     else:
         state, detail, session = status.state, status.detail, status.session
     if progress.notice_failed:
-        detail = f"{detail}; worker was not told to begin, write to it"
+        detail = f"{detail}; spore was not told to begin, write to it"
     if progress.retain_failed:
         detail = f"{detail}; session was not retained ({progress.retain_failed})"
     return state, detail, session

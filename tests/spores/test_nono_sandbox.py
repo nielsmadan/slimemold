@@ -614,7 +614,7 @@ def disk() -> Iterator[Disk]:
 )
 def test_codex_login_refuses_overlap(disk: Disk, location: str) -> None:
     file = disk.file({"codex_auth_dir": location}, {"codex": {"home": "~/profiles/codex"}})
-    with pytest.raises(ValueError, match=r"codex_auth_dir: a worker must not write"):
+    with pytest.raises(ValueError, match=r"codex_auth_dir: a spore must not write"):
         nono_sandbox.checked_folders(file, disk.caller({}), "codex", saved_codex_login=True)
 
 
@@ -1012,7 +1012,7 @@ def test_a_protected_folder_is_no_readable_file(disk: Disk) -> None:
 def test_a_protected_file_a_worker_could_swap_is_refused(disk: Disk, name: str) -> None:
     (disk.account / "cache/secret").write_text("made up")
     (disk.account / "link").symlink_to("cache/secret")
-    with pytest.raises(ValueError, match="a worker could replace"):
+    with pytest.raises(ValueError, match="a spore could replace"):
         disk.check({"write": ["~/cache"], "read_protected": [f"~/{name}"]})
 
 
@@ -1046,7 +1046,7 @@ def test_what_a_worker_needs_cannot_be_denied(disk: Disk, path: str, needed: str
         file.spore_sandbox, repositories={"widgets": str(disk.account / "origins/one")}
     )
     caller = disk.caller({"PATH": str(disk.account / "programs")})
-    with pytest.raises(ValueError, match=re.escape(f"deny_read: a worker needs {needed}")):
+    with pytest.raises(ValueError, match=re.escape(f"deny_read: a spore needs {needed}")):
         nono_sandbox.checked_folders(replace(file, spore_sandbox=sandbox), caller, "pi")
 
 

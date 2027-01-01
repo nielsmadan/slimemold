@@ -160,7 +160,7 @@ def test_original_report_needs_independent_lead_acceptance_and_then_recovers_off
     assert origin.step().state == "waiting"
     user, model = origin.report()
     origin.tail(user)
-    assert origin.step().detail == "waiting for the completed original worker report"
+    assert origin.step().detail == "waiting for the completed original spore report"
     origin.tail(model)
     waiting = origin.step()
     assert waiting.detail == "missing completion evidence for this task attempt"
@@ -240,7 +240,7 @@ def test_drop_supersedes_diagnosis_during_finish(origin: FinishedOrigin) -> None
         origin.directory, origin.attempt, "task no longer needed", lambda: LEAD
     )
     assert origin.step().detail == (
-        f"this attempt was dropped by its lead; end the worker with slimemold spore retire {origin.attempt}"
+        f"this attempt was dropped by its lead; end the spore with slimemold spore retire {origin.attempt}"
     )
     assert origin.receipt() is None
 

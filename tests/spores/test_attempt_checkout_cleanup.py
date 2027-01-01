@@ -1487,8 +1487,8 @@ def test_transient_clone_failure_retries_then_reports_once_or_recovers(
             "path": str(path),
             "state": "retained",
             "detail": (
-                "Git could not clone the configured worker repository. "
-                "Git timed out while checking the worker checkout or its configured origin"
+                "Git could not clone the configured spore repository. "
+                "Git timed out while checking the spore checkout or its configured origin"
             ),
         }
 

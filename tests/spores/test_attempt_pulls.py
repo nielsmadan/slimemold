@@ -432,7 +432,7 @@ def test_the_documented_pr_claim_reaches_the_same_claim_for_a_repository_with_a_
     assert cli.main(["pr", "claim", sibling]) == 1
     assert capsys.readouterr().err == (
         "slimemold pr claim: pull requests in example/sibling belong to other-lead; only a "
-        "dispatched worker can claim one: example/sibling is not the repository of this attempt's "
+        "spore can claim one: example/sibling is not the repository of this attempt's "
         "task (project, dispatched by lead)\n"
     )
 

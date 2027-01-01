@@ -136,7 +136,7 @@ def wrapper_args(
         or not role.is_file()
         or role.is_symlink()
     ):
-        raise ValueError("expected an absolute task role file named for the worker")
+        raise ValueError("expected an absolute task role file named for the spore")
     if not all(
         value.strip() and value.isprintable() and not value.startswith("-")
         for value in (profile.model, profile.effort)
@@ -194,7 +194,7 @@ def plan(  # noqa: PLR0913
     args, message = wrapper_args(request, profile, role, job=job)
     if profile.harness == "opencode":
         if role.stem != f"spore-{attempt_id}" or opencode_cwd is None:
-            raise ValueError("expected an OpenCode worker role and working directory")
+            raise ValueError("expected an OpenCode spore role and working directory")
         terminal = (
             *args,
             "--session",

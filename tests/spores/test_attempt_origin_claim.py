@@ -252,9 +252,9 @@ def test_busy_worker_gets_no_request_until_the_same_command_runs_while_idle(
     assert (result["state"], result["detail"], result["challenge"], err) == (
         "busy",
         (
-            f"Worker is busy (reported {reported}). "
-            "If the worker is already idle, send it one message asking for a one-line reply "
-            "to record a fresh Stop. Run the same command once the worker is idle."
+            f"Spore is busy (reported {reported}). "
+            "If the spore is already idle, send it one message asking for a one-line reply "
+            "to record a fresh Stop. Run the same command once the spore is idle."
         ),
         None,
         "",
@@ -287,7 +287,7 @@ def test_an_unavailable_activity_check_warns_and_the_exchange_continues(
 
     task.patch.setattr(spore_start, "native_command", call)
     result, err = task.run("spore", action, "--attempt", task.attempt)
-    assert err == "Continuing because HooklineSinker could not confirm the worker's activity.\n"
+    assert err == "Continuing because HooklineSinker could not confirm the spore's activity.\n"
     assert result["state"] == "waiting" and result["challenge"]
     (request,) = task.site.sends
     assert request[3] == f"{action}-{task.attempt}-{result['challenge']}"
@@ -701,7 +701,7 @@ def test_a_drop_after_merge_acceptance_takes_precedence_at_finish(
     failed = task.report_finish(merged, code=1)
     assert (failed["state"], failed["detail"], failed["receipt"]) == (
         "failed",
-        f"this attempt was dropped by its lead; end the worker with slimemold spore retire {task.attempt}",
+        f"this attempt was dropped by its lead; end the spore with slimemold spore retire {task.attempt}",
         None,
     )
     task.ask_finish("--retry", failed["challenge"])
@@ -1020,7 +1020,7 @@ def test_finish_after_drop_names_spore_retire_command(
     failed = task.report_finish(merged, code=1)
     assert failed["state"] == "failed"
     assert failed["detail"] == (
-        f"this attempt was dropped by its lead; end the worker with slimemold spore retire {task.attempt}"
+        f"this attempt was dropped by its lead; end the spore with slimemold spore retire {task.attempt}"
     )
     task.site.check_exit(["spore", "retire", task.attempt], task.capsys, monkeypatch, task.attempt)
 
@@ -1210,7 +1210,7 @@ def test_claim_reports_unconfirmed_bellhop_delivery_and_deadline_states(
     confirmed_waiting = task.claim()
     assert (confirmed_waiting["state"], confirmed_waiting["detail"]) == (
         "waiting",
-        "waiting for the completed original worker report",
+        "waiting for the completed original spore report",
     )
 
     delivery_state = "sent"

@@ -208,7 +208,7 @@ def test_anyone_but_the_agent_is_refused_and_told_whom_to_ask(
     more = ["--reason", "mine now"] if action == "park" else []
     assert refused(board, capsys, board.pr(action, "o/read#12", *more)) == (
         f"slimemold pr {action}: {caller}; only lead-r, the agent of o/read#12, "
-        "may park or unpark it, and a dispatched worker asks lead-r\n"
+        "may park or unpark it, and a spore asks lead-r\n"
     )
     assert board.parked.read_bytes() == kept
 

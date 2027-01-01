@@ -224,7 +224,7 @@ def prepare_startup(  # noqa: PLR0913
     pid = os.getpid()
     if dispatched:
         if message is None:
-            raise ValueError("dispatched Antigravity worker requires an initial message")
+            raise ValueError("dispatched Antigravity spore requires an initial message")
         initial: str | None = (
             f"[Fleet startup {uuid4().hex}]\n"
             "Wait for the dispatcher's startup check before planning or starting the task.\n\n"

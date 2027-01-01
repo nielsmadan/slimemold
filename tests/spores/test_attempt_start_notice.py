@@ -95,7 +95,7 @@ def test_failed_start_notice_leaves_attempt_ready_and_retries(
     first = json.loads(capsys.readouterr().out)
     assert first["state"] == "ready"
     assert first["session"] == worker.sid
-    assert "worker was not told" in first["detail"]
+    assert "spore was not told" in first["detail"]
     assert "write to it" in first["detail"]
     assert notice_attempts == 1
 
@@ -138,7 +138,7 @@ def test_rejected_start_notice_stays_ready_and_keeps_telling_lead_on_retry(
         assert cli.main(["spore", "start", worker.receipt]) == 0
         out = json.loads(capsys.readouterr().out)
         assert out["state"] == "ready"
-        assert "worker was not told" in out["detail"]
+        assert "spore was not told" in out["detail"]
         assert "write to it" in out["detail"]
 
 
@@ -185,7 +185,7 @@ def test_start_notice_refuses_different_route(
     assert cli.main(["spore", "start", worker.receipt]) == 0
     out = json.loads(capsys.readouterr().out)
     assert out["state"] == "ready"
-    assert "worker was not told" in out["detail"]
+    assert "spore was not told" in out["detail"]
     assert all(not key.startswith("start-") for key in worker.keys)
 
 
@@ -218,7 +218,7 @@ def test_antigravity_start_notice_sent_once_and_retries_on_failure(
     assert first["attempt"] == attempt
     assert first["state"] == "ready"
     assert first["session"] == site.session
-    assert "worker was not told" in first["detail"]
+    assert "spore was not told" in first["detail"]
     assert "write to it" in first["detail"]
     assert len(site.sends) == 1
 
@@ -273,7 +273,7 @@ def test_claude_start_notice_includes_stored_engine_and_repeats_identically(
 
     monkeypatch.setattr(attempt_readiness, "session_command", call)
     assert cli.main(["spore", "start", worker.receipt]) == 0
-    assert "worker was not told" in json.loads(capsys.readouterr().out)["detail"]
+    assert "spore was not told" in json.loads(capsys.readouterr().out)["detail"]
     assert cli.main(["spore", "start", worker.receipt]) == 0
     assert json.loads(capsys.readouterr().out)["detail"] == "startup reply verified"
 
@@ -379,7 +379,7 @@ def test_start_notice_lookup_error_leaves_attempt_ready(
     assert cli.main(["spore", "start", worker.receipt]) == 0
     out = json.loads(capsys.readouterr().out)
     assert out["state"] == "ready"
-    assert "worker was not told" in out["detail"]
+    assert "spore was not told" in out["detail"]
     assert "write to it" in out["detail"]
 
 
@@ -397,5 +397,5 @@ def test_start_notice_initial_store_error_leaves_attempt_ready(
     assert cli.main(["spore", "start", worker.receipt]) == 0
     out = json.loads(capsys.readouterr().out)
     assert out["state"] == "ready"
-    assert "worker was not told" in out["detail"]
+    assert "spore was not told" in out["detail"]
     assert "write to it" in out["detail"]

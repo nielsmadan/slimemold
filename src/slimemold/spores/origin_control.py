@@ -39,20 +39,20 @@ REFUSAL_FORMAT = (
 )
 OWNERSHIP_REASONS: Mapping[Ownership, str] = {
     "mismatch": (
-        "the worker's terminal, socket or process was replaced; no input sent; retry, "
-        "and if it stays this way, press Ctrl-D twice in the worker's own terminal"
+        "the spore's terminal, socket or process was replaced; no input sent; retry, "
+        "and if it stays this way, press Ctrl-D twice in the spore's own terminal"
     ),
     "native-exited": (
-        "the worker's process exited but its terminal has not; retry, and if it stays open, "
+        "the spore's process exited but its terminal has not; retry, and if it stays open, "
         "close that terminal by hand"
     ),
     "unverified": (
-        "the worker's terminal could not be verified; retry, and if it stays this way, "
-        "press Ctrl-D twice in the worker's own terminal"
+        "the spore's terminal could not be verified; retry, and if it stays this way, "
+        "press Ctrl-D twice in the spore's own terminal"
     ),
 }
 PROMPT_REFUSED = (
-    "the worker's input line holds a draft, a dialog is open, or the prompt is not "
+    "the spore's input line holds a draft, a dialog is open, or the prompt is not "
     "recognized; clear the draft or close the dialog and retry, or press Ctrl-D twice in its "
     "terminal"
 )
@@ -106,7 +106,7 @@ def post_send_refusal(reason: str, state: SendState) -> str:
     if state.exit_started:
         adjusted = (
             f"first Ctrl-D was sent, then refused before the second Ctrl-D: {adjusted}; "
-            "it will not be sent again; if the worker stays open, press Ctrl-D twice in its "
+            "it will not be sent again; if the spore stays open, press Ctrl-D twice in its "
             "terminal and retry"
         )
     if state.dialog_closed and not adjusted.startswith(DIALOG_CLOSED_PREFIX):
@@ -165,8 +165,8 @@ class Control:
             raise Refused(OWNERSHIP_REASONS["unverified"]) from exc
         if not ready:
             raise Refused(
-                "the worker's terminal did not answer in time; no input sent; retry, "
-                "and if it stays this way, press Ctrl-D twice in the worker's own terminal"
+                "the spore's terminal did not answer in time; no input sent; retry, "
+                "and if it stays this way, press Ctrl-D twice in the spore's own terminal"
             )
         try:
             written = os.write(self.input, raw)
@@ -241,12 +241,12 @@ def refusal(output: bytes, *, attached: int) -> str | None:
         return None
     clients, mode, *topology = (int(value) for value in report[1].split(b"|")[1:])
     if clients > attached:
-        return "a client is attached to the worker's terminal; detach it and retry"
+        return "a client is attached to the spore's terminal; detach it and retry"
     if mode:
-        return "the worker's terminal is in copy mode; leave it and retry"
+        return "the spore's terminal is in copy mode; leave it and retry"
     if topology != [1, 1, 1]:
-        return "the worker's terminal has another pane, window or session; close it and retry"
-    return "the worker's terminal or input line changed during the check; retry"
+        return "the spore's terminal has another pane, window or session; close it and retry"
+    return "the spore's terminal or input line changed during the check; retry"
 
 
 SGR = re.compile(r"\x1b\[([0-9;]*)m")

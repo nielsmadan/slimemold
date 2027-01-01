@@ -294,7 +294,7 @@ def test_runner_failed_outcome_cleans_checkout_unaccepted(
     )
     run = runner.run_job(directory, _job(), env, config=cfg)
     assert run.state == "failed"
-    assert run.reason == "worker reported failure"
+    assert run.reason == "job session reported failure"
     assert run.result_text == "bad\n"
     assert cleanups == [False]
 
@@ -353,7 +353,7 @@ def test_runner_worker_exit_without_result_fails(
         config=cfg,
     )
     assert run.state == "failed"
-    assert run.reason == "worker exited without filing a result"
+    assert run.reason == "job session exited without filing a result"
     assert cleanups == [False]
     with dispatch.transaction(directory, initialize=False, read_only=True) as db:
         assert store.handed_over_items(db, "nightly", ("item-exit-1",)) == set()
@@ -1366,7 +1366,7 @@ def test_runner_enforce_limit_finish_race_windows(
     assert Path(finished.result_path).read_text(encoding="utf-8") == f"{outcome_status}\n"
     if outcome_status == "ended":
         expected_prefix = (
-            "result stood" if finish_outcome == "succeeded" else "worker reported failure"
+            "result stood" if finish_outcome == "succeeded" else "job session reported failure"
         )
         assert (
             finished.reason
@@ -2169,7 +2169,7 @@ def test_runner_gives_up_trigger_items_after_two_resultless_runs(
         config=cfg_exit,
     )
     assert first.state == "failed"
-    assert first.reason == "worker exited without filing a result"
+    assert first.reason == "job session exited without filing a result"
     with dispatch.transaction(directory, initialize=False, read_only=True) as db:
         assert store.handed_over_items(db, "flaky-trig", ("item-a", "item-b")) == set()
 
@@ -2307,7 +2307,8 @@ def test_runner_finishing_limit_deadline_and_failed_forced_close(
     assert forced_at == [float(NOW + 30)]
     assert out.state == "failed"
     assert (
-        out.reason == "worker reported failure; processes were ended by force after failing to exit"
+        out.reason
+        == "job session reported failure; processes were ended by force after failing to exit"
     )
     assert cleanups == [False]
     assert events == [
@@ -2319,7 +2320,7 @@ def test_runner_finishing_limit_deadline_and_failed_forced_close(
                 "job": "warned-fin",
                 "state": "failed",
                 "reason": (
-                    "worker reported failure; processes were ended by force after failing to exit"
+                    "job session reported failure; processes were ended by force after failing to exit"
                 ),
                 "result_path": out.result_path,
                 "forced_close": True,
@@ -2508,7 +2509,8 @@ def test_runner_enforce_limit_finish_race_stands(
     assert out is not None
     assert out.state == "failed"
     assert (
-        out.reason == "worker reported failure; processes were ended by force after failing to exit"
+        out.reason
+        == "job session reported failure; processes were ended by force after failing to exit"
     )
     assert out.result_path is not None
     assert Path(out.result_path).read_text(encoding="utf-8") == "raced fail\n"
@@ -2522,7 +2524,7 @@ def test_runner_enforce_limit_finish_race_stands(
                 "job": "race-fin",
                 "state": "failed",
                 "reason": (
-                    "worker reported failure; processes were ended by force after failing to exit"
+                    "job session reported failure; processes were ended by force after failing to exit"
                 ),
                 "result_path": out.result_path,
                 "forced_close": True,
