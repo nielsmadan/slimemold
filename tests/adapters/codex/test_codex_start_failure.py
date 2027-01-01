@@ -18,9 +18,9 @@ ROOT = Generation(12, 100)
     ("version", "expected"),
     [
         pytest.param("codex-cli 0.172.0", True, id="oldest-tested"),
-        pytest.param("codex-cli 0.179.0", True, id="latest-tested"),
+        pytest.param("codex-cli 0.179.0", True, id="tested"),
         pytest.param("codex-cli 0.179.1", True, id="newer-patch"),
-        pytest.param("codex-cli 0.180.0", True, id="newer-minor"),
+        pytest.param("codex-cli 0.180.0", True, id="latest-tested"),
         pytest.param("codex-cli 1.0.0", True, id="newer-major"),
         pytest.param("codex-cli 0.172.0-alpha.1", True, id="prerelease-on-oldest-tested"),
         pytest.param("codex-cli 0.180.0-rc.1+build.2", True, id="prerelease-and-build-metadata"),
@@ -67,6 +67,12 @@ def test_refusal_is_bound_to_attempt_and_root(
     )
     path.write_text(json.dumps({**valid, "message": legacy}))
     assert failure.read_failure(directory, ATTEMPT, AGENT, ROOT) == legacy
+    shorter = (
+        "slimemold: unsupported Codex version: codex-cli 0.171.9; "
+        "minimum: codex-cli 0.172.0; tested: codex-cli 0.172.0, codex-cli 0.179.0"
+    )
+    path.write_text(json.dumps({**valid, "message": shorter}))
+    assert failure.read_failure(directory, ATTEMPT, AGENT, ROOT) == shorter
     path.write_text(json.dumps({**valid, "agent": "spore-" + "b" * 32}))
     assert failure.read_failure(directory, ATTEMPT, AGENT, ROOT) is None
     path.write_text(json.dumps({**valid, "message": "unrelated launcher failure"}))

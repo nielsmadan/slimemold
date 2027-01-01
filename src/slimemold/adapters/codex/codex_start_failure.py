@@ -8,10 +8,10 @@ from slimemold.runtime.launch_records import MAX_RECORD, Kind, check_directory, 
 from slimemold.runtime.leftover_sessions import Generation
 from slimemold.runtime.self_exit import ancestors, processes
 
-TESTED = ("codex-cli 0.172.0", "codex-cli 0.179.0")
-LEGACY_TESTED = ("codex-cli 0.172.0", "codex-cli 0.179.0")
+TESTED = ("codex-cli 0.172.0", "codex-cli 0.179.0", "codex-cli 0.180.0")
 VERSION = r"codex-cli [A-Za-z0-9.+_-]{1,64}"
 VERSION_NUMBER = re.compile(r"codex-cli (\d+)\.(\d+)\.(\d+)(?:[-+][A-Za-z0-9.+_-]+)?")
+TESTED_LIST = rf"{VERSION}(?:, {VERSION}){{0,15}}"
 DIRECTORY = "codex-start-failures"
 MAX_ANCESTRY = 64
 ATTEMPT = re.compile(r"spore-([0-9a-f]{32})")
@@ -38,11 +38,10 @@ MINIMUM_TEXT = f"codex-cli {'.'.join(str(part) for part in MINIMUM)}"
 MESSAGE = re.compile(
     rf"slimemold: unsupported Codex version: (?:unavailable|{VERSION}); "
     rf"minimum: {re.escape(MINIMUM_TEXT)}; "
-    rf"tested: {re.escape(', '.join(TESTED))}"
+    rf"tested: {TESTED_LIST}"
 )
 LEGACY_MESSAGE = re.compile(
-    rf"slimemold: unverified Codex version: (?:unavailable|{VERSION}); "
-    rf"tested: {re.escape(', '.join(LEGACY_TESTED))}"
+    rf"slimemold: unverified Codex version: (?:unavailable|{VERSION}); tested: {TESTED_LIST}"
 )
 
 

@@ -122,7 +122,8 @@ def test_claude_host_starts_without_resolving_a_host_name(tmp_path: Path) -> Non
     [
         pytest.param("codex-cli 0.172.0", False, id="0.172.0"),
         pytest.param("codex-cli 0.179.0", False, id="0.179.0"),
-        pytest.param("codex-cli 0.180.0", True, id="0.180.0"),
+        pytest.param("codex-cli 0.180.0", False, id="0.180.0"),
+        pytest.param("codex-cli 0.181.0", True, id="0.181.0"),
     ],
 )
 def test_codex_hosts_record_two_members_of_one_launch(
@@ -143,7 +144,7 @@ def test_codex_hosts_record_two_members_of_one_launch(
         )
     expected_stderr = (
         f"slimemold: untested Codex version: {version}; "
-        "tested: codex-cli 0.172.0, codex-cli 0.179.0\n".encode()
+        "tested: codex-cli 0.172.0, codex-cli 0.179.0, codex-cli 0.180.0\n".encode()
         if untested
         else b""
     )
@@ -191,7 +192,8 @@ def test_unsupported_codex_refuses_before_payload(
     assert result.returncode == 1
     assert result.stderr.decode() == (
         f"slimemold: unsupported Codex version: {detected}; "
-        "minimum: codex-cli 0.172.0; tested: codex-cli 0.172.0, codex-cli 0.179.0\n"
+        "minimum: codex-cli 0.172.0; "
+        "tested: codex-cli 0.172.0, codex-cli 0.179.0, codex-cli 0.180.0\n"
     )
     assert not payload.exists()
     assert not launch.directory.exists()
@@ -234,7 +236,8 @@ def test_timed_out_version_probe_is_unavailable(tmp_path: Path, role: str) -> No
     assert result.returncode == 1
     assert result.stderr == (
         b"slimemold: unsupported Codex version: unavailable; "
-        b"minimum: codex-cli 0.172.0; tested: codex-cli 0.172.0, codex-cli 0.179.0\n"
+        b"minimum: codex-cli 0.172.0; "
+        b"tested: codex-cli 0.172.0, codex-cli 0.179.0, codex-cli 0.180.0\n"
     )
 
 
@@ -256,7 +259,8 @@ def test_non_ascii_version_probe_is_unavailable(tmp_path: Path, role: str) -> No
     assert result.returncode == 1
     assert result.stderr == (
         b"slimemold: unsupported Codex version: unavailable; "
-        b"minimum: codex-cli 0.172.0; tested: codex-cli 0.172.0, codex-cli 0.179.0\n"
+        b"minimum: codex-cli 0.172.0; "
+        b"tested: codex-cli 0.172.0, codex-cli 0.179.0, codex-cli 0.180.0\n"
     )
 
 
