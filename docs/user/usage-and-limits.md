@@ -64,13 +64,10 @@ Create `~/.config/slimemold/usage.toml`:
 ```toml
 at = "00:30"
 zone = "UTC"
-
-[roots]
-claude = "~/first-fleet/claude/projects"
 ```
 
-`~/first-fleet/claude/projects` is the `projects/` folder inside Claude Code's home (created on its
-first session). For Codex, pass the Codex home folder itself, not its `sessions/` subdirectory.
+With `claude = "~/first-fleet/claude"` under `[homes]` in `config.toml`, this reads
+`~/first-fleet/claude/projects`. Each configured home supplies a [default root](#daily-usage-in-full).
 
 Refresh one closed day (this example uses `2026-12-30` as yesterday; omit `--day` to refresh
 yesterday in `zone`):
@@ -371,8 +368,21 @@ Optional keys in `usage.toml`:
   and not a worker handle `spore-<32 hex>`) shown in `usage report`'s `group` field in place of
   the agent's folder. Keys cannot be worker handles either.
 
-Supported keys under `[roots]` are `antigravity`, `claude`, `codex` and `pi`, each a single path or
-a non-empty list of paths. Paths starting with `~/` expand against your account's home.
+Slime Mold reads `[homes]` from the `config.toml` beside the usage file, including when you pass
+`--config`. Each configured home supplies one default root.
+
+| Harness | Default root |
+| --- | --- |
+| `antigravity` | `<home>/.gemini/antigravity-cli` |
+| `claude` | `<home>/projects` |
+| `codex` | `<home>` |
+| `pi` | `<home>/sessions` |
+
+An entry under `[roots]` replaces the default for that harness. Use an absolute path or a non-empty
+list of paths. Paths starting with `~/` expand against your account's home. A harness with neither
+an explicit root nor a configured home is skipped. At least one root is required.
+If `config.toml` is missing, you can use explicit roots alone. If the file exists but cannot be
+read or parsed, usage requires explicit roots for all four harnesses.
 
 `usage refresh --json` prints:
 
@@ -764,7 +774,7 @@ Failover state file errors:
 | `at` | yes | — | `HH:MM` in `zone` when yesterday's refresh becomes due |
 | `recheck_at` | no | off | Later `HH:MM` in `zone` (strictly after `at`) for one second refresh of yesterday |
 | `zone` | no | `"UTC"` | IANA time zone for day boundaries |
-| `[roots]` | yes | — | Table mapping `antigravity`, `claude`, `codex` or `pi` to a path or non-empty list of paths (Codex: home folder, not `sessions/`) |
+| `[roots]` | if no homes are configured | From `[homes]` in `config.toml` | One path or a non-empty list per harness, overriding its default |
 | `paused` | no | `false` | Stops refreshes and reports `status: "paused"` |
 | `timeout_seconds` | no | `300` | Integer `1`–`1800` limit for `rl` |
 | `max_output_bytes` | no | `268435456` (256 MiB) | Integer `1 MiB`–`512 MiB` limit for `rl` stdout |

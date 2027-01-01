@@ -143,8 +143,50 @@ def test_parse_agent_groups_error_messages() -> None:
         parse_settings(head + roots + '[agent_groups]\nalpha-lead = "spore"\n')
 
 
+def test_missing_homes_add_no_sources(tmp_path: Path) -> None:
+    settings = parse_settings(
+        'at = "06:00"\n[roots]\npi = "/synthetic/pi"\n',
+        homes={"codex": tmp_path / "codex"},
+    )
+    assert settings.roots == {"codex": (tmp_path / "codex",), "pi": (Path("/synthetic/pi"),)}
+
+
+def test_unusable_explicit_root_does_not_fall_back_to_home(tmp_path: Path) -> None:
+    with pytest.raises(ConfigError, match=r"roots\.pi"):
+        parse_settings('at = "06:00"\n[roots]\npi = []\n', homes={"pi": tmp_path})
+
+
+def test_missing_usage_stays_disabled_with_homes(tmp_path: Path) -> None:
+    assert load_settings(tmp_path / "usage.toml", homes={"pi": tmp_path}) is None
+
+
 def test_load_missing_returns_none(tmp_path: Path) -> None:
     assert load_settings(tmp_path / "usage.toml") is None
+
+
+def test_missing_config_never_supplies_a_root_from_process_home(tmp_path: Path) -> None:
+    usage = tmp_path / "usage.toml"
+    usage.write_text('at = "06:00"\n')
+    with pytest.raises(ConfigError, match="requires"):
+        load_settings(usage)
+
+
+def test_partial_roots_reject_invalid_sibling_config(tmp_path: Path) -> None:
+    usage = tmp_path / "usage.toml"
+    usage.write_text('at = "06:00"\n[roots]\npi = "/synthetic/pi"\n')
+    config = tmp_path / "config.toml"
+    config.write_text('unexpected = 1\n[homes]\ncodex = "codex"\n')
+    with pytest.raises(ConfigError) as error:
+        load_settings(usage)
+    assert str(error.value) == f"{config}: unknown settings: unexpected"
+
+
+def test_partial_roots_work_without_sibling_config(tmp_path: Path) -> None:
+    usage = tmp_path / "usage.toml"
+    usage.write_text('at = "06:00"\n[roots]\npi = "/synthetic/pi"\n')
+    settings = load_settings(usage)
+    assert settings is not None
+    assert settings.roots == {"pi": (Path("/synthetic/pi"),)}
 
 
 def test_load_follows_symlink(tmp_path: Path) -> None:
