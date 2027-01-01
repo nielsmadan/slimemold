@@ -381,6 +381,8 @@ def _mark_terminal(  # noqa: PLR0913
             allowed_states=allowed_states,
         )
         current = store.get_run(db, run_id)
+        if updated and current is not None and state == "skipped" and current.source == "schedule":
+            current = store.requeue_skipped_slot(db, current)
         if (
             updated
             and current is not None
@@ -520,7 +522,7 @@ def _create_retry_attempt(
                 now=int(now),
             )
     except spore_levels.Deferred as exc:
-        if run.item_key:
+        if run.source != "manual" or run.item_key:
             return _PacingHold(f"deferred by subscription pacing for project {project}: {exc}")
         return f"retry failed: {exc}"
     except (ValueError, OSError, sqlite3.Error) as exc:
@@ -598,7 +600,7 @@ def _ensure_initial_attempt(  # noqa: PLR0911
                 now=int(now),
             )
     except spore_levels.Deferred as exc:
-        if run.item_key:
+        if run.source != "manual" or run.item_key:
             result, _ = _mark_terminal(
                 ctx,
                 run.run_id,
@@ -809,10 +811,14 @@ def _phase_start(ctx: _Context, run: JobRun) -> JobRun:
                 accepted=False,
                 exited=lambda path, aid=held_attempt: _startup_exited(ctx, aid, path),  # type: ignore[misc]
             )
+            paused = (
+                isinstance(progress.status, service_policy.StartDecision)
+                and progress.status.decision == "paused"
+            )
             result, _ = _mark_terminal(
                 ctx,
                 run.run_id,
-                state="failed",
+                state="skipped" if paused and run.source != "manual" else "failed",
                 reason=detail,
                 allowed_states=frozenset({"starting"}),
             )
