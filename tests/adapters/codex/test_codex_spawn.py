@@ -285,7 +285,8 @@ attempt_start.start_for_readiness(state, sys.argv[5], lambda *_: launcher, deadl
     assert result.status.state == "failed"
     assert result.status.detail == (
         "slimemold: unsupported Codex version: codex-cli 0.171.9; "
-        "minimum: codex-cli 0.172.0; tested: codex-cli 0.172.0, codex-cli 0.179.0"
+        "minimum: codex-cli 0.172.0; "
+        "tested: codex-cli 0.172.0, codex-cli 0.179.0, codex-cli 0.180.0"
     )
     retry = advance_startup(
         f.state, receipt, lambda *_: launcher, no_call, deadline=deadline, origin_call=no_call
@@ -488,7 +489,7 @@ from pathlib import Path
 
 args = sys.argv[1:]
 if args[3:] == ["--version"]:
-    print("codex-cli 0.180.0")
+    print("codex-cli 0.181.0")
     raise SystemExit(0)
 started_server, started_terminal, stop_flag = map(Path, args[:3])
 rest = args[3:]
@@ -617,8 +618,8 @@ def test_newer_codex_that_never_joins_fails_at_readiness_deadline(
         ]
         assert server_lines == [
             (
-                "slimemold: untested Codex version: codex-cli 0.180.0; "
-                "tested: codex-cli 0.172.0, codex-cli 0.179.0"
+                "slimemold: untested Codex version: codex-cli 0.181.0; "
+                "tested: codex-cli 0.172.0, codex-cli 0.179.0, codex-cli 0.180.0"
             )
         ]
         assert terminal_stderr.read_text() == ""
