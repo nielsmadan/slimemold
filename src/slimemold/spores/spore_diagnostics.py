@@ -202,6 +202,7 @@ def capture(  # noqa: PLR0913
                 f"{_RELAY_VALUE_PREFIX}{index}": value
                 for index, value in enumerate(_secret_values(env, secret_names))
             },
+            cwd="/",
             stdin=subprocess.PIPE,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,

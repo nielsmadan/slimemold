@@ -9,6 +9,7 @@ from pathlib import Path
 
 from slimemold.jobs.definitions import validate_job_name
 from slimemold.runtime.files import replace_file
+from slimemold.runtime.launch_records import PROCESS_LIST_PREFIX
 from slimemold.runtime.layout import valid_name
 from slimemold.runtime.leftover_sessions import Generation
 from slimemold.runtime.self_exit import Process
@@ -152,6 +153,20 @@ CREATE TABLE IF NOT EXISTS job_error_alerts (
 ) STRICT
 """
 
+JOB_WATCHER_RESTARTS_SCHEMA = """
+CREATE TABLE IF NOT EXISTS job_watcher_restarts (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    run_id TEXT NOT NULL REFERENCES job_runs(run_id) ON DELETE CASCADE,
+    requested_at INTEGER NOT NULL CHECK (requested_at > 0),
+    spawned_at INTEGER CHECK (spawned_at IS NULL OR spawned_at > 0)
+) STRICT
+"""
+
+JOB_WATCHER_RESTARTS_RUN_INDEX = """
+CREATE INDEX IF NOT EXISTS idx_job_watcher_restarts_run
+    ON job_watcher_restarts(run_id, id)
+"""
+
 _RUN_COLUMNS = (
     "run_id, job, source, slot_minute, state, finish_outcome, end_kind, reason, limit_minutes, "
     "created_at, started_at, ended_at, watcher_pid, watcher_started_at, warned_at, "
@@ -271,6 +286,14 @@ class ErrorAlert:
     text: str
     created_at: int
     emitted: bool
+
+
+@dataclass(frozen=True)
+class WatcherRestart:
+    restart_id: int
+    run_id: str
+    requested_at: int
+    spawned_at: int | None
 
 
 def ensure_schema(db: sqlite3.Connection) -> None:
@@ -648,6 +671,84 @@ def latest_result_path(db: sqlite3.Connection, job: str) -> str | None:
     return str(row[0]) if row is not None else None
 
 
+UNCLAIMED_REASON_PREFIX = "watcher did not register "
+DEAD_WATCHER_REASON_PREFIX = "watcher pid "
+_CLEAR_WATCHER_REASON_SQL = (
+    "CASE WHEN reason LIKE ? OR reason LIKE ? OR reason LIKE ? THEN NULL ELSE reason END"
+)
+_CLEAR_WATCHER_REASON_PARAMS = (
+    f"{PROCESS_LIST_PREFIX}%",
+    f"{UNCLAIMED_REASON_PREFIX}%",
+    f"{DEAD_WATCHER_REASON_PREFIX}%",
+)
+
+
+def note_unclaimed_watcher_reason(
+    db: sqlite3.Connection, run_id: str, reason: str, *, only_if_empty: bool = False
+) -> bool:
+    empty_clause = " AND reason IS NULL" if only_if_empty else ""
+    cursor = db.execute(
+        "UPDATE job_runs SET reason = ? "  # noqa: S608
+        "WHERE run_id = ? AND state IN ('starting', 'running', 'finishing') "
+        f"AND watcher_pid IS NULL AND watcher_started_at IS NULL{empty_clause}",
+        (reason, run_id),
+    )
+    return cursor.rowcount == 1
+
+
+def watcher_restarts_for_run(db: sqlite3.Connection, run_id: str) -> tuple[WatcherRestart, ...]:
+    if not table_exists(db, "job_watcher_restarts"):
+        return ()
+    rows = db.execute(
+        "SELECT id, run_id, requested_at, spawned_at FROM job_watcher_restarts "
+        "WHERE run_id = ? ORDER BY id",
+        (run_id,),
+    ).fetchall()
+    return tuple(
+        WatcherRestart(
+            restart_id=int(row[0]),
+            run_id=str(row[1]),
+            requested_at=int(row[2]),
+            spawned_at=row[3] if isinstance(row[3], int) else None,
+        )
+        for row in rows
+    )
+
+
+def begin_watcher_restart(
+    db: sqlite3.Connection,
+    run_id: str,
+    *,
+    requested_at: int,
+    expected_watcher: tuple[int | None, int | None],
+) -> int | None:
+    row = db.execute(
+        "SELECT 1 FROM job_runs WHERE run_id = ? "
+        "AND state IN ('starting', 'running', 'finishing') "
+        "AND watcher_pid IS ? AND watcher_started_at IS ?",
+        (run_id, expected_watcher[0], expected_watcher[1]),
+    ).fetchone()
+    if row is None:
+        return None
+    db.execute(JOB_WATCHER_RESTARTS_SCHEMA)
+    db.execute(JOB_WATCHER_RESTARTS_RUN_INDEX)
+    cursor = db.execute(
+        "INSERT INTO job_watcher_restarts(run_id, requested_at, spawned_at) VALUES (?, ?, NULL)",
+        (run_id, requested_at),
+    )
+    if cursor.lastrowid is None:
+        raise sqlite3.OperationalError("missing job_watcher_restarts row id")
+    return int(cursor.lastrowid)
+
+
+def complete_watcher_restart(db: sqlite3.Connection, restart_id: int, *, spawned_at: int) -> bool:
+    cursor = db.execute(
+        "UPDATE job_watcher_restarts SET spawned_at = ? WHERE id = ? AND spawned_at IS NULL",
+        (spawned_at, restart_id),
+    )
+    return cursor.rowcount == 1
+
+
 def claim_watcher(
     db: sqlite3.Connection,
     run_id: str,
@@ -660,16 +761,18 @@ def claim_watcher(
         raise ValueError("watcher PID and start time must be positive integers")
     if expected is None:
         cursor = db.execute(
-            "UPDATE job_runs SET watcher_pid = ?, watcher_started_at = ? "
+            "UPDATE job_runs SET watcher_pid = ?, watcher_started_at = ?, "  # noqa: S608
+            f"reason = {_CLEAR_WATCHER_REASON_SQL} "
             "WHERE run_id = ? AND state IN ('starting', 'running', 'finishing')",
-            (pid, started_at, run_id),
+            (pid, started_at, *_CLEAR_WATCHER_REASON_PARAMS, run_id),
         )
     else:
         cursor = db.execute(
-            "UPDATE job_runs SET watcher_pid = ?, watcher_started_at = ? "
+            "UPDATE job_runs SET watcher_pid = ?, watcher_started_at = ?, "  # noqa: S608
+            f"reason = {_CLEAR_WATCHER_REASON_SQL} "
             "WHERE run_id = ? AND state IN ('starting', 'running', 'finishing') "
             "AND watcher_pid IS ? AND watcher_started_at IS ?",
-            (pid, started_at, run_id, expected[0], expected[1]),
+            (pid, started_at, *_CLEAR_WATCHER_REASON_PARAMS, run_id, expected[0], expected[1]),
         )
     return cursor.rowcount == 1
 
@@ -1010,9 +1113,10 @@ def mark_started(
     started_at: int,
 ) -> JobRun | None:
     db.execute(
-        "UPDATE job_runs SET state='running', started_at=COALESCE(started_at, ?) "
+        "UPDATE job_runs SET state='running', started_at=COALESCE(started_at, ?), "  # noqa: S608
+        f"reason={_CLEAR_WATCHER_REASON_SQL} "
         "WHERE run_id=? AND watcher_pid=? AND watcher_started_at=? AND state='starting'",
-        (started_at, run_id, watcher_pid, watcher_started_at),
+        (started_at, *_CLEAR_WATCHER_REASON_PARAMS, run_id, watcher_pid, watcher_started_at),
     )
     return get_run(db, run_id)
 
@@ -1053,19 +1157,31 @@ def append_give_up_reason(reason: str | None, given_up: Sequence[str]) -> str:
     return f"{reason}; {note}" if reason else note
 
 
-def fail_unspawned_run(
+def fail_unspawned_run(  # noqa: PLR0913
     db: sqlite3.Connection,
     run_id: str,
     *,
     ended_at: int,
     reason: str,
     expected_watcher: tuple[int | None, int | None],
+    allowed_states: Collection[str] | None = None,
+    require_no_attempts: bool = False,
 ) -> JobRun | None:
+    states = sorted(allowed_states) if allowed_states is not None else sorted(ACTIVE_STATES)
+    if not states:
+        raise ValueError("allowed_states must not be empty")
+    placeholders = ", ".join("?" for _ in states)
+    where = (
+        f"WHERE run_id = ? AND state IN ({placeholders}) "
+        "AND watcher_pid IS ? AND watcher_started_at IS ?"
+    )
+    params: list[object] = [ended_at, reason, run_id, *states, *expected_watcher]
+    if require_no_attempts and table_exists(db, "job_run_attempts"):
+        where += " AND NOT EXISTS (SELECT 1 FROM job_run_attempts WHERE run_id = ?)"
+        params.append(run_id)
     cursor = db.execute(
-        "UPDATE job_runs SET state = 'failed', ended_at = ?, reason = ? "
-        "WHERE run_id = ? AND state IN ('starting', 'running', 'finishing') "
-        "AND watcher_pid IS ? AND watcher_started_at IS ?",
-        (ended_at, reason, run_id, expected_watcher[0], expected_watcher[1]),
+        f"UPDATE job_runs SET state = 'failed', ended_at = ?, reason = ? {where}",  # noqa: S608
+        params,
     )
     if cursor.rowcount != 1:
         return None

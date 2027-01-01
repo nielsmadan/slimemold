@@ -12,12 +12,13 @@ from pathlib import Path
 from typing import Protocol
 
 from slimemold.config import service_policy
-from slimemold.jobs import definitions, force_end, items, store
+from slimemold.jobs import alerts, definitions, force_end, items, store
 from slimemold.jobs.definitions import JobDefinition
 from slimemold.jobs.force_end import ForceOutcome
 from slimemold.jobs.store import JobRun
+from slimemold.runtime.launch_records import format_process_list_error
 from slimemold.runtime.leftover_sessions import Generation
-from slimemold.runtime.self_exit import Process, processes
+from slimemold.runtime.self_exit import Process, processes, startup_process_table
 from slimemold.scheduler.clock_io import ServiceError, child_environment
 from slimemold.spores import (
     attempt_close_nudge,
@@ -150,6 +151,7 @@ class RunnerConfig:
     sleep: Callable[[float], None] = time.sleep
     own_pid: Callable[[], int] = os.getpid
     processes: Callable[[], Mapping[int, Process]] = processes
+    claim_processes: Callable[[], Mapping[int, Process]] = startup_process_table
     call: Call = attempt_readiness.session_command
     origin_call: attempt_observed.Call | None = None
     launcher_source: Callable[[Path, Mapping[str, str]], LauncherSource] | None = None
@@ -1623,45 +1625,131 @@ def run_job(  # noqa: PLR0913
     return _execute(ctx, claimed)
 
 
+@dataclass(frozen=True)
+class ResumeResult:
+    run: JobRun | None
+    error: str | None = None
+
+
+def _read_claim_processes(config: RunnerConfig) -> tuple[Mapping[int, Process] | None, str | None]:
+    try:
+        table = config.claim_processes()
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        return None, format_process_list_error(exc)
+    if config.own_pid() not in table:
+        return None, "could not read the process list: incomplete process snapshot"
+    return table, None
+
+
+def _record_watcher_claim_error(
+    base_dir: Path, run_id: str, reason: str, *, now: int, record_on_run: bool
+) -> None:
+    job_name: str | None = None
+    with suppress(OSError, sqlite3.Error), store.job_transaction(base_dir, initialize=False) as db:
+        run = store.get_run(db, run_id)
+        if run is None or run.state not in store.ACTIVE_STATES:
+            return
+        job_name = run.job
+        if record_on_run and run.watcher_pid is None and run.watcher_started_at is None:
+            store.note_unclaimed_watcher_reason(db, run_id, reason)
+    if job_name is not None:
+        alerts.record_history_event(
+            base_dir,
+            "job-recover",
+            {"run_id": run_id, "job": job_name, "status": "error", "reason": reason, "at": now},
+            at=now,
+        )
+
+
 def _watcher_alive_for_claim(
     run: JobRun,
     watcher: tuple[int, int],
     table: Mapping[int, Process],
     config: RunnerConfig,
-) -> bool:
+) -> tuple[bool, str | None]:
     if run.watcher_pid is None or run.watcher_started_at is None:
-        return False
+        return False, None
     if (run.watcher_pid, run.watcher_started_at) == watcher:
-        return False
+        return False, None
     if Generation(run.watcher_pid, run.watcher_started_at).live(table):
-        return True
-    fresh = _safe_processes(config)
-    return fresh is None or Generation(run.watcher_pid, run.watcher_started_at).live(fresh)
+        return True, None
+    fresh, err = _read_claim_processes(config)
+    if fresh is None:
+        return True, err
+    return Generation(run.watcher_pid, run.watcher_started_at).live(fresh), None
+
+
+def _claim_active_run(
+    base_dir: Path,
+    run: JobRun,
+    table: Mapping[int, Process],
+    config: RunnerConfig,
+) -> tuple[tuple[JobRun, tuple[int, int]] | None, str | None]:
+    own_pid = config.own_pid()
+    watcher = (own_pid, int(table[own_pid].start.timestamp()))
+    current_watcher = (run.watcher_pid, run.watcher_started_at)
+    alive, fresh_error = _watcher_alive_for_claim(run, watcher, table, config)
+    if alive:
+        if fresh_error is not None:
+            now_int = int(config.clock())
+            alerts.record_history_event(
+                base_dir,
+                "job-recover",
+                {
+                    "run_id": run.run_id,
+                    "job": run.job,
+                    "status": "error",
+                    "reason": fresh_error,
+                    "at": now_int,
+                },
+                at=now_int,
+            )
+        return None, fresh_error
+    with store.job_transaction(base_dir, initialize=False) as db:
+        if not store.claim_watcher(
+            db, run.run_id, watcher[0], watcher[1], expected=current_watcher
+        ):
+            return None, None
+        claimed = store.get_run(db, run.run_id)
+    return ((claimed, watcher), None) if claimed is not None else (None, None)
 
 
 def _try_claim_watcher(
     base_dir: Path, run_id: str, config: RunnerConfig
-) -> tuple[JobRun, tuple[int, int]] | None:
+) -> tuple[tuple[JobRun, tuple[int, int]] | None, str | None]:
     if not (base_dir / dispatch.NAME).exists(follow_symlinks=False):
-        return None
-    table = _safe_processes(config)
-    if table is None:
-        return None
-    own_pid = config.own_pid()
-    watcher = (own_pid, int(table[own_pid].start.timestamp()))
-    with store.job_transaction(base_dir, initialize=False) as db:
+        return None, None
+    with store.job_transaction(base_dir, initialize=False, read_only=True) as db:
         run = store.get_run(db, run_id)
-        if run is None or run.state not in store.ACTIVE_STATES:
-            return None
-        current_watcher = (run.watcher_pid, run.watcher_started_at)
-        if _watcher_alive_for_claim(run, watcher, table, config):
-            return None
-        if not store.claim_watcher(
-            db, run.run_id, watcher[0], watcher[1], expected=current_watcher
-        ):
-            return None
-        claimed = store.get_run(db, run.run_id)
-    return (claimed, watcher) if claimed is not None else None
+    if run is None or run.state not in store.ACTIVE_STATES:
+        return None, None
+    table, err = _read_claim_processes(config)
+    if table is None:
+        reason = err or "could not read the process list: incomplete process snapshot"
+        _record_watcher_claim_error(
+            base_dir, run_id, reason, now=int(config.clock()), record_on_run=True
+        )
+        return None, reason
+    return _claim_active_run(base_dir, run, table, config)
+
+
+def resume_run_with_status(
+    directory: Path,
+    run_id: str,
+    env: Mapping[str, str],
+    *,
+    job: JobDefinition | None = None,
+    config: RunnerConfig = RunnerConfig(),
+) -> ResumeResult:
+    base_dir = directory.absolute()
+    claimed, err = _try_claim_watcher(base_dir, run_id, config)
+    if claimed is None:
+        return ResumeResult(None, err)
+    run, watcher = claimed
+    config_home = _config_home(config.config_home, env)
+    config_dir = config.config_dir or (config_home / "slimemold")
+    ctx = _Context(base_dir, env, config_home, config_dir, config, watcher, job)
+    return ResumeResult(_execute(ctx, run))
 
 
 def resume_run(
@@ -1672,12 +1760,4 @@ def resume_run(
     job: JobDefinition | None = None,
     config: RunnerConfig = RunnerConfig(),
 ) -> JobRun | None:
-    base_dir = directory.absolute()
-    claimed = _try_claim_watcher(base_dir, run_id, config)
-    if claimed is None:
-        return None
-    run, watcher = claimed
-    config_home = _config_home(config.config_home, env)
-    config_dir = config.config_dir or (config_home / "slimemold")
-    ctx = _Context(base_dir, env, config_home, config_dir, config, watcher, job)
-    return _execute(ctx, run)
+    return resume_run_with_status(directory, run_id, env, job=job, config=config).run

@@ -1,3 +1,4 @@
+import errno
 import os
 import shutil
 import sqlite3
@@ -16,7 +17,7 @@ from slimemold.config import service_policy
 from slimemold.runtime.launch_records import Kind, dispatch_roles, read_process_list_note
 from slimemold.runtime.layout import Engine, opencode_session, valid_name
 from slimemold.runtime.leftover_sessions import Generation, LaunchKey, member, member_files
-from slimemold.runtime.self_exit import ancestors, processes
+from slimemold.runtime.self_exit import PROCESS_TIMEOUT, ancestors, processes, startup_processes
 from slimemold.spores import (
     attempt_observed,
     attempt_opencode,
@@ -461,7 +462,7 @@ def startup_has_exited(directory: Path, attempt: str, checkout: Path) -> bool:
     expected = os.fsencode(checkout)
     known = failed_generations(directory, attempt)
     while True:
-        table = processes()
+        table = startup_processes(processes, time.time() + 2 * PROCESS_TIMEOUT)
         if not any(root.live(table) for root in known):
             report = subprocess.run(
                 [probe, "-nP", "-d", "cwd", "-Fn"],
@@ -482,6 +483,31 @@ def startup_has_exited(directory: Path, attempt: str, checkout: Path) -> bool:
         time.sleep(0.05)
 
 
+def _cleanup_error_detail(exc: Exception) -> str:
+    match exc:
+        case subprocess.TimeoutExpired(timeout=limit, cmd=cmd):
+            name = (
+                Path(os.fsdecode(cmd[0])).name
+                if isinstance(cmd, (list, tuple)) and cmd
+                else "command"
+            )
+            return f"{name} timed out after {limit:.3g} seconds"
+        case subprocess.CalledProcessError(returncode=status, cmd=cmd):
+            name = (
+                Path(os.fsdecode(cmd[0])).name
+                if isinstance(cmd, (list, tuple)) and cmd
+                else "command"
+            )
+            return f"{name} exited with status {status}"
+        case OSError(errno=number):
+            code = errno.errorcode.get(number) if number is not None else None
+            return f"{type(exc).__name__} ({code})" if code else type(exc).__name__
+        case ValueError():
+            return str(exc)
+        case _:
+            return type(exc).__name__
+
+
 def recover_failed_checkout(directory: Path, attempt: str, status: Readiness) -> Readiness:
     try:
         checkout = spore_checkout.cleanup(
@@ -490,8 +516,11 @@ def recover_failed_checkout(directory: Path, attempt: str, status: Readiness) ->
             os.environ,
             exited=lambda path: startup_has_exited(directory, attempt, path),
         )
-    except (OSError, sqlite3.Error, subprocess.SubprocessError, ValueError):
-        return status
+    except (OSError, sqlite3.Error, subprocess.SubprocessError, ValueError) as exc:
+        return replace(
+            status,
+            detail=f"{status.detail}. could not check or remove checkout: {_cleanup_error_detail(exc)}",
+        )
     if checkout is None:
         return status
     details = [status.detail]

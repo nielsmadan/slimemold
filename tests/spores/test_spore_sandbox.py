@@ -508,8 +508,8 @@ def test_sandbox_must_exec_the_harness_in_place(confined: Confined) -> None:
     assert checkout.is_dir()
     (f.path / "stop").touch()
     wait_until(lambda: not list(f.runtime.glob("*.tmux")), seconds=10)
-    f.controller("spore", "start", request, ok=False)
-    assert not checkout.exists()
+    second = f.controller("spore", "start", request, ok=False)
+    assert not checkout.exists(), second["error"]
 
 
 @pytest.mark.parametrize("role", ["claude", "codex-server", "codex-ui", "antigravity"])
@@ -799,6 +799,33 @@ def test_diagnostics_relay_forwards_line_to_open_terminal(tmp_path: Path) -> Non
         relay.terminate()
         relay.wait(timeout=5)
         os.close(master)
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="requires lsof cwd inspection")
+def test_diagnostics_relay_does_not_hold_caller_cwd(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    attempt = "c" * 32
+    work = tmp_path / "checkout"
+    work.mkdir()
+    tmux_dir = tmp_path / "tmux"
+    tmux_dir.mkdir(mode=0o700)
+    monkeypatch.chdir(work)
+    relay = spore_diagnostics.capture(tmp_path, attempt, "pi", {}, tmux_dir)
+    try:
+        report = subprocess.check_output(
+            ["/usr/sbin/lsof", "-nP", "-a", "-p", str(relay.pid), "-d", "cwd", "-Fn"],
+            env={"PATH": os.defpath, "LC_ALL": "C"},
+            text=True,
+            timeout=5,
+        )
+        paths = [line[1:] for line in report.splitlines() if line.startswith("n")]
+        assert paths == ["/"]
+    finally:
+        if relay.stdin is not None:
+            relay.stdin.close()
+        relay.terminate()
+        relay.wait(timeout=5)
 
 
 def _expected_session_dir(site: Installation, harness: str, checkout: Path) -> Path:

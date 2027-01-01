@@ -100,6 +100,10 @@ def startup_processes(
         return read(timeout=min(PROCESS_TIMEOUT, remaining))
 
 
+def startup_process_table() -> dict[int, Process]:
+    return startup_processes(processes, time.time() + 2 * PROCESS_TIMEOUT)
+
+
 def ancestors(start: int, table: Mapping[int, Process]) -> list[int]:
     chain: list[int] = []
     pid = start

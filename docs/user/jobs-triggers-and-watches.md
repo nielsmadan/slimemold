@@ -616,9 +616,15 @@ max_items = 8
   surviving verified `(pid, started_at)` processes (`SIGTERM`, then `SIGKILL` after grace). Any
   uncertainty fails closed and terminates nothing.
 - **Watcher recovery:** when `slimemold tick --apply` creates a run, it spawns a detached watcher
-  (`slimemold job run <name> --resume <run_id> ...`). If a watcher dies mid-run, the next applied
-  tick restarts it from `dispatch.sqlite3` alone—even while paused or after `job.toml` changes or
-  is removed.
+  (`slimemold job run <name> --resume <run_id> ...`). Both watcher claiming and recovery retry one
+  timed-out process-list read within a 6-second budget (3 seconds per read) and record errors
+  instead of reporting `already_watched`. If a watcher dies mid-run or never registers within 15
+  seconds, the next applied tick records the reason in `history.sqlite3` and restarts it from
+  `dispatch.sqlite3` alone—even while paused or after `job.toml` changes or is removed. Recovery
+  tracks each unclaimed restart attempt in `dispatch.sqlite3` (`job_watcher_restarts`, recording
+  when the restart was requested and when the spawner returned) and ends a `starting` run with no
+  watcher and no attempts after two completed restarts (three starts in all) once 15 seconds have
+  passed since the last spawn, alerting once.
 - **Never twice:** without `at_once`, at most one active run (`starting`, `running`, `finishing`)
   exists per job, and starts also check pinned processes of prior attempts (recent 10 plus any with
   `end_kind` in `still_running`, `not_observed`, `refused`), failing closed if the process table

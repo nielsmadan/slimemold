@@ -187,11 +187,9 @@ def start_notes(clock: Path, *, create: bool = False) -> Iterator[int]:
         os.close(directory)
 
 
-def note_process_list_error(
-    clock: Path, agent: str, error: OSError | ValueError | subprocess.SubprocessError
-) -> None:
-    if (match := re.fullmatch(r"spore-([0-9a-f]{32})", agent)) is None:
-        return
+def format_process_list_error(
+    error: OSError | ValueError | subprocess.SubprocessError,
+) -> str:
     match error:
         case subprocess.TimeoutExpired(timeout=limit):
             reason = f"timed out after {limit:.3g} seconds"
@@ -204,13 +202,22 @@ def note_process_list_error(
             reason = "invalid ps output"
         case _:
             reason = "ps failed"
+    return f"{PROCESS_LIST_PREFIX}{reason}"
+
+
+def note_process_list_error(
+    clock: Path, agent: str, error: OSError | ValueError | subprocess.SubprocessError
+) -> None:
+    if (match := re.fullmatch(r"spore-([0-9a-f]{32})", agent)) is None:
+        return
+    detail = format_process_list_error(error)
     with suppress(OSError, ValueError), start_notes(clock, create=True) as directory:
         temporary = f".note-{uuid4().hex}"
         flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
         fd = os.open(temporary, flags, 0o600, dir_fd=directory)
         try:
             with os.fdopen(fd, "w", encoding="ascii") as stream:
-                stream.write(f"{PROCESS_LIST_PREFIX}{reason}\n")
+                stream.write(f"{detail}\n")
             os.replace(temporary, f"{match[1]}.txt", src_dir_fd=directory, dst_dir_fd=directory)
         finally:
             with suppress(FileNotFoundError):
