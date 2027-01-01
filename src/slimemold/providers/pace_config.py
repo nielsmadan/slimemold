@@ -17,6 +17,12 @@ from slimemold.runtime.layout import daily_time, required_string
 CONFIG = "pace.toml"
 COMMAND = ("rl", "usage", "limits", "--json")
 PERCENT = 100
+WINDOW_DEFAULTS: Mapping[str, Mapping[str, str]] = {
+    "claude": {"weekly": "seven_day"},
+    "codex": {"weekly": "codex:*", "short": "codex:*"},
+    "antigravity": {"weekly": "gemini-weekly", "short": "gemini-5h"},
+    "opencode-go": {"weekly": "weekly", "monthly": "monthly", "short": "rolling"},
+}
 
 
 @dataclass(frozen=True)
@@ -71,11 +77,17 @@ def subscription(name: str, data: object) -> Subscription:
         }
     ):
         raise ValueError("invalid subscription settings")
-    weekly = required_string(data, "weekly") if "weekly" in data else None
-    monthly = required_string(data, "monthly") if "monthly" in data else None
+    provider = required_string(data, "provider")
+    defaults = (
+        WINDOW_DEFAULTS.get(provider, {})
+        if not {"weekly", "monthly", "short"} & data.keys()
+        else {}
+    )
+    weekly = required_string(data, "weekly") if "weekly" in data else defaults.get("weekly")
+    monthly = required_string(data, "monthly") if "monthly" in data else defaults.get("monthly")
     if weekly is None and monthly is None:
         raise ValueError(f"{name}: expected weekly or monthly")
-    short = required_string(data, "short") if "short" in data else None
+    short = required_string(data, "short") if "short" in data else defaults.get("short")
     slow, stop = number(data, "slow", 0), number(data, "stop", -14)
     limit = number(data, "short_limit", 90)
     if stop > slow:
@@ -100,7 +112,7 @@ def subscription(name: str, data: object) -> Subscription:
     if ("short_limit" in data and short is None) or not 0 <= limit <= PERCENT:
         raise ValueError(f"{name}: expected a short window and a limit from 0 to 100")
     return Subscription(
-        required_string(data, "provider"),
+        provider,
         required_string(data, "account"),
         weekly,
         slow,
