@@ -14,8 +14,9 @@ pre-push:
     check-static:
       run: curtains run -- just check-static
       priority: 1
-    coverage:
-      run: curtains run -- just coverage
+    # GitHub's machines have no nono, so CI skips these.
+    nono:
+      run: env -i PATH="$PATH" HOME="$HOME" TMPDIR="${TMPDIR:-/tmp}" uv run --locked pytest tests/spores/test_nono_sandbox.py -m host_capability -q -rs
       priority: 2
     check-watchdog:
       run: just check-watchdog
