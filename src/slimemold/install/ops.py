@@ -20,9 +20,11 @@ from .fetch import (
     SAFE_PATH,
     GitRunner,
     fetch_url,
+    resolve_git_binary,
     resolve_main_commit,
     safe_extract_sdist_metadata,
     unpack_git_archive,
+    validate_git_url,
     verify_sha256,
 )
 from .model import (
@@ -61,6 +63,7 @@ from .model import (
 )
 
 PYTHON_VERSION_PARTS = 2
+FULL_MAIN_COMMIT_LENGTH = 40
 
 
 @dataclass(frozen=True)
@@ -586,6 +589,23 @@ def _is_complete_install(paths: InstallPaths, version: str) -> bool:
     )
 
 
+def _installed_main_matches(paths: InstallPaths, commit: str) -> bool:
+    if len(commit) != FULL_MAIN_COMMIT_LENGTH or COMMIT_SHA_RE.fullmatch(commit) is None:
+        return False
+    version = main_dir_name(commit)
+    if not _is_complete_install(paths, version):
+        return False
+    version_dir = paths.version_dir(version)
+    site_packages = _find_site_packages(version_dir)
+    if len(site_packages) != 1:
+        return False
+    try:
+        _verify_archive_revision(site_packages[0], version_dir, version, commit)
+    except InstallError:
+        return False
+    return True
+
+
 def _prepare_release_artifacts(version: str, runtime: _BuildRuntime) -> tuple[Path, Path]:
     sources = runtime.sources
     work_dir = runtime.work_dir
@@ -736,6 +756,10 @@ def _materialize_locked(
     env = isolated_env(paths)
     commit: str | None = None
     if target.main_ref is not None:
+        if _installed_main_matches(paths, target.main_ref):
+            validate_git_url(sources.effective_git_url)
+            resolve_git_binary(sources.git_binary)
+            return main_dir_name(target.main_ref), True
         commit = resolve_main_commit(
             paths.source_cache,
             sources.effective_git_url,
