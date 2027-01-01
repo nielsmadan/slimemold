@@ -40,7 +40,11 @@ def add_parsers(
     parser = commands.add_parser(
         "standards", help="run, record, or display project standards checks"
     )
-    parser.add_argument("--json", action="store_true", help="print one JSON document")
+    parser.add_argument(
+        "--json",
+        action="store_true",
+        help="print one JSON document (not accepted by check or record)",
+    )
     actions = parser.add_subparsers(dest="standards_action")
 
     check = actions.add_parser("check", help="run the configured standards check command")
@@ -57,6 +61,11 @@ def add_parsers(
             "--state-dir", type=Path, default=default, help="clock state directory"
         )
     parser.set_defaults(config=config_home / "slimemold" / CONFIG)
+
+
+def validate_args(parser: argparse.ArgumentParser, args: argparse.Namespace) -> None:
+    if args.command == "standards" and args.standards_action in ("check", "record") and args.json:
+        parser.error(f"standards {args.standards_action} does not accept --json")
 
 
 def _format_utc(timestamp: int | None) -> str:

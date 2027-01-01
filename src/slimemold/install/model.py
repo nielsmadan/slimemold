@@ -156,6 +156,10 @@ def parse_caller_operands(
     if action in {"rollback", "status"}:
         if positionals:
             raise UsageError(f"{action} takes no positional arguments (got '{positionals[0]}')")
+        if action == "status" and pins:
+            raise UsageError(
+                "status does not accept --keep; use install, restore, activate, or rollback"
+            )
         return CallerOperands(target=None, pins=pins)
 
     if len(positionals) > 1:

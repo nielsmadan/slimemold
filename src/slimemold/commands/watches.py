@@ -261,6 +261,7 @@ def _run_list(args: argparse.Namespace) -> int:
             json.dumps(
                 {
                     "schema_version": SCHEMA_VERSION,
+                    "status": "ok",
                     "owner": verified.agent,
                     "watches": [_watch_payload(item) for item in watches],
                 }
@@ -304,6 +305,7 @@ def _run_show(args: argparse.Namespace) -> int:
             json.dumps(
                 {
                     "schema_version": SCHEMA_VERSION,
+                    "status": "ok",
                     "watch": _watch_payload(watch),
                 }
             )

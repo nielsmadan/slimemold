@@ -86,7 +86,9 @@ def add_disk_parser(
         type=Path,
         help=f"resources.toml to read (default {default_config})",
     )
-    disk.add_argument("--json", action="store_true", help="write machine-readable output")
+    disk.add_argument(
+        "--json", action="store_true", help="print compact JSON (output is always JSON)"
+    )
     disk.set_defaults(usage_error=disk.error, default_config=default_config)
 
 
@@ -135,10 +137,14 @@ def add_parsers(
     defer.add_argument("finding", help="stable finding ID")
     defer.add_argument("--until", type=int, required=True, help="Unix timestamp for the check")
     for action in (follow, adopt, inspect, register, defer):
-        action.add_argument("--json", action="store_true", help="write machine-readable output")
+        action.add_argument(
+            "--json", action="store_true", help="print compact JSON (output is always JSON)"
+        )
     for action in (sample, status, history):
         action.add_argument("--state-dir", type=Path, help="clock state directory")
-        action.add_argument("--json", action="store_true", help="write machine-readable output")
+        action.add_argument(
+            "--json", action="store_true", help="print compact JSON (output is always JSON)"
+        )
 
 
 def disk_policy(config: Path) -> resource_policy.DiskPolicy | None:

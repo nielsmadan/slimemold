@@ -126,7 +126,8 @@ def add_dispatch(commands: "argparse._SubParsersAction[argparse.ArgumentParser]"
         "--retry", metavar="CHALLENGE", help="replace a failed Antigravity exchange"
     )
     finish.add_argument(
-        "--summary", help="worker outcome summary including harness, provider and model"
+        "--summary",
+        help="worker outcome summary including harness, provider and model (required for a worker; forbidden with --attempt)",
     )
     close = actions.add_parser(
         "close",

@@ -343,7 +343,9 @@ def test_trace_joins_exact_records_and_matches_status_and_log(
             "last_action_at": 130,
         }
     ]
-    assert "inventory unavailable" in status["warnings"][0]
+    assert status["warnings"] == [
+        "Live session state is not part of this report; use `slimemold sessions`"
+    ]
 
 
 def test_trace_distinguishes_unavailable_and_empty_links(

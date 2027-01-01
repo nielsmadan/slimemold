@@ -84,7 +84,7 @@ def status(db: sqlite3.Connection | None, limit: int) -> Document:
             seen.add(key)
             groups.append(describe(observations(db, key, [])))
     if latest:
-        warnings.append("Live session inventory unavailable from a read-only Bellhop interface")
+        warnings.append("Live session state is not part of this report; use `slimemold sessions`")
     return {
         "agents": [latest[name] for name in sorted(latest)],
         "triggers": groups,

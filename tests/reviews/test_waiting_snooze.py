@@ -231,11 +231,15 @@ def test_snooze_refusals_and_argument_errors(
         ["waiting", "snooze", "P-1"],
         ["waiting", "snooze", "   ", "--until", utc(NOW + HOUR)],
         ["waiting", "unsnooze", ""],
-        ["waiting", "unsnooze", "P-1", "--as-clock", "--state-dir", str(waits.fleet.state)],
     ):
         with pytest.raises(SystemExit) as exc:
             main(argv)
         assert exc.value.code == 2
+
+    assert (
+        main(["waiting", "unsnooze", "P-1", "--as-clock", "--state-dir", str(waits.fleet.state)])
+        == 1
+    )
 
 
 def test_snooze_returns_at_exact_until_time_and_poll_clears_it(
