@@ -7,7 +7,8 @@ from slimemold.runtime.events import printable
 
 DEFAULT_TIMEOUT_SECONDS = 30.0
 DEFAULT_MAX_OUTPUT_BYTES = 1024 * 1024
-STDERR_TAIL_BYTES = 512
+STDERR_TAIL_BYTES = 8 * 1024
+STDERR_DETAIL_CHARS = 200
 MINIMAL_ENV_KEYS = ("PATH", "HOME", "LANG")
 
 
@@ -68,6 +69,25 @@ def _parse_items(raw: bytes) -> list[dict[str, object]]:
     return items
 
 
+def _format_stderr_detail(
+    raw: bytes, *, truncated: bool = False, limit: int = STDERR_DETAIL_CHARS
+) -> str:
+    text = raw.decode("utf-8", errors="replace").strip()
+    if not text:
+        return ""
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    last_line = printable(lines[-1])
+    had_prefix = truncated or len(lines) > 1
+    if len(last_line) > limit or (had_prefix and len(last_line) > limit - 1):
+        prefix = "…" if had_prefix else ""
+        body_limit = limit - len(prefix) - 1
+        return f"{prefix}{last_line[:body_limit]}…"
+    collapsed = printable(text)
+    if len(collapsed) <= limit and not truncated:
+        return collapsed
+    return f"…{collapsed[-(limit - 1) :]}"
+
+
 def run_trigger(
     command: Sequence[str],
     *,
@@ -88,6 +108,7 @@ def run_trigger(
             timeout_seconds=timeout_seconds,
             max_stdout_bytes=max_output_bytes,
             max_stderr_bytes=STDERR_TAIL_BYTES,
+            stderr_tail=True,
         )
     except bounded_run.BoundedUnavailableError as exc:
         cause = exc.__cause__ if exc.__cause__ is not None else exc
@@ -99,7 +120,7 @@ def run_trigger(
     except bounded_run.BoundedRunError as exc:
         raise TriggerError(str(exc)) from exc
     if result.returncode != 0:
-        detail = printable(result.stderr.decode("utf-8", errors="replace").strip())[:200]
+        detail = _format_stderr_detail(result.stderr, truncated=result.stderr_truncated)
         suffix = f": {detail}" if detail else ""
         raise TriggerError(f"trigger exited with status {result.returncode}{suffix}")
     return _parse_items(result.stdout)

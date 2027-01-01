@@ -226,6 +226,7 @@ def git(
             timeout_seconds=limit,
             max_stdout_bytes=MAX_GIT_STDOUT,
             max_stderr_bytes=MAX_GIT_STDERR,
+            stderr_tail=True,
         )
         if result.returncode == 0:
             return result.stdout
