@@ -20,9 +20,14 @@ from slimemold.reviews.poll_memory import Memory, Notice, Reader
 from slimemold.reviews.poll_worker import LEAD, route
 from slimemold.scheduler.clock_io import JSON
 from slimemold.spores import (
+    attempt_drop,
     attempt_finish,
+    attempt_origin_acceptance,
     attempt_origin_claim,
     attempt_origin_exchange,
+    attempt_origin_finish,
+    attempt_pulls,
+    retirement_record,
     spore_start,
 )
 from slimemold.spores.attempt_snapshot import read_snapshot
@@ -1221,3 +1226,185 @@ def test_claim_reports_unconfirmed_bellhop_delivery_and_deadline_states(
         "failed",
         f"claim exchange deadline expired (message {task.site.receipt_id})",
     )
+
+
+def _prior_holder(
+    task: CodeTask,
+    task_name: str,
+    pulls: tuple[str, ...],
+    mode: str,
+) -> str:
+    receipt = record_request(
+        task.directory, Request("example", task_name, "lead", "native", "Synthetic")
+    )
+    other = begin_attempt(task.directory, receipt).id
+    with transaction(task.directory, initialize=False) as db:
+        db.execute(attempt_pulls.SCHEMA)
+        for url in pulls:
+            slug, number = claims.parse(url)
+            db.execute("INSERT INTO attempt_pulls VALUES (?, ?, ?)", (slug.lower(), number, other))
+        if mode != "drop-only":
+            db.execute(
+                "INSERT INTO attempt_origin_starts(attempt_id, agent, harness, launch_id, deadline) "
+                "VALUES (?, ?, 'antigravity', ?, 2000000000)",
+                (other, f"spore-{other}", other),
+            )
+        if mode == "retire":
+            db.execute(retirement_record.ORIGIN_SCHEMA.format(table=retirement_record.ORIGIN_TABLE))
+            db.execute(
+                "INSERT INTO attempt_antigravity_retirements"
+                "(attempt_id, receipt, session, requested_at) VALUES (?, ?, ?, ?)",
+                (other, uuid4().hex, str(uuid4()), 1_700_000_000),
+            )
+        if mode in (
+            "drop-finished",
+            "drop-unfinished-exchange",
+            "drop-diagnoses",
+            "drop-merges",
+        ):
+            db.execute(attempt_drop.SCHEMA)
+            decision = uuid4().hex
+            db.execute("INSERT INTO attempt_drops VALUES (?, ?, ?)", (other, decision, "Withdrawn"))
+            if mode in ("drop-finished", "drop-unfinished-exchange"):
+                db.execute(attempt_origin_finish.SCHEMA)
+                if mode == "drop-finished":
+                    report = json.dumps(
+                        {
+                            "outcome": "dropped",
+                            "summary": "Dropped.",
+                            "evidence": {"decision": decision},
+                        },
+                        sort_keys=True,
+                    )
+                    finish_receipt: str | None = uuid4().hex
+                else:
+                    report = json.dumps({"outcome": "merged", "summary": "x", "evidence": {}})
+                    finish_receipt = None
+                db.execute(
+                    "INSERT INTO attempt_origin_finish_exchanges"
+                    "(attempt_id, challenge, body, deadline, pin, path, device, inode, "
+                    "length, digest, message_id, report, report_length, report_digest, receipt) "
+                    "VALUES (?, ?, 'b', 2000000000, 'present', 'p', 1, 1, 1, 'd', ?, ?, 1, 'r', ?)",
+                    (other, uuid4().hex, uuid4().hex, report, finish_receipt),
+                )
+            if mode in ("drop-diagnoses", "drop-merges"):
+                outcome = "diagnosed" if mode == "drop-diagnoses" else "merged"
+                attempt_origin_acceptance.save_acceptance(
+                    db,
+                    attempt_finish.Task(other, "example", task_name, "lead"),
+                    outcome,
+                    json.dumps({}),
+                )
+    return other
+
+
+@pytest.mark.parametrize("dropped_finish", [False, True], ids=["before-finish", "after-finish"])
+def test_origin_claim_transfers_from_retired_or_dropped_and_prompts_takeover(
+    task: CodeTask, dropped_finish: bool
+) -> None:
+    earlier = "1970-01-01T00:00:01Z"
+    task.pulls[PULL]["createdAt"] = earlier
+    task.pulls[SECOND]["createdAt"] = earlier
+    retired = _prior_holder(task, "old-retired", (PULL,), "retire")
+    mode = "drop-finished" if dropped_finish else "drop-unfinished-exchange"
+    dropped = _prior_holder(task, "old-dropped", (SECOND,), mode)
+
+    asked = task.ask()
+    prompt = task.site.sends[-1][5]
+    assert "for this task (opened or taken over by this attempt)" in prompt
+    task.worker(task.line(PULL, SECOND))
+    claimed = task.claim()
+    assert (claimed["state"], claimed["challenge"]) == ("claimed", asked["challenge"])
+    assert task.held() == {PULL: task.attempt, SECOND: task.attempt}
+    with transaction(task.directory, initialize=False, read_only=True) as db:
+        rows = db.execute(
+            "SELECT repo, number, from_attempt_id, to_attempt_id "
+            "FROM attempt_pull_transfers ORDER BY number"
+        ).fetchall()
+    assert rows == [
+        ("example/example", 12, retired, task.attempt),
+        ("example/example", 13, dropped, task.attempt),
+    ]
+
+    merged = task.merge(PULL, SECOND)
+    task.accept(PULL, SECOND)
+    assert task.finish(merged)["state"] == "finished"
+
+
+@pytest.mark.parametrize("mode", ["drop-diagnoses", "drop-merges"])
+def test_origin_claim_refuses_dropped_holder_with_origin_acceptance(
+    task: CodeTask, mode: str
+) -> None:
+    other = _prior_holder(task, "accepted-dropped", (PULL,), mode)
+    failed = task.report_claim(PULL, code=1)
+    assert "already accepted and cannot be transferred" in failed["detail"]
+    assert task.held() == {PULL: other}
+
+
+def test_mixed_origin_claim_checks_fresh_start_time_and_commits_atomically(
+    task: CodeTask,
+) -> None:
+    earlier = "1970-01-01T00:00:01Z"
+    task.pulls[PULL]["createdAt"] = earlier
+    other = _prior_holder(task, "retired-holder", (PULL,), "retire")
+
+    task.pulls[SECOND]["createdAt"] = earlier
+    failed = task.report_claim(PULL, SECOND, code=1)
+    assert "created before this attempt started" in failed["detail"]
+    assert task.held() == {PULL: other}
+    with transaction(task.directory, initialize=False, read_only=True) as db:
+        assert not table_exists(db, "attempt_pull_transfers")
+
+    task.pulls[SECOND]["createdAt"] = CREATED
+    task.pulls[PULL]["state"] = "CLOSED"
+    closed_fail = task.report_claim(PULL, SECOND, extra=("--retry", failed["challenge"]), code=1)
+    assert "closed without merging" in closed_fail["detail"]
+    assert task.held() == {PULL: other}
+
+    task.pulls[PULL]["state"] = "OPEN"
+    claimed = task.report_claim(PULL, SECOND, extra=("--retry", closed_fail["challenge"]))
+    assert claimed["state"] == "claimed"
+    assert task.held() == {PULL: task.attempt, SECOND: task.attempt}
+    with transaction(task.directory, initialize=False, read_only=True) as db:
+        rows = db.execute(
+            "SELECT repo, number, from_attempt_id, to_attempt_id FROM attempt_pull_transfers"
+        ).fetchall()
+    assert rows == [("example/example", 12, other, task.attempt)]
+
+
+def test_origin_shared_transfer_retries_after_interrupted_claims_save(
+    task: CodeTask, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    task.config.write_text(SHARED)
+    path = task.directory / claims.NAME
+    other = _prior_holder(task, "retired-holder", (PULL,), "retire")
+
+    def interrupted(*_: object) -> None:
+        raise OSError("disk full")
+
+    task.ask()
+    task.worker(task.line(PULL))
+    with monkeypatch.context() as patch:
+        patch.setattr(claims, "save", interrupted)
+        assert "disk full" in task.run("spore", "claim", "--attempt", task.attempt, code=1)[1]
+    assert task.held() == {PULL: task.attempt}
+    assert not path.exists()
+
+    assert task.claim()["state"] == "claimed"
+    assert claims.load(path) == {"example/example": {12: "lead"}}
+    path.unlink()
+    with transaction(task.directory, initialize=False) as db:
+        db.execute(
+            "UPDATE attempt_origin_claim_exchanges SET recorded=NULL WHERE attempt_id=?",
+            (task.attempt,),
+        )
+    claims.save(path, {"example/example": {12: "other"}})
+    saved = path.read_bytes()
+    failed = task.claim(code=1)
+    assert "another agent holds the pull request and gets its findings" in failed["detail"]
+    assert path.read_bytes() == saved
+    with transaction(task.directory, initialize=False, read_only=True) as db:
+        rows = db.execute(
+            "SELECT from_attempt_id, to_attempt_id FROM attempt_pull_transfers"
+        ).fetchall()
+    assert rows == [(other, task.attempt)]

@@ -731,3 +731,40 @@ def test_a_check_runs_its_command_in_the_given_environment_alone(
         probe({})((sys.executable, "-c", "print('[]')"))
     with pytest.raises(subprocess.CalledProcessError):
         probe({})((sys.executable, "-c", "print('{}'); raise SystemExit(3)"))
+
+
+def test_waiting_notice_routes_to_successor_or_its_lead_after_transfer() -> None:
+    old = "12" * 16
+    old_nonce = "ab" * 16
+    old_row = row(attempt=old, pulls=[], dropped=True)
+    new_row = row(attempt=ATTEMPT, pulls=[{"repo": "o/n", "number": 7}])
+    waiting = {slot(RED): Entry(1, old, old_nonce)}
+
+    field = Field(snapshot=snap(old_row, new_row))
+    step, ledger = run(field, waiting)
+    assert step == Step(WORKER, "", HANDLE, KEY)
+    assert field.sends == [(SID, text(RED), KEY)]
+    assert ledger == {slot(RED): Entry(0, ATTEMPT, NONCE)}
+
+    claude_row = {**CLAUDE, "attempt": ATTEMPT, "pulls": [{"repo": "o/n", "number": 7}]}
+    unaddressable = Field(snapshot=snap(old_row, claude_row))
+    step, ledger = run(unaddressable, waiting)
+    assert step == Step(LEAD, "its holder's harness cannot be written to by session")
+    assert unaddressable.sends == []
+    assert ledger == {slot(RED): Entry(RUNS, old, old_nonce)}
+
+
+def test_posted_notice_for_prior_or_current_holder_is_never_resent_after_transfer() -> None:
+    old = "12" * 16
+    old_row = row(attempt=old, pulls=[], dropped=True)
+    new_row = row(attempt=ATTEMPT, pulls=[{"repo": "o/n", "number": 7}])
+
+    old_posted = Field(snapshot=snap(old_row, new_row))
+    step, _ = run(old_posted, {slot(RED): Entry(0, old, NONCE, Told(WRITTEN, "spore-old", SID))})
+    assert step == Step(LEAD, "another attempt holds it now", "spore-old")
+    assert (old_posted.asked, old_posted.sends) == ([], [])
+
+    new_posted = Field(snapshot=snap(old_row, new_row), receipt=ok(messages=[message("pending")]))
+    step, _ = run(new_posted, {slot(RED): HELD})
+    assert step.to == WAIT
+    assert (new_posted.asked, new_posted.sends) == ([WRITTEN], [])

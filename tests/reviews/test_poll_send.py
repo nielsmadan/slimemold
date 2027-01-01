@@ -1643,3 +1643,29 @@ def test_every_poll_sender_waits_for_an_on_demand_restart(world: World, tmp_path
     under_restart(world)
     assert _cmd_poll_rounds.poll_send_gate(waiting, "enki", allowed) == "restart-window"
     assert _cmd_poll_rounds.poll_send_gate(waiting, "lead", allowed) is None
+
+
+def test_posted_recovered_notice_checks_receipt_only_and_is_never_resent_after_transfer(
+    world: World, tmp_path: Path
+) -> None:
+    posted = Notice("lead", "red", "o/n", 7, "h1", tries=1, message="cb_0123456789ab")
+    duplicate = Notice("lead", "red", "o/n", 7, "h1")
+    world.receipts = [
+        {
+            "recipient": "lead",
+            "ping": "idle",
+            "ping_state": "pending",
+            "bellhop_id": "bh_0123456789ab",
+            "read_at": None,
+        }
+    ]
+    shared = world.config.read_text().replace(
+        'lead = "lead"', 'owners = ["lead", "other"]\nreview = "author"'
+    )
+    world.config.write_text(shared)
+    claims.save(world.state / claims.NAME, {"o/n": {7: "other"}})
+    waiting = delivery(world, tmp_path, recovered=frozenset({duplicate}))
+    sink, _ = written()
+    memory, failed = deliver_poll(waiting, Memory(pending=(posted, duplicate)), (duplicate,), sink)
+    assert (world.asked, world.dms, failed) == (["cb_0123456789ab"], [], False)
+    assert memory.pending == (posted,)
