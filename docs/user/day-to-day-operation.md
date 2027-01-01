@@ -79,7 +79,7 @@ and exits 0 even when a source could not be read. In plain output, problems go t
 `problem: ...`.
 
 **If `slimemold sessions` prints a Bellhop database problem** such as `bindings unavailable` or
-`database changed while it was read`, run it again after a few seconds: Bellhop was writing at that
+`changed while it was read`, run it again after a few seconds: Bellhop was writing at that
 moment.
 
 ## 2. Write to an agent

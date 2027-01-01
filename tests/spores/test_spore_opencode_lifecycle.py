@@ -1209,7 +1209,8 @@ def test_cleanup_socket_requires_private_directory(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     sock_dir = tmp_path / "rt"
-    sock_dir.mkdir(mode=0o755)
+    sock_dir.mkdir()
+    sock_dir.chmod(0o755)
     sock = sock_dir / "opencode-test.tmux"
     source = (1, 42)
     witness = attempt_opencode.TerminalWitness(

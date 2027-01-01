@@ -38,7 +38,7 @@ def test_a_caller_that_cannot_be_placed_is_not_taken_for_a_person(tmp_path: Path
     other = store(tmp_path / "other.sqlite", ALDER_LIVE, unplaced)
     with pytest.raises(ValueError, match="a live binding has no recorded process"):
         calling_agent(other, 310, TABLE)
-    with pytest.raises(ValueError, match="Bellhop database is missing"):
+    with pytest.raises(ValueError, match=r"database missing\.sqlite is missing"):
         calling_agent(tmp_path / "missing.sqlite", 310, TABLE)
 
 
