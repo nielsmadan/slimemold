@@ -65,7 +65,7 @@ def run(slot: Path, env: Mapping[str, str], *, usable: bool = True) -> str | Non
         return None
     hold = PERMANENT_HOLD if is_permanent_slot(slot) else HOLD
     if not (home_value := env.get("HOME")):
-        return hold
+        return f"{hold} Reason: home is missing."
     home = Path(home_value)
     try:
         runtime_python(
@@ -74,7 +74,7 @@ def run(slot: Path, env: Mapping[str, str], *, usable: bool = True) -> str | Non
     except StartHeld:
         with suppress(*STARTUP_ERRORS):
             consume_slot(home, slot)
-        return hold
+        return f"{hold} Reason: startup runtime is unavailable or not isolated."
 
     hook_deadline = time.monotonic() + HOOK_SECONDS
     whoami_deadline: float | None = None
