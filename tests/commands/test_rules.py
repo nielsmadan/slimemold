@@ -684,8 +684,8 @@ INVALID = {
     "tasks.toml": (TASKS.replace(b'area_field = "area"\n', b""), task_list.EXPECTED),
     "updates.toml": (b"bots = []\n", "bots: expected at least one login"),
     "usage.toml": (
-        b'at = "06:00"\n[roots]\ncodex = []\n',
-        "roots.codex must be a path or non-empty list of paths",
+        b'at = "06:00"\n[roots]\ncodex = ["relative"]\n',
+        "root must be an absolute path without '..'",
     ),
     waiting.CONFIG: (
         b'maintainer_names = [""]\n',

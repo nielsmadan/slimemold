@@ -1245,7 +1245,9 @@ def test_invalid_homes_config_blocks_partial_usage_before_scan(
         tmp_path / "fake-rl", f"from pathlib import Path; Path({str(marker)!r}).touch()"
     )
     usage = tmp_path / "usage.toml"
-    usage.write_text(f'at = "06:00"\nringleader = "{rl}"\n[roots]\npi = "{tmp_path}/pi"\n')
+    usage.write_text(
+        f'at = "06:00"\nringleader = "{rl}"\n[roots]\npi = "{tmp_path}/pi"\nclaude = []\n'
+    )
     options = ["--config", str(usage), "--state-dir", str(tmp_path / "state"), "--json"]
     assert main(["usage", "refresh", *options]) == 1
     assert json.loads(capsys.readouterr().out)["reason"] == "config_unreadable"
@@ -1311,6 +1313,15 @@ def test_usage_schedule_uses_configured_homes(tmp_path: Path) -> None:
             id="partial",
         ),
         pytest.param(
+            "[roots]\npi = []\n",
+            [
+                ("antigravity", "ag/.gemini/antigravity-cli"),
+                ("claude", "claude/projects"),
+                ("codex", "codex"),
+            ],
+            id="excluded",
+        ),
+        pytest.param(
             '[roots]\nantigravity = "{0}/a"\nclaude = "{0}/b"\ncodex = "{0}/c"\npi = "{0}/d"\n',
             [("antigravity", "a"), ("claude", "b"), ("codex", "c"), ("pi", "d")],
             id="explicit",
@@ -1325,13 +1336,14 @@ def test_usage_sources_from_config_homes(
         config.read_text() + 'antigravity = "ag"\nclaude = "claude"\ncodex = "codex"\npi = "pi"\n'
     )
     args = tmp_path / "args.json"
+    harnesses = sorted({harness for harness, _ in expected})
     rl = _write_fake_rl(
         tmp_path / "fake-rl",
         "import json, sys\n"
         f"with open({str(args)!r}, 'w') as f: json.dump(sys.argv[1:], f)\n"
         f"doc = {_sample_daily_export()!r}\n"
         "doc['day'] = sys.argv[sys.argv.index('--day') + 1]\n"
-        "doc['coverage'].extend(dict(doc['coverage'][1], harness=h) for h in ('codex', 'pi'))\n"
+        f"doc['coverage'].extend(dict(doc['coverage'][1], harness=h) for h in {harnesses[2:]!r})\n"
         "print(json.dumps(doc))",
     )
     usage = tmp_path / "usage.toml"
@@ -1359,12 +1371,7 @@ def test_usage_sources_from_config_homes(
     assert main(["usage", "report", *options]) == 0
     report = json.loads(capsys.readouterr().out)
     assert report["status"] == "ok"
-    assert [item["harness"] for item in report["coverage"]] == [
-        "antigravity",
-        "claude",
-        "codex",
-        "pi",
-    ]
+    assert [item["harness"] for item in report["coverage"]] == harnesses
 
 
 def _write_explicit_group_roots(path: Path, extra: str = "") -> None:

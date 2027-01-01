@@ -78,7 +78,7 @@ antigravity = "/synthetic/antigravity"
         'at = "06:00"\n[roots]\nclaude = "~other/claude"\n',
         'at = "06:00"\n[roots]\nclaude = " /synthetic/claude "\n',
         'at = "06:00"\n[roots]\nclaude = "/synthetic/../escape"\n',
-        'at = "06:00"\n[roots]\nclaude = []\n',
+        'at = "06:00"\n[roots]\nclaude = ["/synthetic/claude", "relative"]\n',
         'at = "06:00"\n[roots]\nclaude = [""]\n',
         'at = "06:00"\nagent_groups = "ops"\n[roots]\nclaude = "/synthetic/claude"\n',
         'at = "06:00"\n[roots]\nclaude = "/synthetic/claude"\n[agent_groups]\nBad_Name = "ops"\n',
@@ -153,6 +153,11 @@ def test_missing_homes_add_no_sources(tmp_path: Path) -> None:
 
 def test_unusable_explicit_root_does_not_fall_back_to_home(tmp_path: Path) -> None:
     with pytest.raises(ConfigError, match=r"roots\.pi"):
+        parse_settings('at = "06:00"\n[roots]\npi = false\n', homes={"pi": tmp_path})
+
+
+def test_excluding_every_available_home_requires_another_root(tmp_path: Path) -> None:
+    with pytest.raises(ConfigError, match="requires"):
         parse_settings('at = "06:00"\n[roots]\npi = []\n', homes={"pi": tmp_path})
 
 
@@ -179,6 +184,18 @@ def test_partial_roots_reject_invalid_sibling_config(tmp_path: Path) -> None:
     with pytest.raises(ConfigError) as error:
         load_settings(usage)
     assert str(error.value) == f"{config}: unknown settings: unexpected"
+
+
+def test_explicit_exclusions_count_as_overrides_with_invalid_sibling(tmp_path: Path) -> None:
+    usage = tmp_path / "usage.toml"
+    usage.write_text(
+        'at = "06:00"\n[roots]\npi = "/synthetic/pi"\nclaude = []\ncodex = []\nantigravity = []\n'
+    )
+    (tmp_path / "config.toml").write_text("invalid = [")
+    settings = load_settings(usage)
+    assert settings is not None
+    assert settings.roots == {"pi": (Path("/synthetic/pi"),)}
+    assert settings.harnesses == ("pi",)
 
 
 def test_partial_roots_work_without_sibling_config(tmp_path: Path) -> None:

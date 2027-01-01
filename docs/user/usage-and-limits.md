@@ -378,11 +378,22 @@ Slime Mold reads `[homes]` from the `config.toml` beside the usage file, includi
 | `codex` | `<home>` |
 | `pi` | `<home>/sessions` |
 
-An entry under `[roots]` replaces the default for that harness. Use an absolute path or a non-empty
-list of paths. Paths starting with `~/` expand against your account's home. A harness with neither
-an explicit root nor a configured home is skipped. At least one root is required.
+An entry under `[roots]` replaces the default for that harness. Use an absolute path, a list of
+paths or `[]` to exclude the harness. Paths starting with `~/` expand against your account's home.
+Slime Mold skips a harness with neither an explicit root nor a configured home. At least one
+root is required.
+
+After upgrading, omitted harnesses with configured homes become usage sources. To preserve an
+exclusion, list the harness under `[roots]` with an empty list. For example, this excludes Pi
+while keeping the other configured homes.
+
+```toml
+[roots]
+pi = []
+```
+
 If `config.toml` is missing, you can use explicit roots alone. If the file exists but cannot be
-read or parsed, usage requires explicit roots for all four harnesses.
+read or parsed, name all four harnesses under `[roots]` with a path, a list of paths or `[]`.
 
 `usage refresh --json` prints:
 
@@ -774,7 +785,7 @@ Failover state file errors:
 | `at` | yes | — | `HH:MM` in `zone` when yesterday's refresh becomes due |
 | `recheck_at` | no | off | Later `HH:MM` in `zone` (strictly after `at`) for one second refresh of yesterday |
 | `zone` | no | `"UTC"` | IANA time zone for day boundaries |
-| `[roots]` | if no homes are configured | From `[homes]` in `config.toml` | One path or a non-empty list per harness, overriding its default |
+| `[roots]` | if no homes are configured | From `[homes]` in `config.toml` | One path or a list per harness. Use `[]` to exclude a harness. |
 | `paused` | no | `false` | Stops refreshes and reports `status: "paused"` |
 | `timeout_seconds` | no | `300` | Integer `1`–`1800` limit for `rl` |
 | `max_output_bytes` | no | `268435456` (256 MiB) | Integer `1 MiB`–`512 MiB` limit for `rl` stdout |

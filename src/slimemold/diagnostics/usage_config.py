@@ -177,16 +177,16 @@ def _parse_roots(
         items: list[object]
         if isinstance(value, str):
             items = [value]
-        elif isinstance(value, list) and value:
+        elif isinstance(value, list):
             items = value
         else:
-            raise ConfigError(f"roots.{harness} must be a path or non-empty list of paths")
-        roots = tuple(dict.fromkeys(_parse_root(item, home) for item in items))
-        parsed[harness] = roots
-    if parsed.keys() != HARNESSES:
+            raise ConfigError(f"roots.{harness} must be a path or a list of paths")
+        if items:
+            parsed[harness] = tuple(dict.fromkeys(_parse_root(item, home) for item in items))
+    if raw.keys() != HARNESSES:
         homes = load_homes()
         for harness, suffix in SESSION_PATHS.items():
-            if harness in homes and harness not in parsed:
+            if harness in homes and harness not in raw:
                 parsed[harness] = (homes[harness] / suffix,)
     if not parsed:
         raise ConfigError("usage config requires [roots] or configured [homes]")

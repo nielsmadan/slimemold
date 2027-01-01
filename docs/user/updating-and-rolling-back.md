@@ -445,8 +445,10 @@ past the version that added them:
 - **`resources.toml` `[disk]` (`0.6.2`):** older builds refuse `[disk]`; remove the table (and in
   `rules/resources.toml`) before rolling back. Unload any separate 60-second `resources sample` job
   before reverting to a build without `resources sample`.
-- Before rolling back to a build that requires explicit usage roots, add each
-  [default root](usage-and-limits.md#daily-usage-in-full) you use to `[roots]` in `usage.toml`.
+- After upgrading, [usage](usage-and-limits.md#daily-usage-in-full) includes configured homes
+  omitted from `[roots]`. To keep a harness out, set its entry to `[]` before the next refresh.
+  Older builds reject `[]`. Before rolling back, remove those entries and add each default root
+  you use to `[roots]` in `usage.toml`.
   For a managed rule, update `rules/usage.toml` and install the revision with `sync --rules-commit`.
 - **`usage.toml` `[agent_groups]`:** older builds with `usage.toml` refuse the unknown table
   (`usage report` reads `unreadable` while present); remove it (and from `rules/usage.toml` if
