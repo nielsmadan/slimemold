@@ -4,9 +4,9 @@
 > Slime Mold is pre-alpha. Commands, files and formats change without notice.
 
 The [README](../../README.md) says what Slime Mold is and names its parts. These pages say how to
-use it and look up every command and configuration file. Companion operational docs cover
-[installing](../install.md), the [launcher](../launcher.md) and the
-[clock service](../clock-service.md).
+use it and look up every command and configuration file. Contributor and wrapper docs cover
+[installer internals](../install.md), [launcher internals and wrapper API](../launcher.md) and
+[clock service internals](../clock-service.md).
 
 ## Start here
 

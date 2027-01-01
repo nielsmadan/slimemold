@@ -78,7 +78,7 @@ EXAMPLE_REQUIRE_SECRETS = "1"
 # claude-small = "nono"
 # codex-small = "nono"
 # secrets names those of the harness's secrets that these workers get. Without it they get all.
-# save_login lets the worker write Pi's own sign-in file, which can hold commands (docs/launcher.md).
+# save_login lets the spore write Pi's own sign-in file, which can hold commands (docs/user/sandboxes-and-private-projects.md).
 # pi-small = { sandbox = "nono", secrets = ["EXAMPLE_GIT_TOKEN"], save_login = true }
 # A list is any other sandbox command. {workdir} is required. {session_dir} is optional and limits a
 # Claude Code or Pi worker to its own per-checkout session directory (refused for Codex, Antigravity

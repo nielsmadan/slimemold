@@ -79,7 +79,7 @@ slimemold --version
 
 This installs the current state of `main`, because release 0.6.2 has no `slimemold launch`, which
 this page needs. The `export` line counts for this terminal only: repeat it in each new one.
-[Installing and rolling back](../install.md) has the details.
+[Updating and rolling back](updating-and-rolling-back.md) has the details.
 
 ## 3. Allow agents to start
 
@@ -375,7 +375,7 @@ slimemold sync
 ```
 
 As a service the clock does this every five minutes. You do not need that for this page.
-[Clock service](../clock-service.md) says how to install it.
+[Schedules and the clock](schedules-and-the-clock.md#4-run-the-clock-as-a-service) says how to install it.
 
 ## 9. Send a message, get a spore
 
@@ -489,4 +489,4 @@ Each has its own first start and login, and its own settings for what it may do 
 - [Secrets](secrets.md): give agents the keys they need and only those.
 - [All guides](README.md): every user guide.
 - [Commands](commands.md) and [Configuration files](configuration-files.md): every command and file.
-- [How the launcher works](../launcher.md), with [every key of its file](../launcher.example.toml).
+- [Launcher internals and wrapper API](../launcher.md), with [every key of its file](../launcher.example.toml).

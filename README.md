@@ -49,7 +49,7 @@ Most of them are commands of one program, `slimemold`. Several stay off until yo
   of Slime Mold and reports when the clock stops working. It also has a command to pause the
   factory.
 - **Launchers:** start an agent on Claude Code, Codex, Pi or Antigravity, all through
-  `slimemold launch` and one [configuration file](docs/launcher.md). You can also launch
+  `slimemold launch` and one [configuration file](docs/user/configuration-files.md#launchertoml). You can also launch
   OpenCode by hand or [dispatch a spore](docs/user/spores-and-levels.md#opencode-workers).
 
 **Who does the work**

@@ -479,7 +479,7 @@ maintainer_names = ["Pat", "the maintainer"]
 | --- | --- | --- | --- |
 | `slimemold waiting refresh` | you, or a view | no | writes a request in `waiting-requests/` and waits up to 28 s (exit `0` `refreshed`, exit `1` `pending` with `not-picked-up`/`still-running`, `refused`, `error`, exit `2` wrong args) |
 | `slimemold waiting collect` | you (with tokens), or `waiting serve`'s wrapper | yes | rebuilds `waiting.json` directly under `waiting-collect.lock` (20 s deadline, exits `0` with `status: "busy"` when locked) without touching `poll.json` or sending DMs |
-| `slimemold waiting serve [--exit-with-parent] -- <cmd> [args...]` | service manager, or `slimemold clock run` | wrapper supplies | watches `waiting-requests/` (~1 s interval) and runs `<cmd>` (40 s limit, closed stdin, retries after 5 s). Supervised automatically by `slimemold clock run` via `[jobs.waiting]` ([Clock service](../clock-service.md)) |
+| `slimemold waiting serve [--exit-with-parent] -- <cmd> [args...]` | service manager, or `slimemold clock run` | wrapper supplies | watches `waiting-requests/` (~1 s interval) and runs `<cmd>` (40 s limit, closed stdin, retries after 5 s). Supervised automatically by `slimemold clock run` via `[jobs.waiting]` ([Configuration files](configuration-files.md#clock-servicetoml)) |
 | `slimemold waiting snooze <key> --until <RFC3339>` | you, or a view | no | puts off an item (max 7 days ahead) in `waiting-snoozes.json` |
 | `slimemold waiting unsnooze <key>` | you, or a view | no | brings back a snoozed item early |
 

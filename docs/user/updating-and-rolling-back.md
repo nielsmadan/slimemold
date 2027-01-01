@@ -55,7 +55,7 @@ Never combine `--prefix` with `--versions-dir` or `--bin-dir`.
 > - invoking a pinned standalone `src/slimemold/install/` folder or
 >   `previous/bin/slimemold self rollback --` after corrupting `current`;
 > - rolling back a live clock service, rule files (`sync --rules-commit`), `provider back`,
->   `cycle start`, or draining an active `job` (described from `docs/install.md` and source code).
+>   `cycle start`, or draining an active `job` (described from source code).
 
 ## 1. Which version do I run, and what is new?
 
@@ -91,8 +91,18 @@ since your current version.
 
 ## 2. Install the new version and check it
 
-For a published release, pass `VERSION` (`MAJOR.MINOR.PATCH`) after `--`. Install only versions
-listed under Releases on GitHub; a tag alone is not a release.
+For a first-time install from a verified release source archive (`slimemold-VERSION.tar.gz`, checked
+against the release's `SHA256SUMS`) or trusted checkout, run the standalone installer directly:
+
+```sh
+tar -xzf slimemold-VERSION.tar.gz
+python3 -I -B slimemold-VERSION/src/slimemold/install \
+  --prefix PREFIX \
+  install -- VERSION
+```
+
+For an existing prefix, install a published release by passing `VERSION` (`MAJOR.MINOR.PATCH`) after
+`--`. Install only versions listed under Releases on GitHub; a tag alone is not a release.
 
 ```sh
 PREFIX/bin/slimemold self --prefix PREFIX install -- VERSION
@@ -249,8 +259,9 @@ rm -rf /path/to/trial-prefix
 
 ## In full
 
-Complete reference facts from [`docs/install.md`](../install.md) and `src/slimemold/install/`. For
-all guides and reference pages, see [All guides](README.md).
+Complete reference facts from `src/slimemold/install/`. For contributor and site-wrapper details,
+see [Installer internals](../install.md). For all guides and reference pages, see
+[All guides](README.md).
 
 ### Prefix layout
 
@@ -274,7 +285,9 @@ With `--prefix P`, `--versions-dir` is `P/tools/slimemold` and `--bin-dir` is `P
 ```
 
 An existing `<bin-dir>/slimemold` symlink is atomically replaced to point through `current`; a
-regular file or directory there is refused before switching `current`.
+regular file or directory there is refused before switching `current`. Unrelated files and folders
+inside `<versions-dir>` and sibling tools outside it are left alone. Each switch appends one UTC
+line (`<ISO-8601Z> <SUDO_USER-or-user> slimemold <old-or-none> -> <new>`) to `deploy.log`.
 
 ### Fixed options, caller operands and actions
 
@@ -313,14 +326,15 @@ Actions:
   configs and proxies, uses compiled-in system TLS trust roots, and reads only `SUDO_USER` for
   `deploy.log`.
 - **Locking and interruption:** atomic `mkdir` at `<versions-dir>/.lock` (never steals an existing
-  lock; remove it manually after a `SIGKILL` once no writer runs). `SIGINT`/`SIGTERM`/`SIGHUP` are
-  deferred across the `current`/`previous`/`deploy.log` switch; pre-switch failures clean up partial
-  directories and leave `current` intact.
+  lock; remove it manually after a `SIGKILL` once no writer runs, and the next `install` or
+  `restore` cleans up abandoned `.work.*` directories and rebuilds unprotected incomplete targets).
+  `SIGINT`/`SIGTERM`/`SIGHUP` are deferred across the `current`/`previous`/`deploy.log` switch;
+  pre-switch failures clean up partial directories and leave `current` intact.
 - **Exit codes:** `0` done; `1` operational/verification/lock/filesystem error (stderr says if
   `current` already switched); `2` invalid arguments/option/version/pin (`current` unchanged); `130`
   interrupted (stderr names active version if switched).
 
-See [docs/install.md](../install.md) for the site-wrapper form and pinned standalone installer
+See [Installer internals](../install.md) for the site-wrapper form and pinned standalone installer
 setup.
 
 ### Rolling back past `digest.toml`
@@ -460,8 +474,18 @@ past the version that added them:
   after rolling back.
 - **`restart_only_idle` and `keepalive` (`agent.toml`):** older builds refuse `restart_only_idle`,
   `only_idle` schedule rows, and more than one job per agent; remove and re-sync first.
-- **Supervised clock service (`clock-service.toml`):** `launchctl bootout` the supervised plist and
-  restore legacy `.slimemold-tick` plists **before** switching `current` back.
+- **`[codex].trusted_clone_roots`:** older builds reject unknown keys under `[codex]`; remove it
+  from `launcher.toml` before rolling back. Removing it stops future writes without revoking
+  existing `[projects.*]` trust entries in `CODEX_HOME/config.toml`.
+- **Supervised clock service (`clock-service.toml`):**
+  - *To an earlier supervised build:* remove `replaces` and `[jobs.models]` from
+    `clock-service.toml` if the older build predates them (older builds reject unknown keys and
+    tables; `models.json` stays readable). Then switch `current` back; the running supervisor drains
+    and `launchd` starts the older build.
+  - *To a pre-supervisor build:* run `launchctl bootout gui/$(id -u)/<label>`, remove the supervised
+    plist (so only one clock plist remains), restore the legacy `.slimemold-tick` plist (and any
+    standalone `resources` / `waiting serve` plists), switch `current` back, and run
+    `launchctl bootstrap` on the restored plists **before** expecting `KeepAlive` to run cleanly.
 - **`strengths.toml` and `strength` (`0.6.2`):** run `slimemold provider back` for every out
   provider, remove `strength`, run `slimemold sync`, remove `provider-out.json` if present, and
   remove `provider-out.engines.json` before rolling back past it. Run `slimemold cycle start` if

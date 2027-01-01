@@ -28,8 +28,8 @@ The first half answers four questions with only what you need the first time. Ev
   second provider, that agent program configured under `[homes]` in `config.toml` and in
   `launcher.toml`;
 - for the automatic parts (scheduled refreshes, pacing notices, nightly moves and automatic
-  outages): the clock as a service (see [All guides](README.md) and
-  [Clock service](../clock-service.md)).
+  outages): the clock as a service (see
+  [Schedules and the clock](schedules-and-the-clock.md#4-run-the-clock-as-a-service)).
 
 If `~/.config/slimemold` belongs to a fleet you depend on rather than the Getting started example,
 do not copy these example files there: `slimemold sync` updates Bellhop entries immediately, and

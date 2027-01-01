@@ -243,7 +243,7 @@ See [Secrets](secrets.md), [Sandboxes and private projects](sandboxes-and-privat
 | `[jobs.poll]` | `interval_secs = 300`, `timeout_secs = 180`, `wait_for_tick_secs = 300` | `wait_for_tick_secs >= 0`; also accepts secret lists |
 | `[jobs.resources]` | `interval_secs = 60`, `timeout_secs = 45`, `nice = 5`, `low_priority_io = true` | `nice` integer `0`–`20`; also accepts secret lists |
 | `[jobs.waiting]` | `enabled = true` | Also accepts secret lists |
-| `[jobs.models]` | disabled | Active only when table is present; defaults `interval_secs = 86400`, `timeout_secs = 120`; also accepts secret lists |
+| `[jobs.models]` | disabled | Active only when table is present and names `ARTIFICIAL_ANALYSIS_KEY`; defaults `interval_secs = 86400`, `timeout_secs = 120`; also accepts secret lists |
 | `[[timed_jobs]]` | `[]` | Extra lanes; keys below |
 
 `[[timed_jobs]]` keys: `name` (required lowercase fleet name, unique, not colliding with built-in

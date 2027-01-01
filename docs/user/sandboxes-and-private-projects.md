@@ -169,16 +169,22 @@ See [sign-in for sandboxed Codex workers](secrets.md#sign-in-for-sandboxed-codex
 
 `nono` confines the Codex app-server, remote terminal and their tools. Both Codex processes share
 one mode `0700` `CODEX_HOME` beside the checkout, with a private SQLite database and read-only links
-to the shared configuration. The launcher trusts the checkout for each launch. Worker transcripts
-stay under `sessions/worker-<attempt>/` and `archived_sessions/worker-<attempt>/` after cleanup.
-Point history readers at the shared Codex home to find those directories. See
-[Codex workers in nono](../launcher.md#codex-workers-in-nono).
+to the shared configuration (`config.toml`, `AGENTS.md`, `hooks.json` and `skills` where present).
+When the shared `skills` directory exists, install or update its bundled skills from a regular Codex
+session. The launcher trusts the checkout for each launch. Active spore transcripts stay one level
+deeper than ordinary sessions, at `sessions/worker-<attempt>/YYYY/MM/DD/rollout-….jsonl` (32
+lowercase hex characters), and archived transcripts stay under `archived_sessions/worker-<attempt>/`
+in the shared Codex home after cleanup. Point history readers at the shared Codex home where both
+folders are real directories; the native picker uses dated directories for ordinary sessions. The
+spore's `session_index.jsonl` stays private, so history readers
+that fall back to the first prompt show it as the session's title. For locking and sandbox internals,
+see [Codex workers in nono](../launcher.md#codex-workers-in-nono).
 
 ## 3. What it allows and refuses
 
 | Area | Allowed inside `nono` | Refused or closed |
 | --- | --- | --- |
-| Filesystem reads | `/` except denied paths | `nono`'s `deny_credentials` group, `deny_read`, `injector.store` and `forbidden_stores`, and container engine folders (Docker, Colima, Lima, OrbStack, Rancher Desktop, Podman) |
+| Filesystem reads | `/` except denied paths | `nono`'s `deny_credentials` group (`nono profile groups deny_credentials` lists it), `deny_read`, `injector.store` and `forbidden_stores`, and container engine folders (Docker, Colima, Lima, OrbStack, Rancher Desktop, Podman) |
 | Filesystem writes | Assigned clone (`spore-<attempt>`), worker's own session directory, private Codex home, temporary folders, `tools` and `write`, plus required state (`slimemold`, `bellhop`, `hooklinesinker`, `callboard`, Bellhop runtime) | Everything else, including other repositories, shared agent program settings (except Claude `sessions/` registry files and Pi lock files), and moving/replacing granted or parent folders |
 | Network | Outbound network | Outbound connections to default tmux sockets, Bellhop tmux sockets, default `agent-browser` sockets and container engine sockets |
 | Credentials | `required_secrets` / `optional_secrets` allowed by `secrets`, Pi sign-in, worker-only Codex sign-in when configured and selected | macOS keychain, SSH keys, ordinary Codex sign-in for Codex workers, and withheld secrets for that agent program |
@@ -209,10 +215,12 @@ file by file.
 
 - **Antigravity and OpenCode:** the built-in `nono` sandbox refuses their profiles.
 - **Nested sandboxes on macOS:** macOS cannot run a second sandbox inside `nono`.
-  - With `tools = ["browser"]`, Slime Mold sets `AGENT_BROWSER_ARGS=--no-sandbox` and a per-worker
-    `AGENT_BROWSER_SOCKET_DIR` under `/tmp`. `~/.agent-browser` stays read-only.
-  - With `tools = ["swift"]`, Slime Mold adds a role note telling the worker to pass
-    `--disable-sandbox` to `swift build`, `swift package`, `swift run` and `swift test`.
+  - With `tools = ["browser"]`, Slime Mold sets `AGENT_BROWSER_ARGS=--no-sandbox` and a per-spore
+    `AGENT_BROWSER_SOCKET_DIR` under `/tmp`. `~/.agent-browser` stays read-only, so install the
+    browser outside.
+  - With `tools = ["swift"]`, Slime Mold adds a role note telling the spore to pass
+    `--disable-sandbox` to `swift build`, `swift package`, `swift run` and `swift test`. SwiftPM's
+    settings stay read-only.
 - **Docker, Colima, Lima, OrbStack, Rancher Desktop and Podman:** their folders and sockets are
   closed so a worker cannot run commands on the host through a VM or daemon.
 - **Default tmux and Bellhop sockets:** blocked; each worker gets its own private `TMUX_TMPDIR`.
@@ -329,8 +337,10 @@ from the dispatcher even if named in `pass`. Missing tool folders are created at
 ### Other `[spore_sandbox.nono]` and profile keys
 
 - `write`: existing folders (no symlinks) workers may write to besides the clone and tools.
-- `read_protected`: files `nono` protects by default (such as `~/.npmrc`) that workers may read.
-  Missing files are skipped; files a worker could replace are refused.
+- `read_protected`: files `nono` protects by default (such as `~/.npmrc`) that spores may read.
+  Missing files are skipped; files a spore could replace are refused. Shell startup files stay
+  protected because they often hold secrets; commands run without them and `PATH` comes from the
+  launcher.
 - `deny_read`: files and folders that these workers can neither read nor write, nor connect to a
   socket there. Links that lead there do not help a worker, and it cannot make a hard link to such
   a file. Only a hard link that exists already stays open. A path that does not exist yet is closed
@@ -359,9 +369,10 @@ from the dispatcher even if named in `pass`. Missing tool folders are created at
   clones whole folders only within the places it may write to. Elsewhere most tools copy file by
   file.
 - Paths containing `$`, `*`, `?`, `"`, `\` or unprintable characters are refused by `nono`.
-- For Claude Code, `sessions/` must be a real directory (not a link), and workers may write only
+- For Claude Code, `sessions/` must be a real directory (not a link), and spores may write only
   regular files matching `<pid>.json` / `<pid>.<hash>.key` (plus temp key files) and set the
-  folder's mode; unlinking `*.json` / `*.key` is denied. Slime Mold sets `CLAUDE_CODE_SANDBOXED=1`
+  folder's mode; unlinking `*.json` / `*.key` is denied (the next Claude Code that starts outside
+  clears them). Slime Mold sets `CLAUDE_CODE_SANDBOXED=1`
   (undocumented by Anthropic) to skip the fresh-clone trust prompt.
 
 ### Known limits
@@ -401,11 +412,18 @@ from the dispatcher even if named in `pass`. Missing tool folders are created at
   staged, modified, untracked work or in-progress Git operations. Repository-ignored files are
   disposable; `close` treats old branch reflog entries as disposable after acceptance, while
   `retire` checks them.
-- For finished, accepted workers whose `spore close` returned before exit, `slimemold tick --apply`
+- A clone or sandbox startup failure stops the launch and `spore start` reports the failure.
+- For Claude Code and Pi with `nono` or `{session_dir}`, Slime Mold creates a mode `0700` session
+  directory under `projects/` or `sessions/` in the agent program's home, refusing symlinks anywhere
+  in the path, another owner, or an existing non-directory.
+- For finished, accepted spores whose `spore close` returned before exit, `slimemold tick --apply`
   runs cleanup automatically (see
   [Ending, closing and automatic cleanup](spores-and-levels.md#ending-closing-and-automatic-cleanup)).
-  Manual `spore close` also cleans up a dropped sandboxed worker's checkout after verified exit,
-  whereas `tick --apply` leaves dropped checkouts alone.
+  Because `tick --apply` verifies the origin in the clock's child environment (without extra
+  credentials), a private origin unreadable by the account's Git config fails the clone, is reported
+  once as `retained` after three ticks while keeping the folder, and can be removed afterwards with
+  `spore close` from a session with access. Manual `spore close` also cleans up a dropped sandboxed
+  spore's checkout after verified exit, whereas `tick --apply` leaves dropped checkouts alone.
 
 ### Another sandbox command
 
@@ -441,8 +459,9 @@ pi-other = ["/opt/example/bin/confine", "--workdir", "{workdir}", "--allow", "{s
   entry, or the profile starts unsandboxed in both versions), or stop dispatching to that profile and
   let waiting tasks finish before deleting it. Then remove `[spore_sandbox.nono]` and
   `[spore_sandbox.nono.env]`.
-- **Past `{session_dir}`:** remove `{session_dir}` from `launcher.toml` before switching to an older
-  build (older builds pass it literally).
+- **Past `{session_dir}`:** install a build that supports `{session_dir}` before adding it to
+  `launcher.toml`, and remove `{session_dir}` before switching to an older build (older builds pass
+  it literally).
 - **Past `projects.toml`:** older builds ignore `projects.toml` and reject `trains_on_requests` in
   `profiles.toml`. Stop using training profiles first, then remove `trains_on_requests` from kept
   profiles.
@@ -452,6 +471,6 @@ pi-other = ["/opt/example/bin/confine", "--workdir", "{workdir}", "--allow", "{s
 - [Spores and levels](spores-and-levels.md): dispatch, start, accept, finish, close, levels and
   model benchmarks.
 - [Secrets](secrets.md): injectors, `required_secrets`, `optional_secrets` and safe checks.
-- [How the launcher works](../launcher.md#sandbox-dispatched-workers): full launcher specification
+- [Launcher internals and wrapper API](../launcher.md#sandbox-dispatched-workers): contributor notes
   and [launcher example](../launcher.example.toml).
 - [All guides](README.md): the full list of user guides.

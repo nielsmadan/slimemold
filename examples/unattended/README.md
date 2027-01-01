@@ -11,8 +11,8 @@ See:
 - [Health, history and the watchdog](../../docs/user/health-history-and-the-watchdog.md) for
   `etc/watchdog.toml` and `etc/clock.toml`.
 - [Usage and limits](../../docs/user/usage-and-limits.md) for `pace.toml` and `usage.toml`.
-- [Clock service](../../docs/clock-service.md) for installing `etc/clock-service.toml` and its
-  LaunchAgent plist.
+- [Schedules and the clock](../../docs/user/schedules-and-the-clock.md#4-run-the-clock-as-a-service)
+  for installing `etc/clock-service.toml` and its LaunchAgent plist.
 - [`watchdog/README.md`](../../watchdog/README.md) for building and installing the watchdog and
   switching between the watchdog's kill switch and `slimemold-fleet`.
 
