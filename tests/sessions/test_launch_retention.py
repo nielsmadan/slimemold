@@ -1,4 +1,5 @@
 import os
+import subprocess
 from collections.abc import Callable, Iterable
 from datetime import UTC, datetime
 from pathlib import Path
@@ -26,13 +27,14 @@ def fixture_pid(number: int) -> int:
     return 2_000_000_000 + number * 4
 
 
-def record(
+def record(  # noqa: PLR0913
     directory: Path,
     number: int,
     kind: Kind = Kind.PI,
     *,
     ended: int | None = OLD,
     launch_id: str | None = None,
+    agent: str = "fixture",
 ) -> Path:
     owner = fixture_pid(number)
     child = owner if kind in (Kind.PI, Kind.ANTIGRAVITY) else owner + 1
@@ -40,7 +42,7 @@ def record(
     if child != owner:
         ids[child] = process(parent=owner)
     token = launch_id or (CODEX_ID if kind.harness == "codex" else f"{number:032x}")
-    launch = launch_records.Launch("fixture", token, directory)
+    launch = launch_records.Launch(agent, token, directory)
     item = launch_records.Member(kind, f"{number:032x}", owner, child)
     launch_records.started(launch, item, ids)
     if ended is not None:
@@ -97,6 +99,48 @@ def test_a_complete_expired_codex_pair_is_pruned_as_one_launch(
     protected = original([record(directory, 3, ended=None)])
     launch_retention.prune(directory, BEFORE)
     assert evidence(directory) == protected
+
+
+@pytest.mark.parametrize(
+    ("launch", "modified", "kept"),
+    [
+        ("ended", OLD, False),
+        ("open", OLD, True),
+        ("missing", OLD, False),
+        ("missing", BEFORE, True),
+    ],
+    ids=["expired-launch", "open-launch", "old-orphan", "recent-orphan"],
+)
+def test_start_note_pruning_shares_launch_retention(
+    directory: Path, table: dict[int, Process], launch: str, modified: int, kept: bool
+) -> None:
+    attempt = "a" * 32
+    agent = f"spore-{attempt}"
+    directory.parent.mkdir()
+    if launch != "missing":
+        record(directory, 1, ended=OLD if launch == "ended" else None, agent=agent)
+    launch_records.note_process_list_error(
+        directory.parent, agent, subprocess.TimeoutExpired("/bin/ps", 3)
+    )
+    note = directory.parent / "spore-start-notes" / f"{attempt}.txt"
+    os.utime(note, (modified, modified))
+    foreign = note.with_name("unrelated.txt")
+    foreign.write_text("fixture")
+    os.utime(foreign, (OLD, OLD))
+
+    launch_retention.prune(directory, BEFORE)
+    assert note.is_file() == kept
+    assert foreign.read_text() == "fixture"
+
+
+def test_broken_note_directory_does_not_prevent_launch_pruning(
+    directory: Path, table: dict[int, Process]
+) -> None:
+    launch = record(directory, 1)
+    (directory.parent / "spore-start-notes").write_text("fixture")
+    with pytest.raises(NotADirectoryError):
+        launch_retention.prune(directory, BEFORE)
+    assert not launch.exists()
 
 
 def child_log(directory: Path, name: str, modified: int = OLD) -> Path:

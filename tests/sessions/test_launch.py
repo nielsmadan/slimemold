@@ -318,8 +318,10 @@ class ObserverWithItsTerminal(OriginObserver):
             self.events.append(f"pane raised {type(exc).__name__}: {exc}")
             raise
 
-    def _stage(self, pane: Pane, argv: tuple[str, ...], budget: Budget) -> Identity | None:
-        stage = super()._stage(pane, argv, budget)
+    def _stage(
+        self, pane: Pane, argv: tuple[str, ...], budget: Budget, agent: str
+    ) -> Identity | None:
+        stage = super()._stage(pane, argv, budget, agent)
         if stage is None:
             self.events.append(f"stage returned None (remaining={budget.remaining():.2f}s)")
         return stage

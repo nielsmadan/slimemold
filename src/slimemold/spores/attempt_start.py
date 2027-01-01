@@ -13,7 +13,7 @@ from uuid import UUID
 from slimemold.adapters.codex import codex_start_failure
 from slimemold.adapters.codex.codex_transport import control_path, terminal_socket
 from slimemold.config import service_policy
-from slimemold.runtime.launch_records import Kind, dispatch_roles
+from slimemold.runtime.launch_records import Kind, dispatch_roles, read_process_list_note
 from slimemold.runtime.layout import Engine, valid_name
 from slimemold.runtime.leftover_sessions import Generation, LaunchKey, member, member_files
 from slimemold.runtime.self_exit import ancestors, processes
@@ -368,6 +368,10 @@ def advance_startup(  # noqa: PLR0913
     else:
         status = check_readiness(directory, start.attempt_id, deadline, call)
     if status.state == "failed":
+        if start.launch is None and (start.origin is None or start.origin.process is None):
+            note = read_process_list_note(directory, start.attempt_id)
+            if note is not None:
+                status = replace(status, detail=f"{status.detail}. {note}")
         status = recover_failed_checkout(directory, start.attempt_id, status)
     notice_failed = False
     retain_failed: str | None = None

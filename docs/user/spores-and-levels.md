@@ -207,6 +207,9 @@ only hold is `slow`/`stop`.
 - If Bellhop, Callboard or Hooklinesinker could not be read, no failure is recorded: the attempt
   stays `waiting`. Run `slimemold spore start --wait RECEIPT` again with the same receipt once the
   service responds.
+- If the worker's original process could not be verified and a startup process-list read
+  failed, the failed reply includes the timeout limit or the `ps` error. The diagnostic is
+  saved under `spore-start-notes/ATTEMPT.txt` in the clock state directory.
 - If the start policy is paused, `spore start` reports the hold reason and leaves the request
   retryable.
 - If `spore start` prints `failed`, do not retry that receipt. Dispatch a fresh task under a new

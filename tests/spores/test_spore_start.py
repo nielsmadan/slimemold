@@ -17,7 +17,7 @@ from fixtures.provider_fixture import record
 from slimemold import cli
 from slimemold.commands import common as cli_common
 from slimemold.config import service_policy
-from slimemold.runtime.launch_records import Kind
+from slimemold.runtime.launch_records import Kind, note_process_list_error
 from slimemold.runtime.layout import Engine
 from slimemold.runtime.leftover_sessions import Generation
 from slimemold.scheduler.clock_io import child_environment
@@ -303,12 +303,21 @@ def prepare_waiting_worker(worker: Worker, monkeypatch: pytest.MonkeyPatch) -> N
     monkeypatch.setattr(cli_common, "clock_state_dir", lambda _: worker.directory)
 
 
+@pytest.mark.parametrize("with_note", [False, True], ids=["plain", "after-process-list-timeout"])
 def test_wait_drives_late_join_and_answer(
-    worker: Worker, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    worker: Worker,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    with_note: bool,
 ) -> None:
     prepare_waiting_worker(worker, monkeypatch)
     monkeypatch.setattr(cli_common, "calling_agent", lambda: "lead")
     monkeypatch.setattr(attempt_readiness, "session_command", worker.call)
+    if with_note:
+        note_process_list_error(
+            worker.directory, f"spore-{worker.attempt}", subprocess.TimeoutExpired("/bin/ps", 3)
+        )
+        assert (worker.directory / "spore-start-notes" / f"{worker.attempt}.txt").is_file()
     people = worker.people.copy()
     worker.people.clear()
     sleeps = 0
@@ -341,6 +350,35 @@ def test_wait_drives_late_join_and_answer(
         f"start-{worker.attempt}",
     ]
     assert sleeps == 2
+
+
+def test_start_reports_same_process_list_note_on_failed_receipt_retry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setattr(cli_common, "clock_state_dir", lambda _: tmp_path)
+    monkeypatch.setattr(cli_common, "calling_agent", lambda: "lead")
+    receipt = record_request(tmp_path, REQUEST)
+    attempt = begin_attempt(tmp_path, receipt, lead="lead").id
+    deadline = int(time.time()) - 1
+    with transaction(tmp_path, initialize=False) as db:
+        attempt_readiness.create_exchange(db, attempt, deadline)
+    note_process_list_error(tmp_path, f"spore-{attempt}", subprocess.TimeoutExpired("/bin/ps", 3))
+
+    assert cli.main(["spore", "start", receipt]) == 1
+    reply = json.loads(capsys.readouterr().out)
+    assert reply == {
+        "attempt": attempt,
+        "state": "failed",
+        "detail": "no verified join by deadline. could not read the process list: "
+        "timed out after 3 seconds",
+        "session": None,
+    }
+    assert cli.main(["spore", "start", receipt]) == 1
+    assert json.loads(capsys.readouterr().out) == reply
+    with transaction(tmp_path, initialize=False, read_only=True) as db:
+        exchange = attempt_readiness.saved_exchange(db, attempt)
+    assert exchange is not None
+    assert exchange.failure == "no verified join by deadline"
 
 
 def test_wait_interrupt_resume_keeps_exchange_and_deadline(

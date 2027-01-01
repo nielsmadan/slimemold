@@ -19,6 +19,7 @@ from uuid import uuid4
 
 from slimemold.adapters.antigravity.antigravity_origin import ACK_FLAG, ACK_MAX, ORIGIN_DEADLINE
 from slimemold.adapters.codex.codex_transport import executable_image
+from slimemold.runtime.launch_records import note_process_list_error
 from slimemold.runtime.launch_stages import INJECTED_MARKER
 from slimemold.runtime.leftover_sessions import Generation
 from slimemold.runtime.resource_sample import read_process
@@ -431,12 +432,15 @@ class OriginObserver(PrivateTerminalSpawner):
             self.socket, source, server, self._client, time.monotonic() + min(1, budget.remaining())
         )
 
-    def _stage(self, pane: Pane, argv: tuple[str, ...], budget: Budget) -> Identity | None:
+    def _stage(
+        self, pane: Pane, argv: tuple[str, ...], budget: Budget, agent: str
+    ) -> Identity | None:
         if not (remaining := budget.remaining()):
             return None
         try:
             table = processes(timeout=min(STAGE_PROCESS_SECONDS, remaining))
-        except subprocess.SubprocessError:
+        except (OSError, ValueError, subprocess.SubprocessError) as error:
+            note_process_list_error(self.directory, agent, error)
             return None
         candidates = [
             identity(pid)
@@ -475,7 +479,8 @@ class OriginObserver(PrivateTerminalSpawner):
                 break
         else:
             return None
-        stage = self._stage(original, argv, budget)
+        agent = handoff.start.key[0]
+        stage = self._stage(original, argv, budget, agent)
         if stage is None or not handoff.matches(ready, stage.generation()):
             return None
         if sys.platform != "darwin":
@@ -496,7 +501,7 @@ class OriginObserver(PrivateTerminalSpawner):
             def waiting() -> bool:
                 return (
                     pane() == original
-                    and self._stage(original, argv, budget) == stage
+                    and self._stage(original, argv, budget, agent) == stage
                     and pane() == original
                     and handoff.unchanged(directory, ready)
                     and not queue.control(None, 1, 0)

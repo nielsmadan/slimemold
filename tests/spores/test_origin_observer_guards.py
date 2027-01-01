@@ -81,7 +81,7 @@ def test_stage_requires_one_candidate_with_the_expected_python_image(
     monkeypatch.setattr(observer, "identity", lambda pid: replace(STAGE, pid=pid))
     monkeypatch.setattr(observer, "executable_image", Mock(return_value=image))
     monkeypatch.setattr(observer, "injected_stage", Mock(return_value=True))
-    seen = app._stage(PANE, (), budget())
+    seen = app._stage(PANE, (), budget(), "spore-fixture")
     assert seen == (STAGE if mode == "unique" else None)
 
 
