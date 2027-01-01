@@ -117,8 +117,17 @@ def test_claude_host_starts_without_resolving_a_host_name(tmp_path: Path) -> Non
     run_adapter(["-c", CLAUDE_WHERE_NAMES_RESOLVE_SLOWLY, "--session-id", "native-1"], env)
 
 
-@pytest.mark.parametrize("version", ["codex-cli 0.172.0", "codex-cli 0.179.0"])
-def test_codex_hosts_record_two_members_of_one_launch(tmp_path: Path, version: str) -> None:
+@pytest.mark.parametrize(
+    ("version", "untested"),
+    [
+        pytest.param("codex-cli 0.172.0", False, id="0.172.0"),
+        pytest.param("codex-cli 0.179.0", False, id="0.179.0"),
+        pytest.param("codex-cli 0.180.0", True, id="0.180.0"),
+    ],
+)
+def test_codex_hosts_record_two_members_of_one_launch(
+    tmp_path: Path, version: str, untested: bool
+) -> None:
     env = fixture_env(tmp_path, "codex", CODEX_LAUNCH_ID) | {"FIXTURE_CODEX_VERSION": version}
     server, terminal = records.Kind.CODEX_SERVER, records.Kind.CODEX_TERMINAL
     launch = records.identity(env, server)
@@ -126,8 +135,20 @@ def test_codex_hosts_record_two_members_of_one_launch(tmp_path: Path, version: s
     entry = ["-c", CODEX_ON_FIXTURE_PLATFORM]
     with tempfile.TemporaryDirectory(prefix="slimemold-codex-", dir="/tmp") as runtime:
         endpoint = f"unix://{runtime}/codex-test-agent-{CODEX_LAUNCH_ID}.sock"
-        run_adapter([*entry, "app-server", "--listen", endpoint], env | {"FIXTURE_MEMBER": server})
-        run_adapter([*entry, "--remote", endpoint], env | {"FIXTURE_MEMBER": terminal})
+        server_result = run_adapter(
+            [*entry, "app-server", "--listen", endpoint], env | {"FIXTURE_MEMBER": server}
+        )
+        terminal_result = run_adapter(
+            [*entry, "--remote", endpoint], env | {"FIXTURE_MEMBER": terminal}
+        )
+    expected_stderr = (
+        f"slimemold: untested Codex version: {version}; "
+        "tested: codex-cli 0.172.0, codex-cli 0.179.0\n".encode()
+        if untested
+        else b""
+    )
+    assert server_result.stderr == expected_stderr
+    assert terminal_result.stderr == b"slimemold: terminal not paired; self-exit unavailable\n"
     app, tty = ended_member(launch, server), ended_member(launch, terminal)
     assert [(row["member"], row["launch_id"]) for row in (app, tty)] == [
         (server, CODEX_LAUNCH_ID),
@@ -141,13 +162,12 @@ def test_codex_hosts_record_two_members_of_one_launch(tmp_path: Path, version: s
 @pytest.mark.parametrize(
     ("version", "probe_exit", "detected"),
     [
-        ("codex-cli 0.0.0", "0", "codex-cli 0.0.0"),
-        ("codex-cli 0.179.0-dev", "0", "codex-cli 0.179.0-dev"),
-        ("codex-cli 0.179.0", "1", "unavailable"),
-        ("bad\x1b[31m\nforged", "0", "unavailable"),
+        pytest.param("codex-cli 0.171.9", "0", "codex-cli 0.171.9", id="0.171.9"),
+        pytest.param("codex-cli 0.179.0", "1", "unavailable", id="probe-exit-1"),
+        pytest.param("bad\x1b[31m\nforged", "0", "unavailable", id="control-chars"),
     ],
 )
-def test_unverified_codex_refuses_before_payload(
+def test_unsupported_codex_refuses_before_payload(
     tmp_path: Path, role: str, version: str, probe_exit: str, detected: str
 ) -> None:
     payload = tmp_path / "payload"
@@ -170,8 +190,8 @@ def test_unverified_codex_refuses_before_payload(
         )
     assert result.returncode == 1
     assert result.stderr.decode() == (
-        f"slimemold: unverified Codex version: {detected}; "
-        "tested: codex-cli 0.172.0, codex-cli 0.179.0\n"
+        f"slimemold: unsupported Codex version: {detected}; "
+        "minimum: codex-cli 0.172.0; tested: codex-cli 0.172.0, codex-cli 0.179.0\n"
     )
     assert not payload.exists()
     assert not launch.directory.exists()
@@ -181,7 +201,7 @@ def test_terminal_refusal_does_not_write_server_failure_record(tmp_path: Path) -
     attempt = "a" * 32
     env = fixture_env(tmp_path, "codex", attempt[:8]) | {
         records.AGENT: f"spore-{attempt}",
-        "FIXTURE_CODEX_VERSION": "codex-cli 9.9.9",
+        "FIXTURE_CODEX_VERSION": "codex-cli 0.171.9",
     }
     endpoint = f"unix://{tmp_path}/codex-spore-{attempt}-{attempt[:8]}.sock"
     result = subprocess.run(
@@ -192,7 +212,7 @@ def test_terminal_refusal_does_not_write_server_failure_record(tmp_path: Path) -
         timeout=9,
     )
     assert result.returncode == 1
-    assert b"codex-cli 9.9.9" in result.stderr
+    assert b"codex-cli 0.171.9" in result.stderr
     assert not (tmp_path / "slimemold/clock/codex-start-failures").exists()
 
 
@@ -213,8 +233,8 @@ def test_timed_out_version_probe_is_unavailable(tmp_path: Path, role: str) -> No
     )
     assert result.returncode == 1
     assert result.stderr == (
-        b"slimemold: unverified Codex version: unavailable; "
-        b"tested: codex-cli 0.172.0, codex-cli 0.179.0\n"
+        b"slimemold: unsupported Codex version: unavailable; "
+        b"minimum: codex-cli 0.172.0; tested: codex-cli 0.172.0, codex-cli 0.179.0\n"
     )
 
 
@@ -235,8 +255,8 @@ def test_non_ascii_version_probe_is_unavailable(tmp_path: Path, role: str) -> No
     )
     assert result.returncode == 1
     assert result.stderr == (
-        b"slimemold: unverified Codex version: unavailable; "
-        b"tested: codex-cli 0.172.0, codex-cli 0.179.0\n"
+        b"slimemold: unsupported Codex version: unavailable; "
+        b"minimum: codex-cli 0.172.0; tested: codex-cli 0.172.0, codex-cli 0.179.0\n"
     )
 
 
