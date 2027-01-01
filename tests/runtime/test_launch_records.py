@@ -174,10 +174,32 @@ def test_start_records_only_a_valid_member_from_its_owner(
     for key, value in metadata(tmp_path, CODEX_ID).items():
         monkeypatch.setenv(key, value)
     monkeypatch.setattr(os, "getppid", lambda: parent)
-    monkeypatch.setattr(records, "processes", lambda: TABLE)
+    monkeypatch.setattr(records, "processes", lambda **_: TABLE)
     records.main(["start", SERVER.kind, member_id, str(SERVER.owner), str(SERVER.child)])
     launch = workspace(tmp_path)
     assert list(launch.directory.glob("*.json")) == ([launch.file(SERVER)] if written else [])
+
+
+@pytest.mark.parametrize("second_late", [False, True], ids=["recovers", "still-late"])
+def test_pi_launch_writer_rechecks_a_late_process_list_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, second_late: bool
+) -> None:
+    for key, value in metadata(tmp_path, UUID).items():
+        monkeypatch.setenv(key, value)
+    pid = os.getppid()
+    table = {pid: Process(1, STAMP, "pi")}
+    late = subprocess.TimeoutExpired("/bin/ps", 3)
+    read = Mock(side_effect=[late, late if second_late else table])
+    monkeypatch.setattr(records, "processes", read)
+    records.main(["start", "pi", UUID, str(pid), str(pid)])
+    launch = records.identity(os.environ, records.Kind.PI)
+    assert launch is not None
+    member = records.Member(records.Kind.PI, UUID, pid, pid)
+    if second_late:
+        assert not launch.file(member).exists()
+    else:
+        assert records.read_member(launch.file(member))["owner"] == records.process(pid, table)
+    assert read.call_count == 2
 
 
 @pytest.mark.parametrize(

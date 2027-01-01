@@ -50,7 +50,7 @@ class Worker:
             os.getpid(): Process(self.native, stamp, "tool"),
         }
         patch.setattr(attempt_members, "processes", lambda: self.table)
-        patch.setattr(attempt_readiness, "processes", lambda: self.table)
+        patch.setattr(attempt_readiness, "processes", lambda **_: self.table)
         members = {}
         token = self.attempt[:8] if harness == "codex" else uuid4().hex
         launch = launch_records.Launch("worker", token, directory / "launches")

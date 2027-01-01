@@ -1291,8 +1291,9 @@ def test_attach_side_a_project_name_and_what_a_name_without_one_hears(
     )
     assert execs == []
 
-    cli.main(["attach", "widgets", "--side", "--topic", "routing"])
+    status = cli.main(["attach", "widgets", "--side", "--topic", "routing"])
     opened = capsys.readouterr()
+    assert execs, f"attach returned {status} without a tmux target: {opened.err}"
     assert opened.err.splitlines()[0] == (
         "slimemold attach: project 'widgets' goes to agent 'lead-a'"
     )

@@ -810,6 +810,9 @@ Accept a finished worker's pull requests or diagnostic findings.
 
 Answer a worker's startup challenge from inside the worker session.
 
+If reading the process list times out, Slime Mold checks it once more while the startup
+deadline still allows it. A timeout on that check leaves the answer unrecorded.
+
 - **Who runs it:** the dispatched worker session.
 - **Call:** `slimemold spore answer ATTEMPT CHALLENGE`
 - **Output:** JSON: `state`, `detail`, `session`.

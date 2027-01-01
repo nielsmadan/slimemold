@@ -17,7 +17,7 @@ from uuid import uuid4
 
 from slimemold.runtime.files import REOPEN_PAUSES, replace_file
 from slimemold.runtime.layout import HOME_KEYS, valid_name
-from slimemold.runtime.self_exit import Process, processes
+from slimemold.runtime.self_exit import Process, processes, startup_processes
 
 AGENT = "SLIMEMOLD_LAUNCH_AGENT"
 LAUNCH = "SLIMEMOLD_LAUNCH_ID"
@@ -257,7 +257,7 @@ def ended(launch: Launch, member: Member, at: int) -> None:
 
 def reap(worker: subprocess.Popen[bytes]) -> None:
     try:
-        worker.wait(timeout=5)
+        worker.wait(timeout=START_WAIT)
     except subprocess.TimeoutExpired:
         worker.kill()
         with suppress(subprocess.TimeoutExpired):
@@ -338,7 +338,9 @@ def main(argv: list[str] | None = None) -> None:
         elif args.action == "session":
             record_session(launch, member)
         elif os.getppid() == member.owner:
-            started(launch, member, processes())
+            table = startup_processes(processes, time.time() + START_WAIT)
+            if os.getppid() == member.owner:
+                started(launch, member, table)
 
 
 if __name__ == "__main__":

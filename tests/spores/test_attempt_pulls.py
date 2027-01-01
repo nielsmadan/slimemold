@@ -68,7 +68,7 @@ def settings(tmp_path: Path) -> Settings:
 
 def acting(patch: pytest.MonkeyPatch, worker: Worker) -> None:
     for module in (attempt_finish, attempt_members, attempt_readiness):
-        patch.setattr(module, "processes", lambda: worker.table)
+        patch.setattr(module, "processes", lambda **_: worker.table)
 
 
 @pytest.fixture
