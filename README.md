@@ -1,7 +1,7 @@
 <h1 align="center">Slime Mold</h1>
 
 <p align="center">
-  <img src="assets/logo.svg" alt="Slime Mold logo: a green mushroom" width="320" height="320">
+  <img src="assets/logo.svg" alt="Slime Mold logo: a round green spore with branching arms" width="320" height="320">
 </p>
 
 <p align="center">
