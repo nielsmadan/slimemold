@@ -479,7 +479,7 @@ def _compute_warnings(
     return warnings
 
 
-def _saved_attr_incomplete_days(saved: Mapping[str, Any], retained: frozenset[str]) -> set[str]:
+def saved_attr_incomplete_days(saved: Mapping[str, Any], retained: frozenset[str]) -> set[str]:
     raw = saved.get("attribution_incomplete_days")
     if isinstance(raw, list):
         return {d for d in raw if isinstance(d, str) and d in retained}
@@ -522,7 +522,7 @@ def merge_day(
         retained_set = frozenset(retained_days)
         kept_rows = [r for r in previous["rows"] if r["day"] in retained_set]
         kept_coverage = [c for c in previous["coverage"] if c["day"] in retained_set]
-        incomplete_days = _saved_attr_incomplete_days(previous, retained_set)
+        incomplete_days = saved_attr_incomplete_days(previous, retained_set)
         source_gap_harnesses = {
             c["harness"] for c in projection.coverage if c["reason"] in SOURCE_GAP_REASONS
         }
@@ -549,7 +549,7 @@ def merge_day(
             incoming_rows = [r for r in incoming_rows if r["harness"] not in keep_harnesses]
             if keep_harnesses:
                 incomplete_days.update(
-                    _saved_attr_incomplete_days(previous, frozenset({projection.day}))
+                    saved_attr_incomplete_days(previous, frozenset({projection.day}))
                 )
     if attribution_incomplete:
         incomplete_days.add(projection.day)
@@ -638,7 +638,7 @@ def project_read(
         key=lambda c: (str(c["day"]), str(c["harness"])),
     )
     stale = yesterday not in day_set
-    incomplete_days = _saved_attr_incomplete_days(saved, day_set)
+    incomplete_days = saved_attr_incomplete_days(saved, day_set)
     warnings = _compute_warnings(
         coverage,
         stale=stale,

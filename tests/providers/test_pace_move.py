@@ -16,9 +16,6 @@ from providers.test_provider_command import BACK, OUT, Switch, switch
 from providers.test_provider_return import scheduled
 from slimemold.cli import main
 from slimemold.commands import clock as cli_clock
-from slimemold.commands import clock_jobs as cli_clock_jobs
-from slimemold.commands import common as cli_common
-from slimemold.diagnostics import alerts
 from slimemold.fleet_cycle import restart
 from slimemold.providers import (
     pace,
@@ -259,7 +256,7 @@ def test_without_the_table_there_is_no_move_or_automatic_out(
     assert capsys.readouterr().out == "The nightly move is off.\n"
 
 
-def test_status_work_and_the_digest_explain_the_move(
+def test_status_and_work_explain_the_move(
     clock: Clock, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     assert main(TICK) == 0
@@ -286,16 +283,6 @@ def test_status_work_and_the_digest_explain_the_move(
     assert main(["work", "--json"]) == 0
     report = json.loads(capsys.readouterr().out)
     assert report["providers"]["nightly"] == status["nightly"]
-    (clock.switch.directory / "digest.toml").write_text('room = "daily"\nat = "00:00"\n')
-    sent: list[str] = []
-
-    def deliver(room: str, alert: alerts.Alert, *args: object, **kwargs: object) -> None:
-        sent.append(alert.text)
-
-    monkeypatch.setattr(cli_common, "send", deliver)
-    cli_clock_jobs.send_digest(cli_common.service_clock_paths(), datetime.fromtimestamp(clock.now))
-    [digest] = sent
-    assert "alder, birch (anthropic -> router, -0.4 points" in digest
 
 
 @pytest.mark.parametrize("finish", ["tick", "sync"])

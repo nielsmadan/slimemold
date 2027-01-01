@@ -628,10 +628,6 @@ even if `poll --config` points elsewhere.
 - Rechecks task and session evidence before each send; up to 15 keys per Callboard DM, 3 retries.
 - Only a new `updated` (microsecond precision) or new owner re-arms a notice.
 - Ledger: `poll-stalled-tasks.json` under `stalled-tasks.lock` (8 MiB cap; no titles stored).
-- In the [daily digest](alerts-and-the-daily-digest.md#3-get-one-summary-a-day), stalled tasks
-  appear after a full day under **Open without progress**, sharing its 300-character limit with
-  stale pull requests (165 characters for heading and PRs, 135 for task lines and overflow count
-  when both exist).
 - Removing the rule turns it off and leaves the ledger in place. See
   [Updating and rolling back](updating-and-rolling-back.md#4-before-going-back-over-several-versions)
   for downgrade steps.

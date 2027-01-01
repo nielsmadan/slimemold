@@ -24,6 +24,7 @@ def build_parser() -> argparse.ArgumentParser:
     _load_unregistered_modules()
     from slimemold.commands import (  # noqa: PLC0415
         cleanup_cli,
+        clock_jobs,
         clock_service,
         common,
         diagnostics,
@@ -92,6 +93,7 @@ def build_parser() -> argparse.ArgumentParser:
     standards_cli.add_parsers(commands, config_home)
     provider_plan.add_parsers(commands, config_home)
     poll.add_poll(commands, config_home)
+    clock_jobs.add_digest(commands)
     work.add_waiting(commands)
     work.add_work(commands)
     _add_status_commands(commands)
@@ -197,6 +199,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     from slimemold.commands import (  # noqa: PLC0415
         cleanup_cli,
         clock,
+        clock_jobs,
         clock_service,
         common,
         cycle,
@@ -235,6 +238,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         "policy": diagnostics.run_start_check,
         "pr": lambda: poll.run_pr(args),
         "pulls": lambda: poll.run_pulls(args),
+        "digest": lambda: clock_jobs.run_digest(args),
         "waiting": lambda: work.run_waiting(args),
         "work": lambda: work.run_work(args),
         "models": lambda: models_cli.run(

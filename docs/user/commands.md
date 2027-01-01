@@ -30,6 +30,7 @@ the shell reports the exit code of the last program, not `slimemold`.
 | Start an agent program from `launcher.toml` | `slimemold launch` | Bellhop, or Slime Mold |
 | Render Slime Mold's Antigravity hooks | `slimemold integration export antigravity` | you, or a configuration tool |
 | Ask your own bound session to exit | `slimemold exit` | an agent in its session |
+| Preview the next daily digest | `slimemold digest` | you, or an agent |
 | Restart one or all agents now | `slimemold restart` | you (preview: anyone; `--apply`: you at a terminal, never an agent) |
 | Inspect, shut down, or restart the whole fleet | `slimemold cycle status`, `shutdown`, `start` | you (`status`: anyone; `shutdown`/`start`: you at a terminal, never an agent) |
 | Hand out a task to a short-lived worker | `slimemold dispatch` | an agent in its session |
@@ -200,6 +201,23 @@ Show pause state, bound/ended/unmanaged sessions, leftovers and unsaved worktree
   readable report; problems go to stderr.
 - **Exit codes:** `0` ok, `1` config/store error, `2` refused, `130` interrupted.
 - **JSON schema:** [JSON output](json-output.md#cycle).
+
+## `digest`
+
+Print the next daily digest without sending or storing anything.
+
+- **Who runs it:** you, or an agent (read-only).
+- **Call:** `slimemold digest [--as-clock] [--config FILE] [--state-dir DIR]`
+- **Options:** `--as-clock` (reads the clock's config, policy and state; cannot be combined with
+  `--config` or `--state-dir`), `--config` (default `$XDG_CONFIG_HOME/slimemold/digest.toml`, or
+  `~/.config/slimemold/digest.toml`; reads sibling `poll.toml`, `usage.toml`, and
+  `digest-tasks.toml` beside it; interactive only), `--state-dir` (interactive only).
+- **Output:** prints the digest text to stdout (the saved undelivered message if one is pending,
+  otherwise a fresh preview without updating `digest.json` or `digest-tasks.json`). `old-key-ignored`
+  warnings go to stderr as JSONL. No `--json`.
+- **Exit codes:** `0` printed, `1` invalid flag combination, missing/unreadable `digest.toml`, or
+  state error.
+- **Guide:** [Alerts and the daily digest](alerts-and-the-daily-digest.md#3-get-one-summary-a-day).
 
 ## `dispatch`
 

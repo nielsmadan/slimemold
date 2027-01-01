@@ -7,7 +7,16 @@ from pathlib import Path
 from typing import Literal
 
 from slimemold.runtime.files import read_file
-from slimemold.runtime.layout import load_agents, valid_name
+from slimemold.runtime.layout import (
+    MAX_JOB_NAME_LENGTH as MAX_JOB_NAME_LENGTH,  # noqa: PLC0414
+)
+from slimemold.runtime.layout import (
+    load_agents,
+    valid_name,
+)
+from slimemold.runtime.layout import (
+    validate_job_name as validate_job_name,  # noqa: PLC0414
+)
 from slimemold.scheduler.schedule import Cron
 from slimemold.spores import spore_levels
 from slimemold.spores.dispatch import MAX_BRIEF_BYTES
@@ -15,7 +24,6 @@ from slimemold.spores.dispatch import MAX_BRIEF_BYTES
 JOBS_DIR = Path("jobs")
 ROLE_FILE = Path("jobs/AGENTS.md")
 EXCLUDED_HARNESSES = frozenset({"antigravity", "opencode"})
-MAX_JOB_NAME_LENGTH = 60
 MAX_MANIFEST_BYTES = 64 * 1024
 MAX_ROLE_BYTES = 256 * 1024
 MAX_LOOKAHEAD_YEARS = 9
@@ -159,14 +167,6 @@ def cron_matches_between(
         matches.append(found)
         cursor = found + 1
     return matches
-
-
-def validate_job_name(name: str) -> str:
-    if not valid_name(name) or len(name) > MAX_JOB_NAME_LENGTH:
-        raise ValueError(
-            f"job name must be a lowercase fleet name of at most {MAX_JOB_NAME_LENGTH} characters"
-        )
-    return name
 
 
 def _read_regular_utf8(path: Path, limit: int, label: str) -> str:

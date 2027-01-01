@@ -66,8 +66,19 @@ class Agent:
 type Row = dict[str, Engine]
 
 
+MAX_JOB_NAME_LENGTH = 60
+
+
 def valid_name(name: str) -> bool:
     return re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,63}", name) is not None
+
+
+def validate_job_name(name: str) -> str:
+    if not valid_name(name) or len(name) > MAX_JOB_NAME_LENGTH:
+        raise ValueError(
+            f"job name must be a lowercase fleet name of at most {MAX_JOB_NAME_LENGTH} characters"
+        )
+    return name
 
 
 def required_string(data: Mapping[str, object], key: str) -> str:

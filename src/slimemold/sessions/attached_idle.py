@@ -23,7 +23,6 @@ from slimemold.runtime.files import acquire_lock, read_file, replace_file
 from slimemold.runtime.launch_records import session_id as valid_session_id
 from slimemold.runtime.leftover_sessions import READ_ERRORS, Generation
 from slimemold.runtime.self_exit import Process, ancestors, processes
-from slimemold.runtime.store import STORE_ERRORS, named_since
 from slimemold.sessions import attached_records, fork_start, side_records, terminal
 from slimemold.sessions.attached_records import AttachedRecord, PaneProof
 from slimemold.sessions.fork_pane import ForkRecord
@@ -35,7 +34,6 @@ from slimemold.spores.attempt_origin import unique_fields
 CONFIG = "attached-idle.toml"
 LEDGER = "attached-idle.json"
 LOCK = "attached-idle.lock"
-DIGEST_SEEN = "attached-idle-events"
 CONFIG_BYTES = 4096
 LEDGER_BYTES = 256 * 1024
 LOCK_SECONDS = 5.0
@@ -1764,28 +1762,15 @@ def _run_candidates(
 
 
 def _format_status(status: str, subject: str, body: Mapping[str, object]) -> str | None:
-    line: str | None = None
-    if status == "ended":
-        reopen = body.get("reopen")
-        hours = body.get("idle_hours")
-        if isinstance(reopen, str) and type(hours) is int and hours >= 1:
-            line = (
-                f"Ended idle {subject} after {hours}h without a message. "
-                f"Reopen: {printable(reopen)}"
-            )
-    elif status == "stuck":
+    if status == "stuck":
         tries = body.get("tries")
         reason = body.get("reason")
         if type(tries) is int and tries >= 1 and isinstance(reason, str):
-            line = (
+            return (
                 f"Could not end idle {subject} after {tries} tries "
                 f"({printable(reason)}); left running."
             )
-    elif status == "unclear":
-        reason = body.get("reason")
-        if isinstance(reason, str):
-            line = f"Left {subject} alone: {printable(reason)}."
-    return line
+    return None
 
 
 def format_event_line(body: Mapping[str, object]) -> str | None:
@@ -1810,23 +1795,3 @@ def format_event_line(body: Mapping[str, object]) -> str | None:
     sid_text = f" ({printable(sid)})" if isinstance(sid, str) and valid_session_id(sid) else ""
     subject = f"{label} {printable(name)} of {printable(agent)}{sid_text}"
     return _format_status(status, subject, body)
-
-
-def digest_notices(
-    store: Path, since: int, until: int, seen: Sequence[str]
-) -> tuple[tuple[str, ...], tuple[str, ...]]:
-    after = int(seen[0]) if len(seen) == 1 and re.fullmatch(r"[0-9]{1,18}", seen[0]) else 0
-    try:
-        try:
-            store.stat()
-        except FileNotFoundError:
-            return (), tuple(seen)
-        page = named_since(store, ATTACHED_IDLE, since, after=after, until=until)
-    except STORE_ERRORS:
-        return ("Idle side-session history unavailable.",), tuple(seen)
-    notices: list[str] = ["Idle side-session history is incomplete."] if page.problems else []
-    for row in page.records:
-        line = format_event_line(row.entry.body)
-        if line is not None:
-            notices.append(line)
-    return tuple(notices), (str(page.last),) if page.last else ()

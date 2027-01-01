@@ -16,7 +16,7 @@ from slimemold.cli import main
 from slimemold.commands.common import ClockPaths
 from slimemold.config import service_policy
 from slimemold.diagnostics.alerts import lock
-from slimemold.runtime.store import NAME, named_since, record_observation
+from slimemold.runtime.store import NAME, named_since
 from slimemold.scheduler import dm_recovery
 from slimemold.scheduler.clock_io import JSON, Services
 from slimemold.scheduler.journal import Intent, tick_lock
@@ -770,10 +770,9 @@ def sent_reply(detail: str, *warnings: str) -> JSON:
         "key-conflict",
     ],
 )
-def test_failed_or_unknown_wake_logged_in_history_and_digest_and_not_retried(
+def test_failed_or_unknown_wake_logged_in_history_and_not_retried(
     clock: Clock, capsys: pytest.CaptureFixture[str], reply: JSON, outcome: str
 ) -> None:
-    (clock.config / "digest.toml").write_text('room = "reports"\nat = "00:00"')
     clock.replies["send"] = [reply]
     assert clock.run() == clock.run() == 0
     assert clock.wake_keys() == [key()]
@@ -783,49 +782,6 @@ def test_failed_or_unknown_wake_logged_in_history_and_digest_and_not_retried(
     assert clock.events()[0] in [json.loads(line) for line in captured.out.splitlines()]
     assert main(["log", "--state-dir", str(clock.state)]) == 0
     assert FIRST in capsys.readouterr().out
-    assert (clock.tools / "digest-message").read_text().splitlines()[
-        -1
-    ] == f"Direct-message wake {outcome}: alder, {FIRST}"
-    assert len(clock.steps("digest")) == 1
-
-
-def test_a_delayed_digest_reports_failures_after_its_predecessor_without_repeats(
-    clock: Clock,
-) -> None:
-    now = datetime.now()
-    log = clock.state / NAME
-    clock.replies["candidates:first"] = [page()]
-    clock.state.mkdir(parents=True)
-    previous = now - timedelta(days=2)
-    observed = int((previous + timedelta(hours=12)).timestamp())
-    body = {"event": dm_recovery.EVENT, "status": "failed", "target": "alder", "messages": [FIRST]}
-    record_observation(log, observed, {**body, "at": observed})
-    (clock.state / "digest.json").write_text(
-        json.dumps({"sent": previous.strftime("%Y-%m-%d"), "seen": {}})
-    )
-    (clock.config / "digest.toml").write_text('room = "reports"\nat = "00:00"')
-    clock.replies["digest"] = [
-        {"ok": False, "error": {"code": "send_failed", "permanent": True}},
-        {},
-    ]
-    assert clock.run() == 0
-    progress = json.loads((clock.state / "digest.json").read_text())
-    assert progress["seen"] == {}
-    progress["sent"] = (now - timedelta(days=1)).strftime("%Y-%m-%d")
-    (clock.state / "digest.json").write_text(json.dumps(progress))
-    assert clock.run() == 0
-    assert (
-        f"Direct-message wake failed: alder, {FIRST}"
-        in (clock.tools / "digest-message").read_text()
-    )
-    progress = json.loads((clock.state / "digest.json").read_text())
-    assert progress["seen"][dm_recovery.DIGEST_SEEN]
-    progress["sent"] = previous.strftime("%Y-%m-%d")
-    (clock.state / "digest.json").write_text(json.dumps(progress))
-    assert clock.run() == 0
-    assert (clock.tools / "digest-message").read_text().splitlines() == [
-        f"Slime Mold, {now:%A %Y-%m-%d}"
-    ]
 
 
 def test_a_lost_reply_does_not_repeat_any_message_in_the_fresh_batch(clock: Clock) -> None:

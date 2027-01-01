@@ -307,8 +307,8 @@ Removing `poll.toml` turns the poll off (`slimemold poll` prints `"status": "dis
 State files under `~/.local/state/slimemold/clock/` (`poll.json`, `poll-cancelled.json`,
 `claims.json`, `pulls.json`, `parked.json`, `poll-red-reminders.json`, `poll-stale.json`,
 `poll-workflows.json`, `poll-updates.json`, `poll-workers.json`, `poll-identity.json`,
-`poll-approved.json`, `poll-told.json`, `reviewed-merges.json`) remain in place if you turn the
-poll back on later.
+`poll-approved.json`, `poll-told.json`) remain in place if you turn the poll back on later. Any
+existing `reviewed-merges.json` left by an older build is left untouched.
 
 ## In full
 
@@ -483,7 +483,7 @@ Without the file, reminders are off (stored receipts still settle).
 
 ### Reviewed merge summaries
 
-Create `reviewed-merges.toml` beside `poll.toml` and `digest.toml`:
+Create `reviewed-merges.toml` beside `poll.toml`:
 
 ```toml
 maintainer_label = "Pat"
@@ -505,15 +505,10 @@ same block (before the first blank line) must also begin with literal `Yes` or `
 ✅ **Made by:** who wrote the change
 ```
 
-First complete poll per repo baselines current merges. The poll does not verify review history.
-Missing descriptions count as unreadable. If the heavier query fails, the poll falls back to the
-simpler query if time remains (pull list query -> reviewed-merges query -> ordinary query; an
-unreachable GitHub skips straight to the ordinary one). If two PRs in one repository merge in the
-same second and the second is first seen in a later poll, the ordinary merge notice and this list
-both miss that second PR. State lives in `reviewed-merges.json`; failures emit
-`reviewed-merges-error`. Removing the file disables collection and drops the list on the next poll.
-See [Alerts and the daily digest](alerts-and-the-daily-digest.md#3-get-one-summary-a-day) for the
-digest layout.
+The poll does not verify review history. If the heavier query fails for a reason other than an
+unreachable GitHub, the poll falls back to the ordinary query if time remains. The parsed answers
+appear in `pulls.json` (`slimemold pulls --json`). The poll no longer writes `reviewed-merges.json`,
+and leaves any existing file on disk untouched.
 
 ### Pull request list
 
@@ -583,19 +578,6 @@ poll's last read of that repository, and **stale** when quiet, unparked and not 
   the recipient list; skips PRs on incomplete reads or with `unknown` checks. Retried on 2 more runs
   before failing on the 3rd. Tracked in `poll-stale.json` under `stale.lock` (1 MiB cap; unreadable
   fails with `stale-nudge-error`).
-- **Digest:** while `stale-pulls.toml` exists, the digest has one part for stale and parked pull
-  requests (300 characters total, taking 150 from the plan and 150 from what comes next; lines cut
-  at 80 characters). This one is at its limit:
-
-  ```text
-  Open without progress:
-  gadgets#12: 9 days, alder
-  widgets#3: 6 days, no agent, read 30h ago
-  gadgets#15: 4 days, alder
-  gadgets#9: 14 days, birch, parked: waits for the upstream release that fixes th…
-  and 3 more parked
-  ```
-
 - **Rollback:** older builds ignore `stale-pulls.toml`, `parked.json`, `poll-stale.json` and
   `stale.lock`, but refuse a definitions commit or manifest containing `rules/stale-pulls.toml`
   (see [Updating and rolling back](updating-and-rolling-back.md#4-before-going-back-over-several-versions)).

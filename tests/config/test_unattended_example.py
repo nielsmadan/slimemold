@@ -75,7 +75,7 @@ def test_slimemold_accepts_the_unattended_example(tmp_path: Path) -> None:
     assert len(entries) == 1
 
     assert alerts.load_room(EXAMPLE / "config/alerts.toml") == "alerts"
-    loaded_digest = digest.load_settings(EXAMPLE / "config/digest.toml", home)
+    loaded_digest = digest.load_settings(EXAMPLE / "config/digest.toml")
     assert loaded_digest is not None
     assert loaded_digest.room == "digest"
     assert loaded_digest.at.strftime("%H:%M") == "08:00"
@@ -167,3 +167,23 @@ def test_alert_to_file_sends_and_deduplicates(tmp_path: Path) -> None:
         "key": "k1",
         "text": "disk low",
     }
+    md = subprocess.run(
+        [
+            sys.executable,
+            str(script),
+            "send",
+            "alerts",
+            "--from",
+            "slimemold",
+            "--key",
+            "k2",
+            "--markdown",
+            "--json",
+        ],
+        input="# Summary",
+        text=True,
+        capture_output=True,
+        env=env,
+        check=True,
+    )
+    assert json.loads(md.stdout) == {"ok": True}

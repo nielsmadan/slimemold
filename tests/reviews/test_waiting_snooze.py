@@ -8,19 +8,14 @@ from typing import Any
 
 import pytest
 
-from reviews.test_waiting import DAY, HOUR, Waits, digest_of, keys, requested, task, utc
+from reviews.test_waiting import DAY, HOUR, Waits, keys, requested, task, utc
 from reviews.test_waiting import waits as waits  # noqa: PLC0414
 from reviews.test_work import NOW, pull
 from reviews.test_work import fleet as fleet  # noqa: PLC0414
 from slimemold.cli import main
-from slimemold.commands import clock_jobs as _cmd_clock_jobs
-from slimemold.commands import common as _cmd_common
-from slimemold.diagnostics import digest
 from slimemold.diagnostics.alerts import lock as alerts_lock
-from slimemold.diagnostics.digest import Sources, draft, load_settings
 from slimemold.reviews import pull_list, waiting
 from slimemold.reviews.github import Requests
-from slimemold.reviews.updates import Entry, Leftover
 from slimemold.runtime import store
 
 
@@ -633,58 +628,6 @@ def test_a_snooze_does_not_end_because_the_bot_field_appears(
     assert [entry["key"] for entry in shown["snoozed"]] == ["o/project#30"]
     assert shown["snoozed"][0]["bot"] == "dependabot"
     assert [item["key"] for item in shown["items"]] == ["o/project#14"]
-
-
-def test_digest_with_some_only_and_without_snoozed_items_and_saved_digest(
-    waits: Waits, capsys: pytest.CaptureFixture[str]
-) -> None:
-    waits.answer = Requests((requested(30, ago=DAY),))
-    waits.fleet.tasks(task(1, who="lead", tags=("for-keeper",)))
-    waits.poll()
-
-    # Without snoozed items.
-    text = digest_of(waits)
-    assert "o/project#30" in text
-    assert "P-1" in text
-    assert "snoozed:" not in text
-
-    # With some snoozed items; snoozed PR is also omitted from dependency updates.
-    assert snooze_cmd(waits, capsys, "o/project#30", utc(NOW + DAY))[0] == 0
-    updates = {"o/project": Entry(NOW, (Leftover("o/project", 30, "major"),), False)}
-    listed = waiting.current(waits.fleet.root / "poll.toml", waits.fleet.state, waits.clock)
-    text = digest_of(waits, Sources({}, updates=updates, waiting=listed))
-    assert "P-1" in text
-    assert "\n1 snoozed: o/project#30" in text
-    assert "Dependency updates waiting for you:" not in text
-
-    # With only snoozed items.
-    assert snooze_cmd(waits, capsys, "P-1", utc(NOW + DAY))[0] == 0
-    text = digest_of(waits)
-    assert "Nothing is waiting for you.\n2 snoozed: P-1, o/project#30" in text
-
-    # A saved digest is sent as it is even after unsnoozing.
-    config_home = waits.fleet.root / "xdg-config"
-    config = config_home / "slimemold" / "digest.toml"
-    config.parent.mkdir(parents=True, exist_ok=True)
-    config.write_text('room = "digest"\nat = "00:00"\n')
-    settings = load_settings(config, waits.fleet.root)
-    assert settings is not None
-    listed = waiting.current(waits.fleet.root / "poll.toml", waits.fleet.state, waits.clock)
-    saved = draft(settings, None, Sources({}, waiting=listed), datetime.fromtimestamp(NOW))
-    digest.save_progress(waits.fleet.state / "digest.json", saved)
-    assert unsnooze_cmd(waits, capsys, "P-1")[0] == 0
-
-    sent: list[tuple[str, str, str]] = []
-
-    def record_send(_p: object, room: str, key: str, body: str) -> bool:
-        sent.append((room, key, body))
-        return True
-
-    waits.patch.setattr(_cmd_clock_jobs, "send_digest_part", record_send)
-    paths = _cmd_common.ClockPaths(waits.fleet.root, config_home, waits.fleet.state, {}, None)
-    _cmd_clock_jobs.deliver_digest(paths, datetime.fromtimestamp(NOW))
-    assert len(sent) == 1
-    assert "Nothing is waiting for you.\n2 snoozed: P-1, o/project#30" in sent[0][2]
 
 
 def test_older_build_beside_new_snooze_file_reads_waiting_json_unchanged(

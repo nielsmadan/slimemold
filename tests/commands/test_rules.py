@@ -45,9 +45,11 @@ COPIES = alert_copies.CONFIG
 FIRST = b'room = "first"\r\n'
 SECOND = b'room = "second"\n'
 DIGEST = (
-    b'room = "digest"\nat = "08:00"\nrate_limit_sessions = ["unrouted"]\n'
+    b'room = "digest"\nat = "08:00"\nmarkdown = true\ntext_job = "digest"\n'
+    b'rate_limit_sessions = ["unrouted"]\n'
     b'[next]\nunrouted = "~/notes.md"\n'
     b'[tasks]\nfinished_command = ["/opt/example/list", "completed"]\n'
+    b'asked_field = "requested_by"\nasked_value = "operator"\n'
     b'plan_command = ["/opt/example/list", "planned"]\n'
     b'owner_field = "assignee"\norder_field = "rank"\n'
 )
@@ -636,8 +638,8 @@ INVALID = {
     ),
     cleanup_config.CONFIG: (b'work_roots = ["/srv/work"]\n', "work_roots need clone_roots"),
     "digest.toml": (
-        DIGEST.replace(b'order_field = "rank"\n', b""),
-        f"tasks: {digest.TASKS_EXPECTED}; unexpected [], missing ['order_field']",
+        DIGEST.replace(b'asked_value = "operator"\n', b""),
+        f"tasks: {digest.TASKS_EXPECTED}; asked_field and asked_value must be set together",
     ),
     leftover_alerts.CONFIG: (
         b'enabled = "yes"\n',
@@ -702,7 +704,7 @@ READERS = {
     ALERT: alerts.load_room,
     attached_idle.CONFIG: attached_idle.load_settings,
     cleanup_config.CONFIG: lambda path: cleanup_config.load_settings(path, home=path.parent),
-    "digest.toml": lambda path: digest.load_settings(path, path.parent),
+    "digest.toml": digest.load_settings,
     leftover_alerts.CONFIG: leftover_alerts.enabled,
     leftover_coverage.CONFIG: leftover_alerts.enabled,
     pace_config.CONFIG: pace_config.load_settings,

@@ -12,6 +12,7 @@ send = sub.add_parser("send")
 send.add_argument("room")
 send.add_argument("--from", dest="sender", required=True)
 send.add_argument("--key", required=True)
+send.add_argument("--markdown", action="store_true")
 send.add_argument("--json", action="store_true")
 args = parser.parse_args()
 

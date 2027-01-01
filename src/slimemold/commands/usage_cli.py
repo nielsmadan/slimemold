@@ -28,6 +28,7 @@ from slimemold.diagnostics.usage_aggregate import (
     merge_day,
     project_day,
     project_read,
+    saved_attr_incomplete_days,
     validate_target_day,
 )
 from slimemold.diagnostics.usage_attribution import load_agent_groups, load_attribution
@@ -878,14 +879,49 @@ def _record_refresh_run(
         run.exit = exit_code
 
 
-def _load_agent_groups(paths: _Paths) -> dict[str, str]:
+def _load_agent_groups(config_path: Path, home: Path) -> dict[str, str]:
     try:
-        sync_settings = sync.load_settings(
-            paths.config.with_name("config.toml"), account_home=paths.home
-        )
+        sync_settings = sync.load_settings(config_path.with_name("config.toml"), account_home=home)
     except (OSError, ValueError, RecursionError):
         return {}
     return load_agent_groups(sync_settings.agents_dir)
+
+
+def read_report(
+    config_path: Path,
+    state_dir: Path,
+    *,
+    home: Path,
+    now: datetime,
+    as_clock: bool = False,
+) -> tuple[dict[str, object], frozenset[str]]:
+    try:
+        settings = load_settings(config_path, account_home=home)
+    except ConfigError:
+        return project_read(None, now=now, zone=None, override="unreadable"), frozenset()
+    if settings is None:
+        return project_read(None, now=now, zone=None, override="unconfigured"), frozenset()
+    if settings.paused or (
+        as_clock and service_policy.installed_start_decision().decision != "allowed"
+    ):
+        return project_read(None, now=now, zone=settings.zone, override="paused"), frozenset()
+    saved, unreadable = load_saved_report(state_dir / REPORT_NAME)
+    if unreadable:
+        return project_read(None, now=now, zone=settings.zone, override="unreadable"), frozenset()
+    groups: Mapping[str, str] | None = None
+    valid_saved = (
+        saved is not None and is_valid_saved_report(saved) and saved["zone"] == settings.zone
+    )
+    if valid_saved:
+        groups = {**_load_agent_groups(config_path, home), **settings.agent_groups}
+    doc = project_read(saved, now=now, zone=settings.zone, agent_groups=groups)
+    incomplete: frozenset[str] = frozenset()
+    if valid_saved and saved is not None:
+        raw_days = doc.get("days")
+        if isinstance(raw_days, list):
+            day_set = frozenset(d for d in raw_days if isinstance(d, str))
+            incomplete = frozenset(saved_attr_incomplete_days(saved, day_set))
+    return doc, incomplete
 
 
 def _run_report(args: argparse.Namespace, now: Now) -> int:
@@ -895,30 +931,9 @@ def _run_report(args: argparse.Namespace, now: Now) -> int:
     except _UsageArgError as exc:
         print(f"slimemold usage report: {exc}", file=sys.stderr)
         return 1
-    try:
-        settings = load_settings(paths.config, account_home=paths.home)
-    except ConfigError:
-        doc = project_read(None, now=current, zone=None, override="unreadable")
-        print(json.dumps(doc, allow_nan=False))
-        return 0
-    if settings is None:
-        doc = project_read(None, now=current, zone=None, override="unconfigured")
-        print(json.dumps(doc, allow_nan=False))
-        return 0
-    if settings.paused or (
-        args.as_clock and service_policy.installed_start_decision().decision != "allowed"
-    ):
-        doc = project_read(None, now=current, zone=settings.zone, override="paused")
-        print(json.dumps(doc, allow_nan=False))
-        return 0
-    saved, unreadable = load_saved_report(paths.state / REPORT_NAME)
-    if unreadable:
-        doc = project_read(None, now=current, zone=settings.zone, override="unreadable")
-    else:
-        groups: Mapping[str, str] | None = None
-        if saved is not None and is_valid_saved_report(saved) and saved["zone"] == settings.zone:
-            groups = {**_load_agent_groups(paths), **settings.agent_groups}
-        doc = project_read(saved, now=current, zone=settings.zone, agent_groups=groups)
+    doc, _ = read_report(
+        paths.config, paths.state, home=paths.home, now=current, as_clock=args.as_clock
+    )
     print(json.dumps(doc, allow_nan=False))
     return 0
 

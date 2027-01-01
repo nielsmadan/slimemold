@@ -1,89 +1,92 @@
 import json
+import math
 import re
 import tomllib
+from collections import Counter
 from collections.abc import Mapping, Sequence
-from dataclasses import asdict, dataclass, field, replace
-from datetime import datetime, time, timedelta
+from dataclasses import asdict, dataclass
+from datetime import datetime, time
 from pathlib import Path
-from typing import Any
+from typing import cast
 
-from slimemold.diagnostics.alerts import counted
-from slimemold.diagnostics.digest_stalled import Overdue
-from slimemold.reviews import reviewed_merges, stale_pulls, task_list
-from slimemold.reviews.updates import Entry, Leftover
-from slimemold.runtime.layout import required_string, valid_name
-from slimemold.scheduler.dm_recovery import DIGEST_SEEN
-from slimemold.sessions.attached_idle import DIGEST_SEEN as ATTACHED_SEEN
+from slimemold.diagnostics.usage_aggregate import TOKEN_KEYS, closed_day
+from slimemold.reviews import pull_list, task_list
+from slimemold.runtime.layout import required_string, valid_name, validate_job_name
 
-RATE_LIMIT_SESSIONS = 50
-RATE_LIMIT_ROOM = 250
 MESSAGE_LIMIT = 3500
-RECOVERY_ROOM = 250
-ATTACHED_ROOM = 700
-LINE = 200
-NEXT = 400
-SHORTEST_NEXT = 95
-MORE = 50
-DONE_ROOM = 700
-SURPLUS_ROOM = 300
-OPEN_ROOM = 1000
-NEXT_ROOM = 1200
-SCALES = (1.0, 0.8, 0.6, 0.45, 0.3)
-WAITING_HEADING = "Waiting for you:"
-NOTHING_WAITING = "Nothing is waiting for you."
-LINKED = 150
-SHORTEST_TITLE = 20
-DAY_HOURS = 24
-UPDATES_ROOM = 250
-MERGES_ROOM = 450
-STALE_ROOM = 300
-STANDING_SHARE = 165
-PROGRESS_HEADING = "Open without progress:"
-UPDATES_OLD = 26 * 3600
-UPDATES_SHOWN = 2
-UPDATE_LINE = 80
-MORE_OPEN = "more are open than were read"
-UPDATE_NAME = 20
-WHY = {
-    "maintainer path": "your path",
-    "major": "major version",
-    "no auto-merge": "not auto-merged",
-    "no checks": "no checks ran",
-}
-HEADING = re.compile(r" {0,3}(#{1,2}) +(.*?)\s*$")
-FENCE = re.compile(r" {0,3}(`{3,}|~{3,})(.*)$")
-STALE_UNREAD = "Pull requests open without progress could not be read."
+JOB_TEXT_LIMIT = 2000
+TOP_REPOS = 5
+MAX_USAGE_GROUPS = 10
+MAX_GROUP_NAME_LEN = 64
+MAX_LINK_PASSES = 8
+MAX_DEST_LEN = 2048
+MAX_DEST_STEPS = 8192
+MAX_REF_LEN = 256
+DAY_SECONDS = 86400
+TOP_LEVEL_KEYS = frozenset({"room", "at", "markdown", "text_job", "tasks"})
+TOP_LEVEL_OLD_KEYS = ("backlog", "watch", "next", "rate_limit_sessions")
+TASK_OLD_KEYS = ("plan_command", "surplus_command", "owner_field", "order_field")
+TASK_ALLOWED_KEYS = frozenset({"finished_command", "asked_field", "asked_value"})
 TASKS_EXPECTED = (
-    "expected a table with finished_command and plan_command (and optional surplus_command) "
-    "as lists of text, and owner_field and order_field as text"
+    "expected a table with finished_command as a list of text, and optional "
+    "asked_field and asked_value as text (asked_field and asked_value together)"
 )
-STALLED_UNREAD = "Stalled tasks could not be read."
+UNREADABLE_TASKS = "unavailable"
+MD_ESCAPED = frozenset("\\*_[]()`~#|!")
+_REF_PREFIX = r"(?:[ \t]*(?:>[ \t]*|(?:[-*+]|[0-9]{1,9}[.)])[ \t]+))* {0,3}"
+REF_DEF_HEAD = re.compile(rf"^{_REF_PREFIX}\[((?:\\.|[^\[\]\\])+)\]:[ \t]*(.*)$")
+REF_DEF_OPEN = re.compile(rf"^{_REF_PREFIX}\[(.*)$")
+REF_DEF_CLOSE = re.compile(r"^((?:\\.|[^\[\]\\])*)\]:[ \t]*(.*)$")
+FENCE_HEAD = re.compile(r"^( {0,3})(`{3,}|~{3,})(.*)$")
+BARE_URL = re.compile(
+    r"(?i)(?:(?:https?|ftp|file)\\?:(?:\\?/){2}[^\s<>()\"'\]]+"
+    r"|(?<![a-z0-9:/\\])(?:\\?/){2}[a-z0-9](?:[a-z0-9-]|\\?\.)*\\?\.[a-z]{2,}(?:[\\/?#:][^\s<>()\"'\]]*)?"
+    r"|(?<![a-z0-9])(?:mailto|tg|tel|javascript|data)\\?:[^\s<>()\"'\]]+"
+    r"|(?<![a-z0-9])www\\?\.[a-z0-9](?:[a-z0-9-]|\\?\.)*[^\s<>()\"'\]]*)"
+)
+TRAILING_URL_PUNCT = ".,;:!?"
+UNATTRIBUTED = "unattributed"
+MISSING_REASON_MESSAGE_LIMIT = "the job result exceeded the message limit"
+MISSING_REASON_FAILED = "the latest run failed"
+MISSING_REASON_NONE = "no successful run since the last digest"
+MISSING_REASON_EMPTY = "the job result is empty"
+MISSING_REASON_UNREADABLE = "the job result could not be read"
+BILLION_CUTOFF = 999_950_000
+MILLION_CUTOFF = 999_950
+THOUSAND_CUTOFF = 1_000
+SMALL_COST = 0.01
+MIN_TRUNCATE_BUDGET = 2
+MIN_ENTITY_BACKUP = 5
 
 
 @dataclass(frozen=True)
 class TaskSettings:
     finished: tuple[str, ...]
-    plan: tuple[str, ...]
-    owner: str
-    order: str
-    surplus: tuple[str, ...] | None = None
+    asked_field: str | None = None
+    asked_value: str | None = None
+    ignored_keys: tuple[str, ...] = ()
 
 
 def task_settings(data: object) -> TaskSettings:
-    required = {"finished_command", "plan_command", "owner_field", "order_field"}
-    allowed = required | {"surplus_command"}
-    table = data if isinstance(data, dict) else {}
-    extra, missing = sorted(table.keys() - allowed), sorted(required - table.keys())
+    if not isinstance(data, dict):
+        raise TypeError(TASKS_EXPECTED)
+    ignored = tuple(key for key in TASK_OLD_KEYS if key in data)
+    active = {key: value for key, value in data.items() if key not in TASK_OLD_KEYS}
+    extra = sorted(active.keys() - TASK_ALLOWED_KEYS)
+    missing = sorted({"finished_command"} - active.keys())
     if extra or missing:
         raise ValueError(f"{TASKS_EXPECTED}; unexpected {extra}, missing {missing}")
+    has_field = "asked_field" in active
+    has_value = "asked_value" in active
+    if has_field != has_value:
+        raise ValueError(f"{TASKS_EXPECTED}; asked_field and asked_value must be set together")
+    asked_field = required_string(active, "asked_field") if has_field else None
+    asked_value = required_string(active, "asked_value") if has_value else None
     return TaskSettings(
-        task_list.argv(table["finished_command"], TASKS_EXPECTED),
-        task_list.argv(table["plan_command"], TASKS_EXPECTED),
-        required_string(table, "owner_field"),
-        required_string(table, "order_field"),
-        task_list.argv(table["surplus_command"], TASKS_EXPECTED)
-        if "surplus_command" in table
-        else None,
+        task_list.argv(active["finished_command"], TASKS_EXPECTED),
+        asked_field=asked_field,
+        asked_value=asked_value,
+        ignored_keys=ignored,
     )
 
 
@@ -91,36 +94,60 @@ def task_settings(data: object) -> TaskSettings:
 class DigestSettings:
     room: str
     at: time
-    next: tuple[tuple[str, Path], ...] = ()
-    rate_limit_sessions: tuple[str, ...] = ()
+    markdown: bool = False
+    text_job: str | None = None
     tasks: TaskSettings | None = None
     ignored_keys: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
-class TaskBoard:
-    finished: Sequence[str]
-    open: Sequence[str] | None
+class TaskCounts:
+    done: int
+    asked: int | None = None
     batch: str | None = None
-    surplus: Sequence[str] = ()
+    readable: bool = True
+
+
+@dataclass(frozen=True)
+class MergedRepos:
+    total: int
+    repos: tuple[tuple[str, int], ...]
+    readable: bool = True
+    incomplete: bool = False
+    through: int | None = None
+
+
+@dataclass(frozen=True)
+class JobText:
+    text: str | None = None
+    problem: str | None = None
+
+
+@dataclass(frozen=True)
+class GroupUsage:
+    group: str
+    tokens: int
+    cost: float | None
+    cost_partial: bool = False
+
+
+@dataclass(frozen=True)
+class UsageSummary:
+    status: str
+    day: str | None = None
+    incomplete: bool = False
+    total_tokens: int = 0
+    total_cost: float | None = None
+    cost_partial: bool = False
+    groups: tuple[GroupUsage, ...] = ()
 
 
 @dataclass(frozen=True)
 class Sources:
-    notes: Mapping[str, str | None] = field(default_factory=dict)
-    updates: Mapping[str, Entry] = field(default_factory=dict)
-    maintainer_label: str | None = None
-    merges: Mapping[str, reviewed_merges.Repository] = field(default_factory=dict)
-    tasks: TaskBoard | None = None
-    rate_limited: tuple[str, ...] = ()
-    standing: Sequence[stale_pulls.Standing] | None = ()
-    stalled: Sequence[Overdue] | None = ()
-    recovery_notices: tuple[str, ...] = ()
-    recovery_seen: tuple[str, ...] = ()
-    attached_notices: tuple[str, ...] = ()
-    attached_seen: tuple[str, ...] = ()
-    waiting: Mapping[str, Any] | None = None
-    outage: str | None = None
+    tasks: TaskCounts | None = None
+    merges: MergedRepos | None = None
+    job_text: JobText | None = None
+    usage: UsageSummary | None = None
 
 
 @dataclass(frozen=True)
@@ -132,6 +159,9 @@ class Pending:
     task_batch: str | None = None
     follow_up: str | None = None
     key_suffix: str = ""
+    markdown: bool = False
+    drafted_at: int | None = None
+    merges_at: int | None = None
 
 
 @dataclass(frozen=True)
@@ -139,59 +169,63 @@ class Progress:
     sent: str | None
     seen: Mapping[str, Sequence[str]]
     pending: Pending | None = None
+    last_at: int | None = None
+    merges_at: int | None = None
 
 
-def located(value: object) -> bool:
-    return isinstance(value, str) and value.startswith(("/", "~/"))
+@dataclass
+class _GroupBucket:
+    tokens: int = 0
+    costs: list[float] | None = None
+    cost_partial: bool = False
 
 
-def load_settings(path: Path, home: Path) -> DigestSettings | None:
+def load_settings(path: Path) -> DigestSettings | None:
     try:
         text = path.read_text(encoding="utf-8")
     except FileNotFoundError:
         return None
     data = tomllib.loads(text)
     room, at = data.get("room"), data.get("at")
-    following = data.get("next", {})
-    rate_limit_sessions = data.get("rate_limit_sessions", [])
+    markdown = data.get("markdown", False)
+    text_job = data.get("text_job")
     lists = data.get("tasks")
-    ignored = tuple(key for key in ("backlog", "watch") if key in data)
+    ignored = tuple(key for key in TOP_LEVEL_OLD_KEYS if key in data)
     try:
         when = datetime.strptime(at, "%H:%M").time() if isinstance(at, str) else None
     except ValueError:
         when = None
+    unknown = data.keys() - TOP_LEVEL_KEYS - set(TOP_LEVEL_OLD_KEYS)
     if (
-        data.keys() - {"room", "at", "backlog", "watch", "next", "rate_limit_sessions", "tasks"}
+        unknown
         or not isinstance(room, str)
         or not valid_name(room)
         or when is None
-        or not isinstance(rate_limit_sessions, list)
-        or not all(isinstance(name, str) and valid_name(name) for name in rate_limit_sessions)
-        or len(rate_limit_sessions) > RATE_LIMIT_SESSIONS
-        or len(set(rate_limit_sessions)) != len(rate_limit_sessions)
-        or not isinstance(following, dict)
-        or not all(valid_name(name) and located(file) for name, file in following.items())
+        or type(markdown) is not bool
     ):
         raise ValueError(
-            f"{path}: expected room, at as HH:MM, "
-            "next as a table of files, rate_limit_sessions as a list of up to 50 "
-            "distinct names, and tasks as a table"
+            f"{path}: expected room, at as HH:MM, optional markdown as true/false, "
+            "optional text_job as a job name, and optional tasks as a table"
         )
+    if text_job is not None:
+        if not isinstance(text_job, str):
+            raise ValueError(f"{path}: text_job: expected a job name")
+        try:
+            validate_job_name(text_job)
+        except ValueError as exc:
+            raise ValueError(f"{path}: text_job: {exc}") from exc
     try:
         tasks = None if lists is None else task_settings(lists)
-    except ValueError as exc:
+    except (ValueError, TypeError) as exc:
         raise ValueError(f"{path}: tasks: {exc}") from exc
-
-    def place(value: str) -> Path:
-        return home / value[2:] if value.startswith("~/") else Path(value)
-
+    all_ignored = (*ignored, *(tasks.ignored_keys if tasks is not None else ()))
     return DigestSettings(
-        room,
-        when,
-        tuple((name, place(file)) for name, file in following.items()),
-        tuple(rate_limit_sessions),
-        tasks,
-        ignored,
+        room=room,
+        at=when,
+        markdown=markdown,
+        text_job=text_job,
+        tasks=tasks,
+        ignored_keys=all_ignored,
     )
 
 
@@ -202,6 +236,10 @@ def names_by_directory(value: object) -> bool:
         and all(isinstance(name, str) for name in names)
         for directory, names in value.items()
     )
+
+
+def valid_epoch(value: object) -> bool:
+    return type(value) is int and value >= 0
 
 
 def pending_from(value: object) -> Pending | None:
@@ -215,7 +253,7 @@ def pending_from(value: object) -> Pending | None:
     ):
         raise ValueError("invalid pending digest")
     batch = value.get("task_batch")
-    if batch is not None and not (isinstance(batch, str) and re.fullmatch(r"[0-9a-f]{64}", batch)):
+    if batch is not None and not (isinstance(batch, str) and task_list.DIGEST.fullmatch(batch)):
         raise ValueError("invalid pending task batch")
     follow_up = value.get("follow_up")
     if follow_up is not None and not isinstance(follow_up, str):
@@ -223,8 +261,26 @@ def pending_from(value: object) -> Pending | None:
     key_suffix = value.get("key_suffix", "")
     if not isinstance(key_suffix, str):
         raise TypeError("invalid pending key suffix")
+    markdown = value.get("markdown", False)
+    if type(markdown) is not bool:
+        raise TypeError("invalid pending markdown flag")
+    drafted_at = value.get("drafted_at")
+    if drafted_at is not None and not valid_epoch(drafted_at):
+        raise ValueError("invalid pending drafted_at")
+    merges_at = value.get("merges_at")
+    if merges_at is not None and not valid_epoch(merges_at):
+        raise ValueError("invalid pending merges_at")
     return Pending(
-        value["date"], value["room"], value["text"], value["seen"], batch, follow_up, key_suffix
+        value["date"],
+        value["room"],
+        value["text"],
+        value["seen"],
+        batch,
+        follow_up,
+        key_suffix,
+        markdown,
+        drafted_at,
+        merges_at,
     )
 
 
@@ -236,9 +292,16 @@ def load_progress(path: Path) -> Progress | None:
     try:
         data = json.loads(text)
         sent, seen = data["sent"], data["seen"]
-        if not (sent is None or isinstance(sent, str)) or not names_by_directory(seen):
+        last_at = data.get("last_at")
+        merges_at = data.get("merges_at")
+        if (
+            not (sent is None or isinstance(sent, str))
+            or not names_by_directory(seen)
+            or (last_at is not None and not valid_epoch(last_at))
+            or (merges_at is not None and not valid_epoch(merges_at))
+        ):
             raise ValueError("invalid digest state")
-        return Progress(sent, seen, pending_from(data.get("pending")))
+        return Progress(sent, seen, pending_from(data.get("pending")), last_at, merges_at)
     except (ValueError, KeyError, TypeError) as exc:
         raise ValueError(
             f"{path}: unreadable digest state; nothing sent and the file left alone"
@@ -248,6 +311,10 @@ def load_progress(path: Path) -> Progress | None:
 def save_progress(path: Path, progress: Progress) -> None:
     temporary = path.with_suffix(".tmp")
     data = asdict(progress)
+    if progress.last_at is None:
+        del data["last_at"]
+    if progress.merges_at is None:
+        del data["merges_at"]
     if progress.pending:
         if progress.pending.task_batch is None:
             del data["pending"]["task_batch"]
@@ -255,6 +322,12 @@ def save_progress(path: Path, progress: Progress) -> None:
             del data["pending"]["follow_up"]
         if not progress.pending.key_suffix:
             del data["pending"]["key_suffix"]
+        if not progress.pending.markdown:
+            del data["pending"]["markdown"]
+        if progress.pending.drafted_at is None:
+            del data["pending"]["drafted_at"]
+        if progress.pending.merges_at is None:
+            del data["pending"]["merges_at"]
     temporary.write_text(json.dumps(data) + "\n")
     temporary.replace(path)
 
@@ -263,455 +336,721 @@ def due(settings: DigestSettings, progress: Progress, now: datetime) -> bool:
     return now.time() >= settings.at and progress.sent != f"{now:%Y-%m-%d}"
 
 
-def read(path: Path) -> str | None:
-    try:
-        return path.read_text(encoding="utf-8")
-    except (OSError, UnicodeDecodeError):
-        return None
+def digest_since(progress: Progress | None, now: datetime) -> int:
+    if progress is not None and progress.last_at is not None:
+        return progress.last_at
+    return int(now.timestamp()) - DAY_SECONDS
 
 
-def closes(mark: re.Match[str], fence: str) -> bool:
-    return mark[1][0] == fence[0] and len(mark[1]) >= len(fence) and not mark[2].strip()
+def strip_urls(text: str, replacement: str) -> str:
+    def replace_match(match: re.Match[str]) -> str:
+        raw = match[0]
+        trimmed = raw.rstrip(TRAILING_URL_PUNCT)
+        suffix = raw[len(trimmed) :]
+        if match.start() > 0 and text[match.start() - 1] == "_" and trimmed.endswith("_"):
+            trimmed = trimmed.rstrip("_")
+            suffix = raw[len(trimmed) :]
+        return replacement + suffix
+
+    return BARE_URL.sub(replace_match, text)
 
 
-def section(text: str, heading: str) -> list[str] | None:
-    body: list[str] | None = None
-    fence: str | None = None
-    for line in text.splitlines():
-        mark = FENCE.match(line)
-        if mark and (fence is None or closes(mark, fence)):
-            fence = mark[1] if fence is None else None
+def _normalize_label(raw: str) -> str:
+    return " ".join(raw.lower().split())
+
+
+def _has_unescaped_bracket(text: str) -> bool:
+    i = 0
+    while i < len(text):
+        ch = text[i]
+        if ch == "\\" and i + 1 < len(text):
+            i += 2
             continue
-        found = None if fence else HEADING.match(line)
-        if found and body is not None:
-            break
-        if found and (found[1], found[2]) == ("##", heading):
-            body = []
-        elif body is not None and line.strip():
-            body.append(line.strip())
-    return body
+        if ch in ("[", "]"):
+            return True
+        i += 1
+    return False
 
 
-def cut(text: str, room: int) -> str:
-    return text if len(text) <= room else text[: room - 1] + "…"
-
-
-def next_steps(notes: str | None, room: int) -> str:
-    if notes is None:
-        return "the notes could not be read"
-    return cut("\n".join(section(notes, "Next") or []), room) or "nothing written yet"
-
-
-def part(heading: str, lines: Sequence[str], room: int, more: str) -> tuple[list[str], int]:
-    left, kept = room - len(heading) - 1 - MORE, 0
-    for line in lines:
-        left -= len(line) + 1
-        if left < 0:
-            break
-        kept += 1
-    rest = [more.format(count=len(lines) - kept)] if kept < len(lines) else []
-    return [*([heading] if heading else []), *lines[:kept], *rest], kept
-
-
-def age(since: str | None, now: datetime) -> str:
-    if since is None:
-        return "age unknown"
-    passed = max(now.astimezone() - datetime.fromisoformat(since), timedelta())
-    hours = int(passed / timedelta(hours=1))
-    if hours < 1:
-        return "under 1 hour"
-    days = hours // DAY_HOURS
-    return counted(days, "day") if days else counted(hours, "hour")
-
-
-def waiting_line(item: Mapping[str, Any], now: datetime) -> str:
-    start = f"- {age(item['since'], now)}: {item['key']}"
-    link = item["url"]
-    end = f" {link}" if link and len(link) <= LINKED else ""
-    reason = f" ({item['reason']})" if item["kind"] == "pull" and item.get("reason") else ""
-    room = max(LINE - len(start) - len(reason) - len(end) - 1, SHORTEST_TITLE)
-    title = cut(item["title"].replace("`", ""), room)
-    return cut(f"{start} {title}{reason}{end}", LINE)
-
-
-def snoozed_line(snoozed: Sequence[Mapping[str, Any]]) -> str | None:
-    if not snoozed:
+def _match_ref_def(lines: list[str], start: int) -> tuple[str, str, int] | None:
+    match = REF_DEF_HEAD.match(lines[start])
+    if match is not None:
+        return _normalize_label(match[1]), match[2].strip(), start + 1
+    opened = REF_DEF_OPEN.match(lines[start])
+    if opened is None or _has_unescaped_bracket(opened[1]):
         return None
-    keys = ", ".join(item["key"] for item in snoozed)
-    return cut(f"{len(snoozed)} snoozed: {keys}", LINE)
+    parts = [opened[1]]
+    size = len(opened[1])
+    i = start + 1
+    while i < len(lines) and size <= MAX_REF_LEN:
+        line = lines[i]
+        if not line.strip():
+            return None
+        closed = REF_DEF_CLOSE.match(line)
+        if closed is not None:
+            parts.append(closed[1])
+            label = _normalize_label(" ".join(parts))
+            return (label, closed[2].strip(), i + 1) if label else None
+        if _has_unescaped_bracket(line):
+            return None
+        parts.append(line)
+        size += len(line) + 1
+        i += 1
+    return None
 
 
-def bots_line(bots: Sequence[Mapping[str, Any]]) -> str | None:
-    if not bots:
-        return None
-    counts: dict[str, int] = {}
-    for item in bots:
-        counts[item["bot"]] = counts.get(item["bot"], 0) + 1
-    if len(counts) == 1:
-        ((login, _),) = counts.items()
-        text = f"{counted(len(bots), 'update')} by {login}"
-    else:
-        named = ", ".join(
-            f"{count} by {login}"
-            for login, count in sorted(counts.items(), key=lambda row: (-row[1], row[0]))
-        )
-        text = f"{counted(len(bots), 'update')}: {named}"
-    links: list[str] = []
-    used = len(text) + 2
-    for item in bots:
-        link = item.get("url")
-        if not (isinstance(link, str) and link and len(link) <= LINKED):
+def _is_dest_only(rest: str) -> bool:
+    if not rest:
+        return False
+    if rest.startswith("<"):
+        i = 1
+        while i < len(rest):
+            if rest[i] == "\\":
+                i += 2
+                continue
+            if rest[i] == ">":
+                return not rest[i + 1 :].strip()
+            i += 1
+        return False
+    return not any(ch.isspace() for ch in rest)
+
+
+def _strip_ref_defs(text: str) -> tuple[str, set[str]]:
+    lines = text.split("\n")
+    kept: list[str] = []
+    labels: set[str] = set()
+    i = 0
+    while i < len(lines):
+        found = _match_ref_def(lines, i)
+        if found is None:
+            kept.append(lines[i])
+            i += 1
             continue
-        gap = 0 if not links else 1
-        if used + gap + len(link) > LINE:
+        label, rest, next_i = found
+        if rest:
+            dest = rest
+            i = next_i
+        elif next_i < len(lines) and lines[next_i].strip():
+            dest = lines[next_i].strip()
+            i = next_i + 1
+        else:
+            kept.append(lines[i])
+            i += 1
             continue
-        links.append(link)
-        used += gap + len(link)
-    return cut(f"{text}: {' '.join(links)}" if links else text, LINE)
+        labels.add(label)
+        if (
+            _is_dest_only(dest)
+            and i < len(lines)
+            and lines[i].lstrip(" ").startswith(('"', "'", "("))
+        ):
+            i += 1
+    return "\n".join(kept), labels
 
 
-def waiting_part(listing: Mapping[str, Any], now: datetime, room: int) -> list[str]:
-    items, problems = listing["items"], listing["problems"]
-    by_bots = [item for item in items if item.get("bot")]
-    plain = [item for item in items if not item.get("bot")]
-    note = snoozed_line(listing.get("snoozed", ()))
-    summary = bots_line(by_bots)
-    if listing["complete"] and not items:
-        return [NOTHING_WAITING, note] if note else [NOTHING_WAITING]
-    head = [WAITING_HEADING, *(cut(f"This may not be the whole list: {p}", LINE) for p in problems)]
-    lines = [waiting_line(item, now) for item in plain]
-    budget = room - (len(note) + 1 if note else 0) - (len(summary) + 1 if summary else 0)
-    shown = part("\n".join(head), lines, budget, "and {count} more waiting")[0]
-    return [*shown, *([summary] if summary else []), *([note] if note else [])]
+def _flush_plain_parens(stack: list[tuple[int, bool]], matches: dict[int, int]) -> None:
+    for open_idx, special in stack:
+        if not special:
+            matches[open_idx] = -1
+    stack.clear()
 
 
-def unlisted_updates(
-    listing: Mapping[str, Entry], waiting: Mapping[str, Any] | None
-) -> Mapping[str, Entry]:
-    if waiting is None:
-        return listing
-    shown = {item["key"].lower() for item in (*waiting["items"], *waiting.get("snoozed", ()))}
-
-    def others(slug: str, entry: Entry) -> Entry:
-        if entry.waiting is None:
-            return entry
-        left = tuple(u for u in entry.waiting if f"{slug}#{u.number}".lower() not in shown)
-        return replace(entry, waiting=left)
-
-    return {slug: others(slug, entry) for slug, entry in listing.items()}
-
-
-def done_part(titles: Sequence[str], room: int = DONE_ROOM) -> list[str]:
-    if not titles:
-        return ["No task was closed since the last digest."]
-    return part(
-        "Tasks closed since the last digest:",
-        [f"- {cut(name, LINE)}" for name in titles],
-        room,
-        "and {count} more",
-    )[0]
-
-
-def surplus_part(titles: Sequence[str], room: int = SURPLUS_ROOM) -> list[str]:
-    if not titles:
-        return []
-    return part(
-        "Tasks started because of a surplus:",
-        [f"- {cut(name, LINE)}" for name in titles],
-        room,
-        "and {count} more",
-    )[0]
+def _precompute_plain_parens(text: str) -> dict[int, int]:
+    matches: dict[int, int] = {}
+    stack: list[tuple[int, bool]] = []
+    n = len(text)
+    i = 0
+    while i < n:
+        ch = text[i]
+        if ch == "\\" and i + 1 < n:
+            i += 2
+            continue
+        if ch == "\n" and i + 1 < n and text[i + 1] == "\n":
+            _flush_plain_parens(stack, matches)
+            i += 2
+            continue
+        if ch == "(":
+            stack.append((i, False))
+        elif ch == ")" and stack:
+            open_idx, special = stack.pop()
+            if not special:
+                matches[open_idx] = i if i - open_idx < MAX_DEST_LEN else -1
+            if stack and special:
+                stack[-1] = (stack[-1][0], True)
+        elif ch in ("<", '"', "'") and stack:
+            stack[-1] = (stack[-1][0], True)
+        i += 1
+    _flush_plain_parens(stack, matches)
+    return matches
 
 
-def plan_part(items: Sequence[str], room: int = OPEN_ROOM) -> list[str]:
-    if not items:
-        return ["Nothing is open in the plan."]
-    lines = [cut(item, LINE) for item in items]
-    return part("The plan, in order:", lines, room, "and {count} more open items")[0]
+def _find_ref_close(text: str, start: int, limit: int) -> int:
+    n = len(text)
+    i = start
+    while i < limit:
+        ch = text[i]
+        if ch == "\\" and i + 1 < limit:
+            i += 2
+            continue
+        if ch == "\n" and i + 1 < n and text[i + 1] == "\n":
+            return -1
+        if ch == "[":
+            return -1
+        if ch == "]":
+            return i
+        i += 1
+    return -1
 
 
-def next_part(notes: Mapping[str, str | None], budget: int = NEXT_ROOM) -> list[str]:
-    if not notes:
-        return []
-    heading = "Next:"
-    room = budget - len(heading) - 1 - MORE
-    shown = list(notes.items())[: max(room // SHORTEST_NEXT, 0)]
-    each = min(NEXT, room // len(shown) - 1) if shown else 0
-    more = [f"and {len(notes) - len(shown)} more"] if len(notes) > len(shown) else []
-    lines = (f"{name}: {next_steps(text, each - len(name) - 2)}" for name, text in shown)
-    return [heading, *lines, *more]
-
-
-def update_words(item: Leftover) -> str:
-    why = WHY.get(item.reason, item.reason)
-    return f"#{item.number} ({why}{', partly read' if item.incomplete else ''})"
-
-
-def repository_line(slug: str, read: Entry, now: datetime) -> str | None:
-    name = cut(slug.partition("/")[2] or slug, UPDATE_NAME)
-    age = int(now.timestamp()) - read.at
-    if read.waiting is None:
-        return f"{name}: could not be read"
-    if not read.waiting and not read.cut:
+def _match_dest_end(text: str, open_paren: int, budget: list[int]) -> int | None:
+    if budget[0] <= 0:
         return None
-    notes = [
-        *([MORE_OPEN] if read.cut else []),
-        *([f"read {age // 3600}h ago"] if age >= UPDATES_OLD else []),
-    ]
-    count = len(read.waiting)
-    for shown in range(min(UPDATES_SHOWN, count), -1, -1):
-        named = [update_words(item) for item in read.waiting[:shown]]
-        rest = [f"and {count - shown} more"] if shown and count > shown else []
-        bare = [f"{count} waiting"] if not shown and count else []
-        line = f"{name}: {', '.join([*named, *rest, *bare, *notes])}"
-        if len(line) <= UPDATE_LINE:
-            break
-    return line
+    n = len(text)
+    end_limit = min(n, open_paren + MAX_DEST_LEN)
+    i = open_paren + 1
+    depth = 1
+    in_angle = False
+    quote: str | None = None
+    while i < end_limit and budget[0] > 0:
+        budget[0] -= 1
+        ch = text[i]
+        if ch == "\\" and i + 1 < end_limit:
+            i += 2
+            continue
+        if quote is not None:
+            quote = None if ch == quote else quote
+        elif in_angle:
+            if ch == "\n":
+                return None
+            in_angle = ch != ">"
+        elif ch == "<" and text[open_paren + 1 : i].strip() == "":
+            in_angle = True
+        elif ch in ('"', "'") and depth == 1 and i > open_paren + 1 and text[i - 1].isspace():
+            quote = ch
+        elif ch in ("(", ")"):
+            depth += 1 if ch == "(" else -1
+            if depth == 0:
+                return i
+        elif ch == "\n" and i + 1 < n and text[i + 1] == "\n":
+            return None
+        i += 1
+    return None
 
 
-def updates_part(
-    listing: Mapping[str, Entry], now: datetime, room: int = UPDATES_ROOM
-) -> list[str]:
-    found = (repository_line(slug, read, now) for slug, read in sorted(listing.items()))
-    lines = [cut(line, UPDATE_LINE) for line in found if line is not None]
-    if not lines:
-        return []
-    heading = "Dependency updates waiting for you:"
-    return part(heading, lines, room, "and {count} more repositories")[0]
+@dataclass
+class _LinkScan:
+    text: str
+    out: list[str]
+    ref_labels: set[str]
+    budget: list[int]
+    paren_matches: dict[int, int]
 
 
-def standing_line(row: stale_pulls.Standing, now: datetime) -> str:
-    age = int(now.timestamp()) - row.read_at
-    name = cut(row.repo.partition("/")[2] or row.repo, UPDATE_NAME)
-    words = [
-        counted(row.days, "day"),
-        row.agent or "no agent",
-        *([f"read {age // 3600}h ago"] if age >= UPDATES_OLD else []),
-        *([] if row.reason is None else [f"parked: {row.reason}"]),
-    ]
-    return cut(f"{name}#{row.number}: {', '.join(words)}", UPDATE_LINE)
+def _try_consume_link(scan: _LinkScan, pos: int, frame: tuple[int, int]) -> int | None:
+    text, out = scan.text, scan.out
+    n = len(text)
+    start, content_start = frame
+    if pos + 1 < n and text[pos + 1] == "(":
+        open_paren = pos + 1
+        cached = scan.paren_matches.get(open_paren)
+        if cached is None:
+            end = _match_dest_end(text, open_paren, scan.budget)
+        else:
+            end = cached if cached >= 0 else None
+        if end is not None:
+            out[start] = ""
+            return end + 1
+    if pos + 1 < n and text[pos + 1] == "[":
+        ref_end = _find_ref_close(text, pos + 2, min(n, pos + 2 + MAX_REF_LEN))
+        if ref_end != -1:
+            out[start] = ""
+            return ref_end + 1
+    if scan.ref_labels and pos - content_start <= MAX_REF_LEN:
+        label = _normalize_label(text[content_start:pos])
+        if label and label in scan.ref_labels:
+            out[start] = ""
+            return pos + 1
+    return None
 
 
-def standing_lines(
-    rows: Sequence[stale_pulls.Standing] | None, now: datetime, room: int
-) -> list[str]:
-    if rows is None:
-        return [STALE_UNREAD]
-    if not rows:
-        return []
-    lines = [standing_line(row, now) for row in rows]
-    kept = part("", lines, room, "")[1]
-    left = [row.reason is None for row in rows[kept:]]
-    counts = [
-        *([f"{left.count(True)} more"] if left.count(True) else []),
-        *([f"{left.count(False)} more parked"] if left.count(False) else []),
-    ]
-    rest = [f"and {', '.join(counts)}"] if counts else []
-    return [*lines[:kept], *rest]
-
-
-def task_overflow(count: int) -> str:
-    return f"and {count} more {'task' if count == 1 else 'tasks'}"
-
-
-def stalled_lines(rows: Sequence[Overdue] | None, room: int) -> list[str]:
-    if rows is None:
-        return [STALLED_UNREAD]
-    shown: list[str] = []
-    for index, row in enumerate(rows):
-        line = f"{row.key}: {row.owner}, {counted(row.days, 'day')}"
-        remaining = len(rows) - index - 1
-        cost = len(line) + 1
-        if cost + (len(task_overflow(remaining)) + 1 if remaining else 0) > room:
-            return [*shown, task_overflow(remaining + 1)]
-        shown.append(line)
-        room -= cost
-    return shown
-
-
-OUTAGE_ROOM = 400
-
-
-def progress_part(sources: Sources, now: datetime, scale: float = 1.0) -> list[str]:
-    pulls, tasks = sources.standing, sources.stalled
-    pull_part = pulls is None or bool(pulls)
-    task_part = tasks is None or bool(tasks)
-    mixed = pull_part and task_part
-    heading = [PROGRESS_HEADING] if mixed or pulls or tasks else []
-    heading_cost = len(PROGRESS_HEADING) if heading else 0
-    pull_room = int(((STANDING_SHARE if mixed else STALE_ROOM) - heading_cost) * scale)
-    task_room = int((STALE_ROOM - (STANDING_SHARE if mixed else heading_cost)) * scale)
-    return [*heading, *standing_lines(pulls, now, pull_room), *stalled_lines(tasks, task_room)]
-
-
-def merges_part(
-    sources: Sources, reported: Sequence[str], room: int = MERGES_ROOM
-) -> tuple[list[str], list[str], list[str], int]:
-    if sources.maintainer_label is None:
-        return [], list(reported), [], 0
-    done = set(reported)
-    kept = []
-    groups: dict[tuple[str, bool], list[reviewed_merges.Item]] = {}
-    for repo, record in sorted(sources.merges.items()):
-        for item in sorted(record.waiting, key=lambda i: (i.day, i.number)):
-            if (ref := item.ref(repo)) in done:
-                kept.append(ref)
-            else:
-                groups.setdefault(
-                    (repo, item.unreadable or record.label != sources.maintainer_label), []
-                ).append(item)
-    if not groups:
-        return [], kept, [], 0
-    heading = f"Merged without review by {sources.maintainer_label} after an independent review"
-    lines, shown = [heading], []
-    left = room - len(heading) - MORE - 1
-    for (repo, unreadable), items in sorted(
-        groups.items(), key=lambda pair: (pair[1][0].day, pair[0])
-    ):
-        name = cut(repo.partition("/")[2], 100)
-        prefix = f"{name}: " + ("no readable summary on " if unreadable else "")
-        index = 0
-        while index < len(items):
-            line = prefix
-            named: list[str] = []
-            while index < len(items):
-                fragment = (", " if named else "") + f"#{items[index].number}"
-                if len(line) + len(fragment) > min(LINE, left):
-                    break
-                line += fragment
-                named.append(items[index].ref(repo))
-                index += 1
-            if not named:
-                break
-            lines.append(line)
-            shown.extend(named)
-            left -= len(line) + 1
-    remaining = sum(map(len, groups.values())) - len(shown)
-    if remaining:
-        lines.append(f"{remaining} more follow in the next digest.")
-    return lines, kept, shown, remaining
-
-
-def compose(parts: Sequence[Sequence[str]], now: datetime) -> str:
-    title = [f"Slime Mold, {now:%A %Y-%m-%d}"]
-    return "\n\n".join("\n".join(part) for part in (title, *parts) if part)
-
-
-def recovery_part(notices: Sequence[str], room: int) -> str:
-    for count in range(min(2, len(notices)), -1, -1):
-        more = len(notices) - count
-        lines = [
-            *notices[:count],
-            *([f"{more} more direct-message wake problems (see clock log)."] if more else []),
-        ]
-        if lines and len(section := "\n".join(lines)) <= room:
-            return "\n\n" + section
-    return ""
-
-
-def attached_part(notices: Sequence[str], room: int) -> str:
-    if not notices or room <= 0:
-        return ""
-    for count in range(min(3, len(notices)), -1, -1):
-        more = len(notices) - count
-        noun = "notice" if more == 1 else "notices"
-        lines = [
-            *notices[:count],
-            *([f"{more} more idle side-session {noun} (see clock log)."] if more else []),
-        ]
-        if lines and len(section := "\n".join(lines)) <= room:
-            return "\n\n" + section
-    return ""
-
-
-def rate_limit_part(rate_limited: Sequence[str], room: int) -> str:
-    notices = [f"{name}: Last Claude turn was rate-limited" for name in rate_limited]
-    for count in range(len(notices), 0, -1):
-        more = len(notices) - count
-        lines = [
-            *notices[:count],
-            *([f"and {more} more last turns were rate-limited"] if more else []),
-        ]
-        if lines and len(body := "\n".join(lines)) <= room:
-            return "\n\n" + body
-    return ""
-
-
-def fitted_messages(
-    sources: Sources,
-    merges: list[str],
-    now: datetime,
-) -> tuple[list[str], list[list[str]], str]:
-    updates = unlisted_updates(sources.updates, sources.waiting)
-
-    def build(scale: float) -> list[list[str]]:
-        def share(room: int) -> int:
-            return int(room * scale)
-
-        standing = progress_part(sources, now, scale)
-        given = STALE_ROOM // 2 if standing else 0
-        surplus_given = SURPLUS_ROOM // 2 if sources.tasks and sources.tasks.surplus else 0
-        room = share(OPEN_ROOM - (200 if merges else 0) - given - surplus_given)
-        board: list[list[str]] = []
-        if tasks := sources.tasks:
-            board.append(list(tasks.finished))
-            if tasks.surplus:
-                board.append(surplus_part(tasks.surplus, share(SURPLUS_ROOM)))
-            if tasks.open is not None:
-                board.append(plan_part(tasks.open, room))
-        attached_reserve = (
-            min(ATTACHED_ROOM, len("\n".join(sources.attached_notices[:2])) + 2)
-            if sources.attached_notices
-            else 0
-        )
-        following = next_part(
-            sources.notes,
-            share(
-                max(
-                    0,
-                    NEXT_ROOM
-                    - (250 if merges else 0)
-                    - given
-                    - surplus_given
-                    - (RECOVERY_ROOM if sources.recovery_notices else 0)
-                    - attached_reserve,
-                )
-            ),
-        )
-        return [
-            [] if sources.outage is None else [cut(sources.outage, OUTAGE_ROOM)],
-            *board,
-            following,
-            updates_part(updates, now, share(UPDATES_ROOM)),
-            standing,
-            merges,
-        ]
-
-    if sources.waiting is None:
-        parts = build(1.0)
-        composed = compose(parts, now)
-        room = min(RECOVERY_ROOM, MESSAGE_LIMIT - len(composed) - 2)
-        return [], parts, recovery_part(sources.recovery_notices, room)
-
-    recovery = recovery_part(sources.recovery_notices, RECOVERY_ROOM)
-
-    def whole(lead: list[str], parts: Sequence[list[str]]) -> str:
-        return compose([lead, *parts], now) + recovery
-
-    waiting_budget = MESSAGE_LIMIT - len(compose([], now)) - 2
-    lead = waiting_part(sources.waiting, now, waiting_budget)
-    for scale in (1.0, 0.8, 0.6):
-        built = build(scale)
-        if len(whole(lead, built)) <= MESSAGE_LIMIT:
-            return [], [lead, *built], recovery
-
-    smallest = build(SCALES[-1])
-    report_fitting = (
-        built
-        for built in map(build, SCALES)
-        if len(compose(built, now) + recovery) <= MESSAGE_LIMIT
+def _strip_balanced_links(text: str, ref_labels: set[str]) -> tuple[str, bool]:
+    scan = _LinkScan(
+        text=text,
+        out=[],
+        ref_labels=ref_labels,
+        budget=[MAX_DEST_STEPS],
+        paren_matches=_precompute_plain_parens(text),
     )
-    return [compose([lead], now)], next(report_fitting, smallest), recovery
+    out = scan.out
+    stack: list[tuple[int, int]] = []
+    n = len(text)
+    i = 0
+    changed = False
+    while i < n:
+        ch = text[i]
+        if ch == "\\" and i + 1 < n:
+            out.append(text[i : i + 2])
+            i += 2
+            continue
+        if ch == "!" and i + 1 < n and text[i + 1] == "[":
+            stack.append((len(out), i + 2))
+            out.append("![")
+            i += 2
+        elif ch == "[":
+            stack.append((len(out), i + 1))
+            out.append("[")
+            i += 1
+        elif ch == "]" and stack:
+            frame = stack.pop()
+            next_pos = _try_consume_link(scan, i, frame)
+            if next_pos is not None:
+                i = next_pos
+                changed = True
+            else:
+                out.append("]")
+                i += 1
+        else:
+            out.append(ch)
+            i += 1
+    return "".join(out), changed
+
+
+def strip_markdown_links(text: str, *, url_replacement: str, break_leftovers: bool = False) -> str:
+    cleaned = text
+    ref_labels: set[str] = set()
+    for _ in range(MAX_LINK_PASSES):
+        cleaned, found_labels = _strip_ref_defs(cleaned)
+        ref_labels.update(found_labels)
+        cleaned, changed = _strip_balanced_links(cleaned, ref_labels)
+        if not changed and not found_labels:
+            break
+    if break_leftovers:
+        cleaned = cleaned.replace("](", "] (").replace("![", "! [").replace("][", "] [")
+    return strip_urls(cleaned, url_replacement)
+
+
+def escape_html(text: str) -> str:
+    return text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
+
+def escape_markdown(text: str) -> str:
+    escaped = escape_html(text)
+    return "".join(f"\\{ch}" if ch in MD_ESCAPED else ch for ch in escaped)
+
+
+def clean_field(value: str) -> str:
+    collapsed = "".join(" " if not ch.isprintable() or ch.isspace() else ch for ch in value)
+    without_links = strip_markdown_links(collapsed, url_replacement="")
+    return " ".join(without_links.split())
+
+
+def escape_field(value: str, *, markdown: bool) -> str:
+    cleaned = clean_field(value)
+    return escape_markdown(cleaned) if markdown else cleaned
+
+
+def _fence_transition(
+    line: str, current: tuple[str, str, int] | None
+) -> tuple[str, str, int] | None:
+    match = FENCE_HEAD.match(line)
+    if match is None:
+        return current
+    indent, marker, rest = match[1], match[2], match[3]
+    char, count = marker[0], len(marker)
+    if current is None:
+        if char == "`" and "`" in rest:
+            return None
+        return (indent, char, count)
+    if char == current[1] and count >= current[2] and not rest.strip():
+        return None
+    return current
+
+
+def _closing_fence(fence: tuple[str, str, int] | None) -> str:
+    return "" if fence is None else f"\n{fence[0]}{fence[1] * fence[2]}"
+
+
+def _close_open_fence(text: str) -> str:
+    fence: tuple[str, str, int] | None = None
+    for line in text.split("\n"):
+        fence = _fence_transition(line, fence)
+    return text + _closing_fence(fence)
+
+
+def _entity_safe_cut(text: str, cut: int) -> int:
+    amp = text.rfind("&", max(0, cut - MIN_ENTITY_BACKUP), cut)
+    return amp if amp != -1 and ";" not in text[amp:cut] else cut
+
+
+def _truncate_first_line(text: str, limit: int, *, close_fences: bool) -> str:
+    suffix = "\n…"
+    if close_fences:
+        first_line = text.split("\n", 1)[0]
+        first_fence = _fence_transition(first_line, None)
+        if first_fence is not None:
+            close = _closing_fence(first_fence)
+            min_open = len(first_fence[0]) + first_fence[2]
+            cut = _entity_safe_cut(first_line, limit - len(close) - len(suffix))
+            if cut < min_open:
+                return "…"
+            return first_line[:cut].rstrip() + close + suffix
+    cut = _entity_safe_cut(text, limit - 1)
+    return text[:cut].rstrip() + "…"
+
+
+def truncate_lines(text: str, limit: int, *, close_fences: bool = False) -> str:
+    if len(text) <= limit:
+        if not close_fences:
+            return text
+        closed = _close_open_fence(text)
+        if len(closed) <= limit:
+            return closed
+    if limit <= 0:
+        return ""
+    if limit == 1:
+        return "…"
+    kept: list[str] = []
+    used = 0
+    fence: tuple[str, str, int] | None = None
+    suffix = "\n…"
+    for line in text.split("\n"):
+        added = len(line) if not kept else len(line) + 1
+        next_fence = _fence_transition(line, fence) if close_fences else None
+        close = _closing_fence(next_fence) if close_fences else ""
+        if used + added + len(close) + len(suffix) > limit:
+            break
+        kept.append(line)
+        used += added
+        fence = next_fence
+    while kept and not kept[-1]:
+        kept.pop()
+    if kept:
+        close = _closing_fence(fence) if close_fences else ""
+        return "\n".join(kept) + close + suffix
+    return _truncate_first_line(text, limit, close_fences=close_fences)
+
+
+def sanitize_job_text(value: str, *, markdown: bool) -> str:
+    normalized = value.replace("\r\n", "\n").replace("\r", "\n")
+    filtered = "".join(
+        " " if ch == "\t" else ch for ch in normalized if ch == "\n" or ch.isprintable()
+    )
+    cleaned = strip_markdown_links(
+        filtered, url_replacement="(link removed)", break_leftovers=markdown
+    )
+    if markdown:
+        cleaned = escape_html(cleaned)
+    stripped = "\n".join(line.rstrip() for line in cleaned.split("\n")).strip()
+    if markdown:
+        stripped = _close_open_fence(stripped)
+    return truncate_lines(stripped, JOB_TEXT_LIMIT, close_fences=markdown)
+
+
+def display_repo_names(slugs: Sequence[str]) -> dict[str, str]:
+    short_names = {slug: slug.partition("/")[2] or slug for slug in slugs}
+    counts = Counter(short_names.values())
+    return {slug: short if counts[short] == 1 else slug for slug, short in short_names.items()}
+
+
+def merged_repos(
+    stored: Mapping[str, pull_list.Entry],
+    since: int,
+    now_ts: int,
+    *,
+    configured: Sequence[str] | None = None,
+) -> MergedRepos:
+    slugs = list(configured) if configured is not None else sorted(stored)
+    names = display_repo_names(slugs)
+    present_reads = [
+        entry.read_at
+        for slug in slugs
+        if (entry := stored.get(slug)) is not None and entry.read_at is not None
+    ]
+    incomplete = any(
+        (entry := stored.get(slug)) is None or not entry.complete or entry.read_at is None
+        for slug in slugs
+    )
+    if not present_reads and slugs:
+        return MergedRepos(total=0, repos=(), incomplete=True, through=since)
+    raw_through = min([*present_reads, now_ts]) if present_reads else now_ts
+    if raw_through < since:
+        return MergedRepos(total=0, repos=(), incomplete=True, through=since)
+    counts: dict[str, int] = {}
+    for slug in slugs:
+        entry = stored.get(slug)
+        if entry is None:
+            continue
+        merged = sum(
+            1
+            for item in entry.pulls
+            if item.state == "merged"
+            and item.merged_at is not None
+            and since < item.merged_at <= raw_through
+        )
+        if merged > 0:
+            name = names[slug]
+            counts[name] = counts.get(name, 0) + merged
+    ordered = sorted(counts.items(), key=lambda pair: (-pair[1], pair[0].lower(), pair[0]))
+    return MergedRepos(
+        total=sum(counts.values()),
+        repos=tuple(ordered[:TOP_REPOS]),
+        incomplete=incomplete,
+        through=raw_through,
+    )
+
+
+def job_text_from_row(row: tuple[object, object, object] | None) -> JobText:
+    if row is None:
+        return JobText(problem=MISSING_REASON_NONE)
+    state, finish_outcome, result_text = row
+    if state != "succeeded" or finish_outcome != "succeeded":
+        return JobText(problem=MISSING_REASON_FAILED)
+    if not isinstance(result_text, str):
+        return JobText(problem=MISSING_REASON_UNREADABLE)
+    stripped = result_text.replace("\r\n", "\n").replace("\r", "\n").strip()
+    if not stripped:
+        return JobText(problem=MISSING_REASON_EMPTY)
+    return JobText(text=stripped)
+
+
+def summarize_usage(
+    doc: Mapping[str, object],
+    *,
+    now: datetime,
+    incomplete_days: frozenset[str] = frozenset(),
+) -> UsageSummary:
+    status = doc.get("status")
+    zone = doc.get("zone")
+    target_day = closed_day(now, zone) if isinstance(zone, str) and zone else None
+    if not isinstance(status, str) or status != "ok" or target_day is None:
+        return UsageSummary(str(status or "unreadable"), day=target_day)
+    days = doc.get("days")
+    if not isinstance(days, list) or target_day not in days:
+        return UsageSummary("stale", day=target_day)
+    raw_rows = doc.get("rows")
+    raw_coverage = doc.get("coverage")
+    if not isinstance(raw_rows, list) or not isinstance(raw_coverage, list):
+        return UsageSummary("unreadable", day=target_day)
+    day_rows = [r for r in raw_rows if isinstance(r, dict) and r.get("day") == target_day]
+    coverage_incomplete = any(
+        isinstance(c, dict) and c.get("day") == target_day and not bool(c.get("complete"))
+        for c in raw_coverage
+    )
+    attr_incomplete = target_day in incomplete_days
+    buckets: dict[str, _GroupBucket] = {}
+    all_costs: list[float] = []
+    any_partial = False
+    for row in day_rows:
+        raw_group = row.get("group")
+        group = raw_group if isinstance(raw_group, str) and raw_group else UNATTRIBUTED
+        bucket = buckets.setdefault(group, _GroupBucket())
+        row_tokens = sum(cast(int, row.get(key, 0)) for key in TOKEN_KEYS)
+        bucket.tokens += row_tokens
+        cost = row.get("cost")
+        cost_partial = bool(row.get("cost_partial"))
+        if isinstance(cost, int | float) and not isinstance(cost, bool) and math.isfinite(cost):
+            value = float(cost)
+            if bucket.costs is None:
+                bucket.costs = []
+            bucket.costs.append(value)
+            all_costs.append(value)
+        elif row_tokens > 0:
+            bucket.cost_partial = True
+            any_partial = True
+        if cost_partial:
+            bucket.cost_partial = True
+            any_partial = True
+    groups = [
+        GroupUsage(
+            group=name,
+            tokens=bucket.tokens,
+            cost=math.fsum(bucket.costs) if bucket.costs is not None else None,
+            cost_partial=bucket.cost_partial,
+        )
+        for name, bucket in buckets.items()
+    ]
+    groups.sort(
+        key=lambda g: (
+            -(g.cost if g.cost is not None else -1.0),
+            -g.tokens,
+            g.group.lower(),
+            g.group,
+        )
+    )
+    total_tokens = sum(g.tokens for g in groups)
+    total_cost = math.fsum(all_costs) if all_costs else None
+    return UsageSummary(
+        status="ok",
+        day=target_day,
+        incomplete=coverage_incomplete or attr_incomplete or any_partial,
+        total_tokens=total_tokens,
+        total_cost=total_cost,
+        cost_partial=any_partial,
+        groups=tuple(groups),
+    )
+
+
+def format_tokens(count: int) -> str:
+    if count >= BILLION_CUTOFF:
+        return f"{count / 1_000_000_000:.1f}B"
+    if count >= MILLION_CUTOFF:
+        return f"{count / 1_000_000:.1f}M"
+    if count >= THOUSAND_CUTOFF:
+        return f"{count / 1_000:.1f}k"
+    return str(count)
+
+
+def format_cost(cost: float | None, tokens: int) -> str:
+    if cost is None:
+        return "$0.00" if tokens == 0 else "unpriced"
+    if 0 < cost < SMALL_COST:
+        return "<$0.01"
+    return f"${cost:,.2f}"
+
+
+def _format_usage_value(tokens: int, cost: float | None, *, partial: bool) -> str:
+    price = format_cost(cost, tokens)
+    if cost is not None and partial:
+        price = f"{price} (partial)"
+    return f"{format_tokens(tokens)} tokens, {price}"
+
+
+def _clip_group_name(name: str) -> str:
+    cleaned = clean_field(name)
+    if len(cleaned) <= MAX_GROUP_NAME_LEN:
+        return cleaned
+    return cleaned[: MAX_GROUP_NAME_LEN - 1].rstrip() + "…"
+
+
+def numbers_section(sources: Sources, *, markdown: bool) -> list[str]:
+    heading = "## Numbers" if markdown else "Numbers"
+    lines = [heading]
+    if tasks := sources.tasks:
+        if not tasks.readable:
+            value = UNREADABLE_TASKS
+        elif tasks.asked is not None:
+            value = f"{tasks.done} ({tasks.asked} asked for by operator)"
+        else:
+            value = str(tasks.done)
+        lines.append(f"- **Tasks done:** {value}" if markdown else f"Tasks done: {value}")
+    if merges := sources.merges:
+        if not merges.readable:
+            lines.append(
+                "- **Merged pull requests by the agents:** unavailable"
+                if markdown
+                else "Merged pull requests by the agents: unavailable"
+            )
+        else:
+            suffix = " (incomplete)" if merges.incomplete else ""
+            lines.append(
+                f"- **Merged pull requests by the agents:** {merges.total}{suffix}"
+                if markdown
+                else f"Merged pull requests by the agents: {merges.total}{suffix}"
+            )
+            prefix = "  - " if markdown else "- "
+            lines.extend(
+                f"{prefix}{escape_field(repo, markdown=markdown)}: {count}"
+                for repo, count in merges.repos
+            )
+    if len(lines) == 1:
+        lines.append("No counts configured.")
+    return lines
+
+
+def job_text_section(job_text: JobText | None, *, markdown: bool) -> list[str]:
+    if job_text is None:
+        return []
+    if job_text.text is not None:
+        cleaned = sanitize_job_text(job_text.text, markdown=markdown)
+        if cleaned:
+            return [cleaned]
+        return [f"Summary text missing ({MISSING_REASON_EMPTY})."]
+    reason = job_text.problem or MISSING_REASON_NONE
+    return [f"Summary text missing ({reason})."]
+
+
+def usage_section(
+    usage: UsageSummary | None, *, markdown: bool, max_groups: int = MAX_USAGE_GROUPS
+) -> list[str]:
+    if usage is None:
+        return []
+    label = f"Usage ({usage.day})" if usage.day else "Usage"
+    if usage.status != "ok":
+        heading = f"## {label}" if markdown else label
+        detail = (
+            "missing (not refreshed yet)"
+            if usage.status == "stale"
+            else "not configured"
+            if usage.status == "unconfigured"
+            else f"unavailable ({usage.status})"
+        )
+        return [f"{heading}: {detail}"]
+    suffix = ", incomplete" if usage.incomplete else ""
+    heading = f"## Usage ({usage.day}{suffix})" if markdown else f"Usage ({usage.day}{suffix})"
+    total_text = _format_usage_value(
+        usage.total_tokens, usage.total_cost, partial=usage.cost_partial
+    )
+    total_line = f"**Total:** {total_text}" if markdown else f"Total: {total_text}"
+    shown = usage.groups[:max_groups]
+    group_lines = [
+        (
+            f"- **{escape_markdown(_clip_group_name(item.group))}:** "
+            f"{_format_usage_value(item.tokens, item.cost, partial=item.cost_partial)}"
+        )
+        if markdown
+        else (
+            f"- {_clip_group_name(item.group)}: "
+            f"{_format_usage_value(item.tokens, item.cost, partial=item.cost_partial)}"
+        )
+        for item in shown
+    ]
+    overflow = len(usage.groups) - len(shown)
+    tail = [f"and {overflow} more {'group' if overflow == 1 else 'groups'}"] if overflow > 0 else []
+    return [heading, total_line, *group_lines, *tail]
+
+
+def compose(sources: Sources, now: datetime, *, markdown: bool = False) -> str:
+    title = f"# Slime Mold, {now:%A %Y-%m-%d}" if markdown else f"Slime Mold, {now:%A %Y-%m-%d}"
+    numbers = numbers_section(sources, markdown=markdown)
+    body = job_text_section(sources.job_text, markdown=markdown)
+
+    def render(job_part: list[str], max_groups: int = MAX_USAGE_GROUPS) -> str:
+        sections = [
+            [title],
+            numbers,
+            job_part,
+            usage_section(sources.usage, markdown=markdown, max_groups=max_groups),
+        ]
+        return "\n\n".join("\n".join(part) for part in sections if part)
+
+    text = render(body)
+    if (
+        len(text) > MESSAGE_LIMIT
+        and sources.job_text is not None
+        and sources.job_text.text is not None
+        and body
+    ):
+        overhead = len(render(["X"])) - 1
+        budget = MESSAGE_LIMIT - overhead
+        cut = (
+            truncate_lines(body[0], budget, close_fences=markdown)
+            if budget >= MIN_TRUNCATE_BUDGET
+            else ""
+        )
+        if cut:
+            fitted = render([cut])
+            if len(fitted) <= MESSAGE_LIMIT:
+                return fitted
+        body = [f"Summary text missing ({MISSING_REASON_MESSAGE_LIMIT})."]
+        text = render(body)
+    if len(text) > MESSAGE_LIMIT and sources.usage is not None and sources.usage.groups:
+        for count in range(min(MAX_USAGE_GROUPS, len(sources.usage.groups)) - 1, -1, -1):
+            candidate = render(body, max_groups=count)
+            if len(candidate) <= MESSAGE_LIMIT:
+                return candidate
+        text = render(body, max_groups=0)
+    if len(text) > MESSAGE_LIMIT:
+        return truncate_lines(text, MESSAGE_LIMIT, close_fences=markdown)
+    return text
 
 
 def draft(
@@ -719,50 +1058,36 @@ def draft(
     progress: Progress | None,
     sources: Sources,
     now: datetime,
+    *,
+    force: bool = False,
 ) -> Progress:
-    seen = {} if progress is None else progress.seen
-    based: dict[str, Sequence[str]] = {}
-    previous_refs = seen.get(reviewed_merges.SEEN, [])
-    if previous_refs:
-        based[reviewed_merges.SEEN] = previous_refs
-    if DIGEST_SEEN in seen:
-        based[DIGEST_SEEN] = seen[DIGEST_SEEN]
-    if ATTACHED_SEEN in seen:
-        based[ATTACHED_SEEN] = seen[ATTACHED_SEEN]
-    current = Progress(None if progress is None else progress.sent, based)
-    if not due(settings, current, now):
-        return current
-    merges, acknowledged, shown, remaining = merges_part(sources, previous_refs)
-    based = {key: value for key, value in based.items() if key != reviewed_merges.SEEN}
-    if acknowledged:
-        based[reviewed_merges.SEEN] = acknowledged
-    prefix_messages, report_parts, recovery = fitted_messages(sources, merges, now)
-    report = compose(report_parts, now) + recovery
-    attached = attached_part(
-        sources.attached_notices, min(ATTACHED_ROOM, MESSAGE_LIMIT - 1 - len(report) - 2)
+    base = progress if progress is not None else Progress(None, {})
+    if not force and not due(settings, base, now):
+        return base
+    text = compose(sources, now, markdown=settings.markdown)
+    batch = sources.tasks.batch if sources.tasks is not None else None
+    merges_at = (
+        sources.merges.through
+        if sources.merges is not None
+        and sources.merges.readable
+        and sources.merges.through is not None
+        else base.merges_at
+        if base.merges_at is not None or sources.merges is None
+        else digest_since(base, now)
     )
-    report = report + attached
-    rate_limit = rate_limit_part(
-        sources.rate_limited, min(RATE_LIMIT_ROOM, MESSAGE_LIMIT - 1 - len(report) - 2)
-    )
-    if remaining:
-        free = (MESSAGE_LIMIT - 1) - len(report) - len(rate_limit)
-        expanded_room = len("\n".join(merges)) + free
-        if expanded_room > MERGES_ROOM:
-            merges, acknowledged, shown, _ = merges_part(sources, previous_refs, expanded_room)
-            report = compose([*report_parts[:-1], merges], now) + recovery + attached
-    messages = [*prefix_messages, report + rate_limit]
-    reported: dict[str, Sequence[str]] = dict(based)
-    if shown:
-        reported[reviewed_merges.SEEN] = [*acknowledged, *shown]
-    if sources.recovery_seen:
-        reported[DIGEST_SEEN] = sources.recovery_seen
-    if sources.attached_seen and (not sources.attached_notices or bool(attached)):
-        reported[ATTACHED_SEEN] = sources.attached_seen
-    batch = sources.tasks.batch if sources.tasks else None
-    follow_up = messages[1] if len(messages) > 1 else None
     return Progress(
-        current.sent,
-        based,
-        Pending(f"{now:%Y-%m-%d}", settings.room, messages[0], reported, batch, follow_up),
+        base.sent,
+        {},
+        Pending(
+            f"{now:%Y-%m-%d}",
+            settings.room,
+            text,
+            {},
+            batch,
+            markdown=settings.markdown,
+            drafted_at=int(now.timestamp()),
+            merges_at=merges_at,
+        ),
+        last_at=base.last_at,
+        merges_at=base.merges_at,
     )

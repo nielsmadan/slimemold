@@ -205,19 +205,6 @@ def affected(fleet: Fleet, record: Record) -> list[tuple[Agent, Choice]]:
     ]
 
 
-def outage_summary(record: Record, now: float) -> str | None:
-    active = record.active(now)
-    if not active:
-        return None
-    out = " and ".join(
-        f"{name} is out until {spoken(outage.until)}" for name, outage in active.items()
-    )
-    moved = [f"{name} ({provider})" for name, provider in sorted(record.moved.items())]
-    names = (("on another provider", moved), ("waiting", sorted(record.waiting)))
-    agents = "; ".join(f"{what}: {', '.join(who)}" for what, who in names if who)
-    return f"{out}." + (f" Agents {agents}." if agents else "")
-
-
 def outage_object(directory: Path, now: float) -> dict[str, object]:
     try:
         record = load(directory)

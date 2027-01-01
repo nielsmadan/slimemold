@@ -491,6 +491,15 @@ past the version that added them:
   `silent_minutes` or `[pace]` before rolling back to builds without them.
 - **In-flight restart:** finish an interrupted `slimemold restart` first; older builds ignore
   `restart.json`. For Codex agents, run `prepare-rollback` (see [`codex-restart.md`](../codex-restart.md)).
+- **Five-part digest keys (`markdown`, `text_job`, `asked_field`, `asked_value`):** older builds
+  reject these keys in `digest.toml` (and `asked_field`/`asked_value` in `digest-tasks.toml`), and
+  require `plan_command`, `owner_field`, and `order_field` in `[tasks]` / `digest-tasks.toml`.
+  Remove the new keys and either restore those three required keys or remove `[tasks]` /
+  `digest-tasks.toml` before rolling back. Older builds ignore `last_at`, `merges_at`,
+  `pending.drafted_at`, `pending.merges_at`, and `pending.markdown` in `digest.json`, so existing
+  state files remain readable. Note that new drafts clear `digest.json["seen"]` to `{}` while
+  leaving any old `reviewed-merges.json` on disk, so rolling back after a digest runs on this
+  build can cause an older build to re-report queued merges and recent events once.
 - **Saved digest in two messages:** let it go out before rolling back so the older build does not
   drop the report.
 

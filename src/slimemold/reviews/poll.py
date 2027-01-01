@@ -355,7 +355,6 @@ class Merge:
     number: int
     author: str
     at: str
-    answers: ReviewAnswers | None = None
     listed: Listed | None = None
 
 

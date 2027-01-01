@@ -13,7 +13,6 @@ from dataclasses import dataclass, replace
 from datetime import datetime
 from functools import partial
 
-from slimemold.reviews import reviewed_merges
 from slimemold.reviews.poll import (
     FAILED,
     PASSED,
@@ -432,8 +431,6 @@ def widened(query: str, level: Level) -> str:
         first = "    merged: pullRequests(states: MERGED"
         query = listed.replace(first, CLOSED + first)
         return query if level.label else query.replace(" body ", " ")
-    if level.label:
-        return query.replace("number mergedAt", "number body mergedAt")
     return query
 
 
@@ -600,7 +597,6 @@ def merged(
                 int(n["number"]),  # type: ignore[call-overload]
                 login(n),
                 moment(n["mergedAt"]) if level.listing else str(n["mergedAt"]),
-                reviewed_merges.answers(n.get("body"), level.label) if level.label else None,
                 replace(finished(n), merged_by=login(n, "mergedBy") or None)
                 if level.listing
                 else None,
@@ -765,7 +761,6 @@ def fetch(  # noqa: PLR0913
     ask = asking(slug, token, send)
     levels = (
         *([Level(label, True)] if listing else []),
-        *([Level(label, False)] if label else []),
         Level(None, False),
     )
     at = 0
@@ -788,11 +783,11 @@ def fetch(  # noqa: PLR0913
                     and not isinstance(exc, Answered)
                     and levels[at].listing
                 )
-                if outage and not label:
+                if outage:
                     raise
                 if expired():
                     raise ReadDeadline from None
-                at = len(levels) - 1 if outage else at + 1
+                at += 1
         return repository(ask(query, variables), partial(parse, levels[at]))
 
     (found, oldest, cursor), red = page(
