@@ -143,6 +143,7 @@
     "leftover_inventory": "sessions.leftover_inventory",
     "leftover_sessions": "runtime.leftover_sessions",
     "nudge": "scheduler.nudge",
+    "opencode_control": "spores.opencode_control",
     "origin_control": "spores.origin_control",
     "origin_observer": "spores.origin_observer",
     "origin_terminal": "spores.origin_terminal",
@@ -762,6 +763,10 @@
     [
       "sessions.launcher",
       "adapters.codex.codex_host"
+    ],
+    [
+      "spores.opencode_control",
+      "sessions.private_terminal"
     ],
     [
       "spores.origin_control",

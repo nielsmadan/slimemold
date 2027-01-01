@@ -5,19 +5,13 @@ from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from uuid import uuid4
 
-from slimemold.spores import job_links
+from slimemold.spores import attempt_opencode, job_links
 from slimemold.spores.attempt_finish import Completion, Dropped, Task, origin_finish_receipt
 from slimemold.spores.dispatch import checked_id, transaction
 from slimemold.spores.retirement_record import require_not_retired
 
 MAX_REASON_BYTES = 16 * 1024
-SCHEMA = """
-CREATE TABLE IF NOT EXISTS attempt_drops (
-    attempt_id TEXT PRIMARY KEY REFERENCES attempts(attempt_id),
-    decision TEXT NOT NULL UNIQUE,
-    reason TEXT NOT NULL
-) STRICT
-"""
+SCHEMA = attempt_opencode.DROPS_SCHEMA
 
 
 @contextmanager
@@ -75,11 +69,15 @@ def record_drop(directory: Path, attempt: str, reason: str, caller: Callable[[],
             if prior[1] != reason:
                 raise ValueError("attempt already has a different drop decision")
             return checked_id(prior[0], "drop decision")
-        if origin_finish_receipt(db, attempt) is not None or (
-            "attempt_finishes" in tables
-            and db.execute(
-                "SELECT 1 FROM attempt_finishes WHERE attempt_id=?", (attempt,)
-            ).fetchone()
+        if (
+            origin_finish_receipt(db, attempt) is not None
+            or attempt_opencode.has_finish(db, attempt)
+            or (
+                "attempt_finishes" in tables
+                and db.execute(
+                    "SELECT 1 FROM attempt_finishes WHERE attempt_id=?", (attempt,)
+                ).fetchone()
+            )
         ):
             raise ValueError("attempt has already finished")
 

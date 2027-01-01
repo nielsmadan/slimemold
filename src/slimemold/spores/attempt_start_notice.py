@@ -246,6 +246,8 @@ def attempt_ended(db: sqlite3.Connection, attempt: str) -> bool:
         return True
     if attempt_finish.origin_finish_receipt(db, attempt) is not None:
         return True
+    if attempt_opencode.has_finish(db, attempt):
+        return True
     return (
         table_exists(db, "attempt_finishes")
         and db.execute("SELECT 1 FROM attempt_finishes WHERE attempt_id=?", (attempt,)).fetchone()

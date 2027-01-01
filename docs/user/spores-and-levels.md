@@ -32,8 +32,10 @@ the repository.
 >   automatic exit after Claude's `idle_prompt` (~1 min). Before the next clock check,
 >   `slimemold spore list --json` showed `exited_at: null` and `outcome: "diagnosed"`.
 >
-> A separate OpenCode 2.2.5 run used two standalone workers with a local model stub. Only the
-> addressed root with the correct reply received its brief. See [OpenCode workers](#opencode-workers).
+> A separate OpenCode 2.2.5 run used standalone workers behind a staying injector with a local model
+> stub: only the addressed root with the correct reply received its brief, and concurrent sibling
+> workers remained reachable through `spore finish`, `spore close`, live `spore retire`, and
+> failed-start leftover reporting and retirement. See [OpenCode workers](#opencode-workers).
 >
 > These parts were **not** run and are described from the code:
 >
@@ -589,9 +591,11 @@ Before running `slimemold sync` with this example, create the repository folders
 
 ### OpenCode workers
 
-OpenCode supports dispatch, startup and brief delivery. Manage the OpenCode terminal directly for
-exit and cleanup. Choose a worker with managed shutdown for scheduled jobs or tasks that require
-`spore claim`, `spore finish`, `spore close` or `spore retire`.
+OpenCode supports dispatch, verified startup, brief delivery, `spore claim`, `spore accept`
+(`--merged` and `--diagnosed`), `spore drop`, `spore finish`, `spore close`, `spore retire`, and
+failed-start leftover reporting and cleanup. Process ownership, caller checks, shutdown,
+retirement, and exit verification handle both direct launches and staying `[injector]` chains
+(such as `tmux -> sh -> opencode -> opencode`) and isolate concurrent sibling workers.
 
 1. Set `launcher_file` in `config.toml` and add an existing OpenCode configuration directory to
    `launcher.toml`. Configure your model and allow the worker to run `slimemold spore answer`
@@ -669,8 +673,18 @@ With a queued message, missing root or silent worker, `spore start --wait` ends 
 deadline with `failed`. A conflicting identity or a wrong reply from the bound root fails the
 attempt. The brief stays in the dispatch store throughout startup.
 
+Once ready, the worker runs `slimemold spore claim` and `slimemold spore finish` from its own
+session; Slime Mold verifies the calling process belongs to the pinned OpenCode worker (including
+behind a staying `[injector]`). The lead closes a finished worker with `slimemold spore close
+FINISH_RECEIPT`, or retires a live ready or failed-start attempt with `slimemold spore retire
+ATTEMPT_ID`, sending guarded quit input only to the pinned private terminal (`Ctrl-D` when idle
+with an empty prompt and zero subagents, or `Ctrl-C` twice for a failed start) and verifying all
+pinned processes exit. Unretired failed-start OpenCode terminals appear in leftover/health checks
+until retired and verified exited.
+
 Before rolling back, finish using the OpenCode sessions and remove their profiles and level
-entries. Earlier builds ignore the optional `attempt_opencode` table in `dispatch.sqlite3`.
+entries. Additive optional `attempt_opencode*` tables keep `user_version` at `1`, so earlier
+builds ignore them while continuing to read and write existing harnesses and earlier records.
 Keep the store and use a new task key for any replacement worker.
 
 ### Pull request claims
@@ -715,8 +729,9 @@ Keep the store and use a new task key for any replacement worker.
   [busy workers](../origin-handoff.md#busy-workers).
 - **Close states and diagnostics:** while `spore close` is `requested`, both `spore close` and
   `spore retire` read Hooklinesinker once and print one line on stderr if there is no record, if a
-  report has problems or cannot be read, or (for Claude and Pi) what it is waiting on (active turn,
-  running subagents, background tasks, scheduled wakeups or idle wait).
+  report has problems or cannot be read, or (for Claude, Pi and OpenCode) what it is waiting on
+  (active turn, running subagents, background tasks, scheduled wakeups, non-empty prompt or idle
+  wait).
 - **Claude close timing and `clock-nudge`:** the Claude host waits for a `Stop` event confirming no
   background tasks or scheduled wakeups remain, followed by `idle_prompt` (usually about 60 seconds
   later; intervening activity, including `SessionEnd`, invalidates earlier `Stop` evidence). If a
@@ -730,6 +745,11 @@ Keep the store and use a new task key for any replacement worker.
   worker's terminal when the prompt is empty (dismissing an open quota-limit dialog with one
   guarded `Escape` first) and print `pending` or `exited`. See
   [origin-handoff.md](../origin-handoff.md#ending-a-configured-worker).
+- **OpenCode close:** `spore close` sends `Ctrl-D` once into the worker's guarded private tmux
+  terminal when the prompt is empty and Hooklinesinker reports idle with zero subagents, matching
+  the pinned socket, terminal, pane, and server generation (including behind a staying
+  `[injector]`). It verifies all pinned processes exit and records `exited_at`; pending closes are
+  rechecked on each `slimemold tick --apply`.
 - **Automatic sandboxed checkout cleanup:** for a finished, accepted sandboxed worker whose
   `spore close` returned `requested`, `accepted` or `pending`, each `slimemold tick --apply`
   checks whether all pinned processes are gone and runs the same checkout verification and removal.
@@ -742,16 +762,19 @@ Keep the store and use a new task key for any replacement worker.
 
 ### Retiring and failed-start retirement
 
-- `slimemold spore retire ATTEMPT_ID` records a retirement request for a ready, pinned Codex, Pi or
-  Claude attempt (or configured Antigravity attempt) and blocks new `finish`, `claim`, `accept`
-  and `drop` records. Repeating the command recovers the same receipt and state.
+- `slimemold spore retire ATTEMPT_ID` records a retirement request for a ready, pinned Codex, Pi,
+  Claude or OpenCode attempt (or configured Antigravity attempt) and blocks new `finish`, `claim`,
+  `accept` and `drop` records. Repeating the command recovers the same receipt and state.
 - **States:** `requested` (saved, no ack or verified exit), `accepted` (graceful close queued),
   `exited` (every pinned process generation verified gone). `queued: false` means no acknowledgment
   was saved (so the exit is not attributed to the request).
 - **Failed-start retirement:** Pi and Claude assign native session UUIDs before startup, so the
-  adapters can retire a failed start even if it never joined Callboard. For a failed Codex start,
-  retirement can only verify exit once all pinned generations are gone (`queued: false`). The
-  inventory preserves `readiness: failed` and reports `failed_start_retirement`.
+  adapters can retire a failed start even if it never joined Callboard. For OpenCode, retirement
+  sends `Ctrl-C` twice into the guarded private terminal matching the pinned generation and
+  verifies exit; an unretired failed-start OpenCode terminal stays reported as `unbound` in
+  leftover checks until exited. For a failed Codex start, retirement can only verify exit once all
+  pinned generations are gone (`queued: false`). The inventory preserves `readiness: failed` and
+  reports `failed_start_retirement`.
 - **Host version requirement:** the running Codex/Claude host or Pi adapter must support retirement
   at launch. An older session leaves `retire` at `requested`.
 - **Shared-repo `claims.json` recovery:** if a claim committed to `dispatch.sqlite3` before being
@@ -816,11 +839,13 @@ Each entry has `project`, `task`, `receipt`, `attempt`, `session`, `caller`
 | `retired` | retirement recorded without acceptance, drop or startup failure |
 
 > [!NOTE]
-> `exited_at` is the Unix time when Slime Mold verified the worker had ended. For Claude, Codex and
-> Pi, each `slimemold tick --apply` checks pending closes. The field stays `null` while any of the
-> worker's original processes are still running. The check can come several minutes after the worker
-> ends. If the process list is unavailable, the next tick tries again. For older requests without a
-> recorded request time, the clock records the verified exit and leaves `exited_at` as `null`.
+> `exited_at` is the Unix time when Slime Mold verified the worker had ended. For Claude, Codex, Pi
+> and OpenCode, each `slimemold tick --apply` checks pending closes (and OpenCode `spore close` and
+> `spore retire` also record `exited_at` immediately once all pinned processes exit). The field
+> stays `null` while any of the worker's original processes are still running. The check can come
+> several minutes after the worker ends. If the process list is unavailable, the next tick tries
+> again. For older requests without a recorded request time, the clock records the verified exit and
+> leaves `exited_at` as `null`.
 
 ### Model benchmarks (`models` and `models refresh`)
 

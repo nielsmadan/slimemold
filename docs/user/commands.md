@@ -837,8 +837,9 @@ Request shutdown of an accepted/finished worker and verify exit (and checkout cl
 
 - **Who runs it:** the request's `lead` agent session.
 - **Call:** `slimemold spore close FINISH_RECEIPT`
-- **Output:** ordinary JSON: `receipt`, `state`, optional `checkout`. Antigravity JSON: `attempt`,
-  `receipt`, `state`, `queued`, `submission`, `processes`, `detail`, optional `checkout`.
+- **Output:** ordinary and OpenCode JSON: `receipt`, `state`, optional `checkout`. Antigravity
+  JSON: `attempt`, `receipt`, `state`, `queued`, `submission`, `processes`, `detail`, optional
+  `checkout`.
 - **Exit codes:** `0` ok, `1` error or post-send failure.
 
 ### `spore drop`
@@ -878,8 +879,8 @@ Retire an unfinished or dropped attempt and verify its worker exited.
 
 - **Who runs it:** the request's `lead` agent session.
 - **Call:** `slimemold spore retire ATTEMPT_ID`
-- **Output:** ordinary JSON: `attempt`, `receipt`, `state`, `queued`, optional `checkout`.
-  Antigravity JSON matches `spore close`.
+- **Output:** ordinary and OpenCode JSON: `attempt`, `receipt`, `state`, `queued`, optional
+  `checkout`. Antigravity JSON matches `spore close`.
 - **Exit codes:** `0` ok, `1` exit unverified, post-send failure, or error.
 
 ### `spore start`
