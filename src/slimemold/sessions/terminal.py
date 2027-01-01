@@ -1060,7 +1060,7 @@ def add_parsers(commands: "argparse._SubParsersAction[argparse.ArgumentParser]")
     sessions.add_argument(
         "--recorded",
         action="store_true",
-        help="with --json, list every session whose ID Slime Mold recorded, ended ones included",
+        help="with --json, list every session whose ID Slime Mold recorded, ended ones included (refuses --config)",
     )
     attach = commands.add_parser(
         "attach",

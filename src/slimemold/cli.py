@@ -129,12 +129,7 @@ def run_passed_through(argv: Sequence[str]) -> int | None:
             return None
 
 
-def main(argv: Sequence[str] | None = None) -> int:
-    raw_argv = list(sys.argv[1:] if argv is None else argv)
-    if (passed := run_passed_through(raw_argv)) is not None:
-        return passed
-    parser = build_parser()
-    args = parser.parse_args(argv)
+def _validate_args(parser: argparse.ArgumentParser, args: argparse.Namespace) -> None:
     claim = args.command == "spore" and args.spore_action == "claim"
     if claim and args.retry is not None and args.attempt is None:
         parser.error("claim --retry requires --attempt")
@@ -143,12 +138,36 @@ def main(argv: Sequence[str] | None = None) -> int:
             parser.error("worker finish requires --summary; --retry requires --attempt")
         if args.attempt is not None and args.summary is not None:
             parser.error("finish --attempt observes the worker's report; do not pass --summary")
-    if args.command == "waiting":
-        if args.as_clock and (args.config or args.state_dir):
-            parser.error("--as-clock uses installed policy and fixed config/state locations")
-        if args.waiting_command in ("snooze", "unsnooze", "answer") and not args.key.strip():
-            parser.error("key must not be empty")
+    if (
+        args.command == "waiting"
+        and args.waiting_command in ("snooze", "unsnooze", "answer")
+        and not args.key.strip()
+    ):
+        parser.error("key must not be empty")
+    if args.command == "restart" and not args.apply:
+        if args.force:
+            parser.error("restart --force requires --apply")
+        if args.force_unseen:
+            parser.error("restart --force-unseen requires --apply")
+    if (
+        args.command == "provider"
+        and args.provider_action in ("out", "back")
+        and args.no_session
+        and not args.force
+    ):
+        parser.error(f"provider {args.provider_action} --no-session requires --force")
     models_cli.validate_args(parser, args)
+    pace_cli.validate_args(parser, args)
+    standards_cli.validate_args(parser, args)
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    if (passed := run_passed_through(raw_argv)) is not None:
+        return passed
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    _validate_args(parser, args)
     if args.command == "exit":
         try:
             print(request_exit(os.environ))

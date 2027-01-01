@@ -14,16 +14,25 @@ def add_parsers(
     commands: "argparse._SubParsersAction[argparse.ArgumentParser]", config_home: Path
 ) -> None:
     parser = commands.add_parser("pace", help="show subscription usage and levels")
-    parser.add_argument("--json", action="store_true", help="print one JSON document")
+    parser.add_argument(
+        "--json", action="store_true", help="print one JSON document (not accepted by pin or unpin)"
+    )
     actions = parser.add_subparsers(dest="pace_action")
     pin = actions.add_parser("pin", help="hold a subscription at a level until a local time")
     unpin = actions.add_parser("unpin", help="use the subscription's own level again")
     move = actions.add_parser("move", help="preview the nightly move with the figures of now")
-    move.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
+    move.add_argument(
+        "--json", action="store_true", default=argparse.SUPPRESS, help="print one JSON document"
+    )
     for action in (pin, unpin):
-        action.add_argument("subscription")
-    pin.add_argument("level", choices=pace.LEVELS)
-    pin.add_argument("--until", required=True, metavar="'YYYY-MM-DD HH:MM'")
+        action.add_argument("subscription", help="subscription name from pace.toml")
+    pin.add_argument("level", choices=pace.LEVELS, help="level to hold the subscription at")
+    pin.add_argument(
+        "--until",
+        required=True,
+        metavar="'YYYY-MM-DD HH:MM'",
+        help="local time when the pin expires",
+    )
     for command in (parser, pin, unpin, move):
         default = None if command is parser else argparse.SUPPRESS
         command.add_argument("--config", type=Path, default=default, help="pace.toml to read")
@@ -31,6 +40,11 @@ def add_parsers(
             "--state-dir", type=Path, default=default, help="clock state directory"
         )
     parser.set_defaults(config=config_home / "slimemold" / pace_config.CONFIG)
+
+
+def validate_args(parser: argparse.ArgumentParser, args: argparse.Namespace) -> None:
+    if args.command == "pace" and args.pace_action in ("pin", "unpin") and args.json:
+        parser.error(f"pace {args.pace_action} does not accept --json")
 
 
 def until(text: str, zone: ZoneInfo, now: float) -> int:

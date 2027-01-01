@@ -93,7 +93,12 @@ def add_parsers(
     out.add_argument(
         "--until", required=True, metavar="'YYYY-MM-DD HH:MM'", help="local time of the return"
     )
-    status.add_argument("--config", type=Path, default=config_home / "slimemold/config.toml")
+    status.add_argument(
+        "--config",
+        type=Path,
+        default=config_home / "slimemold/config.toml",
+        help="sync config to read",
+    )
     for parser in (status, out, back):
         parser.add_argument("--json", action="store_true", help="print one JSON document")
 

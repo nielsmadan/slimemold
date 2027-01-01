@@ -21,8 +21,10 @@ def add_parsers(
     parser = commands.add_parser(
         "models", help="show worker profile intelligence scores and task costs"
     )
-    parser.add_argument("--json", action="store_true", help="print one JSON document")
-    parser.add_argument("--config", type=Path, help="config.toml to read")
+    parser.add_argument(
+        "--json", action="store_true", help="print one JSON document (not accepted by refresh)"
+    )
+    parser.add_argument("--config", type=Path, help="config.toml to read (not accepted by refresh)")
     parser.add_argument("--state-dir", type=Path, help="clock state directory")
     actions = parser.add_subparsers(dest="models_action")
     refresh = actions.add_parser("refresh", help="fetch model scores and task costs")

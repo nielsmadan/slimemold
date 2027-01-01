@@ -194,7 +194,7 @@ slimemold status --json --state-dir ~/.local/state/slimemold/clock | python3 -m 
   "triggers": [
     { "id": "slot:gardener__20261231-0900", "kind": "schedule", "source": "clock", "target": "gardener", "actions": ["event:6", "event:8"], "…": "…" }
   ],
-  "warnings": ["Live session inventory unavailable from a read-only Bellhop interface"],
+  "warnings": ["Live session state is not part of this report; use `slimemold sessions`"],
   "…": "…"
 }
 ```
@@ -202,9 +202,8 @@ slimemold status --json --state-dir ~/.local/state/slimemold/clock | python3 -m 
 Before the history file exists, `agents` and `triggers` are empty and `warnings` contains
 `no run history yet`. An initialized history with no relevant events (including after a
 `due: 0` `tick --apply`) has empty lists and warnings. Once a trigger is recorded, `phase` and `session_id` stay `null`
-because `slimemold status` does not yet query Bellhop's read-only inventory (and prints a warning
-saying live session inventory is unavailable); use `bellhop agents` or `slimemold sessions` for live
-state.
+because `slimemold status` reports only recorded history and warns that live session state is not
+part of the report; use `bellhop agents` or `slimemold sessions` for live state.
 
 ## 2. What happened?
 

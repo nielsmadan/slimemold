@@ -395,10 +395,12 @@ def test_the_documented_pr_claim_reaches_the_same_claim_for_a_repository_with_a_
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     monkeypatch.setattr(_cmd_common, "clock_state_dir", lambda given: given or installed.directory)
-    given = tmp_path / "given.toml"
-    given.write_text(CONFIG.replace('sibling"]\nlead = "lead"', 'sibling"]\nlead = "other-lead"'))
-    argv = ["pr", "claim", PULL, "--config", str(given), "--state-dir", str(tmp_path / "other")]
-    assert cli.main(argv) == 0
+    xdg = tmp_path / "xdg"
+    cfg = xdg / "slimemold" / "poll.toml"
+    cfg.parent.mkdir(parents=True)
+    cfg.write_text(CONFIG.replace('sibling"]\nlead = "lead"', 'sibling"]\nlead = "other-lead"'))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(xdg))
+    assert cli.main(["pr", "claim", PULL]) == 0
     assert json.loads(capsys.readouterr().out) == {
         "attempt": installed.attempt,
         "repo": "example/project",
@@ -408,7 +410,7 @@ def test_the_documented_pr_claim_reaches_the_same_claim_for_a_repository_with_a_
     assert cli.main(["spore", "claim", PULL]) == 0
     assert json.loads(capsys.readouterr().out)["status"] == "already-claimed"
     sibling = "https://github.com/example/sibling/pull/1"
-    assert cli.main(["pr", "claim", sibling, "--config", str(given)]) == 1
+    assert cli.main(["pr", "claim", sibling]) == 1
     assert capsys.readouterr().err == (
         "slimemold pr claim: pull requests in example/sibling belong to other-lead; only a "
         "dispatched worker can claim one: example/sibling is not the repository of this attempt's "
@@ -426,11 +428,12 @@ def test_a_config_named_on_the_command_line_cannot_widen_what_a_worker_may_claim
     strict = tmp_path / "installed.toml"
     strict.write_text(CONFIG.replace("Example/Project", "other/Project"))
     monkeypatch.setattr(_cmd_common, "poll_config_path", lambda: strict)
-    assert cli.main(["pr", "claim", PULL, "--config", str(tmp_path / "poll.toml")]) == 1
-    assert capsys.readouterr().err == (
-        "slimemold pr claim: pull requests in example/project belong to lead; only a "
-        "dispatched worker can claim one: example/project is not a repository the poll watches\n"
-    )
+    assert cli.main(["pr", "claim", PULL, "--config", str(tmp_path / "poll.toml")]) == 2
+    assert "--config" in capsys.readouterr().err
+    assert cli.main(["spore", "claim", PULL]) == 1
+    assert "example/project is not a repository the poll watches" in capsys.readouterr().err
+    with transaction(installed.directory, initialize=False) as db:
+        assert pull_holder(db, "example/project", 12) is None
 
 
 @ONE_HARNESS

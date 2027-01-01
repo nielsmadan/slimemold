@@ -233,7 +233,12 @@ def spawn_detached(argv: Sequence[str], env: Mapping[str, str]) -> subprocess.Po
 
 
 def report_pause(
-    command: str, store: Path, decision: service_policy.StartDecision, *, apply: bool
+    command: str,
+    store: Path,
+    decision: service_policy.StartDecision,
+    *,
+    apply: bool,
+    plain: str | None = None,
 ) -> None:
     now = int(time.time())
     event = stamp(
@@ -246,7 +251,10 @@ def report_pause(
         },
         now,
     )
-    STDOUT.write(event)
+    if plain is not None:
+        print(plain)
+    else:
+        STDOUT.write(event)
     if apply:
         try:
             record_observation(store, now, event)
