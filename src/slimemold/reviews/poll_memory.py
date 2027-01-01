@@ -669,7 +669,7 @@ def load(path: Path) -> Memory | None:
     approved = load_approved(path.with_name(APPROVED_NAME))
     pending_approved: dict[str, dict[int, str]] = {}
     for notice in memory.pending:
-        if notice.kind == "approved" and notice.number is not None:
+        if notice.kind == "approved" and notice.number is not None and notice.message is None:
             pending_approved.setdefault(notice.repo, {})[notice.number] = notice.mark
     if (
         not cancelled
@@ -684,7 +684,7 @@ def load(path: Path) -> Memory | None:
             repo,
             cancelled=cancelled.get(slug, frozenset()),
             identity_told=identity.get(slug, {}),
-            approved_heads={**approved.get(slug, {}), **pending_approved.get(slug, {})},
+            approved_heads={**pending_approved.get(slug, {}), **approved.get(slug, {})},
         )
         for slug, repo in memory.repos.items()
     }
@@ -713,7 +713,7 @@ def save(path: Path, memory: Memory) -> None:
     waiting_approved = {
         (n.repo, n.number, n.mark)
         for n in memory.pending
-        if n.kind == "approved" and n.number is not None
+        if n.kind == "approved" and n.number is not None and n.message is None
     }
     save_approved(
         path.with_name(APPROVED_NAME),

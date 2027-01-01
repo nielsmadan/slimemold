@@ -695,3 +695,126 @@ def test_recovered_approved_notice_reroutes_to_new_claimant(
     assert failed is False
     assert after.pending == ()
     assert sent_to == ["birch"]
+
+
+def test_posted_pending_older_head_does_not_replace_newer_delivered_head(
+    settings: Settings, tmp_path: Path
+) -> None:
+    state = tmp_path / "state"
+    state.mkdir()
+    config_home = tmp_path / "config"
+    config_home.mkdir()
+    memory_path = state / poll_memory.NAME
+    paths = _common.ClockPaths(tmp_path, config_home, state, {}, Path("/nonexistent-alert"))
+    sent_heads: list[str] = []
+
+    def board(*args: str, **_: object) -> dict[str, object]:
+        if args[0] == "receipts":
+            return {
+                "receipts": [{"recipient": "lead-a", "ping_state": "pending", "bellhop_id": "b1"}]
+            }
+        text = args[2]
+        if HEAD_1 in text:
+            sent_heads.append(HEAD_1)
+            return {
+                "message": {
+                    "id": "cb_00000000000a",
+                    "receipts": [
+                        {"recipient": "lead-a", "ping_state": "pending", "bellhop_id": "b1"}
+                    ],
+                }
+            }
+        sent_heads.append(HEAD_2)
+        return {
+            "message": {
+                "id": "cb_00000000000b",
+                "receipts": [{"recipient": "lead-a", "ping_state": "sent"}],
+            }
+        }
+
+    services = Services({}, frozenset({"lead-a"}), config_home)
+    object.__setattr__(services, "board", board)
+    delivery = _common.PollDelivery(settings, services, (), paths, False, [])
+    sink = Sink(lambda _: None)
+
+    baseline = Memory(repos={"o/project": RepoMemory(merged_at="2026-12-31T00:00:00Z")})
+    view_a = snap(approved_pull(number=7, head=HEAD_1))
+    round1 = advance(
+        settings,
+        baseline,
+        {},
+        Reader(lambda r, s: view_a if r.slug == "o/project" else snap(), Down, lambda: False),
+        1000,
+    )
+    mem1, _ = deliver_poll(delivery, round1.memory, round1.ready, sink)
+    poll_memory.save(memory_path, mem1)
+
+    view_b = snap(approved_pull(number=7, head=HEAD_2))
+    for at in (1060, 1120, 1180):
+        loaded = poll_memory.load(memory_path)
+        nxt = advance(
+            settings,
+            loaded,
+            {},
+            Reader(lambda r, s: view_b if r.slug == "o/project" else snap(), Down, lambda: False),
+            at,
+        )
+        after, _ = deliver_poll(delivery, nxt.memory, nxt.ready, sink)
+        poll_memory.save(memory_path, after)
+
+    assert sent_heads == [HEAD_1, HEAD_2]
+
+
+def test_posted_waiting_approved_dropped_by_rollback_is_not_resent(
+    settings: Settings, tmp_path: Path
+) -> None:
+    state = tmp_path / "state"
+    state.mkdir()
+    config_home = tmp_path / "config"
+    config_home.mkdir()
+    memory_path = state / poll_memory.NAME
+    paths = _common.ClockPaths(tmp_path, config_home, state, {}, Path("/nonexistent-alert"))
+
+    def board(*args: str, **_: object) -> dict[str, object]:
+        return {
+            "message": {
+                "id": "cb_00000000000a",
+                "receipts": [{"recipient": "lead-a", "ping_state": "pending", "bellhop_id": "b1"}],
+            }
+        }
+
+    services = Services({}, frozenset({"lead-a"}), config_home)
+    object.__setattr__(services, "board", board)
+    delivery = _common.PollDelivery(settings, services, (), paths, False, [])
+
+    baseline = Memory(repos={"o/project": RepoMemory(merged_at="2026-12-31T00:00:00Z")})
+    view = snap(approved_pull(number=7, head=HEAD_1))
+    first = advance(
+        settings,
+        baseline,
+        {},
+        Reader(lambda r, s: view if r.slug == "o/project" else snap(), Down, lambda: False),
+        1000,
+    )
+    after_post, _ = deliver_poll(delivery, first.memory, first.ready, Sink(lambda _: None))
+    assert [(n.kind, n.number, n.message) for n in after_post.pending] == [
+        ("approved", 7, "cb_00000000000a")
+    ]
+    poll_memory.save(memory_path, after_post)
+
+    # Simulate previous version dropping the unknown posted pending notice.
+    old_doc = json.loads(memory_path.read_text(encoding="utf-8"))
+    old_doc["pending"] = [n for n in old_doc["pending"] if n["kind"] != "approved"]
+    memory_path.write_text(json.dumps(old_doc))
+
+    after_rollback = poll_memory.load(memory_path)
+    assert after_rollback is not None
+    assert after_rollback.repos["o/project"].approved_heads == {7: HEAD_1}
+    second = advance(
+        settings,
+        after_rollback,
+        {},
+        Reader(lambda r, s: view if r.slug == "o/project" else snap(), Down, lambda: False),
+        1060,
+    )
+    assert [n for n in second.ready if n.kind == "approved"] == []
