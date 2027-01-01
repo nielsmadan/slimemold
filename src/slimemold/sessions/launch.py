@@ -339,14 +339,10 @@ def child_environment(
 
 
 def process_environment(launch: Launch, env: Mapping[str, str]) -> dict[str, str]:
-    inherited = (
-        entry for entry in env.get("PATH", os.defpath).split(os.pathsep) if os.path.isabs(entry)
-    )
-    search = (*map(str, launch.file.path_first), *inherited, *map(str, launch.file.path_last))
     return {
         **{key: env[key] for key in CALLER_VARIABLES if key in env},
         "HOME": str(launch.account),
-        "PATH": os.pathsep.join(dict.fromkeys(search)),
+        "PATH": launch.file.search_path(env.get("PATH", os.defpath)),
     }
 
 

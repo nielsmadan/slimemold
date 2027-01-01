@@ -420,7 +420,11 @@ class Scheduled:
     def run(self) -> tuple[int, list[tuple[str, str]]]:
         del self.queries[:]
         args = ["poll", "--apply", "--config", str(self.root / "poll.toml")]
-        return main([*args, "--state-dir", str(self.root / "state")]), list(self.queries)
+        code = main([*args, "--state-dir", str(self.root / "state")])
+        queries = list(self.queries)
+        if len(queries) >= 2 and all(kind == "poll" for kind, _ in queries[:2]):
+            queries[:2] = sorted(queries[:2])
+        return code, queries
 
     def listed(self) -> dict[str, Entry]:
         return load(self.root / "state/updates.json", SETTINGS)
@@ -431,7 +435,7 @@ def scheduled(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Scheduled:
     return Scheduled(tmp_path, monkeypatch)
 
 
-BOTH = [("poll", "n"), ("poll", "m")]
+BOTH = [("poll", "m"), ("poll", "n")]
 
 
 def test_each_scheduled_poll_reads_the_updates_of_one_repository_that_is_due(

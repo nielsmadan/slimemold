@@ -4,7 +4,7 @@ import json
 import os
 import re
 import stat
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -45,13 +45,21 @@ MANIFEST = "manifest.json"
 OBJECT_ID = r"(?:[a-f0-9]{40}|[a-f0-9]{64})"
 
 
+type RuleReader = Callable[[Path, Mapping[str, Path]], frozenset[str]]
+
+
 def route_reader[T](
     load: Callable[[Path], T], recipients: Callable[[T], frozenset[str]] = lambda _: frozenset()
-) -> Callable[[Path], frozenset[str]]:
-    def read(path: Path) -> frozenset[str]:
+) -> RuleReader:
+    def read(path: Path, _homes: Mapping[str, Path]) -> frozenset[str]:
         return recipients(load(path))
 
     return read
+
+
+def usage_reader(path: Path, homes: Mapping[str, Path]) -> frozenset[str]:
+    usage_config.load_settings(path, account_home=path.parent, homes=homes)
+    return frozenset()
 
 
 def poll_agents(settings: poll.Settings | None) -> frozenset[str]:
@@ -96,9 +104,7 @@ KINDS = {
     poll_stalled.CONFIG: route_reader(poll_stalled.settings),
     task_list.CONFIG: route_reader(task_list.settings, task_agents),
     updates.NAME: route_reader(updates.load_settings),
-    usage_config.CONFIG: route_reader(
-        lambda path: usage_config.load_settings(path, account_home=path.parent)
-    ),
+    usage_config.CONFIG: usage_reader,
     waiting.CONFIG: route_reader(waiting.names),
     work.CONFIG: route_reader(work.settings),
     poll_idle.CONFIG: route_reader(poll_idle.settings),
@@ -182,11 +188,11 @@ def check_recipients(
             raise ValueError(f"{', '.join(missing)} missing from {where}")
 
 
-def validate(name: str, data: bytes, scratch: Path) -> frozenset[str]:
+def validate(name: str, data: bytes, scratch: Path, homes: Mapping[str, Path]) -> frozenset[str]:
     path = scratch / name
     path.write_bytes(data)
     try:
-        return KINDS[name](path)
+        return KINDS[name](path, homes)
     except (OSError, ValueError) as exc:
         detail = (
             str(exc).replace(f"{path}: ", "").replace(str(path), name).removeprefix(f"{name}: ")
@@ -194,9 +200,11 @@ def validate(name: str, data: bytes, scratch: Path) -> frozenset[str]:
         raise ValueError(f"{name}: {detail}") from exc
 
 
-def routed_agents(contents: dict[str, bytes]) -> dict[str, frozenset[str]]:
+def routed_agents(
+    contents: dict[str, bytes], homes: Mapping[str, Path]
+) -> dict[str, frozenset[str]]:
     with TemporaryDirectory() as scratch:
-        return {name: validate(name, data, Path(scratch)) for name, data in contents.items()}
+        return {name: validate(name, data, Path(scratch), homes) for name, data in contents.items()}
 
 
 def check_routes(
@@ -419,7 +427,7 @@ def skipped_rules(settings: Settings, config: Path) -> str | None:
 
 
 def check_agents_listed(settings: Settings, config: Path, contents: dict[str, bytes]) -> None:
-    routes = routed_agents(contents)
+    routes = routed_agents(contents, settings.homes)
     name = recipient_list.CONFIG
     raw = contents.get(name)
     names = recipient_list.installed(config) if raw is None else recipient_list.parse(raw)

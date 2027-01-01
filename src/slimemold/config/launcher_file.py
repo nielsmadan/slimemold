@@ -132,6 +132,11 @@ class LauncherFile:
     antigravity: AntigravityProfile | None
     spore_sandbox: SporeSandbox | None = None
 
+    def search_path(self, path: str) -> str:
+        inherited = (entry for entry in path.split(os.pathsep) if os.path.isabs(entry))
+        search = (*map(str, self.path_first), *inherited, *map(str, self.path_last))
+        return os.pathsep.join(dict.fromkeys(search))
+
 
 def read_launcher_file(path: Path, home: Path) -> LauncherFile:
     raw = _private_bytes(path)

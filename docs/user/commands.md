@@ -127,6 +127,9 @@ Render a macOS launchd plist for `slimemold clock run`.
   `0644`; refuses to replace a symlink or coexist with another clock plist).
 - **Output:** XML plist to stdout (when `--out` omitted) or written to `--out`; warnings to stderr.
   No `--json`.
+- **Retries:** `--out` preserves the inode and modification time of an identical regular file
+  owned by the writer with one link and mode `0644`. Check the job loaded by `launchd` on every
+  retry. A successful render alone cannot tell you whether an earlier reload succeeded.
 - **Exit codes:** `0` ok, `1` error.
 
 ### `clock run`

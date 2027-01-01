@@ -1,6 +1,9 @@
 import os
 import stat
 from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
 
 from slimemold.providers import bellhop_wake
 
@@ -34,7 +37,31 @@ if sys.argv[1:] == ["codex-start", "--help"]:
 sys.exit(2)
 """,
     )
-    assert bellhop_wake.check_ability(env) == ("supported", "ok")
+    assert bellhop_wake.check_ability(env, timeout=60) == ("supported", "ok")
+
+
+def test_capability_probes_share_one_deadline(monkeypatch: pytest.MonkeyPatch) -> None:
+    times = iter((0.0, 1.0, 7.0, 11.0))
+    seen: list[tuple[str, float]] = []
+    monkeypatch.setattr(bellhop_wake, "time", SimpleNamespace(monotonic=lambda: next(times)))
+
+    def probe(env: object, timeout: float) -> tuple[bellhop_wake.Ability, str]:
+        seen.append(("probe", timeout))
+        return "supported", "ok"
+
+    def command(
+        command: tuple[str, ...], env: object, timeout: float
+    ) -> tuple[bellhop_wake.Ability, str]:
+        seen.append((" ".join(command), timeout))
+        return "supported", "ok"
+
+    monkeypatch.setattr(bellhop_wake, "_check_wake_config", probe)
+    monkeypatch.setattr(bellhop_wake, "_check_command", command)
+    assert bellhop_wake.check_ability({}, timeout=10) == (
+        "unknown",
+        "bellhop capability check timed out",
+    )
+    assert seen == [("probe", 9.0), ("bellhop start announce --help", 3.0)]
 
 
 def test_unsupported_when_bellhop_rejects_wake_command_key(tmp_path: Path) -> None:

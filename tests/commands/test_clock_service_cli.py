@@ -947,6 +947,50 @@ def test_clock_plist_stdout_out_and_symlink_refusal(
     assert "absolute" in capsys.readouterr().err
 
 
+def _clock_plist_args(config: Path, target: Path) -> list[str]:
+    return [
+        "clock",
+        "plist",
+        "--label",
+        "org.example.slimemold-clock",
+        "--config",
+        str(config),
+        "--home",
+        str(config.parent),
+        "--out",
+        str(target),
+    ]
+
+
+def test_clock_plist_retry_preserves_file_and_warnings(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    config = tmp_path / "clock-service.toml"
+    config.write_text('session_type = "Background"\n', encoding="utf-8")
+    target = tmp_path / "clock.plist"
+    args = _clock_plist_args(config, target)
+    assert cli.main(args) == 0
+    first = capsys.readouterr()
+    original = target.stat()
+
+    assert cli.main(args) == 0
+    assert capsys.readouterr() == first
+    assert target.stat().st_ino == original.st_ino
+    assert target.stat().st_mtime_ns == original.st_mtime_ns
+
+
+def test_clock_plist_invalid_config_preserves_output(tmp_path: Path) -> None:
+    config = tmp_path / "clock-service.toml"
+    config.write_text("invalid [", encoding="utf-8")
+    target = tmp_path / "clock.plist"
+    target.write_bytes(b"previous")
+    original = target.stat()
+
+    assert cli.main(_clock_plist_args(config, target)) == 1
+    assert target.stat().st_ino == original.st_ino
+    assert target.read_bytes() == b"previous"
+
+
 def test_as_clock_refuses_user_owned_config_and_records_startup_error(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
