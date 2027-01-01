@@ -82,7 +82,7 @@ slimemold spore finish --attempt "$attempt"
 slimemold spore close "$finish_receipt"
 ```
 
-Poll `finish --attempt` until it shows a staged worker report. Check its findings independently before recording acceptance. Poll again to recover the finish receipt; a staged report does not expire while the lead checks it. An expired unanswered exchange can be replaced explicitly using `--retry OLD_CHALLENGE`. See [Observed finish](#observed-finish) for the receipt checks.
+Poll `finish --attempt` until it shows a staged worker report. If the worker is [busy](#busy-workers), repeat the same command once it is idle. Check its findings independently before recording acceptance. Poll again to recover the finish receipt. A staged report does not expire while the lead checks it. An expired unanswered exchange can be replaced explicitly using `--retry OLD_CHALLENGE`. See [Observed finish](#observed-finish) for the receipt checks.
 
 ## Configured code task
 
@@ -95,7 +95,7 @@ A worker on this path does not run `slimemold spore claim` or `spore finish` its
    slimemold spore claim --attempt "$attempt"
    ```
 
-   Repeat it until `state` is `claimed`. `waiting` means the reply or GitHub is not available yet. `failed` names the refusal; correct the cause and run `slimemold spore claim --attempt "$attempt" --retry CHALLENGE` with that result's `challenge`.
+   Repeat it until `state` is `claimed`. `waiting` means the reply or GitHub is not available yet. For a [busy](#busy-workers) worker, repeat the same command once it is idle. For `failed`, correct the reported cause and run `slimemold spore claim --attempt "$attempt" --retry CHALLENGE` with that result's `challenge`.
 3. The lead and the independent reviewer accept the exact head, as for any code task. The worker merges that head with `gh pr merge --match-head-commit`. Slime Mold does not record the reviewed head.
 4. After the merge, the lead accepts every claimed pull request. This reads each merge commit with the lead's `gh` login.
 
@@ -110,7 +110,13 @@ A worker on this path does not run `slimemold spore claim` or `spore finish` its
    slimemold spore close "$finish_receipt"
    ```
 
-Each exchange lasts 60 seconds, so ask when the worker is idle. Messages that were already queued reach the worker before the prompt and use up part of that time, but the reply to the prompt still counts. Every call takes one step: the first sends the prompt, a later one reads the reply. A reply the worker's transcript dates before the deadline still counts when the next call comes later, as long as nothing else was said in that conversation since. An exchange without such a reply expires and is replaced with `--retry`.
+### Busy workers
+
+Before opening or replacing a claim or finish exchange, the command checks the original session's phase in HooklineSinker. If the worker is busy, the command returns JSON with `state: "busy"`, a reason and a null `challenge`, and exits with status 3. The reason includes the phase's last observation time when available. It saves no exchange and sends no prompt. If HooklineSinker cannot confirm the phase, the command warns on stderr and continues with the usual exchange and original-session checks. Polling an open exchange skips the activity check.
+
+A missed Stop hook can leave HooklineSinker reporting `working` after the worker finishes a turn. If the worker is already idle, send it one message asking for a one-line reply to record a fresh Stop. Run the same command once the worker is idle.
+
+Each exchange lasts 60 seconds. If the worker becomes busy after the activity check, the prompt can wait for delivery. Earlier queued messages also use up part of that time, and the reply to the prompt still counts. Every call takes one step, sending the prompt or reading the reply. A reply the worker's transcript dates before the deadline still counts when the next call comes later, as long as nothing else was said in that conversation since. An exchange without such a reply expires and can be replaced with `--retry`.
 
 ### Claim evidence
 

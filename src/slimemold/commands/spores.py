@@ -290,6 +290,9 @@ def claim_settings() -> tuple[PollSettings, Callable[[], bool]]:
     return settings, config_current
 
 
+ORIGIN_BUSY_EXIT = 3
+
+
 def run_origin_claim(args: argparse.Namespace) -> int:
     directory = _common.clock_state_dir(None).resolve()
     try:
@@ -305,11 +308,15 @@ def run_origin_claim(args: argparse.Namespace) -> int:
             settings=settings,
             config_current=config_current,
         )
-        result = controller.step(args.attempt, lead, retry=args.retry)
+        result = controller.step(
+            args.attempt, lead, retry=args.retry, warn=partial(print, file=sys.stderr)
+        )
     except (*STORE_ERRORS, ServiceError, subprocess.SubprocessError, KeyError, TypeError) as exc:
         print(f"slimemold spore claim: {exc}", file=sys.stderr)
         return 1
     print(json.dumps({"attempt": args.attempt, **asdict(result)}))
+    if result.state == "busy":
+        return ORIGIN_BUSY_EXIT
     return int(result.state == "failed")
 
 
@@ -388,11 +395,15 @@ def run_origin_finish(args: argparse.Namespace) -> int:
             raise ValueError("finish --attempt requires a configured Antigravity attempt")
         call = partial(spore_start.native_command, child_environment(os.environ))
         controller = attempt_origin_finish.FinishController(directory, home, call)
-        result = controller.step(args.attempt, lead, retry=args.retry)
+        result = controller.step(
+            args.attempt, lead, retry=args.retry, warn=partial(print, file=sys.stderr)
+        )
     except (*STORE_ERRORS, ServiceError, subprocess.SubprocessError, KeyError, TypeError) as exc:
         print(f"slimemold spore finish: {exc}", file=sys.stderr)
         return 1
     print(json.dumps({"attempt": args.attempt, **asdict(result)}))
+    if result.state == "busy":
+        return ORIGIN_BUSY_EXIT
     return int(result.state == "failed")
 
 

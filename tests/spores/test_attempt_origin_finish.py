@@ -466,8 +466,11 @@ def test_concurrent_reissues_of_the_same_challenge_get_one_successor(
         origin.directory, origin.app, origin.call, lambda: origin.now
     )
 
+    with transaction(origin.directory, initialize=False, read_only=True) as db:
+        original = attempt_origin_exchange.ready(db, origin.attempt, LEAD, "finish")
+
     def reissue() -> State:
-        return controller._begin(origin.attempt, LEAD, retry=first.challenge)
+        return controller._begin(original, first.challenge)
 
     with ThreadPoolExecutor(max_workers=2) as pool:
         a, b = pool.submit(reissue), pool.submit(reissue)

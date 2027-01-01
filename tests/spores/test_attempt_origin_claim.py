@@ -105,6 +105,7 @@ class CodeTask:
         self.merged_file.write_text("{}")
         monkeypatch.setenv("PATH", f"{fake.parent}{os.pathsep}{os.environ['PATH']}")
         self.attempt = self.site.start_ready(capsys)
+        self.site.activity = {"event": "Stop", "phase": "idle"}
         self.directory = self.site.directory
 
     def graphql(self, body: bytes, _token: str) -> bytes:
@@ -219,6 +220,112 @@ def task(
     capsys: pytest.CaptureFixture[str],
 ) -> CodeTask:
     return CodeTask(tmp_path.resolve(), runtime, monkeypatch, capsys)
+
+
+@pytest.mark.parametrize("action", ["claim", "finish"])
+@pytest.mark.parametrize(
+    ("activity", "reported"),
+    [
+        ({"observedAt": "2026-01-02T00:00:00Z"}, "working at 2026-01-02T00:00:00Z"),
+        ({}, "working"),
+    ],
+    ids=["with-observation-time", "without-observation-time"],
+)
+def test_busy_worker_gets_no_request_until_the_same_command_runs_while_idle(
+    task: CodeTask, action: str, activity: JSON, reported: str
+) -> None:
+    args = ("spore", action, "--attempt", task.attempt)
+    task.site.new_exchange()
+    idle = task.site.activity
+    task.site.activity = {"event": "Stop", "phase": "working"} | activity
+
+    with task.patch.context() as patch:
+        patch.setattr(
+            attempt_origin_exchange, "uuid4", lambda: pytest.fail("allocated a challenge")
+        )
+        result, err = task.run(*args, code=3)
+    assert (result["state"], result["detail"], result["challenge"], err) == (
+        "busy",
+        (
+            f"Worker is busy (reported {reported}). "
+            "If the worker is already idle, send it one message asking for a one-line reply "
+            "to record a fresh Stop. Run the same command once the worker is idle."
+        ),
+        None,
+        "",
+    )
+    assert not task.site.sends
+    with transaction(task.directory, initialize=False, read_only=True) as db:
+        assert not table_exists(db, f"attempt_origin_{action}_exchanges")
+
+    task.site.activity = idle
+    result, err = task.run(*args)
+    assert result["state"] == "waiting" and result["challenge"] and not err
+    (request,) = task.site.sends
+    assert request[3] == f"{action}-{task.attempt}-{result['challenge']}"
+
+
+@pytest.mark.parametrize("action", ["claim", "finish"])
+def test_an_unavailable_activity_check_warns_and_the_exchange_continues(
+    task: CodeTask, action: str
+) -> None:
+    task.site.new_exchange()
+    real_call = task.site.call
+    unavailable = True
+
+    def call(env: Mapping[str, str], args: tuple[str, ...], budget: float) -> JSON:
+        nonlocal unavailable
+        if unavailable and args[:2] == ("hooklinesinker", "sessions"):
+            unavailable = False
+            raise TimeoutError("activity check timed out")
+        return real_call(env, args, budget)
+
+    task.patch.setattr(spore_start, "native_command", call)
+    result, err = task.run("spore", action, "--attempt", task.attempt)
+    assert err == "Continuing because HooklineSinker could not confirm the worker's activity.\n"
+    assert result["state"] == "waiting" and result["challenge"]
+    (request,) = task.site.sends
+    assert request[3] == f"{action}-{task.attempt}-{result['challenge']}"
+
+
+@pytest.mark.parametrize("action", ["claim", "finish"])
+def test_an_open_exchange_can_be_polled_while_the_worker_is_busy(
+    task: CodeTask, action: str
+) -> None:
+    task.site.new_exchange()
+    args = ("spore", action, "--attempt", task.attempt)
+    before, _ = task.run(*args)
+    task.site.activity = {"event": "PreInvocation", "phase": "working"}
+
+    result, err = task.run(*args)
+    assert (result["state"], result["challenge"], err) == ("waiting", before["challenge"], "")
+    assert len(task.site.sends) == 1
+
+
+@pytest.mark.parametrize("action", ["claim", "finish"])
+def test_a_busy_worker_keeps_the_expired_exchange_for_the_next_retry(
+    task: CodeTask, action: str
+) -> None:
+    task.site.new_exchange()
+    args = ("spore", action, "--attempt", task.attempt)
+    with task.patch.context() as patch:
+        patch.setattr(attempt_origin_exchange, "EXCHANGE_SECONDS", 0)
+        expired, _ = task.run(*args, code=1)
+    retry = (*args, "--retry", expired["challenge"])
+    idle = task.site.activity
+    task.site.activity = {"event": "Stop", "phase": "working"}
+
+    result, _ = task.run(*retry, code=3)
+    assert result["state"] == "busy"
+    unchanged, _ = task.run(*args, code=1)
+    assert unchanged == expired
+    assert not task.site.sends
+
+    task.site.activity = idle
+    result, _ = task.run(*retry)
+    assert result["state"] == "waiting" and result["challenge"] != expired["challenge"]
+    (request,) = task.site.sends
+    assert request[3] == f"{action}-{task.attempt}-{result['challenge']}"
 
 
 def test_claim_before_merge_then_verified_acceptance_and_one_repeatable_receipt(
