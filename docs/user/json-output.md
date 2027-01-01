@@ -118,7 +118,7 @@ profile/level assignment: `profile`, `level`, `provider`, `model`, `effort`, `sc
 
 Returns `schema_version` (`1`), `generated_at`, and `subscriptions` (each object has
 `subscription`, `level`, `known`, `used`, `room`, `resets_at`, `fetched_at`, `full_until`,
-`pinned_until`, `window`, and boolean `surplus`). See [Usage and limits](usage-and-limits.md).
+`pinned_until`, `window`, and booleans `surplus` and `use_up`). See [Usage and limits](usage-and-limits.md).
 
 ## `pulls --json`
 

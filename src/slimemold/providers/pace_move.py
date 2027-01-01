@@ -232,6 +232,7 @@ class Tonight:
     rule: Move
     room: Mapping[str, float | None]
     sink: Sink = STDOUT
+    use_up: frozenset[str] = frozenset()
 
     def due(self, state: State) -> bool:
         return self.night > state.night or (self.night == state.night and not state.decided)
@@ -240,7 +241,9 @@ class Tonight:
         self, seats: Sequence[Seat], state: State, out: Collection[str]
     ) -> tuple[State, dict[str, object]]:
         previous = state.for_seats(seats)
-        destinations = move(seats, self.room, previous.destinations, self.rule, out=out)
+        destinations = move(
+            seats, self.room, previous.destinations, self.rule, out=out, use_up=self.use_up
+        )
         places = {}
         changes = {}
         for seat in seats:
@@ -297,8 +300,7 @@ def tonight(
     night = settings.move.night(local)
     if night is None and not preview:
         return None
-    room = {
-        name: pace.room_after_next_day(item, settings, now)
-        for name, item in pace.standings(directory, settings, now).items()
-    }
-    return Tonight(night or local.date().isoformat(), settings.move, room, sink)
+    items = pace.standings(directory, settings, now)
+    room = {name: pace.room_after_next_day(item, settings, now) for name, item in items.items()}
+    use_up = frozenset(name for name, item in items.items() if item.use_up)
+    return Tonight(night or local.date().isoformat(), settings.move, room, sink, use_up)

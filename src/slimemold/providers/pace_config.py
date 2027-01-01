@@ -17,6 +17,7 @@ from slimemold.runtime.layout import daily_time, required_string
 CONFIG = "pace.toml"
 COMMAND = ("rl", "usage", "limits", "--json")
 PERCENT = 100
+DAY_HOURS = 24
 WINDOW_DEFAULTS: Mapping[str, Mapping[str, str]] = {
     "claude": {"weekly": "seven_day"},
     "codex": {"weekly": "codex:*", "short": "codex:*"},
@@ -40,6 +41,12 @@ class Subscription:
 
 
 @dataclass(frozen=True)
+class UseUp:
+    hours: float
+    leave: float
+
+
+@dataclass(frozen=True)
 class Settings:
     subscriptions: Mapping[str, Subscription]
     zone: ZoneInfo
@@ -49,6 +56,7 @@ class Settings:
     command: tuple[str, ...] = COMMAND
     notices: NoticeSettings | None = None
     move: Move | None = None
+    use_up: UseUp | None = None
 
 
 def number(data: Mapping[str, object], key: str, default: float) -> float:
@@ -125,6 +133,17 @@ def subscription(name: str, data: object) -> Subscription:
     )
 
 
+def parse_use_up(data: object) -> UseUp:
+    if not isinstance(data, dict) or data.keys() != {"hours", "leave"}:
+        raise ValueError("use_up: expected a table of hours and leave")
+    hours, leave = number(data, "hours", 0), number(data, "leave", 0)
+    if not 0 < hours < DAY_HOURS:
+        raise ValueError("use_up: hours must be above 0 and below 24")
+    if not 0 <= leave < PERCENT:
+        raise ValueError("use_up: leave must be from 0 to below 100")
+    return UseUp(hours, leave)
+
+
 def parse_settings(text: str) -> Settings:
     data = tomllib.loads(text)
     if data.keys() - {
@@ -136,6 +155,7 @@ def parse_settings(text: str) -> Settings:
         "subscriptions",
         "notices",
         "move",
+        "use_up",
     }:
         raise ValueError("unknown keys in pace config")
     rows = data.get("subscriptions")
@@ -162,6 +182,7 @@ def parse_settings(text: str) -> Settings:
         else COMMAND,
         parse_notices(data["notices"]) if "notices" in data else None,
         parse_move(data["move"]) if "move" in data else None,
+        parse_use_up(data["use_up"]) if "use_up" in data else None,
     )
 
 

@@ -16,6 +16,7 @@ from slimemold.spores import spore_policy, spore_sandbox, spore_start
 from slimemold.spores.dispatch import Choice
 
 WITHIN_POINTS = 5
+HOUR_MINUTES = 60
 
 
 class Deferred(ValueError):
@@ -120,12 +121,14 @@ def next_check(
     date = local.date() + timedelta(days=int(local.time() >= settings.day_start))
     start = datetime.combine(date, settings.day_start, settings.zone)
     resets = [s.resets_at for s in standings if s.resets_at is not None and s.resets_at > now]
-    return shown(min([int(start.timestamp()), *resets, *releases]), settings)
+    opens = [s.opens_at for s in standings if s.opens_at is not None]
+    return shown(min([int(start.timestamp()), *resets, *releases, *opens]), settings)
 
 
 def held_until(standing: Standing | None, outage: provider_record.Outage | None) -> int:
     full_until = standing.full_until if standing is not None else None
-    return max(full_until or 0, outage.until if outage is not None else 0)
+    kept_until = standing.kept_until if standing is not None else None
+    return max(full_until or 0, kept_until or 0, outage.until if outage is not None else 0)
 
 
 def usable(standing: Standing | None) -> bool:
@@ -133,6 +136,50 @@ def usable(standing: Standing | None) -> bool:
         standing is None
         or standing.level == "ok"
         or (not standing.known and standing.pinned_until is None)
+    )
+
+
+def wait(until: int, now: float) -> str:
+    minutes = math.ceil((until - now) / 60)
+    return f"{minutes} min" if minutes < HOUR_MINUTES else f"{round(minutes / HOUR_MINUTES)} h"
+
+
+def kept_notes(
+    profiles: Collection[str],
+    standings: Mapping[str, Standing],
+    now: float,
+    settings: pace_config.Settings | None,
+) -> str:
+    if settings is None or settings.use_up is None:
+        return ""
+    return "".join(
+        f". {name}: {settings.use_up.leave:g}% kept until the reset in {wait(until, now)}"
+        for name in profiles
+        if (standing := standings.get(name)) is not None
+        and (until := standing.kept_until) is not None
+    )
+
+
+def use_up_first(
+    ready: Collection[str], standings: Mapping[str, Standing], now: float
+) -> tuple[str, str] | None:
+    figures = {
+        name: (standing.resets_at, standing.used, standing.fetched_at)
+        for name in ready
+        if (standing := standings.get(name)) is not None
+        and standing.use_up
+        and standing.resets_at is not None
+        and standing.used is not None
+        and standing.fetched_at is not None
+    }
+    if not figures:
+        return None
+    first = min(figures, key=lambda name: figures[name][0])
+    reset, used, fetched = figures[first]
+    age = "" if standings[first].known else f" {int((now - fetched) / 60)} min ago"
+    return (
+        first,
+        f"resets in {wait(reset, now)}, {round(pace_config.PERCENT - used, 1):g}% left{age}",
     )
 
 
@@ -148,9 +195,10 @@ def choose(  # noqa: PLR0913
 ) -> Choice:
     holds = {name: held_until(standings.get(name), out.get(name)) for name in profiles}
     available = [name for name, until in holds.items() if until <= now]
+    kept = kept_notes(profiles, standings, now, settings)
     if not available:
         earliest = shown(min(holds.values()), settings)
-        raise Deferred(f"all subscriptions are out or full until at least {earliest}")
+        raise Deferred(f"all subscriptions are out or full until at least {earliest}{kept}")
 
     if settings is None:
         first = available[0]
@@ -160,13 +208,21 @@ def choose(  # noqa: PLR0913
     if not ready and priority != "high":
         retry = next_check(
             [standings[name] for name in available],
-            [holds[name] for name in allowed],
+            [
+                until
+                for name, until in holds.items()
+                if name in allowed or ((s := standings.get(name)) and s.kept_until)
+            ],
             now,
             settings,
         )
         raise Deferred(
-            f"all available subscriptions are at slow or stop. Try again at {retry} or use --priority high"
+            f"all available subscriptions are at slow or stop. Try again at {retry} or use --priority high{kept}"
         )
+
+    if (expiring := use_up_first(ready, standings, now)) is not None:
+        first, reason = expiring
+        return Choice(profiles[first], first, reason)
 
     candidates = ready or available
     rooms = {

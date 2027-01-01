@@ -161,3 +161,14 @@ def test_stay_returns_even_when_room_is_unknown_but_never_onto_a_provider_that_i
     rule = parse_move({"stay": ["ash"]})
     assert move(agents, {}, previous, rule) == {}
     assert move(agents, {"north": 40, "east": 10}, previous, rule, out={"north"}) == previous
+
+
+def test_agents_stay_at_home_while_it_is_being_used_up() -> None:
+    agents = seats("north", "ash")
+    assert move(agents, {"north": -1, "east": 20}, {}, use_up={"north"}) == {}
+
+
+def test_agents_stay_away_from_home_while_their_place_is_being_used_up() -> None:
+    agents = seats("north", "ash")
+    places = {"ash": "east"}
+    assert move(agents, {"north": 20, "east": 1}, places, use_up={"east"}) == places

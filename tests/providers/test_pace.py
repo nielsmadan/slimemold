@@ -1547,3 +1547,201 @@ def test_dual_window_surplus_requires_both_windows_to_be_current(tmp_path: Path)
     assert item.known and item.level == "ok" and item.window == "monthly"
     assert item.room is not None and item.room >= 34
     assert not item.surplus
+
+
+USE_UP = "\n[use_up]\nhours = 6\nleave = 1\n"
+WEEK_END = int(datetime(2027, 1, 2, 8, tzinfo=UTC).timestamp())
+
+
+def near_reset(  # noqa: PLR0913
+    used: float,
+    *,
+    monthly_age: int | None = None,
+    before: float = 3 * 3600,
+    age: int = 0,
+    monthly: tuple[float, int] | None = None,
+    pins: dict[str, pace.Pin] | None = None,
+    rule: str = USE_UP,
+) -> pace.Standing:
+    settings = pace_config.parse_settings(
+        '[subscriptions.blue]\nprovider = "claude"\naccount = "one"\nweekly = "week"\n'
+        + ('monthly = "month"\n' if monthly else "")
+        + "slow = 10\nstop = 2\n"
+        + rule
+    )
+    now = WEEK_END - before
+    fetched = int(now) - age
+    entry = pace.Entry(
+        pace.source(settings.subscriptions["blue"]),
+        (pace.Figure(used, WEEK_END, fetched, None),),
+        monthly_figures=(
+            pace.Figure(*monthly, fetched if monthly_age is None else int(now) - monthly_age, None),
+        )
+        if monthly
+        else (),
+    )
+    return pace.standings_for(pace.State({"blue": entry}, pins or {}), settings, now)["blue"]
+
+
+@pytest.mark.parametrize(
+    ("used", "before", "level", "use_up"),
+    [
+        pytest.param(94, 6 * 3600 + 1, "slow", False, id="just-outside-the-hours"),
+        pytest.param(94, 6 * 3600, "ok", True, id="just-inside-the-hours"),
+        pytest.param(98.9, 3600, "ok", True, id="above-the-rest"),
+        pytest.param(99, 3600, "stop", False, id="at-the-rest"),
+        pytest.param(99.5, 3600, "stop", False, id="below-the-rest"),
+    ],
+)
+def test_a_window_is_used_up_to_the_rest_shortly_before_its_reset(
+    used: float, before: float, level: str, use_up: bool
+) -> None:
+    item = near_reset(used, before=before)
+    assert (item.level, item.use_up) == (level, use_up)
+
+
+@pytest.mark.parametrize(
+    ("used", "use_up"),
+    [pytest.param(94, True, id="above-the-rest"), pytest.param(99, False, id="at-the-rest")],
+)
+def test_an_old_figure_from_before_the_same_reset_is_unknown_but_still_used_up(
+    used: float, use_up: bool
+) -> None:
+    item = near_reset(used, age=80 * 60)
+    assert (item.known, item.use_up, item.used) == (False, use_up, used)
+
+
+@pytest.mark.parametrize(
+    ("used", "age", "pins", "kept_until"),
+    [
+        pytest.param(98.9, 0, {}, None, id="above-the-rest"),
+        pytest.param(99, 0, {}, WEEK_END, id="at-the-rest"),
+        pytest.param(99, 80 * 60, {}, WEEK_END, id="old-figure"),
+        pytest.param(99, 0, {"blue": pace.Pin("ok", WEEK_END)}, None, id="pinned"),
+    ],
+)
+def test_the_rest_is_kept_until_the_reset(
+    used: float, age: int, pins: dict[str, pace.Pin], kept_until: int | None
+) -> None:
+    assert near_reset(used, age=age, pins=pins).kept_until == kept_until
+
+
+MONTH_END = int(datetime(2027, 1, 20, 8, tzinfo=UTC).timestamp())
+
+
+@pytest.mark.parametrize("used", [94, 99])
+def test_a_reset_that_has_passed_never_counts(used: float) -> None:
+    item = near_reset(used, before=-169 * 3600, age=10_500 * 60)
+    assert (item.known, item.use_up, item.kept_until) == (False, False, None)
+
+
+def refuse_high_priority(item: pace.Standing, now: float) -> None:
+    with pytest.raises(spore_levels.Deferred, match="blue: 1% kept until the reset"):
+        spore_levels.choose(
+            {"blue": "oak"},
+            {"blue": item},
+            {},
+            previous=None,
+            priority="high",
+            now=now,
+            settings=pace_config.parse_settings(CONFIG + USE_UP),
+        )
+
+
+def test_an_old_week_at_the_rest_holds_beside_a_fresh_slow_month() -> None:
+    item = near_reset(99, age=80 * 60, monthly=(40, MONTH_END), monthly_age=0)
+    assert (item.known, item.level, item.window) == (True, "slow", "monthly")
+    refuse_high_priority(item, WEEK_END - 3 * 3600)
+
+
+def test_an_old_month_at_the_rest_holds_beside_a_fresh_week() -> None:
+    month_end = WEEK_END - 3600
+    item = near_reset(99, before=7 * 3600, monthly=(99, month_end), monthly_age=80 * 60)
+    assert (item.known, item.window) == (True, "weekly")
+    refuse_high_priority(item, WEEK_END - 7 * 3600)
+
+
+@pytest.mark.parametrize(
+    ("used", "monthly", "opens_at"),
+    [
+        pytest.param(94, None, WEEK_END - 6 * 3600, id="above-the-rest"),
+        pytest.param(99, None, None, id="at-the-rest"),
+        pytest.param(94, (90, MONTH_END), None, id="month-still-at-stop"),
+    ],
+)
+def test_the_start_of_using_up_is_known_only_where_it_opens_the_subscription(
+    used: float, monthly: tuple[float, int] | None, opens_at: int | None
+) -> None:
+    assert near_reset(used, before=7 * 3600, monthly=monthly).opens_at == opens_at
+
+
+def test_a_tighter_month_decides_with_an_old_figure_too() -> None:
+    month_end = int(datetime(2027, 1, 20, 8, tzinfo=UTC).timestamp())
+    assert near_reset(94, age=80 * 60, monthly=(90, month_end)).use_up is False
+
+
+def test_without_the_table_the_last_hours_keep_the_usual_level() -> None:
+    item = near_reset(94, rule="")
+    assert (item.level, item.use_up) == ("slow", False)
+
+
+def test_a_tighter_month_decides_over_a_week_being_used_up() -> None:
+    month_end = int(datetime(2027, 1, 20, 8, tzinfo=UTC).timestamp())
+    item = near_reset(94, monthly=(90, month_end))
+    assert (item.level, item.use_up, item.window) == ("stop", False, "monthly")
+
+
+def test_the_window_with_the_stricter_level_supplies_the_figures() -> None:
+    month_end = int(datetime(2027, 1, 20, 8, tzinfo=UTC).timestamp())
+    item = near_reset(97, monthly=(36, month_end))
+    assert item.room == pytest.approx(14 * 100 / 31 - 36)
+    assert (item.level, item.use_up, item.window) == ("slow", False, "monthly")
+
+
+def test_a_month_is_used_up_before_its_reset() -> None:
+    item = near_reset(50, monthly=(94, WEEK_END))
+    assert (item.level, item.use_up, item.window) == ("ok", True, "monthly")
+
+
+def test_a_pinned_level_wins_over_using_up() -> None:
+    item = near_reset(94, pins={"blue": pace.Pin("slow", WEEK_END)})
+    assert (item.level, item.use_up) == ("slow", False)
+
+
+@pytest.mark.parametrize(
+    "table",
+    [
+        "hours = 6",
+        "leave = 1",
+        "hours = 0\nleave = 1",
+        "hours = 24\nleave = 1",
+        "hours = 6\nleave = -1",
+        "hours = 6\nleave = 100",
+        "hours = true\nleave = 1",
+        "hours = 6\nleave = 1\nother = 1",
+    ],
+)
+def test_a_bad_use_up_table_is_refused(table: str) -> None:
+    with pytest.raises(ValueError, match=r"use_up|hours|leave"):
+        pace_config.parse_settings(f"{CONFIG}[use_up]\n{table}\n")
+
+
+def test_pace_shows_a_subscription_being_used_up(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    config = tmp_path / "pace.toml"
+    config.write_text(CONFIG + USE_UP)
+    settings = pace_config.parse_settings(config.read_text())
+    doc = report()
+    now = WEEK_END - 3 * 3600
+    doc["results"][0]["fetched_at"] = datetime.fromtimestamp(now, UTC).isoformat()
+    doc["results"][0]["data"]["windows"][0]["used_percent"] = 94
+    read(tmp_path, settings, now, doc)
+    monkeypatch.setattr(time, "time", lambda: now)
+    args = ["pace", "--config", str(config), "--state-dir", str(tmp_path)]
+    assert main(args) == 0
+    assert capsys.readouterr().out.splitlines()[0] == (
+        "blue  ok  use up  94% used  +6.0 points  resets 2027-01-02 09:00  0m 0s old"
+    )
+    assert main([*args, "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["subscriptions"][0]["use_up"] is True

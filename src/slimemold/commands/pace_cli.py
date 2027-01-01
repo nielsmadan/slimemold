@@ -70,6 +70,8 @@ def line(item: pace.Standing, zone: ZoneInfo, now: float, *, show_window: bool =
             parts.append("unknown")
     if item.surplus:
         parts.append("surplus")
+    if item.use_up:
+        parts.append("use up")
     if show_window and item.window is not None:
         parts.append(item.window)
     if item.used is not None:
