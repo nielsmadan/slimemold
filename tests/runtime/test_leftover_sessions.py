@@ -647,7 +647,7 @@ def test_binding_snapshot_refuses_a_store_owned_by_another_user(
 ) -> None:
     other = fleet.database.stat().st_uid + 1
     monkeypatch.setattr(os, "getuid", lambda: other)
-    with pytest.raises(ValueError, match="unexpected Bellhop database file"):
+    with pytest.raises(ValueError, match="unexpected database file"):
         leftover_sessions.snapshot_bindings(fleet.database)
 
 
@@ -1897,7 +1897,7 @@ def test_wrong_mode_fails_on_first_try_without_retry(tmp_path: Path) -> None:
         calls += 1
         return leftover_sessions.store_version(db)
 
-    with pytest.raises(ValueError, match="unexpected Bellhop database file") as exc_info:
+    with pytest.raises(ValueError, match="unexpected database file") as exc_info:
         leftover_sessions.retry_store_read(read, clock=lambda: 0.0, sleep=sleeps.append)
     assert type(exc_info.value) is ValueError
     assert calls == 1
@@ -1905,19 +1905,19 @@ def test_wrong_mode_fails_on_first_try_without_retry(tmp_path: Path) -> None:
 
 
 def test_nonempty_journal_is_retryable_while_missing_db_is_plain_error(tmp_path: Path) -> None:
-    missing = tmp_path / "missing.sqlite"
-    with pytest.raises(ValueError, match="missing or needs journal recovery") as missing_exc:
+    missing = tmp_path / "missing.sqlite3"
+    with pytest.raises(ValueError, match=r"database missing\.sqlite3 is missing") as missing_exc:
         leftover_sessions.store_files(missing)
     assert type(missing_exc.value) is ValueError
 
-    db = tmp_path / "bellhop.sqlite"
+    db = tmp_path / "dispatch.sqlite3"
     db.write_bytes(b"data")
     db.chmod(0o600)
-    journal = tmp_path / "bellhop.sqlite-journal"
+    journal = tmp_path / "dispatch.sqlite3-journal"
     journal.write_bytes(b"pending")
     journal.chmod(0o600)
     with pytest.raises(
-        leftover_sessions.StoreChangedError, match="missing or needs journal recovery"
+        leftover_sessions.StoreChangedError, match=r"database dispatch\.sqlite3 is being written"
     ):
         leftover_sessions.store_files(db)
 

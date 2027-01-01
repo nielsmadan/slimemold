@@ -318,7 +318,7 @@ gardener  claude   idle   2s              yes   managed  gardener
 ```
 
 The state is `working` until the first turn is over. If a command reports a problem with Bellhop's
-database, such as `bindings unavailable` or `database changed while it was read`, run it again after
+database, such as `bindings unavailable` or `changed while it was read`, run it again after
 a few seconds: Bellhop was writing at that moment. To watch the agent, attach to its terminal:
 
 ```sh

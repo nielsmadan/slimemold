@@ -251,7 +251,7 @@ def database_file(path: Path) -> FileVersion | None:
         or info.st_nlink != 1
         or info.st_mode & 0o077
     ):
-        raise ValueError("unexpected Bellhop database file")
+        raise ValueError(f"unexpected database file {path.name}")
     return version(info)
 
 
@@ -264,9 +264,9 @@ def store_files(path: Path) -> StoreVersion:
     wal = database_file(companion(path, "-wal"))
     journal = database_file(companion(path, "-journal"))
     if database is None:
-        raise ValueError("Bellhop database is missing or needs journal recovery")
+        raise ValueError(f"database {path.name} is missing")
     if journal is not None and journal.size:
-        raise StoreChangedError("Bellhop database is missing or needs journal recovery")
+        raise StoreChangedError(f"database {path.name} is being written or needs journal recovery")
     return database, wal, journal
 
 
@@ -274,7 +274,7 @@ def store_version(path: Path) -> StoreVersion:
     source = store_files(path)
     database, wal, _ = source
     if database.size + (wal.size if wal is not None else 0) > STORE_LIMIT:
-        raise ValueError("Bellhop database snapshot exceeds size limit")
+        raise ValueError(f"database {path.name} exceeds the snapshot size limit")
     return source
 
 
@@ -285,22 +285,22 @@ def copy_snapshot_file(
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     except FileNotFoundError as exc:
         if missing_is_change:
-            raise StoreChangedError(f"Bellhop database changed before copy: {path}") from exc
+            raise StoreChangedError(f"database changed before copy: {path}") from exc
         raise
     with os.fdopen(fd, "rb") as reader:
         if version(os.fstat(reader.fileno())) != source:
-            raise StoreChangedError("Bellhop database changed before copy")
+            raise StoreChangedError(f"database {path.name} changed before copy")
         flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
         with os.fdopen(os.open(target, flags, 0o600), "wb") as writer:
             remaining = source.size
             while remaining:
                 chunk = reader.read(min(remaining, COPY_CHUNK))
                 if not chunk:
-                    raise StoreChangedError("Bellhop database shrank during copy")
+                    raise StoreChangedError(f"database {path.name} shrank during copy")
                 writer.write(chunk)
                 remaining -= len(chunk)
         if version(os.fstat(reader.fileno())) != source:
-            raise StoreChangedError("Bellhop database changed during copy")
+            raise StoreChangedError(f"database {path.name} changed during copy")
 
 
 def binding_generation(pid: object, stamp: object) -> Generation | None:
@@ -387,7 +387,7 @@ def _reraise_if_store_changed(
     except (OSError, ValueError):
         return
     if current != source:
-        raise StoreChangedError("Bellhop database changed while it was read") from exc
+        raise StoreChangedError(f"database {path.name} changed while it was read") from exc
 
 
 @contextmanager
@@ -417,7 +417,7 @@ def readable_store(
             companion(path, "-wal"), companion(snapshot, "-wal"), wal, missing_is_change=True
         )
         if source != probe(path):
-            raise StoreChangedError("Bellhop database changed while taking snapshot")
+            raise StoreChangedError(f"database {path.name} changed while taking snapshot")
         try:
             yield source, snapshot, False
         except sqlite3.DatabaseError as exc:
@@ -432,7 +432,7 @@ def snapshot_bindings(
         with readable_store(path, scratch_dir=scratch_dir) as (source, readable, immutable):
             bindings = read_bindings(readable, immutable=immutable)
         if store_version(path) != source:
-            raise StoreChangedError("Bellhop database changed while it was read")
+            raise StoreChangedError(f"database {path.name} changed while it was read")
         return source, bindings
 
     return retry_store_read(read) if retry else read()
