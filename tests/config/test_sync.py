@@ -56,6 +56,26 @@ pi = "harness/pi"
     return path
 
 
+@pytest.mark.parametrize(
+    ("entry", "error"),
+    [
+        ("", r"expected home or \[homes\].antigravity"),
+        ('home = ""', "home: expected a non-empty printable string"),
+        ("native_image = false", "native_image: expected a non-empty printable string"),
+        ('unknown = "value"', "antigravity_spore: expected a table of path overrides"),
+    ],
+)
+def test_antigravity_spore_rejects_bad_settings(config: Path, entry: str, error: str) -> None:
+    save(config, config.read_text() + "[antigravity_spore]\n" + entry)
+    with pytest.raises(ValueError, match=error):
+        load_settings(config)
+
+
+def test_antigravity_home_alone_does_not_enable_spores(config: Path) -> None:
+    save(config, config.read_text() + 'antigravity = "antigravity"\n')
+    assert load_settings(config).antigravity_spore is None
+
+
 def test_sync_materializes_prompts_and_launch_commands(
     config: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:

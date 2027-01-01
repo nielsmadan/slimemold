@@ -132,7 +132,7 @@ commands included.
 | `clock_recipients` | no | List of valid agent names the clock may message when `recipients.toml` is absent. Ignored (with a warning) when `recipients.toml` is installed. |
 | `[homes]` | no | Map from agent program (`claude`, `codex`, `pi`, `antigravity`) to its config directory path. Required for every agent program used by a synced agent. |
 | `[nudge]` | no | Keys: `members`, `idle_minutes`, `max_backoff_minutes`. See [Schedules and the clock](schedules-and-the-clock.md#nudge-keys-and-nudge-event-statuses). |
-| `[antigravity_spore]` | no | Native Antigravity worker paths: required `home`, `bootstrap_python`, `native_entry`; optional `python_image` (default `bootstrap_python`), `native_image` (default `native_entry`), `launcher_source`. |
+| `[antigravity_spore]` | no | Enables [Antigravity workers](../origin-handoff.md#configured-startup). Defaults to `[homes].antigravity`, the runtime Python and `agy` on the launch PATH. Optional pins are `home`, `bootstrap_python`, `python_image`, `native_entry`, `native_image` and `launcher_source`. |
 | `[fork]` | no | Fork helper paths: optional `ringleader`, `verified`. |
 
 An older build from before `launcher_file` or `[fork]` refuses the whole `config.toml` if either is
