@@ -29,8 +29,8 @@ the repository.
 >   `slimemold models` / `models --json` / `spore list --json` ran in the empty home;
 > - one `gardener` diagnosis spore (`march-plants`, `claude-low`) ran from dispatch through
 >   `spore start`, `spore answer`, `spore accept`, `spore finish`, `spore close` (`requested`) and
->   automatic exit after Claude's `idle_prompt` (~1 min), leaving `exited_at: null` and
->   `outcome: "diagnosed"` in `slimemold spore list --json`.
+>   automatic exit after Claude's `idle_prompt` (~1 min). Before the next clock check,
+>   `slimemold spore list --json` showed `exited_at: null` and `outcome: "diagnosed"`.
 >
 > These parts were **not** run and are described from the code:
 >
@@ -150,8 +150,8 @@ Four words appear in every step:
 
    It prints JSON with `receipt` and `state`: `requested`, `accepted` or `exited`. `requested` is
    enough: a Claude spore normally ends about a minute later (after Claude emits its `idle_prompt`
-   notification). Run `slimemold spore close FINISH_RECEIPT` again if you want to check for
-   `exited`.
+   notification). Each applied tick checks for the exit. Use `slimemold spore list --json` to see
+   when Slime Mold verified it.
 
 ### Code task (pull requests)
 
@@ -727,8 +727,10 @@ Each entry has `project`, `task`, `receipt`, `attempt`, `session`, `caller`
 
 > [!NOTE]
 > `exited_at` is the Unix time when Slime Mold verified the worker had ended. For Claude, Codex and
-> Pi, `spore close` can return `requested` while the worker is still running. The field stays `null`
-> until Slime Mold verifies the exit. Older close records that saved only the receipt keep `null`.
+> Pi, each `slimemold tick --apply` checks pending closes. The field stays `null` while any of the
+> worker's original processes are still running. The check can come several minutes after the worker
+> ends. If the process list is unavailable, the next tick tries again. For older requests without a
+> recorded request time, the clock records the verified exit and leaves `exited_at` as `null`.
 
 ### Model benchmarks (`models` and `models refresh`)
 

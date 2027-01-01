@@ -11,7 +11,7 @@ from typing import Literal
 from slimemold.runtime.leftover_sessions import Generation
 from slimemold.scheduler.clock_io import JSON
 from slimemold.spores import failed_start, job_links, retirement_record
-from slimemold.spores.attempt_exit import verify_exit
+from slimemold.spores.attempt_exit import has_request_time, verify_exit
 from slimemold.spores.attempt_members import PinnedLaunch, stored
 from slimemold.spores.attempt_pulls import exists
 from slimemold.spores.attempt_readiness import local_rows, report_problems
@@ -73,10 +73,12 @@ def close_spore(directory: Path, finish_receipt: str, caller: Callable[[], str])
         if caller() != lead:
             raise ValueError("the calling lead changed while waiting to close this receipt")
         db.execute(SCHEMA)
+        if not has_request_time(db):
+            db.execute("ALTER TABLE attempt_shutdowns ADD COLUMN requested_at INTEGER")
         db.execute(
-            "INSERT INTO attempt_shutdowns(finish_receipt) VALUES (?) "
+            "INSERT INTO attempt_shutdowns(finish_receipt, requested_at) VALUES (?, ?) "
             "ON CONFLICT(finish_receipt) DO NOTHING",
-            (finish_receipt,),
+            (finish_receipt, int(time.time())),
         )
         accepted = db.execute(
             "SELECT accepted FROM attempt_shutdowns WHERE finish_receipt=?", (finish_receipt,)
