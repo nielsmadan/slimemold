@@ -591,7 +591,10 @@ def test_it_refuses_inside_an_agents_session(
 ) -> None:
     town.installed.table[os.getpid()] = Process(town.agents["birch"][1], BEGAN, "python")
     assert main(["restart", "alder", "--apply"]) == 2
-    assert "started from inside an agent's session (birch)" in capsys.readouterr().err
+    assert (
+        "agent birch is not listed under callers in /etc/slimemold/restart.toml; "
+        "run it yourself from a terminal" in capsys.readouterr().err
+    )
 
 
 def test_scheduled_work_due_between_groups_is_done(town: Town) -> None:
@@ -1302,13 +1305,17 @@ def test_a_listed_agent_cannot_restart_all_itself_unlisted_or_while_paused(
 def test_without_a_grant_an_agent_is_refused_and_cannot_use_a_terminal(
     town: Town, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
+    expected = (
+        "agent cedar is not listed under callers in /etc/slimemold/restart.toml; "
+        "run it yourself from a terminal"
+    )
     as_agent(town, "cedar", monkeypatch, tty=False)
     assert main(["restart", "alder", "--apply"]) == 2
-    assert "standard input is not a terminal; run it yourself from one" in capsys.readouterr().err
+    assert expected in capsys.readouterr().err
 
     as_agent(town, "cedar", monkeypatch, tty=True)
     assert main(["restart", "alder", "--apply"]) == 2
-    assert "started from inside an agent's session (cedar)" in capsys.readouterr().err
+    assert expected in capsys.readouterr().err
 
 
 def test_an_unlisted_agent_with_a_grant_present_is_refused_and_can_still_preview(
@@ -1317,7 +1324,10 @@ def test_an_unlisted_agent_with_a_grant_present_is_refused_and_can_still_preview
     as_agent(town, "birch", monkeypatch)
     monkeypatch.setattr(service_policy, "installed_restart_callers", lambda: frozenset({"cedar"}))
     assert main(["restart", "alder", "--apply"]) == 2
-    assert "agent birch is not listed in /etc/slimemold/restart.toml" in capsys.readouterr().err
+    assert (
+        "agent birch is not listed under callers in /etc/slimemold/restart.toml"
+        in capsys.readouterr().err
+    )
     assert main(["restart", "alder"]) == 0
     assert "This was a preview; nothing was done." in capsys.readouterr().out
 
@@ -1361,7 +1371,10 @@ def test_a_grant_revoked_while_waiting_on_the_lock_is_refused(
     answers = iter((frozenset({"cedar"}), frozenset()))
     monkeypatch.setattr(service_policy, "installed_restart_callers", lambda: next(answers))
     assert main(["restart", "alder", "--apply"]) == 2
-    assert "standard input is not a terminal" in capsys.readouterr().err
+    assert (
+        "agent cedar is not listed under callers in /etc/slimemold/restart.toml"
+        in capsys.readouterr().err
+    )
     assert town.agents["alder"][0] == "old-alder"
 
 
@@ -1378,3 +1391,32 @@ def test_a_second_caller_or_a_caller_under_restart_gets_cycle_busy(
         "a cycle command, an attach start or another restart is running; try again in a moment"
         in capsys.readouterr().err
     )
+
+
+def test_a_side_session_beside_a_listed_agent_is_refused(
+    town: Town, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    town.up("cedar-go-1", "side-cedar")
+    as_agent(town, "cedar-go-1", monkeypatch)
+    monkeypatch.setattr(service_policy, "installed_restart_callers", lambda: frozenset({"cedar"}))
+    assert main(["restart", "alder", "--apply"]) == 2
+    assert (
+        "agent cedar-go-1 is not listed under callers in /etc/slimemold/restart.toml"
+        in capsys.readouterr().err
+    )
+    assert town.agents["alder"][0] == "old-alder"
+
+
+def test_a_dispatched_worker_is_refused_even_with_a_listed_agent(
+    town: Town, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    worker = "spore-0123456789abcdef0123456789abcdef"
+    town.up(worker, "worker-sess")
+    as_agent(town, worker, monkeypatch)
+    monkeypatch.setattr(service_policy, "installed_restart_callers", lambda: frozenset({"cedar"}))
+    assert main(["restart", "alder", "--apply"]) == 2
+    assert (
+        f"agent {worker} is not listed under callers in /etc/slimemold/restart.toml"
+        in capsys.readouterr().err
+    )
+    assert town.agents["alder"][0] == "old-alder"

@@ -77,12 +77,12 @@ def test_restart_refusal_keeps_the_terminal_rule_without_a_grant() -> None:
     assert restart_refusal(False, None, ALLOWED, callers=frozenset(), target="alder") == (
         "standard input is not a terminal; run it yourself from one"
     )
-    assert restart_refusal(False, "cedar", ALLOWED, callers=frozenset(), target="alder") == (
-        "standard input is not a terminal; run it yourself from one"
+    expected = (
+        "agent cedar is not listed under callers in /etc/slimemold/restart.toml; "
+        "run it yourself from a terminal"
     )
-    assert restart_refusal(True, "cedar", ALLOWED, callers=frozenset(), target="alder") == (
-        "it was started from inside an agent's session (cedar); run it yourself"
-    )
+    assert restart_refusal(False, "cedar", ALLOWED, callers=frozenset(), target="alder") == expected
+    assert restart_refusal(True, "cedar", ALLOWED, callers=frozenset(), target="alder") == expected
 
 
 def test_restart_refusal_allows_only_a_listed_agent_for_one_other_agent() -> None:
@@ -90,7 +90,17 @@ def test_restart_refusal_allows_only_a_listed_agent_for_one_other_agent() -> Non
     assert restart_refusal(False, "cedar", ALLOWED, callers=grant, target="alder") is None
     assert restart_refusal(True, None, ALLOWED, callers=grant, target="alder") is None
     assert restart_refusal(False, "alder", ALLOWED, callers=grant, target="birch") == (
-        "agent alder is not listed in /etc/slimemold/restart.toml; run it yourself from a terminal"
+        "agent alder is not listed under callers in /etc/slimemold/restart.toml; "
+        "run it yourself from a terminal"
+    )
+    assert restart_refusal(False, "cedar-go-1", ALLOWED, callers=grant, target="alder") == (
+        "agent cedar-go-1 is not listed under callers in /etc/slimemold/restart.toml; "
+        "run it yourself from a terminal"
+    )
+    spore = "spore-0123456789abcdef0123456789abcdef"
+    assert restart_refusal(False, spore, ALLOWED, callers=grant, target="alder") == (
+        f"agent {spore} is not listed under callers in /etc/slimemold/restart.toml; "
+        "run it yourself from a terminal"
     )
     assert restart_refusal(False, "cedar", ALLOWED, callers=grant, target=None) == (
         "agent cedar may restart one other agent, not --all"

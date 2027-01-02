@@ -46,11 +46,11 @@ def restart_refusal(
     callers: frozenset[str],
     target: str | None,
 ) -> str | None:
-    if agent is None or not callers:
-        return refusal(typed, agent, pause, paused=False)
+    if agent is None:
+        return refusal(typed, None, pause, paused=False)
     if agent not in callers:
         return (
-            f"agent {agent} is not listed in /etc/slimemold/restart.toml; "
+            f"agent {agent} is not listed under callers in /etc/slimemold/restart.toml; "
             "run it yourself from a terminal"
         )
     if target is None:
