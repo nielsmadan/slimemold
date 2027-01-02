@@ -182,7 +182,7 @@ def profile(folders: Folders, worker: WorkerPaths) -> dict[str, object]:
 
 
 def _programs() -> Iterable[str]:
-    # ps is setuid, which a sandbox refuses; worker commands read the process list.
+    # Temporary until external tools stop invoking /bin/ps inside the sandbox.
     yield '(allow process-exec (literal "/bin/ps") (with no-sandbox))'
 
 

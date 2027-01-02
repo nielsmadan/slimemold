@@ -1252,3 +1252,58 @@ def test_a_profile_too_large_for_the_pipe_is_refused_and_leaves_nothing_open(dis
     after = os.dup(0)
     os.close(after)
     assert after == probe
+
+
+@pytest.mark.host_capability
+@pytest.mark.skipif(NONO is None, reason="requires nono on macOS")
+def test_darwin_process_readers_work_inside_nono(disk: Disk) -> None:
+    assert NONO is not None
+    profile_file = disk.account / "current.json"
+    profile_file.write_bytes(disk.start("pi").profile)
+    src_root = str(Path(__file__).resolve().parents[2] / "src")
+    probe = """
+import json, os, sys
+sys.path.insert(0, sys.argv[1])
+from slimemold.adapters.antigravity import antigravity_startup
+from slimemold.adapters.codex import codex_transport
+from slimemold.runtime import darwin_proc, self_exit
+
+pid = os.getpid()
+info = darwin_proc.process_info(pid)
+table = {item.pid: item for item in darwin_proc.process_table()}
+exit_table = self_exit.processes()
+own_argv = darwin_proc.process_argv(pid)
+print(json.dumps({
+    "in_tables": pid in table and pid in exit_table and table[pid] == info,
+    "parent_matches": codex_transport.parent_pid(pid) == info.parent,
+    "start_matches": int(antigravity_startup.process_start(pid).timestamp()) == info.started_at,
+    "argv_ok": len(own_argv) == 4 and own_argv[1] == "-c" and own_argv[3] == sys.argv[1],
+}))
+"""
+    inside = subprocess.run(
+        [
+            NONO,
+            "wrap",
+            "--silent",
+            "-p",
+            str(profile_file),
+            "--workdir",
+            str(disk.account / "work/checkouts"),
+            "--allow-cwd",
+            "--",
+            sys.executable,
+            "-c",
+            probe,
+            src_root,
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=10,
+    )
+    assert json.loads(inside.stdout) == {
+        "in_tables": True,
+        "parent_matches": True,
+        "start_matches": True,
+        "argv_ok": True,
+    }

@@ -6,6 +6,7 @@ import sqlite3
 import subprocess
 import sys
 import threading
+import time
 from collections.abc import Iterator
 from contextlib import closing, contextmanager
 from datetime import UTC, datetime
@@ -19,6 +20,7 @@ import pytest
 from slimemold.adapters.claude.claude_hook import event_message
 from slimemold.adapters.claude.claude_host import Gate, handle, hook_handler, native_http
 from slimemold.cli import main
+from slimemold.runtime import darwin_proc
 from slimemold.runtime.self_exit import Owner, Process, caller, processes
 
 NOW = datetime(2026, 1, 1, tzinfo=UTC)
@@ -133,6 +135,7 @@ def test_stop_requires_current_session_call_and_unexpired_receipt(
 
 
 def test_a_process_without_a_command_stays_in_the_table(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(sys, "platform", "linux")
     listing = (
         "    1     0 Thu Jan  1 00:00:00 2026     /sbin/launchd\n"
         "    2     1 Thu Jan  1 00:00:00 2026     \n"
@@ -149,6 +152,7 @@ def test_a_process_without_a_command_stays_in_the_table(monkeypatch: pytest.Monk
 
 
 def test_refused_timeout_kill_does_not_wait_for_ps(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(sys, "platform", "linux")
     release = threading.Event()
     reaped = threading.Event()
 
@@ -173,10 +177,68 @@ def test_refused_timeout_kill_does_not_wait_for_ps(monkeypatch: pytest.MonkeyPat
 
 
 def test_refused_ps_start_is_a_permission_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(sys, "platform", "linux")
     refused = PermissionError(1, "Operation not permitted", "/bin/ps")
     monkeypatch.setattr(subprocess, "Popen", Mock(side_effect=refused))
     with pytest.raises(PermissionError, match="/bin/ps"):
         processes()
+
+
+def test_darwin_processes_raises_timeout_before_reading_table(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(sys, "platform", "darwin")
+    monkeypatch.setattr(time, "monotonic", lambda: 10.0)
+    read_table = Mock(side_effect=AssertionError("process_table should not run"))
+    monkeypatch.setattr(darwin_proc, "process_table", read_table)
+    with pytest.raises(subprocess.TimeoutExpired):
+        processes(timeout=0.0)
+    read_table.assert_not_called()
+
+
+def test_darwin_processes_raises_timeout_after_reading_table(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(sys, "platform", "darwin")
+    clock = [10.0]
+
+    def read_table() -> list[darwin_proc.ProcessInfo]:
+        clock[0] = 12.0
+        return [darwin_proc.ProcessInfo(1, 0, 1, 1, "launchd")]
+
+    read_name = Mock(side_effect=AssertionError("executable_name should not run"))
+    monkeypatch.setattr(time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(darwin_proc, "process_table", read_table)
+    monkeypatch.setattr(darwin_proc, "executable_name", read_name)
+    with pytest.raises(subprocess.TimeoutExpired):
+        processes(timeout=1.0)
+    read_name.assert_not_called()
+
+
+@pytest.mark.parametrize("slow_index", [0, 1])
+def test_darwin_processes_raises_timeout_during_or_after_last_name_lookup(
+    monkeypatch: pytest.MonkeyPatch, slow_index: int
+) -> None:
+    monkeypatch.setattr(sys, "platform", "darwin")
+    entries = [
+        darwin_proc.ProcessInfo(10, 1, 10, 1, "a"),
+        darwin_proc.ProcessInfo(20, 10, 10, 1, "b"),
+    ]
+    clock = [10.0]
+    seen: list[int] = []
+
+    def read_name(info: darwin_proc.ProcessInfo) -> str:
+        seen.append(info.pid)
+        if len(seen) - 1 == slow_index:
+            clock[0] = 11.5
+        return info.comm
+
+    monkeypatch.setattr(time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(darwin_proc, "process_table", lambda: entries)
+    monkeypatch.setattr(darwin_proc, "executable_name", read_name)
+    with pytest.raises(subprocess.TimeoutExpired):
+        processes(timeout=1.0)
+    assert seen == [entry.pid for entry in entries[: slow_index + 1]]
 
 
 @pytest.mark.skipif(sys.platform != "darwin", reason="Darwin socket ownership")

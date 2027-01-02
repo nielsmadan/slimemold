@@ -34,6 +34,7 @@ from slimemold.adapters.codex.codex_pane import pane_root
 from slimemold.adapters.codex.codex_tool import respond
 from slimemold.adapters.codex.codex_transport import control_path, native_tool, paired_pipes
 from slimemold.cli import main
+from slimemold.runtime import darwin_proc
 from slimemold.runtime.self_exit import Process
 from slimemold.sessions import terminal
 from slimemold.spores.attempt_start import ROOTS, STARTS
@@ -368,6 +369,7 @@ def test_native_tool_requires_exact_command_and_image(
         "tool_command",
         lambda: ["/venv/python", "-I", "-m", "slimemold.codex_tool"],
     )
+    monkeypatch.setattr(darwin_proc, "process_argv", lambda _pid: tuple(command.split()))
     monkeypatch.setattr(subprocess, "run", lambda *a, **k: SimpleNamespace(stdout=command))
     monkeypatch.setattr(
         codex_transport,
@@ -377,6 +379,33 @@ def test_native_tool_requires_exact_command_and_image(
     monkeypatch.setattr(codex_transport, "files", lambda *a, **k: [])
     monkeypatch.setattr(codex_transport, "paired_pipes", lambda *_: pipes)
     assert native_tool(123456, 123457) is expected
+
+
+def test_native_tool_refuses_invalid_darwin_argv(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(sys, "platform", "darwin")
+    monkeypatch.setattr(
+        darwin_proc,
+        "process_argv",
+        Mock(side_effect=ValueError("truncated argument vector")),
+    )
+    assert native_tool(123456, 123457) is False
+
+
+def test_native_tool_uses_ps_off_darwin(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setattr(
+        codex_transport,
+        "tool_command",
+        lambda: ["/venv/python", "-I", "-m", "slimemold.codex_tool"],
+    )
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        lambda *a, **k: SimpleNamespace(stdout="/venv/python -I -m slimemold.codex_tool"),
+    )
+    monkeypatch.setattr(codex_transport, "files", lambda *a, **k: [])
+    monkeypatch.setattr(codex_transport, "paired_pipes", lambda *_: True)
+    assert native_tool(123456, 123457) is True
 
 
 @pytest.mark.parametrize(

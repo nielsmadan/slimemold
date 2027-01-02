@@ -4,6 +4,7 @@ import os
 import re
 import stat
 import subprocess
+import sys
 import tempfile
 import time
 from collections.abc import Callable, Mapping
@@ -20,6 +21,7 @@ from slimemold.adapters.antigravity.antigravity_origin import (
     publish_origin,
     wait_for_ack,
 )
+from slimemold.runtime import darwin_proc
 from slimemold.runtime.launch_records import Kind, Launch, Member, clock_directory, record_session
 from slimemold.runtime.layout import valid_name
 from slimemold.runtime.leftover_sessions import Generation, positive_int
@@ -84,6 +86,8 @@ def digest(text: str) -> str:
 
 
 def process_start(pid: int) -> datetime:
+    if sys.platform == "darwin":
+        return datetime.fromtimestamp(darwin_proc.process_info(pid).started_at, UTC)
     result = subprocess.run(
         ["/bin/ps", "-o", "lstart=", "-p", str(pid)],
         env={"LC_ALL": "C", "TZ": "UTC0"},
