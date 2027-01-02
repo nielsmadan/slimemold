@@ -149,12 +149,13 @@ def _retirements_and_exits(
                 retired.add(attempt_id)
                 if stamp := _optional_int(exited_at):
                     exits[attempt_id] = stamp
-    if failed_start.TABLE in tables:
-        for attempt_id, exited_at in db.execute(
-            f"SELECT attempt_id, exited_at FROM {failed_start.TABLE}"  # noqa: S608
-        ):
-            if stamp := _optional_int(exited_at):
-                exits[attempt_id] = stamp
+    for table in (failed_start.TABLE, failed_start.UNPINNED_TABLE):
+        if table in tables:
+            for attempt_id, exited_at in db.execute(
+                f"SELECT attempt_id, exited_at FROM {table}"  # noqa: S608
+            ):
+                if stamp := _optional_int(exited_at):
+                    exits[attempt_id] = stamp
     _opencode_retirements_and_exits(db, tables, retired, exits)
     if "attempt_exit_times" in tables:
         exits.update(

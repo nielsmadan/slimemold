@@ -49,7 +49,9 @@ def source(db: sqlite3.Connection) -> str | None:
 
 def _requested(db: sqlite3.Connection, attempt: str, *, include_failed: bool) -> bool:
     tables = (
-        ("attempt_failed_start_retirements", ORIGIN_TABLE) if include_failed else (ORIGIN_TABLE,)
+        ("attempt_failed_start_retirements", "attempt_unpinned_retirements", ORIGIN_TABLE)
+        if include_failed
+        else (ORIGIN_TABLE,)
     )
     for table in tables:
         if (

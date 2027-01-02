@@ -47,6 +47,10 @@ REFUSAL = (
     "Check [spore_sandbox] in the launcher file: for nono its program and version, for another "
     "sandbox its command and policy. That command must exec the harness in place"
 )
+STILL_RUNNING = (
+    "launch did not finish starting before the harness joined; recorded startup process is still "
+    "running"
+)
 SESSION_DIR_MODE = 0o700
 CLAUDE_MAX_PROJECT_NAME = 200
 SESSION_DIR_REFUSALS = {

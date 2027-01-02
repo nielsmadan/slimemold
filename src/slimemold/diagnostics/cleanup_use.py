@@ -197,6 +197,14 @@ def _retirements(db: sqlite3.Connection) -> dict[str, tuple[str, int | None]]:
             if exited is not None:
                 retirement_state(receipt, requested, queued, exited)
             found[attempt] = (table, exited)
+    if table_exists(db, failed_start.UNPINNED_TABLE):
+        for attempt, receipt, requested, exited in db.execute(
+            "SELECT attempt_id,receipt,requested_at,exited_at FROM attempt_unpinned_retirements"
+        ):
+            if attempt in found:
+                raise ValueError("duplicate retirement for a dispatch attempt")
+            retirement_state(receipt, requested, None, exited)
+            found[attempt] = (failed_start.UNPINNED_TABLE, exited)
     return found
 
 

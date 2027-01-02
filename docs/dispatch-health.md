@@ -56,7 +56,10 @@ the stored `token`, and `roots` keyed by launcher role. Each recorded root gives
 and start time. A partial Codex launch may have only a server root. If spawning raises before the
 launcher persists the roots, the map can be empty even while the server is running. For Codex the
 token is the eight-character launch ID. For Pi and Claude it is the full attempt ID in hex, which
-corresponds to the native UUID. Their member files have a separate launch ID.
+corresponds to the native UUID. Their member files have a separate launch ID. When a failed Codex,
+Pi or Claude start has no pinned launch, a verified retirement is stored in the additive
+`attempt_unpinned_retirements` table (keeping `user_version` at `1`) and projected as
+`failed_start_retirement: "exited"`.
 
 For OpenCode, `attempt_opencode` holds the start and readiness evidence together. The token is the
 full attempt ID, `roots.opencode` identifies the private tmux server, and the `opencode` member
