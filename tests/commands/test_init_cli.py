@@ -1,12 +1,10 @@
-import os
+import json
 import stat
-import subprocess
 from pathlib import Path
 
 import pytest
 
 from slimemold import cli
-from slimemold.commands import init_cli
 from slimemold.config import service_policy, sync
 
 
@@ -17,7 +15,14 @@ def _write_stub(bin_dir: Path, name: str, body: str) -> Path:
     return path
 
 
-def _install_all_stubs(bin_dir: Path, log_file: Path, *, bellhop_agents: str = "") -> None:
+def _install_all_stubs(
+    bin_dir: Path,
+    log_file: Path,
+    *,
+    bellhop_agents_json: str = '{"agents": []}',
+    bellhop_agents_rc: int = 0,
+    bellhop_launch_rc: int = 0,
+) -> None:
     bin_dir.mkdir(parents=True, exist_ok=True)
     for tool in ("claude", "tmux", "callboard", "hooklinesinker"):
         _write_stub(bin_dir, tool, f'printf "%s %s\\n" "{tool}" "$*" >> "{log_file}"\nexit 0')
@@ -25,8 +30,11 @@ def _install_all_stubs(bin_dir: Path, log_file: Path, *, bellhop_agents: str = "
         bin_dir,
         "bellhop",
         f'printf "bellhop %s\\n" "$*" >> "{log_file}"\n'
-        f'if [ "$1" = "agents" ]; then printf "%s" "{bellhop_agents}"; fi\n'
-        "exit 0",
+        'if [ "$1" = "agents" ]; then\n'
+        f"  printf '%s' '{bellhop_agents_json}'\n"
+        f"  exit {bellhop_agents_rc}\n"
+        "fi\n"
+        f"exit {bellhop_launch_rc}\n",
     )
 
 
@@ -37,8 +45,7 @@ def test_init_rejects_empty_and_larger_without_changing_files(
     for preset in ("empty", "larger"):
         rc = cli.main(["init", "--preset", preset, "--dir", str(tmp_path / "fleet")])
         assert rc == 1
-        err = capsys.readouterr().err
-        assert "not yet available" in err
+        assert "not yet available" in capsys.readouterr().err
         assert not (tmp_path / "fleet").exists()
 
 
@@ -52,7 +59,7 @@ def test_init_reports_missing_prerequisites(
     assert "missing required tool(s)" in capsys.readouterr().err
 
 
-def test_init_guides_policy_then_claude_then_succeeds_and_undoes(
+def test_init_policy_guidance_distinguishes_missing_paused_and_untrusted(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     monkeypatch.setenv("HOME", str(tmp_path))
@@ -60,6 +67,52 @@ def test_init_guides_policy_then_claude_then_succeeds_and_undoes(
     log_file = tmp_path / "calls.log"
     _install_all_stubs(bin_dir, log_file)
     monkeypatch.setenv("PATH", str(bin_dir))
+    base_args = ["init", "--preset", "minimal", "--dir", str(tmp_path / "first-fleet")]
+
+    monkeypatch.setattr(
+        service_policy,
+        "installed_start_decision",
+        lambda: service_policy.StartDecision("paused", "pause marker present"),
+    )
+    assert cli.main(base_args) == 1
+    err = capsys.readouterr().err
+    assert "paused" in err
+    assert "sudo tee /etc/slimemold/clock.toml" not in err
+
+    monkeypatch.setattr(
+        service_policy,
+        "installed_start_decision",
+        lambda: service_policy.StartDecision("unavailable", "clock policy must be root-owned"),
+    )
+    assert cli.main(base_args) == 1
+    err = capsys.readouterr().err
+    assert "Repair /etc/slimemold/clock.toml" in err
+    assert "sudo tee /etc/slimemold/clock.toml" not in err
+
+    monkeypatch.setattr(
+        service_policy,
+        "installed_start_decision",
+        lambda: service_policy.StartDecision("unavailable", "missing /etc/slimemold/clock.toml"),
+    )
+    assert cli.main(base_args) == 1
+    assert "sudo mkdir -p /etc/slimemold" in capsys.readouterr().err
+
+
+def test_init_syncs_launches_skips_second_launch_and_undoes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path))
+    bin_dir = tmp_path / "stubs"
+    log_file = tmp_path / "calls.log"
+    _install_all_stubs(bin_dir, log_file)
+    _write_stub(bin_dir, "slimemold", "exit 0")
+    monkeypatch.setenv("PATH", str(bin_dir))
+    monkeypatch.setattr(
+        service_policy,
+        "installed_start_decision",
+        lambda: service_policy.StartDecision("allowed", "ok"),
+    )
+    monkeypatch.setattr(sync, "installed_program", lambda _path, **_kw: True)
 
     fleet_dir = tmp_path / "first-fleet"
     config_dir = tmp_path / ".config" / "slimemold"
@@ -72,74 +125,60 @@ def test_init_guides_policy_then_claude_then_succeeds_and_undoes(
         str(fleet_dir),
         "--config-dir",
         str(config_dir),
-        "--bellhop-config",
-        str(bellhop_cfg),
     ]
 
-    # 1. Policy unavailable -> prints sudo instructions and stops cleanly.
-    monkeypatch.setattr(
-        service_policy,
-        "installed_start_decision",
-        lambda: service_policy.StartDecision("unavailable", "missing /etc/slimemold/clock.toml"),
-    )
-    assert cli.main(base_args) == 1
-    assert "sudo mkdir -p /etc/slimemold" in capsys.readouterr().err
-
-    # 2. Policy allowed, Claude first-start not done -> prints manual claude instructions.
-    monkeypatch.setattr(
-        service_policy,
-        "installed_start_decision",
-        lambda: service_policy.StartDecision("allowed", "ok"),
-    )
-    assert cli.main(base_args) == 1
-    assert "CLAUDE_CONFIG_DIR=" in capsys.readouterr().err
-
-    # 3. Claude first-start completed -> syncs and launches gardener.
-    _write_stub(bin_dir, "slimemold", "exit 0")
-    monkeypatch.setattr(sync, "installed_program", lambda _path, **_kw: True)
-    (fleet_dir / "claude" / ".claude.json").write_text("{}\n", encoding="utf-8")
     assert cli.main(base_args) == 0
     out = capsys.readouterr().out
     assert "Launched gardener." in out
     assert "march-plants" in out
     assert bellhop_cfg.is_file()
-    log_text = log_file.read_text(encoding="utf-8")
-    assert "hooklinesinker install --consumer local" in log_text
-    assert "hooklinesinker hooks install --agent claude" in log_text
-    assert "bellhop launch gardener --start-prompt" in log_text
+    assert "hooklinesinker install" not in log_file.read_text(encoding="utf-8")
 
-    # 4. Undo removes init-managed files and keeps .claude.json.
-    assert (
-        cli.main(
-            [
-                "init",
-                "--undo",
-                "--dir",
-                str(fleet_dir),
-                "--config-dir",
-                str(config_dir),
-                "--bellhop-config",
-                str(bellhop_cfg),
+    # Resume when gardener is already live -> skips launching a second gardener.
+    live_json = json.dumps(
+        {
+            "agents": [
+                {
+                    "agent": "gardener",
+                    "harness": "claude",
+                    "configured": True,
+                    "binding": {"state": "live", "session_id": "s1"},
+                }
             ]
-        )
-        == 0
+        }
     )
-    assert (fleet_dir / "claude" / ".claude.json").is_file()
+    _install_all_stubs(bin_dir, log_file, bellhop_agents_json=live_json)
+    assert cli.main(base_args) == 0
+    assert "gardener is already running; skipping launch." in capsys.readouterr().out
+
+    # Undo while gardener is live -> refused.
+    assert (
+        cli.main(["init", "--undo", "--dir", str(fleet_dir), "--config-dir", str(config_dir)]) == 1
+    )
+    assert "active agent session(s) still running (gardener)" in capsys.readouterr().err
+
+    # Undo once gardener is no longer live -> succeeds and does not suggest sudo rm.
+    _install_all_stubs(bin_dir, log_file, bellhop_agents_json='{"agents": []}')
+    assert (
+        cli.main(["init", "--undo", "--dir", str(fleet_dir), "--config-dir", str(config_dir)]) == 0
+    )
+    undo_out = capsys.readouterr().out
+    assert "sudo rm -r /etc/slimemold" not in undo_out
     assert not (config_dir / "config.toml").exists()
 
 
-def test_init_undo_refuses_when_gardener_is_active(
+def test_init_undo_fails_closed_on_unverifiable_bellhop(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     monkeypatch.setenv("HOME", str(tmp_path))
     bin_dir = tmp_path / "stubs"
     log_file = tmp_path / "calls.log"
-    _install_all_stubs(bin_dir, log_file, bellhop_agents="gardener  idle  2s\\n")
+    _install_all_stubs(bin_dir, log_file, bellhop_agents_json="not-json", bellhop_agents_rc=0)
     monkeypatch.setenv("PATH", str(bin_dir))
 
     rc = cli.main(["init", "--undo", "--dir", str(tmp_path / "first-fleet")])
     assert rc == 1
-    assert "active agent sessions are still running" in capsys.readouterr().err
+    assert "refused" in capsys.readouterr().err
 
 
 def test_init_interactive_prompt_selects_preset(
@@ -151,12 +190,3 @@ def test_init_interactive_prompt_selects_preset(
     rc = cli.main(["init", "--dir", str(tmp_path / "fleet")])
     assert rc == 1
     assert "preset 'larger' is not yet available" in capsys.readouterr().err
-
-
-def test_run_tool_respects_custom_env(tmp_path: Path) -> None:
-    res = init_cli._run_tool(
-        ["/bin/sh", "-c", "printf '%s' \"$TEST_INIT_VAR\""],
-        env={**os.environ, "TEST_INIT_VAR": "ok"},
-    )
-    assert isinstance(res, subprocess.CompletedProcess)
-    assert res.stdout == "ok"

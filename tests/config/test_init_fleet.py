@@ -1,3 +1,4 @@
+import json
 from pathlib import Path
 
 import pytest
@@ -13,7 +14,9 @@ def _make_paths(tmp_path: Path) -> init_fleet.InitPaths:
     )
 
 
-def test_prepare_minimal_writes_files_and_manifest(tmp_path: Path) -> None:
+def test_prepare_minimal_writes_files_and_manifest_without_claude_permissions(
+    tmp_path: Path,
+) -> None:
     env = {"HOME": str(tmp_path)}
     paths = _make_paths(tmp_path)
     bin_dir = tmp_path / "custom-prefix" / "bin"
@@ -25,7 +28,7 @@ def test_prepare_minimal_writes_files_and_manifest(tmp_path: Path) -> None:
     assert paths.manifest_path.is_file()
     assert (paths.fleet_dir / "work" / "plants.csv").is_file()
     assert (paths.fleet_dir / "definitions" / "gardener" / "agent.toml").is_file()
-    assert (paths.fleet_dir / "claude" / "settings.json").is_file()
+    assert not (paths.fleet_dir / "claude" / "settings.json").exists()
     assert paths.config_file.is_file()
     launcher_text = paths.launcher_file.read_text(encoding="utf-8")
     assert "~/custom-prefix/bin" in launcher_text
@@ -45,47 +48,132 @@ def test_prepare_minimal_refuses_preexisting_untracked_file(tmp_path: Path) -> N
     assert not paths.manifest_path.exists()
 
 
-def test_prepare_minimal_resumes_and_preserves_local_edits(tmp_path: Path) -> None:
+def test_prepare_minimal_refuses_existing_bellhop_managed_block(tmp_path: Path) -> None:
+    env = {"HOME": str(tmp_path)}
+    paths = _make_paths(tmp_path)
+    paths.bellhop_config.parent.mkdir(parents=True, exist_ok=True)
+    paths.bellhop_config.write_text(
+        f'{sync.BEGIN}\n[agents.other]\ncmd = "x"\n{sync.END}\n',
+        encoding="utf-8",
+    )
+
+    with pytest.raises(init_fleet.InitCollisionError, match="managed block"):
+        init_fleet.prepare_minimal(paths, env=env)
+
+    assert not paths.manifest_path.exists()
+
+
+def test_prepare_minimal_refuses_symlink_redirection(tmp_path: Path) -> None:
+    env = {"HOME": str(tmp_path)}
+    real_dir = tmp_path / "real"
+    real_dir.mkdir()
+    link = tmp_path / "first-fleet"
+    link.symlink_to(real_dir)
+    paths = init_fleet.InitPaths(
+        fleet_dir=link,
+        config_dir=tmp_path / ".config" / "slimemold",
+        bellhop_config=tmp_path / ".config" / "bellhop" / "config.toml",
+    )
+
+    with pytest.raises(init_fleet.InitSymlinkError):
+        init_fleet.prepare_minimal(paths, env=env)
+
+
+def test_prepare_minimal_resumes_after_partial_write_and_preserves_edits(tmp_path: Path) -> None:
     env = {"HOME": str(tmp_path)}
     paths = _make_paths(tmp_path)
     init_fleet.prepare_minimal(paths, env=env)
 
+    # Simulate partial write interruption: delete one file and edit another.
     plants = paths.work_dir / "plants.csv"
     plants.write_text("plant,sow_in\nradish,March\n", encoding="utf-8")
+    agent_toml = paths.fleet_dir / "definitions" / "gardener" / "agent.toml"
+    agent_toml.unlink()
 
     resumed = init_fleet.prepare_minimal(paths, env=env)
 
-    assert not resumed.written
+    assert agent_toml in resumed.written
     assert plants in resumed.preserved_edits
     assert plants.read_text(encoding="utf-8") == "plant,sow_in\nradish,March\n"
 
 
-def test_undo_minimal_removes_unmodified_and_preserves_edits_and_unrelated(
-    tmp_path: Path,
+def test_undo_before_sync_preserves_unrelated_prompts_and_bellhop(tmp_path: Path) -> None:
+    env = {"HOME": str(tmp_path)}
+    paths = _make_paths(tmp_path)
+    other_prompt = paths.fleet_dir / "prompts" / "other.md"
+    other_prompt.parent.mkdir(parents=True, exist_ok=True)
+    other_prompt.write_text("keep me\n", encoding="utf-8")
+
+    init_fleet.prepare_minimal(paths, env=env)
+
+    # Unowned Bellhop block added externally after prepare (no sync recorded in manifest).
+    paths.bellhop_config.parent.mkdir(parents=True, exist_ok=True)
+    original_bellhop = f'keep = true\n{sync.BEGIN}\n[agents.other]\ncmd = "x"\n{sync.END}\n'
+    paths.bellhop_config.write_text(original_bellhop, encoding="utf-8")
+
+    result = init_fleet.undo_minimal(paths)
+
+    assert result.bellhop_cleaned is False
+    assert paths.bellhop_config.read_text(encoding="utf-8") == original_bellhop
+    assert other_prompt.is_file()
+    assert other_prompt.read_text(encoding="utf-8") == "keep me\n"
+    assert not paths.config_file.exists()
+
+
+def test_undo_after_sync_removes_only_owned_outputs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path))
     env = {"HOME": str(tmp_path)}
     paths = _make_paths(tmp_path)
     init_fleet.prepare_minimal(paths, env=env)
 
-    edited = paths.work_dir / "plants.csv"
-    edited.write_text("plant,sow_in\nturnip,March\n", encoding="utf-8")
-    unrelated = paths.claude_dir / ".claude.json"
-    unrelated.write_text('{"account": "kept"}\n', encoding="utf-8")
+    # Simulate sync outputs plus an unrelated prompt file.
+    prompt_dir = paths.fleet_dir / "prompts"
+    prompt_dir.mkdir(parents=True, exist_ok=True)
+    gardener_prompt = prompt_dir / "gardener.md"
+    gardener_prompt.write_text("gardener instructions\n", encoding="utf-8")
+    other_prompt = prompt_dir / "other.md"
+    other_prompt.write_text("unrelated\n", encoding="utf-8")
+    schedule = paths.fleet_dir / "jobs.schedule"
+    schedule.write_text("gardener 09:00\n", encoding="utf-8")
     paths.bellhop_config.parent.mkdir(parents=True, exist_ok=True)
     paths.bellhop_config.write_text(
         f'keep = true\n{sync.BEGIN}\n[agents.gardener]\ncmd = "x"\n{sync.END}\n',
         encoding="utf-8",
     )
+    init_fleet.record_sync_outputs(paths)
 
     result = init_fleet.undo_minimal(paths)
 
     assert result.bellhop_cleaned is True
     assert paths.bellhop_config.read_text(encoding="utf-8") == "keep = true\n"
-    assert edited in result.preserved
-    assert edited.is_file()
-    assert unrelated.is_file()
-    assert not paths.config_file.exists()
-    assert not paths.manifest_path.exists()
+    assert not gardener_prompt.exists()
+    assert not schedule.exists()
+    assert other_prompt.is_file()
+
+
+def test_undo_minimal_rejects_tampered_manifest_paths(tmp_path: Path) -> None:
+    paths = _make_paths(tmp_path)
+    paths.fleet_dir.mkdir(parents=True)
+    paths.manifest_path.write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "preset": "minimal",
+                "fleet_dir": str(paths.fleet_dir),
+                "config_dir": str(paths.config_dir),
+                "bellhop_config": str(paths.bellhop_config),
+                "files": {str(tmp_path / "outside.txt"): "deadbeef"},
+                "sync_outputs": {},
+                "created_dirs": [],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    with pytest.raises(ValueError, match="disallowed path"):
+        init_fleet.undo_minimal(paths)
 
 
 def test_undo_minimal_refuses_without_manifest(tmp_path: Path) -> None:

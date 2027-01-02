@@ -291,13 +291,12 @@ Report whether each clock job ran and succeeded within its expected interval.
 Guide setup or safe undo of the first small fleet from packaged `first-fleet` resources.
 
 - **Who runs it:** you.
-- **Call:** `slimemold init [--preset empty|minimal|larger] [--dir DIR] [--config-dir DIR] [--bellhop-config FILE] [--no-launch] [--undo]`
+- **Call:** `slimemold init [--preset empty|minimal|larger] [--dir DIR] [--config-dir DIR] [--no-launch] [--undo]`
 - **Options:** `--preset` (prompts interactively when omitted; currently only `minimal` is available;
   `empty` and `larger` report not yet available and change nothing), `--dir` (default
-  `~/first-fleet`), `--config-dir` (default `~/.config/slimemold`), `--bellhop-config` (default
-  `~/.config/bellhop/config.toml`), `--no-launch` (stop after `sync`), `--undo` (remove only
-  unmodified init-managed files and empty directories, preserving edits, unrelated files and
-  credentials).
+  `~/first-fleet`), `--config-dir` (default `~/.config/slimemold`), `--no-launch` (stop after
+  `sync`), `--undo` (remove only unmodified init-managed files, owned sync outputs, and empty
+  directories, preserving edits, unrelated files, credentials, and shared settings).
 - **Output:** progress messages and next-step instructions on stdout/stderr. No `--json`.
 - **Exit codes:** `0` setup or undo completed, `1` unavailable preset, missing prerequisite,
   file collision, pending manual step (policy or Claude first start), active sessions on undo, or
