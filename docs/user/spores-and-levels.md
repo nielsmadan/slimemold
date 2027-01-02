@@ -272,8 +272,11 @@ slimemold spore retire ATTEMPT_ID
 ```
 
 It prints `attempt`, `receipt`, `state` (`requested`, `accepted` or `exited`) and `queued`.
-Retirement never forces a stop and never wakes the spore; it blocks any future `finish`, `claim`,
-`accept` or `drop` on that attempt. Check progress by repeating the same command.
+Retirement never wakes the spore and never uses `SIGKILL`; it blocks any future `finish`, `claim`,
+`accept` or `drop` on that attempt. Usually it records the request, and the spore's own session closes.
+For an idle Antigravity or OpenCode spore, and for a failed OpenCode start, it types the quit keys
+into the private terminal. For a failed Codex start, or a failed Pi or Claude start without a
+pinned launch, that no session joined, it closes the private terminal and sends `SIGTERM` to recorded processes that still run. Check progress by repeating the same command.
 
 **If `slimemold spore close` stays `requested`**, read the line it prints on stderr: it tells you
 whether Hooklinesinker sees an active turn, running subagents, background tasks, scheduled wakeups
@@ -819,7 +822,7 @@ Keep the store and use a new task key for any replacement spore.
   start (or a failed Codex start) has a joined session, `retire` refuses to end running processes
   and records the exit only once they are gone. Unpinned verified exits are stored in
   `attempt_unpinned_retirements` (keeping `user_version` at `1` so earlier versions keep reading
-  snapshots and cleanup records for other attempts). For OpenCode, retirement sends `Ctrl-C` twice
+  snapshots and cleanup records for other attempts). For a failed OpenCode start, retirement sends `Ctrl-C` twice
   into the guarded private terminal matching the pinned generation and verifies exit; an unretired
   failed-start OpenCode terminal stays reported as `unbound` in leftover checks until exited. The
   inventory preserves `readiness: failed` and reports `failed_start_retirement`, and
