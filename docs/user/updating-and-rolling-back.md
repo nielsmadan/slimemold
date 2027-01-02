@@ -503,9 +503,11 @@ past the version that added them:
 - **`usage.toml` `[agent_groups]`:** older builds with `usage.toml` refuse the unknown table
   (`usage report` reads `unreadable` while present); remove it (and from `rules/usage.toml` if
   rule-managed) and re-sync before rolling back past it.
-- **`pace.toml` (`[notices]`, `[move]`, `[use_up]`, `monthly`, `surplus`, `surplus_end`, `reserve`):** older builds reject
+- **`pace.toml` (`[notices]`, `[move]`, `[move].out_at`, `[use_up]`, `monthly`, `surplus`, `surplus_end`, `reserve`):** older builds reject
   unknown keys/tables; remove them (and let one applied tick run after removing `monthly` so
-  `pace.json` drops `monthly_figures`; run `slimemold sync` after removing `[move]`).
+  `pace.json` drops `monthly_figures`; run `slimemold sync` after removing `[move]`). Also note
+  that the default for `[move].out_at` changed from `100` to `99`; set `out_at = 100` to keep the
+  earlier behaviour.
 - **`poll.toml` (`commit_emails`, `ignored_status`, `ignored_workflows`):** older builds refuse the
   whole `poll.toml` on an unknown key; remove them before rolling back.
 - **`work.toml` (`push_tag` (after `0.6.2`), trial answers, `link_field`):** remove `push_tag` and

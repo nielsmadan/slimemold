@@ -406,7 +406,7 @@ def test_the_clock_takes_a_full_provider_out_once_and_respects_a_manual_back(clo
     clock.set(4, 100, hour=13, minute=0)
     assert main(TICK) == 0
     assert provider_record.load(switch.directory).out == {}
-    clock.set(4, 99, hour=13, minute=5)
+    clock.set(4, 98, hour=13, minute=5)
     assert main(TICK) == 0
     clock.set(4, 100, hour=13, minute=10)
     assert main(TICK) == 0
@@ -597,3 +597,112 @@ def test_the_nightly_move_leaves_agents_on_a_subscription_being_used_up(clock: C
     seat = Seat("alder", "anthropic", "low", ("anthropic", "openai"))
     _, event = tonight.decide([seat], pace_move.State(), ())
     assert event["changes"] == {}
+
+
+def test_default_out_at_skips_98_triggers_at_99_and_does_not_repeat_at_100(clock: Clock) -> None:
+    switch = clock.switch
+    clock.set(4, 98, hour=12)
+    assert main(TICK) == 0
+    assert not (switch.directory / provider_record.NAME).exists()
+
+    clock.set(4, 99, hour=12, minute=5)
+    assert main(TICK) == 0
+    out = provider_record.load(switch.directory).out["anthropic"]
+    assert (out.by, out.until) == (CLOCK, RESET)
+    first_since = out.since
+
+    clock.set(4, 100, hour=12, minute=55)
+    assert main(TICK) == 0
+    after = provider_record.load(switch.directory).out["anthropic"]
+    assert (after.since, after.until) == (first_since, RESET)
+    assert len(switch.town.events("provider-request")) == 1
+
+
+def test_manual_back_at_99_stays_held_when_reading_moves_to_100(clock: Clock) -> None:
+    switch = clock.switch
+    clock.set(4, 99, hour=12)
+    assert main(TICK) == 0
+    assert provider_record.load(switch.directory).out["anthropic"].until == RESET
+
+    assert main([*BACK, "--yes"]) == 0
+    assert pace_move.load(switch.directory).held == {"anthropic": RESET}
+
+    clock.set(4, 100, hour=12, minute=55)
+    assert main(TICK) == 0
+    assert provider_record.load(switch.directory).out == {}
+    assert pace_move.load(switch.directory).held == {"anthropic": RESET}
+
+
+def test_out_at_100_keeps_99_open_and_triggers_at_100(clock: Clock) -> None:
+    switch = clock.switch
+    clock.config.write_text(CONFIG + MOVE + "out_at = 100\n")
+    clock.set(4, 99, hour=12)
+    assert main(TICK) == 0
+    assert not (switch.directory / provider_record.NAME).exists()
+
+    clock.set(4, 100, hour=12, minute=5)
+    assert main(TICK) == 0
+    out = provider_record.load(switch.directory).out["anthropic"]
+    assert (out.by, out.until) == (CLOCK, RESET)
+
+
+def test_use_up_defers_outage_until_leave_is_reached(tmp_path: Path) -> None:
+    now = datetime(2026, 1, 10, 6, 0, tzinfo=UTC).timestamp()
+    reset = int(datetime(2026, 1, 10, 10, 0, tzinfo=UTC).timestamp())
+    config_zero = """zone = "UTC"
+[subscriptions.gold]
+provider = "claude"
+account = "a"
+weekly = "week"
+[use_up]
+hours = 6
+leave = 0
+[move]
+"""
+    settings = pace_config.parse_settings(config_zero)
+    assert settings.move is not None
+    sub = settings.subscriptions["gold"]
+    pace.save(
+        tmp_path,
+        pace.State(
+            {"gold": pace.Entry(pace.source(sub), (pace.Figure(99.0, reset, int(now), None),))}, {}
+        ),
+    )
+    items = pace.standings(tmp_path, settings, now)
+    assert items["gold"].use_up
+    assert pace_move.full(items, now, out_at=settings.move.out_at) == {}
+
+    pace.save(
+        tmp_path,
+        pace.State(
+            {"gold": pace.Entry(pace.source(sub), (pace.Figure(100.0, reset, int(now), None),))}, {}
+        ),
+    )
+    items = pace.standings(tmp_path, settings, now)
+    assert not items["gold"].use_up
+    assert pace_move.full(items, now, out_at=settings.move.out_at) == {"gold": reset}
+
+    config_half = config_zero.replace("leave = 0", "leave = 0.5")
+    settings_half = pace_config.parse_settings(config_half)
+    assert settings_half.move is not None
+    half_dir = tmp_path / "half"
+    half_dir.mkdir()
+    pace.save(
+        half_dir,
+        pace.State(
+            {"gold": pace.Entry(pace.source(sub), (pace.Figure(99.4, reset, int(now), None),))}, {}
+        ),
+    )
+    items = pace.standings(half_dir, settings_half, now)
+    assert items["gold"].use_up
+    assert pace_move.full(items, now, out_at=settings_half.move.out_at) == {}
+
+    pace.save(
+        half_dir,
+        pace.State(
+            {"gold": pace.Entry(pace.source(sub), (pace.Figure(99.5, reset, int(now), None),))}, {}
+        ),
+    )
+    items = pace.standings(half_dir, settings_half, now)
+    assert not items["gold"].use_up
+    assert pace_move.full(items, now, out_at=settings_half.move.out_at) == {"gold": reset}

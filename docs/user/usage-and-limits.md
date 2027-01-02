@@ -46,7 +46,7 @@ do not copy these example files there: `slimemold sync` updates Bellhop entries 
 >   subscriptions;
 > - `slimemold tick --as-clock --apply` (automatic usage refreshes, `pace.json` refreshes,
 >   unknown-figure alerts, `[notices]` delivery, `skip_at_stop` launch holds, nightly moves,
->   automatic outages at 100%, and automatic returns);
+>   automatic outages at `out_at`, and automatic returns);
 > - `slimemold provider out` and `slimemold provider back` (preview, `--yes`, `--force` and
 >   `--no-session`), because both always use the OS account's real home and have no `--config` or
 >   `--state-dir` flag;
@@ -209,7 +209,7 @@ skip_at_stop = ["monitor-example"]
 
 Add `[move]` to `pace.toml` (for moving agents, you also add `strengths.toml` in step 3) to shift
 permanent agents overnight before a subscription runs low **and** to trigger automatic outages when
-a window hits 100%:
+a window reaches `out_at` (default `99%`; previously `100%`):
 
 ```toml
 [move]
@@ -217,6 +217,7 @@ at = "03:50"
 latest = "05:00"
 leave = 0
 back = 5
+out_at = 99
 ```
 
 Preview it with `slimemold pace move` (run `slimemold sync` first if you have never synced yet).
@@ -261,8 +262,9 @@ When a provider is out:
   start them until their provider is back, while a running session is left alone until its turn
   ends.
 - **Dispatched spores** skip the out provider; already-running spores keep going.
-- With `[move]` enabled, a weekly or monthly window at 100% triggers an automatic outage until its
-  reset (without `--force`).
+- With `[move]` enabled, a weekly or monthly window reaching `out_at` (default `99%`; previously
+  `100%`) triggers an automatic outage until its reset (without `--force`) so running agents still
+  have allowance to save and exit.
 
 Check whether any provider is out:
 
@@ -623,6 +625,7 @@ latest = "05:00"
 leave = 0
 back = 5
 stay = []
+out_at = 99
 ```
 
 - Between `at` and `latest` (in `zone`; `at` and `latest` must differ), the first applied tick
@@ -650,12 +653,21 @@ stay = []
   ```
 
   Add `--json` for the machine-readable decision.
-- **Automatic outages at 100%:** with `[move]` configured, the clock automatically records an
-  outage (recorded by `slimemold-clock`) whenever a subscription's weekly or monthly window hits
-  `100%` used, lasting until that window's reset. It sends the ordinary `provider out` notices
-  **without** `--force`, one group per tick. If you end an automatic outage early with
-  `provider back NAME --yes`, the clock holds off re-triggering until either the percentage or the
-  reset time changes.
+- **Automatic outages at `out_at` (default `99%`, changed from `100%`):** with `[move]` configured,
+  the clock automatically records an outage (recorded by `slimemold-clock`) whenever a
+  subscription's weekly or monthly window reaches `out_at` percent used (above `0`, up to `100`),
+  lasting until that window's reset. Leaving the default at `99%` keeps a small margin so running
+  agents can still save, exit and restart on another provider; set `out_at = 100` for the previous
+  default. It sends the ordinary `provider out` notices **without** `--force`, one group per tick.
+  While the outage is active, new spore dispatches and `spore start` refuse the subscription at
+  every priority (including `--priority high`). If you end an automatic outage early with
+  `provider back NAME --yes`, the clock holds off re-triggering until usage drops below `out_at`
+  or the reset time changes, so a reading moving from `99%` to `100%` keeps the hold in place.
+  While `[use_up]` is active on a window (inside `hours` and below `100 - leave`), that window is
+  kept open down to `leave` before `out_at` applies (at `leave = 0` it runs to `100%`; at
+  `leave = 0.5` with `out_at = 99` it runs to `99.5%` and then triggers the outage). For a
+  subscription with both a weekly and a monthly window, `full` checks the combined standing, so if
+  the other window hides one at `out_at`, the outage comes at `100%` as before.
 
 ### Provider failover in full
 
@@ -859,7 +871,7 @@ Failover state file errors:
 | `reserve` | no | off | Percent of each weekly or monthly window kept for other uses (`0` to below `100`); from `100 - reserve` percent used until the reset, dispatch starts nothing on the subscription |
 | `[use_up]` | no | off | Uses up a window before its reset; needs both `hours` (above 0, below 24) and `leave` (percent to leave, 0 to below 100) |
 | `[notices]` | no | off | Enables level-change notices; optional `slow`, `stop`, `ok` texts, `exempt` and `skip_at_stop` name lists |
-| `[move]` | no | off | Enables nightly moves and automatic 100% outages; defaults `at = "03:50"`, `latest = "05:00"`, `leave = 0`, `back = 5`, `stay = []` (`at != latest`, `back > max(0, leave)`) |
+| `[move]` | no | off | Enables nightly moves and automatic outages; defaults `at = "03:50"`, `latest = "05:00"`, `leave = 0`, `back = 5`, `stay = []`, `out_at = 99` (`at != latest`, `back > max(0, leave)`, `0 < out_at <= 100`; default `out_at` changed from `100` to `99`) |
 
 #### `pace --json` fields
 

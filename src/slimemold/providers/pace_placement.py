@@ -7,6 +7,9 @@ from datetime import datetime, time, timedelta
 from slimemold.providers.placement import Seat
 from slimemold.runtime.layout import daily_time, valid_name
 
+PERCENT = 100
+DEFAULT_OUT_AT = 99
+
 
 @dataclass(frozen=True)
 class Move:
@@ -15,6 +18,7 @@ class Move:
     leave: float = 0
     back: float = 5
     stay: frozenset[str] = frozenset()
+    out_at: float = DEFAULT_OUT_AT
 
     def night(self, local: datetime) -> str | None:
         now = local.time()
@@ -26,8 +30,15 @@ class Move:
 
 
 def parse_move(data: object) -> Move:
-    if not isinstance(data, dict) or data.keys() - {"at", "latest", "leave", "back", "stay"}:
-        raise ValueError("move: expected a table of at, latest, leave, back and stay")
+    if not isinstance(data, dict) or data.keys() - {
+        "at",
+        "latest",
+        "leave",
+        "back",
+        "stay",
+        "out_at",
+    }:
+        raise ValueError("move: expected a table of at, latest, leave, back, stay and out_at")
     at = time.fromisoformat(daily_time(data, "at") or "03:50")
     latest = time.fromisoformat(daily_time(data, "latest") or "05:00")
     if at == latest:
@@ -37,10 +48,13 @@ def parse_move(data: object) -> Move:
         raise ValueError("move: leave and back must be finite numbers")
     if back <= max(0, leave):
         raise ValueError("move: back must be positive and above leave")
+    out_at = data.get("out_at", DEFAULT_OUT_AT)
+    if type(out_at) not in (float, int) or not math.isfinite(out_at) or not 0 < out_at <= PERCENT:
+        raise ValueError("move: out_at must be above 0 and up to 100")
     stay = data.get("stay", [])
     if not isinstance(stay, list) or not all(isinstance(s, str) and valid_name(s) for s in stay):
         raise ValueError("move: stay must be a list of agent names")
-    return Move(at, latest, leave, back, frozenset(stay))
+    return Move(at, latest, leave, back, frozenset(stay), out_at)
 
 
 def spread(

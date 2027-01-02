@@ -334,7 +334,7 @@ def service_usage(paths: _common.ClockPaths) -> None:
             if pacing.move is not None:
                 now = time.time()
                 items = pace.standings(paths.state_dir, pacing, now)
-                full = pace_move.full(items, now)
+                full = pace_move.full(items, now, out_at=pacing.move.out_at)
                 pace_move.clear_changed(
                     config,
                     {name for name, item in items.items() if item.known and item.complete},
