@@ -569,3 +569,55 @@ def test_retire_saved_commit_opencode_path(
     assert payload["state"] == "exited"
     assert payload["checkout"] == {"path": str(checkout), "state": "removed"}
     assert not checkout.exists()
+
+
+def test_retire_saved_commit_opencode_failed_start_without_records_keeps_checkout(
+    retire_env: RetireEnv,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    req = Request("project", "oc-failed-empty", "lead", "profile", "brief")
+    attempt = begin_attempt(retire_env.state, record_request(retire_env.state, req)).id
+    checkout = spore_checkout.prepare(
+        retire_env.state,
+        attempt,
+        retire_env.root,
+        retire_env.origin.as_uri(),
+        "fixture-digest",
+        retire_env.env,
+    ).path
+    _, saved = _amend_and_push(checkout)
+    birth = int(STAMP.timestamp())
+    with transaction(retire_env.state, initialize=False) as db:
+        db.execute(attempt_opencode.SCHEMA)
+        db.execute(
+            "INSERT INTO attempt_opencode(attempt_id, cwd, deadline, challenge, "
+            "tmux_pid, tmux_started_at, pane_pid, pane_started_at, pid, started_at, "
+            "session, message_id, delivered, answered, failure) "
+            "VALUES (?,?,?,?,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,0,0,?)",
+            (
+                attempt,
+                str(checkout),
+                9_999_999_999,
+                uuid4().hex,
+                "could not start the private OpenCode terminal",
+            ),
+        )
+        start = attempt_opencode.stored(db, attempt)
+        assert start is not None
+        db.execute(attempt_opencode.RETIREMENTS_SCHEMA)
+        db.execute(
+            "INSERT INTO attempt_opencode_retirements(attempt_id, receipt, session, failed, "
+            "launch, requested_at, exited_at) VALUES (?,?,NULL,1,?,?,?)",
+            (attempt, uuid4().hex, attempt_opencode.signature(start), birth, birth + 10),
+        )
+    monkeypatch.setattr(failed_start, "recorded_processes", lambda _db, _a, _l=None: ())
+    monkeypatch.setattr(opencode_control, "live_generations", lambda _start: ())
+
+    code, out, err = _run_retire(capsys, attempt, "--saved-commit", saved)
+    assert code == 0, err
+    payload = json.loads(out)
+    assert payload["checkout"]["state"] == "retained"
+    assert "startup processes exit" in payload["checkout"]["detail"]
+    assert spore_checkout.RETRY_SAVED_COMMIT in payload["checkout"]["detail"]
+    assert checkout.is_dir()

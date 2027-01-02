@@ -616,6 +616,8 @@ def verified_exit(
             oc_records = failed_start.recorded_processes(db, attempt, None)
 
             def oc_exited(_path: Path) -> bool:
+                if not attempt_opencode.pinned_generations(oc_target.start) and not oc_records:
+                    return False
                 if opencode_control.live_generations(oc_target.start):
                     return False
                 return not oc_records or not failed_start.remaining_recorded(
