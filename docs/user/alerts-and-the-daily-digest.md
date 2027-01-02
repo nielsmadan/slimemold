@@ -686,7 +686,7 @@ What the other 4 were for:
   never appears in the message. A block that is not closed runs to the end of the result. The whole
   result may be up to 512 KiB.
 - Without `[kinds]`, without a block, after a failed run, or when the block sorts none of the tasks,
-  there is no breakdown.
+  there is no breakdown. It is also left out when the message with it would exceed 3,500 characters.
 - At most 10 kinds. Names have no spaces; labels have at most 64 characters. `sync --rules-commit`
   refuses a faulty `[kinds]`. In a hand-written file the clock logs `kinds-ignored` and sends the
   digest without the breakdown.

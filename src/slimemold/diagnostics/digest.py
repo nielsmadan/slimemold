@@ -4,7 +4,7 @@ import re
 import tomllib
 from collections import Counter
 from collections.abc import Mapping, Sequence
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from datetime import datetime, time
 from pathlib import Path
 from typing import cast
@@ -781,6 +781,8 @@ def compose(sources: Sources, now: datetime, *, markdown: bool = False) -> str:
         return "\n\n".join("\n".join(part) for part in sections if part)
 
     text = render(body)
+    if len(text) > MESSAGE_LIMIT and sources.kinds:
+        return compose(replace(sources, kinds=()), now, markdown=markdown)
     if (
         len(text) > MESSAGE_LIMIT
         and sources.job_text is not None

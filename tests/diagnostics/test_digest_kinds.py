@@ -1,4 +1,5 @@
 import json
+from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
 
@@ -94,6 +95,13 @@ def test_no_block_counts_nothing() -> None:
         ),
         pytest.param("S.\n```kinds\nP-1 a\nP-1 b\nP-1 a\n```", "S.", {"P-1": None}, id="two-kinds"),
         pytest.param("S.\n```kinds\nP-1 a\nP-1 a\n```", "S.", {"P-1": "a"}, id="same-kind-twice"),
+        pytest.param(
+            "S.\n\n    ```kinds\n    P-1 a\n    ```\nAfter.",
+            "S.\n\nAfter.",
+            {"P-1": "a"},
+            id="spaces",
+        ),
+        pytest.param("S.\n\t```kinds\n\tP-1 a\n\t```", "S.", {"P-1": "a"}, id="tab"),
         pytest.param("S.\n```text\nP-1 a\n```", "S.\n```text\nP-1 a\n```", None, id="other-fence"),
     ],
 )
@@ -257,6 +265,28 @@ def test_kinds_and_releases_share_one_digest() -> None:
         "Merged pull requests by the agents: 1\n- one: 1\n\n"
         "Released\n- one: v2\n\nDone."
     )
+
+
+@pytest.mark.parametrize("markdown", [False, True], ids=["plain", "markdown"])
+def test_a_breakdown_that_does_not_fit_leaves_the_rest_whole(markdown: bool) -> None:
+    sources = Sources(
+        tasks=TaskCounts(10),
+        released=ReleasedRepos((("one", ("v2",)),)),
+        job_text=JobText("x" * JOB_TEXT_LIMIT),
+        kinds=tuple((str(number) + "&" * 200, 1) for number in range(10)),
+    )
+    text = compose(sources, NOW, markdown=markdown)
+    assert text == compose(replace(sources, kinds=()), NOW, markdown=markdown)
+    assert "v2" in text
+
+
+@pytest.mark.parametrize("kinds", ["", '[kinds]\nchore="Upkeep"\n'], ids=["off", "on"])
+def test_rows_of_an_indented_block_are_not_sent(fleet: Fleet, kinds: str) -> None:
+    text = fleet.send(kinds, "Before.\n\n    ```kinds\n    P-3 chore\n    ```\n\nAfter.")
+    assert "Before." in text
+    assert "After." in text
+    assert "P-3" not in text
+    assert ("- Upkeep: 1" in text) == bool(kinds)
 
 
 def test_sent_digest_sorts_the_tasks_not_asked_for(fleet: Fleet) -> None:

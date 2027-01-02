@@ -7,9 +7,9 @@ MAX_KINDS = 10
 MAX_LABEL_LEN = 64
 LINE_WORDS = 2
 BLOCK = re.compile(
-    r"^ {0,3}(?P<fence>`{3,}|~{3,})[ \t]*kinds[ \t]*\n"
+    r"^[^\S\n]*(?P<fence>`{3,}|~{3,})[ \t]*kinds[ \t]*\n"
     r"(?P<lines>.*?)"
-    r"(?:^ {0,3}(?P=fence)[`~]*[ \t]*(?:\n|\Z)|\Z)",
+    r"(?:^[^\S\n]*(?P=fence)[`~]*[ \t]*(?:\n|\Z)|\Z)",
     re.MULTILINE | re.DOTALL,
 )
 
