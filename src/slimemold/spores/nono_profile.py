@@ -26,6 +26,9 @@ CONTAINER_SOCKETS = (
 BROWSER_SOCKETS = r"/\.?agent-browser/"
 TMUX_FOLDER = r"^/private/tmp/tmux-[0-9]+"
 BELLHOP_FOLDER = r"^/private/tmp/bellhop-[0-9]+"
+CLAUDE_SOCKETS = r"^/private/tmp/cc-socks(-[0-9]+)?(/|$)"
+CLAUDE_TEMP_PREFIX = "slimemold-cc-"
+CLAUDE_TEMP_FOLDERS = r"^/private/tmp/slimemold-cc-"
 # <pid>.json and <pid>.<hash>.key, which appears as <pid>.<hash>.key.tmp.<hex> first.
 REGISTERED = r"[0-9]+\.([^/]*\.)?(json|key)(\.tmp\.[0-9a-f]+)?$"
 _EXPANDED = frozenset('$*?"\\')
@@ -90,6 +93,7 @@ class WorkerPaths:
     locks: tuple[Path, ...] = ()
     login: Path | None = None
     registry: Path | None = None
+    claude_tmp: Path | None = None
     private_home: Path | None = None
     archived_sessions: Path | None = None
     fixed: tuple[Path, ...] = ()
@@ -103,8 +107,14 @@ class WorkerPaths:
         )
 
 
-def worker_paths(
-    harness: str, home: Path, *, checkout: Path, session: Path, save_login: bool
+def worker_paths(  # noqa: PLR0913
+    harness: str,
+    home: Path,
+    *,
+    checkout: Path,
+    session: Path,
+    save_login: bool,
+    claude_tmp: Path | None = None,
 ) -> WorkerPaths:
     needs = HARNESSES[harness]
     return WorkerPaths(
@@ -113,6 +123,7 @@ def worker_paths(
         locks=tuple(home / name for name in needs.locks),
         login=home / needs.login if save_login and needs.login else None,
         registry=home / needs.registry if needs.registry else None,
+        claude_tmp=claude_tmp if harness == "claude" else None,
     )
 
 
@@ -173,7 +184,7 @@ def profile(folders: Folders, worker: WorkerPaths) -> dict[str, object]:
             *(_browser() if folders.browser else ()),
             *_harness_files(worker),
             *_links(folders, worker),
-            *_sockets(folders.runtime, folders.browsers),
+            *_sockets(folders.runtime, folders.browsers, worker.claude_tmp),
             *_container_keys(folders.unreadable),
             *_denied(folders.denied),
             _folder_clones(folders, worker),
@@ -211,6 +222,9 @@ def _harness_files(worker: WorkerPaths) -> Iterable[str]:
         )
         # A swap would put a link there, and Claude Code outside writes through it.
         yield f'(deny file-write-unlink (regex #"^{folder}/[^/]*\\.(json|key)$"))'
+        # Bellhop's relay reads <pid>.json by name; session keys and directory listings stay closed.
+        yield f'(deny file-read-data (literal "{_plain(worker.registry)}"))'
+        yield f'(deny file-read-data (regex #"^{folder}/[^/]*\\.key(\\.tmp\\.[0-9a-f]+)?$"))'
 
 
 # So that each start opens the folders that the launcher file names.
@@ -245,7 +259,9 @@ def _links(folders: Folders, worker: WorkerPaths) -> Iterable[str]:
 
 
 # What listens there runs outside, and so would a write done through it.
-def _sockets(runtime: Path, browsers: Iterable[Path]) -> Iterable[str]:
+def _sockets(
+    runtime: Path, browsers: Iterable[Path], claude_tmp: Path | None = None
+) -> Iterable[str]:
     bellhop = "^" + re.escape(_plain(runtime))
     for pattern in (*CONTAINER_SOCKETS, BROWSER_SOCKETS, f"{TMUX_FOLDER}/"):
         yield f'(deny network-outbound (regex #"{pattern}"))'
@@ -260,6 +276,19 @@ def _sockets(runtime: Path, browsers: Iterable[Path]) -> Iterable[str]:
     for folder in (BELLHOP_FOLDER, bellhop):
         yield f'(deny network-outbound (regex #"{folder}/[^/]*\\.tmux$"))'
         yield f'(deny file-write* (regex #"{folder}(/[^/]*\\.tmux)?$"))'
+    for pattern in (CLAUDE_SOCKETS, CLAUDE_TEMP_FOLDERS):
+        yield f'(deny network-outbound (regex #"{pattern}"))'
+        yield f'(deny file-write* (regex #"{pattern}"))'
+    if claude_tmp is not None:
+        base = _plain(claude_tmp)
+        socks = _plain(claude_tmp / "cc-socks")
+        yield f'(allow file-write* (subpath "{base}"))'
+        yield f'(allow network-outbound (subpath "{socks}"))'
+        yield f'(deny file-write-unlink (require-any (literal "{base}") (literal "{socks}")))'
+        yield (
+            "(deny file-write-create (require-all (vnode-type SYMLINK) "
+            f'(require-any (literal "{base}") (literal "{socks}"))))'
+        )
 
 
 # The keys there open a shell in the virtual machine, which can write to the disk outside.

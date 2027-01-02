@@ -1,4 +1,5 @@
 import os
+import shutil
 import sqlite3
 import stat
 import tempfile
@@ -30,7 +31,7 @@ from slimemold.spores import attempt_origin, nono_sandbox, spore_checkout, spore
 from slimemold.spores.attempt_readiness import saved_exchange
 from slimemold.spores.codex_worker_home import prepare_codex_home, verified_codex_home
 from slimemold.spores.dispatch import NAME, Request, checked_id, table_exists, transaction
-from slimemold.spores.nono_profile import HARNESSES, Folders
+from slimemold.spores.nono_profile import CLAUDE_TEMP_PREFIX, HARNESSES, Folders
 from slimemold.spores.nono_sandbox import Caller
 
 ATTEMPT = "SLIMEMOLD_SPORE_SANDBOX_ATTEMPT"
@@ -72,6 +73,7 @@ class Confinement:
     prefix: tuple[str, ...] = ()
     withheld: frozenset[str] = frozenset()
     codex: CodexConfinement | None = None
+    claude_tmp: Path | None = None
 
     def visible(self, env: Mapping[str, str]) -> dict[str, str]:
         return {name: value for name, value in env.items() if name not in self.withheld}
@@ -332,11 +334,21 @@ def prefix(  # noqa: PLR0913
 ) -> Confinement:
     if attempt is None:
         return Confinement()
-    launch, withheld, codex = _launch(
+    launch, withheld, codex, claude_tmp = _launch(
         file, state, args, attempt, harness=harness, caller=caller, create=True
     )
-    command = launch if isinstance(launch, tuple) else nono_sandbox.open_command(launch)
-    return Confinement(command, withheld, codex)
+    try:
+        command = launch if isinstance(launch, tuple) else nono_sandbox.open_command(launch)
+    except BaseException:
+        remove_claude_tmp(claude_tmp)
+        raise
+    return Confinement(command, withheld, codex, claude_tmp)
+
+
+def remove_claude_tmp(claude_tmp: Path | None) -> None:
+    if claude_tmp is not None:
+        with suppress(OSError):
+            shutil.rmtree(claude_tmp)
 
 
 def _launch(  # noqa: PLR0913
@@ -348,7 +360,12 @@ def _launch(  # noqa: PLR0913
     harness: str,
     caller: Caller,
     create: bool,
-) -> tuple[tuple[str, ...] | nono_sandbox.Start, frozenset[str], CodexConfinement | None]:
+) -> tuple[
+    tuple[str, ...] | nono_sandbox.Start,
+    frozenset[str],
+    CodexConfinement | None,
+    Path | None,
+]:
     profile, checkout = _assigned(file, state, args, attempt)
     if (sandbox := file.spore_sandbox) is None or (
         selected := sandbox.profiles.get(profile)
@@ -372,28 +389,42 @@ def _launch(  # noqa: PLR0913
         if create:
             nono_sandbox.prepare_registry(home, harness, create=True)
             nono_sandbox.make_tool_folders(nono.folders)
-        start = nono_sandbox.start(
-            file,
-            selected,
-            harness,
-            nono.folders,
-            home=home,
-            checkout=checkout,
-            session=session,
-            caller=caller,
-            codex=codex,
-        )
+        claude_tmp: Path | None = None
+        if create and harness == "claude":
+            claude_tmp = Path(tempfile.mkdtemp(prefix=CLAUDE_TEMP_PREFIX, dir="/tmp")).resolve()
+            try:
+                (claude_tmp / "cc-socks").mkdir(mode=SESSION_DIR_MODE)
+            except BaseException:
+                remove_claude_tmp(claude_tmp)
+                raise
+        try:
+            start = nono_sandbox.start(
+                file,
+                selected,
+                harness,
+                nono.folders,
+                home=home,
+                checkout=checkout,
+                session=session,
+                caller=caller,
+                codex=codex,
+                claude_tmp=claude_tmp,
+            )
+        except BaseException:
+            remove_claude_tmp(claude_tmp)
+            raise
         return (
             start,
             nono.withheld,
             CodexConfinement(codex.home, checkout, nono.codex_key) if codex else None,
+            claude_tmp,
         )
     executable(Path(selected[0]))
     replaced = {WORKDIR: str(checkout)}
     if SESSION_DIR in selected:
         home = _harness_home(file, harness)
         replaced[SESSION_DIR] = str(prepare_session_dir(home, harness, checkout, create=create))
-    return tuple(replaced.get(word, word) for word in selected), frozenset(), None
+    return tuple(replaced.get(word, word) for word in selected), frozenset(), None, None
 
 
 def _assigned(
@@ -479,20 +510,35 @@ def exec_program(  # noqa: PLR0913
     env: Mapping[str, str],
     *,
     secret_names: Sequence[str] = (),
+    claude_tmp: Path | None = None,
 ) -> Never:
-    register_wrapper(directory, attempt, role)
-    tmux_dir = Path(tempfile.mkdtemp(prefix="slimemold-tmux-", dir="/tmp")).resolve()
+    try:
+        register_wrapper(directory, attempt, role)
+        tmux_dir = Path(tempfile.mkdtemp(prefix="slimemold-tmux-", dir="/tmp")).resolve()
+    except BaseException:
+        remove_claude_tmp(claude_tmp)
+        raise
     child = {key: value for key, value in env.items() if key not in {"TMUX", "TMUX_PANE"}}
+    if claude_tmp is not None:
+        child.pop("XDG_RUNTIME_DIR", None)
     child["TMUX_TMPDIR"] = str(tmux_dir)
     try:
         relay = spore_diagnostics.capture(
-            directory, attempt, role, child, tmux_dir, secret_names=secret_names
+            directory,
+            attempt,
+            role,
+            child,
+            tmux_dir,
+            secret_names=secret_names,
+            claude_tmp=claude_tmp,
         )
     except BaseException:
         with suppress(OSError):
             tmux_dir.rmdir()
+        remove_claude_tmp(claude_tmp)
         raise
     if relay.stdin is None:
+        remove_claude_tmp(claude_tmp)
         raise OSError("the sandbox diagnostics pipe is unavailable")
     with relay.stdin:
         os.dup2(relay.stdin.fileno(), 2)

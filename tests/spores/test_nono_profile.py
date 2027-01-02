@@ -180,6 +180,69 @@ def test_a_session_writes_only_files_named_after_a_process(name: str, written: b
     assert bool(re.search(pattern, f"/account/claude/sessions/{name}")) == written
 
 
+def test_claude_session_keys_and_listing_are_denied() -> None:
+    registry = Path("/account/claude/sessions")
+    document = built(worker=replace(WORKER, registry=registry))
+    assert f'(deny file-read-data (literal "{registry}"))' in rules(document, "deny file-read-data")
+    assert matched(document, "deny file-read-data", f"{registry}/7.0a1b.key")
+    assert matched(document, "deny file-read-data", f"{registry}/7.0a1b.key.tmp.81aef54e")
+    assert not matched(document, "deny file-read-data", f"{registry}/7.json")
+
+
+@pytest.mark.parametrize(
+    ("path", "expected"),
+    [
+        ("/private/tmp/cc-socks", True),
+        ("/private/tmp/cc-socks/12.sock", True),
+        ("/private/tmp/cc-socks-501", True),
+        ("/private/tmp/cc-socks-501/12.sock", True),
+        ("/private/tmp/slimemold-cc-abc", True),
+        ("/private/tmp/slimemold-cc-abc/cc-socks/12.sock", True),
+        ("/private/tmp/cc-socks-other/12.sock", False),
+        ("/private/tmp/other/12.sock", False),
+    ],
+)
+def test_claude_socket_folders_are_closed_to_every_worker(path: str, expected: bool) -> None:
+    document = built()
+    assert matched(document, "deny network-outbound", path) == expected
+    assert matched(document, "deny file-write*", path) == expected
+
+
+def test_a_claude_worker_opens_only_its_own_socket_folder() -> None:
+    claude_tmp = Path("/private/tmp/slimemold-cc-own")
+    socks = claude_tmp / "cc-socks"
+    document = built(worker=replace(WORKER, claude_tmp=claude_tmp))
+    order = document["unsafe_macos_seatbelt_rules"]
+    deny_write = '(deny file-write* (regex #"^/private/tmp/slimemold-cc-"))'
+    deny_net = '(deny network-outbound (regex #"^/private/tmp/slimemold-cc-"))'
+    allow_write = f'(allow file-write* (subpath "{claude_tmp}"))'
+    allow_net = f'(allow network-outbound (subpath "{socks}"))'
+    deny_unlink = (
+        f'(deny file-write-unlink (require-any (literal "{claude_tmp}") (literal "{socks}")))'
+    )
+    deny_symlink = (
+        "(deny file-write-create (require-all (vnode-type SYMLINK) "
+        f'(require-any (literal "{claude_tmp}") (literal "{socks}"))))'
+    )
+    assert order.index(deny_write) < order.index(allow_write) < order.index(deny_unlink)
+    assert order.index(deny_net) < order.index(allow_net)
+    assert order.index(allow_write) < order.index(deny_symlink)
+
+
+@pytest.mark.parametrize(("harness", "kept"), [("claude", True), ("pi", False)])
+def test_worker_paths_keeps_claude_tmp_only_for_claude(harness: str, kept: bool) -> None:
+    claude_tmp = Path("/private/tmp/slimemold-cc-own")
+    worker = worker_paths(
+        harness,
+        Path("/home"),
+        checkout=Path("/c"),
+        session=Path("/s"),
+        save_login=False,
+        claude_tmp=claude_tmp,
+    )
+    assert worker.claude_tmp == (claude_tmp if kept else None)
+
+
 def test_a_denied_path_is_closed_and_no_folder_above_it_moves() -> None:
     document = built(replace(FOLDERS, denied=(Path("/account/cache/inner/keys"),)))
     assert (

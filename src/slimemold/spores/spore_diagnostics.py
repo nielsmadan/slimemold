@@ -1,6 +1,7 @@
 import os
 import re
 import select
+import shutil
 import subprocess
 import sys
 import time
@@ -206,6 +207,15 @@ def _clean_tmux(path: Path, identity: str) -> None:
         path.rmdir()
 
 
+def _clean_claude_tmp(path: Path, identity: str) -> None:
+    if not identity or not shutil.rmtree.avoids_symlink_attacks:
+        return
+    if _private_identity(path) != identity:
+        return
+    with suppress(OSError):
+        shutil.rmtree(path)
+
+
 def capture(  # noqa: PLR0913
     directory: Path,
     attempt: str,
@@ -214,11 +224,13 @@ def capture(  # noqa: PLR0913
     tmux_dir: Path,
     *,
     secret_names: Sequence[str] = (),
+    claude_tmp: Path | None = None,
 ) -> subprocess.Popen[bytes]:
     checked_id(attempt, "sandbox diagnostic attempt ID")
     if role not in _ROLES:
         raise ValueError("invalid sandbox diagnostic role")
     tmux_dir = tmux_dir.absolute()
+    claude_dir = claude_tmp.absolute() if claude_tmp is not None else None
     records = None
     with suppress(OSError, ValueError):
         records = _open_records(directory)
@@ -241,6 +253,8 @@ def capture(  # noqa: PLR0913
                 _private_identity(tmux_dir),
                 str(os.getpid()),
                 str(terminal) if terminal is not None else "",
+                str(claude_dir) if claude_dir is not None else "",
+                _private_identity(claude_dir) if claude_dir is not None else "",
             ],
             env={
                 f"{_RELAY_VALUE_PREFIX}{index}": value
@@ -290,7 +304,8 @@ def diagnostic(directory: Path, attempt: str) -> str | None:
 
 
 def _relay(args: Sequence[str]) -> None:
-    records, attempt, role, tmux, identity, parent, terminal = args
+    records, attempt, role, tmux, identity, parent, terminal, *extra = args
+    claude_tmp, claude_id = extra if len(extra) == 2 else ("", "")  # noqa: PLR2004
     parent_pid = int(parent)
     terminal_fd = int(terminal) if terminal else None
     checked_id(attempt, "sandbox diagnostic attempt ID")
@@ -318,6 +333,8 @@ def _relay(args: Sequence[str]) -> None:
         while os.getppid() == parent_pid:
             time.sleep(0.25)
         _clean_tmux(Path(tmux), identity)
+        if claude_tmp:
+            _clean_claude_tmp(Path(claude_tmp), claude_id)
 
 
 if __name__ == "__main__":

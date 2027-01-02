@@ -1329,6 +1329,15 @@ HOME = {"claude": {"home": "/fixture"}}
             {
                 "spore_sandbox": {
                     "root": "/checkouts",
+                    "nono": {"program": "/n", "env": {"CLAUDE_CODE_TMPDIR": "/x"}},
+                }
+            },
+            "spore_sandbox.nono.env: set by Slime Mold: CLAUDE_CODE_TMPDIR",
+        ),
+        (
+            {
+                "spore_sandbox": {
+                    "root": "/checkouts",
                     "nono": {"program": "/n", "env": {"A": "x"}},
                 },
                 "pass": ["A"],

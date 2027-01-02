@@ -1,3 +1,4 @@
+import io
 import json
 import os
 import pty
@@ -8,9 +9,10 @@ import stat
 import subprocess
 import sys
 import tempfile
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass, replace
 from pathlib import Path
+from typing import Never
 from uuid import UUID
 
 import pytest
@@ -803,6 +805,92 @@ def test_diagnostics_relay_forwards_line_to_open_terminal(tmp_path: Path) -> Non
         os.close(master)
 
 
+def test_diagnostics_relay_cleans_claude_tmp_only_when_identity_matches(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    claude_tmp = tmp_path / "slimemold-cc-unit"
+    (claude_tmp / "cc-socks").mkdir(parents=True, mode=0o700)
+    claude_tmp.chmod(0o700)
+    spore_diagnostics._clean_claude_tmp(claude_tmp, "0:0")
+    assert claude_tmp.exists()
+
+    attempt = "d" * 32
+    tmux_dir = tmp_path / "tmux"
+    tmux_dir.mkdir(mode=0o700)
+    delayed = tmp_path / "delayed-python"
+    shim(delayed, f'sleep 0.2\nexec {shlex.quote(sys.executable)} "$@"')
+    monkeypatch.setattr(sys, "executable", str(delayed))
+    pid, master = pty.fork()
+    if pid == 0:
+        try:
+            relay = spore_diagnostics.capture(
+                tmp_path, attempt, "claude", {}, tmux_dir, claude_tmp=claude_tmp
+            )
+            if relay.stdin is not None:
+                relay.stdin.close()
+        finally:
+            os._exit(0)
+    try:
+        os.waitpid(pid, 0)
+    finally:
+        os.close(master)
+    wait_until(lambda: not claude_tmp.exists())
+    assert not claude_tmp.exists()
+
+
+def test_exec_program_removes_claude_tmp_on_failure_and_strips_xdg_runtime_dir(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    claude_tmp = tmp_path / "slimemold-cc-fail"
+    claude_tmp.mkdir(mode=0o700)
+    with pytest.raises(FileNotFoundError):
+        spore_sandbox.exec_program(
+            tmp_path, "not-an-id", "claude", ("/bin/true",), {}, claude_tmp=claude_tmp
+        )
+    assert not claude_tmp.exists()
+
+    kept = tmp_path / "slimemold-cc-exec"
+    kept.mkdir(mode=0o700)
+    tmux_dir = tmp_path / "tmux"
+    tmux_dir.mkdir(mode=0o700)
+    seen: dict[str, str] = {}
+
+    class StopExec(BaseException):
+        pass
+
+    class FakePipe(io.BytesIO):
+        def fileno(self) -> int:
+            return 0
+
+    class FakeRelay:
+        stdin = FakePipe()
+
+    monkeypatch.setattr(spore_sandbox, "register_wrapper", lambda *_a: None)
+    monkeypatch.setattr(spore_diagnostics, "capture", lambda *_a, **_kw: FakeRelay())
+    monkeypatch.setattr(tempfile, "mkdtemp", lambda **_kw: str(tmux_dir))
+
+    def fake_execvpe(_prog: str, _args: tuple[str, ...], env: Mapping[str, str]) -> Never:
+        seen.update(env)
+        raise StopExec
+
+    monkeypatch.setattr(os, "dup2", lambda *_a: 0)
+    monkeypatch.setattr(os, "execvpe", fake_execvpe)
+    with pytest.raises(StopExec):
+        spore_sandbox.exec_program(
+            tmp_path,
+            "e" * 32,
+            "claude",
+            ("/bin/true",),
+            {"XDG_RUNTIME_DIR": str(tmp_path / "xdg"), "KEEP": "1"},
+            claude_tmp=kept,
+        )
+    assert "XDG_RUNTIME_DIR" not in seen
+    assert seen["KEEP"] == "1"
+    spore_sandbox.remove_claude_tmp(kept)
+    spore_sandbox.remove_claude_tmp(None)
+    assert not kept.exists()
+
+
 @pytest.mark.skipif(sys.platform != "darwin", reason="requires lsof cwd inspection")
 def test_diagnostics_relay_does_not_hold_caller_cwd(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -902,6 +990,7 @@ def test_session_dir_placeholder_creates_private_dir_and_accepts_existing(
     tmp_path: Path, sandbox_runtime: Path, confined: Confined, harness: str, preexisting: bool
 ) -> None:
     body = """
+import io
 import json, os, sys
 from pathlib import Path
 
@@ -941,6 +1030,7 @@ def test_without_session_dir_placeholder_session_folders_stay_untouched(
     tmp_path: Path, sandbox_runtime: Path, confined: Confined, harness: str
 ) -> None:
     body = """
+import io
 import json, os, sys
 from pathlib import Path
 

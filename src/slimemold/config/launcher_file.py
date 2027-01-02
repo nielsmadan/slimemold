@@ -55,7 +55,7 @@ RESERVED = {
     *CALLER_VARIABLES,
 }
 # Slime Mold sets these itself in a worker's sandbox.
-SANDBOX_RESERVED = frozenset({"TMUX_TMPDIR", "CLAUDE_CODE_SANDBOXED"})
+SANDBOX_RESERVED = frozenset({"TMUX_TMPDIR", "CLAUDE_CODE_SANDBOXED", "CLAUDE_CODE_TMPDIR"})
 _PROTECTED = "of this user, root or the owner of this Slime Mold, writable only by its owner"
 SYSTEM_PATH = ("/usr/bin", "/bin", "/usr/sbin", "/sbin")
 

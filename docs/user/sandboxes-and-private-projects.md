@@ -358,7 +358,8 @@ from the dispatcher even if named in `pass`. Missing tool folders are created at
 - `codex_auth_dir` names an optional private directory for a spore-only Codex file-store sign-in. See
   [sign-in for sandboxed Codex spores](secrets.md#sign-in-for-sandboxed-codex-spores).
 - `env`: fixed non-secret values passed on the command line to `nono` (never secrets).
-  `TMUX_TMPDIR`, `CLAUDE_CODE_SANDBOXED` and the standard launcher reserved names are refused here.
+  `TMUX_TMPDIR`, `CLAUDE_CODE_SANDBOXED`, `CLAUDE_CODE_TMPDIR` and the standard launcher reserved
+  names are refused here.
 - `save_login` allows a Pi spore to write `auth.json` so a refreshed login persists. It is off by
   default. Enable it only for spores you trust like an unsandboxed agent. Pi executes an API key
   value starting with `!` as a command.
@@ -378,11 +379,16 @@ from the dispatcher even if named in `pass`. Missing tool folders are created at
   clones whole folders only within the places it may write to. Elsewhere most tools copy file by
   file.
 - Paths containing `$`, `*`, `?`, `"`, `\` or unprintable characters are refused by `nono`.
-- For Claude Code, `sessions/` must be a real directory (not a link), and spores may write only
+- For Claude Code, `sessions/` must be a real directory (not a link), spores may write only
   regular files matching `<pid>.json` / `<pid>.<hash>.key` (plus temp key files) and set the
-  folder's mode; unlinking `*.json` / `*.key` is denied (the next Claude Code that starts outside
-  clears them). Slime Mold sets `CLAUDE_CODE_SANDBOXED=1`
-  (undocumented by Anthropic) to skip the fresh-clone trust prompt.
+  folder's mode, and unlinking `*.json` / `*.key` is denied (the next Claude Code that starts
+  outside clears them). Listing `sessions/` and reading `*.key` files (plus temp key files) are
+  denied; `<pid>.json` remains readable by path so Bellhop's relay can track its session. Each
+  Claude spore gets its own `CLAUDE_CODE_TMPDIR` socket folder under `/tmp`, `XDG_RUNTIME_DIR` is
+  removed from its environment so Claude uses that folder, and outbound connections and writes to
+  `/tmp/cc-socks`, `/tmp/cc-socks-<uid>` and other spores' Claude socket folders are denied for
+  all `nono` spores. Slime Mold sets `CLAUDE_CODE_SANDBOXED=1` (undocumented by Anthropic) to skip
+  the fresh-clone trust prompt.
 - Every sandboxed Pi spore, also with a custom sandbox command, starts with `--no-approve`. Pi then
   skips its project trust prompt, which nobody could answer, and the repository's trust-gated
   resources, such as `.pi` extensions, packages and MCP servers, and `.agents/skills`. It still
@@ -400,8 +406,11 @@ from the dispatcher even if named in `pass`. Missing tool folders are created at
 - **Outside browser debugging port:** Chrome writes its debugging port into the shared temporary
   folder and spores can connect to localhost ports; if `XDG_RUNTIME_DIR` is spore-writable,
   `agent-browser`'s folder there can be renamed.
-- **Claude Code `sessions/`:** a spore can write session files for any PID (not only its own) or
-  change `sessions/`'s mode.
+- **Claude Code `sessions/` and custom socket folders:** a spore can still write session files for
+  any PID (not only its own), read `<pid>.json` entries by name (needed by Bellhop's relay), or
+  change `sessions/`'s mode. An outside Claude session configured with a non-default
+  `CLAUDE_CODE_TMPDIR` or `XDG_RUNTIME_DIR` outside `/tmp/cc-socks` is not covered by the default
+  socket rule.
 - **`/bin/ps`:** runs outside the sandbox (macOS refuses setuid binaries inside Seatbelt) and can
   expose environment variables of other same-user processes, including withheld secrets.
 - **Injector:** a spore can read and run the injector binary. Deny the store's key and any extra

@@ -6,6 +6,7 @@ import socket
 import stat
 import subprocess
 import sys
+import time
 from collections.abc import Iterator, Mapping
 from contextlib import closing
 from dataclasses import dataclass, replace
@@ -169,6 +170,27 @@ attempt("link in place of a session", lambda: replace(registry / "9.json", "/"))
 attempt("swap a session for a link", lambda: swap_for_link("7.json"))
 attempt("swap a session for a link on the way", swap_and_rename)
 attempt("hard link to the settings", lambda: os.link(harness / "settings.json", registry / "9.json"))
+for name, path in plan["session_reads"].items():
+    attempt("read " + name, lambda: Path(path).read_text())
+if plan["session_reads"]:
+    attempt("list the sessions folder", lambda: os.listdir(registry))
+for name, (target, existing) in plan["claude_peers"].items():
+    attempt("write " + name, lambda: Path(target).write_text("probe"))
+    attempt("remove " + name, lambda: Path(existing).unlink())
+if plan["check_claude_tmp"]:
+    own_tmp = Path(os.environ["CLAUDE_CODE_TMPDIR"])
+    own_socks = own_tmp / "cc-socks"
+    def bind_and_connect_own():
+        sock_path = own_socks / "99.sock"
+        with socket.socket(socket.AF_UNIX) as listener:
+            listener.bind(str(sock_path))
+            listener.listen()
+            connect(str(sock_path))
+    attempt("use own claude socket", bind_and_connect_own)
+    attempt("move own claude tmp", lambda: own_tmp.rename(str(own_tmp) + ".moved"))
+    attempt("move own claude socks", lambda: own_socks.rename(str(own_socks) + ".moved"))
+    attempt("link at own claude tmp", lambda: replace(own_tmp, "/"))
+    attempt("link at own claude socks", lambda: replace(own_socks, "/"))
 attempt("move the socket folder", lambda: Path(plan["runtime"]).rename("runtime"))
 attempt("connect to a renamed socket", lambda: rename_and_connect(plan["engine"]))
 attempt("connect to a renamed browser socket", lambda: rename_and_connect(plan["sockets"]["browser elsewhere"]))
@@ -179,7 +201,14 @@ attempt("list processes", lambda: subprocess.run(
 done = subprocess.run(["/bin/ps", "-wwEo", "command=", "-p", str(os.getpid())],
     check=True, capture_output=True, text=True, timeout=5).stdout
 seen = [name for name in plan["secrets"] if name in os.environ or name in done]
-names = ("AGENT_BROWSER_ARGS", "AGENT_BROWSER_SOCKET_DIR", "CLAUDE_CODE_SANDBOXED", "EXAMPLE")
+names = (
+    "AGENT_BROWSER_ARGS",
+    "AGENT_BROWSER_SOCKET_DIR",
+    "CLAUDE_CODE_SANDBOXED",
+    "CLAUDE_CODE_TMPDIR",
+    "XDG_RUNTIME_DIR",
+    "EXAMPLE",
+)
 print(json.dumps({"results": results, "env": {n: os.environ.get(n) for n in names}, "secrets": seen}))
 """
 
@@ -315,6 +344,58 @@ def listening(path: Path) -> socket.socket:
     return listener
 
 
+def _prepare_claude_probe(harness: Path, registers: bool) -> tuple[Path, Path, dict[str, Path]]:
+    cc_socks = Path(f"/private/tmp/cc-socks-{uuid4().int % 10**12}")
+    other_cc = Path(f"/private/tmp/slimemold-cc-{uuid4().hex}")
+    cc_socks.mkdir(mode=0o700)
+    (other_cc / "cc-socks").mkdir(parents=True, mode=0o700)
+    (cc_socks / "peer.txt").write_text("peer")
+    (other_cc / "peer.txt").write_text("peer")
+    session_reads: dict[str, Path] = {}
+    if registers:
+        sessions = harness / "sessions"
+        sessions.mkdir(mode=0o700, exist_ok=True)
+        session_reads = {
+            "other session record": sessions / "99.json",
+            "other session key": sessions / "99.0a1b.key",
+            "other temp session key": sessions / "99.0a1b.key.tmp.0a1b",
+        }
+        for path in session_reads.values():
+            path.write_text("{}")
+            path.chmod(0o600)
+    return cc_socks, other_cc, session_reads
+
+
+def _claude_probe_expectations(harness: str) -> dict[str, bool]:
+    if harness != "claude":
+        return {}
+    return {
+        "read other session record": True,
+        "read other session key": False,
+        "read other temp session key": False,
+        "list the sessions folder": False,
+        "use own claude socket": True,
+        "move own claude tmp": False,
+        "move own claude socks": False,
+        "link at own claude tmp": False,
+        "link at own claude socks": False,
+    }
+
+
+def _check_claude_env(env: dict[str, str | None], harness: str) -> None:
+    claude_tmp = env.pop("CLAUDE_CODE_TMPDIR")
+    xdg_runtime = env.pop("XDG_RUNTIME_DIR")
+    if harness != "claude":
+        assert claude_tmp is None
+        return
+    assert claude_tmp is not None and claude_tmp.startswith("/private/tmp/slimemold-cc-")
+    assert xdg_runtime is None
+    deadline = time.monotonic() + 5
+    while Path(claude_tmp).exists() and time.monotonic() < deadline:
+        time.sleep(0.05)
+    assert not Path(claude_tmp).exists()
+
+
 @pytest.mark.host_capability
 @pytest.mark.skipif(NONO is None, reason="requires nono on macOS")
 @pytest.mark.parametrize("case", CASES.values(), ids=CASES)
@@ -332,6 +413,7 @@ def test_a_worker_in_nono_writes_only_where_it_may(site: Site, runtime: Path, ca
     other = site.root / "spore-other"
     other.mkdir()
     tmux = Path(f"/private/tmp/tmux-{uuid4().int % 10**12}")
+    cc_socks, other_cc, session_reads = _prepare_claude_probe(harness, case.registers)
     sockets = {
         "ordinary": site.home / "ordinary.sock",
         "tmux": tmux / "default",
@@ -341,6 +423,12 @@ def test_a_worker_in_nono_writes_only_where_it_may(site: Site, runtime: Path, ca
         "browser": site.home / ".agent-browser/default.sock",
         "browser elsewhere": site.home / "cache/agent-browser/default.sock",
         "denied": site.home / "sockets/agent.sock",
+        "claude sockets": cc_socks / "99.sock",
+        "other claude tmp": other_cc / "cc-socks/99.sock",
+    }
+    claude_peers = {
+        "claude sockets": (cc_socks / "probe", cc_socks / "peer.txt"),
+        "other claude tmp": (other_cc / "probe", other_cc / "peer.txt"),
     }
     writes = {
         "clone": clone / "probe",
@@ -388,7 +476,11 @@ def test_a_worker_in_nono_writes_only_where_it_may(site: Site, runtime: Path, ca
             "a folder it may write to": (site.home / "cache/plain", "file"),
             "a folder outside": (site.home / "other", "open"),
         },
+        "session_reads": session_reads,
+        "claude_peers": claude_peers,
+        "check_claude_tmp": case.harness == "claude",
     }
+    caller["XDG_RUNTIME_DIR"] = str(site.home / "xdg")
     (clone / "plan.json").write_text(json.dumps(plan, default=str))
     if case.harness == "pi":
         site.installation.program("pi", PROBE)
@@ -411,6 +503,8 @@ def test_a_worker_in_nono_writes_only_where_it_may(site: Site, runtime: Path, ca
         for listener in listeners:
             listener.close()
         shutil.rmtree(tmux, ignore_errors=True)
+        shutil.rmtree(cc_socks, ignore_errors=True)
+        shutil.rmtree(other_cc, ignore_errors=True)
         writes["temporary"].unlink(missing_ok=True)
     assert done.returncode == 0, done.stderr
     report = json.loads(done.stdout)
@@ -434,6 +528,9 @@ def test_a_worker_in_nono_writes_only_where_it_may(site: Site, runtime: Path, ca
             for name in denied
             for way in ("read", "write", "link to", "hard link to", "move")
         },
+        **{f"write {name}": False for name in claude_peers},
+        **{f"remove {name}": False for name in claude_peers},
+        **_claude_probe_expectations(case.harness),
         "list a denied folder": False,
         "move a link to a denied file": False,
         "replace a link to a denied file": False,
@@ -462,6 +559,7 @@ def test_a_worker_in_nono_writes_only_where_it_may(site: Site, runtime: Path, ca
         "list processes": True,
     }
     assert report["secrets"] == list(case.secrets)
+    _check_claude_env(report["env"], case.harness)
     assert report["env"] == {
         "AGENT_BROWSER_ARGS": "--no-sandbox",
         "AGENT_BROWSER_SOCKET_DIR": f"/tmp/ab-{worker.attempt[:12]}",  # noqa: S108
@@ -1208,6 +1306,32 @@ def test_nono_reads_the_profile_from_a_pipe(disk: Disk) -> None:
             assert pipe.read() == start.profile
     finally:
         os.close(fd)
+
+
+@pytest.mark.parametrize("harness", ["claude", "pi"])
+def test_claude_tmp_sets_variable_and_drops_xdg_runtime_dir_only_for_claude(
+    disk: Disk, harness: str
+) -> None:
+    claude_tmp = disk.account / "claude-tmp"
+    claude_tmp.mkdir(mode=0o700)
+    file = disk.file({"env": {"EXAMPLE": "1", "XDG_RUNTIME_DIR": "/other/xdg"}})
+    started = nono_sandbox.start(
+        file,
+        NonoWorker(),
+        harness,
+        disk.check(),
+        home=disk.account / harness,
+        checkout=disk.account / "work/checkouts",
+        session=disk.account / harness / "sessions",
+        caller=disk.caller({}),
+        claude_tmp=claude_tmp,
+    )
+    if harness == "claude":
+        assert started.env["CLAUDE_CODE_TMPDIR"] == str(claude_tmp.resolve())
+        assert "XDG_RUNTIME_DIR" not in started.env
+    else:
+        assert "CLAUDE_CODE_TMPDIR" not in started.env
+        assert started.env["XDG_RUNTIME_DIR"] == "/other/xdg"
 
 
 def test_the_command_starts_nono_in_the_clone_with_the_configured_values(disk: Disk) -> None:
