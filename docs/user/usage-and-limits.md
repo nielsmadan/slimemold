@@ -545,7 +545,9 @@ Window and calculation rules:
   not even with `--priority high`, and a refusal names it
   (`anthropic: 1% kept until the reset in 2 h`). One window at its rest is enough for that. Running
   work can go past `leave`. In those hours the window's `reserve` gives way to `leave`; the other
-  window's reserve still holds until its own reset.
+  window's reserve still holds until its own reset. With `[move]` enabled, automatic outages still
+  trigger at `[move].out_at` (default `99%`), so to leave less than `100 - out_at` percent before
+  a reset, raise `out_at`.
 - `weekly`, `monthly` and `short` match window keys in `data.windows` (exact key, or prefix ending
   in `*`). Wildcard keys select the unique match by duration: `weekly` takes `duration_minutes`
   equal to `10080` (7 days); `monthly` takes `null` or `40320`–`44640` (28–31 days); `short` takes
@@ -663,11 +665,10 @@ out_at = 99
   every priority (including `--priority high`). If you end an automatic outage early with
   `provider back NAME --yes`, the clock holds off re-triggering until usage drops below `out_at`
   or the reset time changes, so a reading moving from `99%` to `100%` keeps the hold in place.
-  While `[use_up]` is active on a window (inside `hours` and below `100 - leave`), that window is
-  kept open down to `leave` before `out_at` applies (at `leave = 0` it runs to `100%`; at
-  `leave = 0.5` with `out_at = 99` it runs to `99.5%` and then triggers the outage). For a
-  subscription with both a weekly and a monthly window, `full` checks the combined standing, so if
-  the other window hides one at `out_at`, the outage comes at `100%` as before.
+  `out_at` always applies, including during `[use_up]`: to leave less than `100 - out_at` percent
+  before a reset, set `out_at` higher. For a subscription with both a weekly and a monthly window,
+  `full` checks the combined standing, so if the other window hides one at `out_at`, the outage
+  comes at `100%` as before.
 
 ### Provider failover in full
 

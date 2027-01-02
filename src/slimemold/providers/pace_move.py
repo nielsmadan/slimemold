@@ -156,7 +156,7 @@ def full(
         for name, item in items.items()
         if item.known
         and item.used is not None
-        and item.used >= (pace_config.PERCENT if item.use_up else out_at)
+        and item.used >= out_at
         and item.resets_at is not None
         and item.resets_at > now
     }
