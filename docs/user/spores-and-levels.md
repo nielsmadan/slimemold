@@ -202,10 +202,10 @@ This read-only command prints `schema_version` (`1`) and `dispatches`, one entry
 
 ## 2. When a spore stalls, stays quiet or has to be dropped
 
-**`slimemold dispatch` exits `3`.** No subscription has room right now (either all are out/full, or
-all usable ones are at `slow` or `stop`). Nothing was recorded. The message prints when to try
-again. For a high-priority task or to finish work already started, pass `--priority high` if the
-only hold is `slow`/`stop`.
+**`slimemold dispatch` exits `3`.** No subscription has room right now (either all are out/full or
+at their reserve, or all usable ones are at `slow` or `stop`). Nothing was recorded. The message
+prints when to try again. For a high-priority task or to finish work already started, pass
+`--priority high` if the only hold is `slow`/`stop`.
 
 **`spore start` stays `waiting` or fails.**
 
@@ -325,8 +325,8 @@ profile exists in `profiles.toml` and belongs to that provider.
 When a lead runs `slimemold dispatch ... --level mid`:
 
 1. Slime Mold removes any profile disallowed by `spores/projects.toml` (if configured).
-2. It skips providers marked out and subscriptions whose short window is full, or
-   that have only the `[use_up]` rest left before their reset.
+2. It skips providers marked out and subscriptions whose short window is full, that have only the
+   `[use_up]` rest left before their reset, or that are at their `reserve` until a reset.
 3. At `slow` or `stop`, a subscription waits. If no usable subscription remains and `--priority` is
    `normal` (the default), `dispatch` exits `3` without recording a request. With `--priority high`,
    it chooses among the remaining non-out, non-full subscriptions.

@@ -150,14 +150,21 @@ def kept_notes(
     now: float,
     settings: pace_config.Settings | None,
 ) -> str:
-    if settings is None or settings.use_up is None:
+    if settings is None:
         return ""
-    return "".join(
-        f". {name}: {settings.use_up.leave:g}% kept until the reset in {wait(until, now)}"
-        for name in profiles
-        if (standing := standings.get(name)) is not None
-        and (until := standing.kept_until) is not None
-    )
+    notes = ""
+    for name in profiles:
+        item = standings.get(name)
+        if item is None or (until := item.kept_until) is None:
+            continue
+        reserve = settings.subscriptions[name].reserve
+        if until == item.reserve_until and reserve is not None:
+            notes += f". {name}: {reserve:g}% reserve kept until the reset in {wait(until, now)}"
+        elif settings.use_up is not None:
+            notes += (
+                f". {name}: {settings.use_up.leave:g}% kept until the reset in {wait(until, now)}"
+            )
+    return notes
 
 
 def use_up_first(

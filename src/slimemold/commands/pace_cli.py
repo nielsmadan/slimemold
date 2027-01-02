@@ -72,6 +72,8 @@ def line(item: pace.Standing, zone: ZoneInfo, now: float, *, show_window: bool =
         parts.append("surplus")
     if item.use_up:
         parts.append("use up")
+    if item.reserve_until is not None:
+        parts.append(f"reserve until {local(item.reserve_until)}")
     if show_window and item.window is not None:
         parts.append(item.window)
     if item.used is not None:
