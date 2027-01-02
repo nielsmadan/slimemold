@@ -34,7 +34,10 @@ from slimemold.adapters.codex.codex_transport import (
     control_path,
     native_tool,
     parent_pid,
+    peer_addresses,
+    socket_addresses,
     tool_command,
+    valid_peers,
 )
 from slimemold.runtime.bindings import binding_db, binding_store
 from slimemold.runtime.launch_records import (
@@ -73,6 +76,7 @@ TICK = 0.1
 SHUTDOWN_POLL = 1.0
 SHUTDOWN_BUDGET = 1.0
 CONTROL_LIMIT = 1024
+LEGACY_PEERS = object()
 HOOK_TRUST = "--dangerously-bypass-hook-trust"
 
 
@@ -206,7 +210,13 @@ class Launch:
                 raise
             self.closing = self.child.returncode is None
 
-    def register(self, conn: socket.socket, pid: object) -> None:
+    def _terminal_connected(self, pid: int, peers: object) -> bool:
+        if peers is LEGACY_PEERS:
+            return connected_terminal(pid, self.child.pid)
+        claimed = valid_peers(peers)
+        return claimed is not None and bool(claimed.intersection(socket_addresses(self.child.pid)))
+
+    def register(self, conn: socket.socket, pid: object, peers: object = LEGACY_PEERS) -> None:
         peer = peer_pid(conn)
         table = processes()
         if type(pid) is not int or pid not in table:
@@ -244,7 +254,7 @@ class Launch:
             raise ValueError("terminal disconnected during registration")
         if previous and (previous.dispatch or dispatch) and previous.live(table):
             raise ValueError("terminal already registered")
-        if not connected_terminal(pid, self.child.pid):
+        if not self._terminal_connected(pid, peers):
             raise ValueError("terminal does not belong to this launch")
         conn.sendall(b"paired\n")
         if previous:
@@ -355,14 +365,10 @@ class Launch:
                 if not pair.matches(request.launch) or not terminal.connected():
                     return False
                 terminal_exited = stack.enter_context(watch_exits((terminal.host, terminal.child)))
-                return (
-                    connected_terminal(terminal.child, self.child.pid, remaining=remaining)
-                    and not request.launch.process_mismatch(
-                        processes(timeout=remaining()), phase="shutdown"
-                    )
-                    and native_matches(
-                        harness_process(request.launch), request.session, self.env, remaining
-                    )
+                return not request.launch.process_mismatch(
+                    processes(timeout=remaining()), phase="shutdown"
+                ) and native_matches(
+                    harness_process(request.launch), request.session, self.env, remaining
                 )
 
             def request_close(request: PendingClose) -> None:
@@ -445,7 +451,7 @@ class Launch:
         try:
             msg = control_message(conn)
             if isinstance(msg, dict) and msg.get("op") == "terminal":
-                self.register(conn, msg.get("child"))
+                self.register(conn, msg.get("child"), msg.get("peers", LEGACY_PEERS))
             elif isinstance(msg, dict) and msg.get("op") == "exit":
                 self.request(conn, msg.get("thread"))
             elif msg == {"op": "inspect"} and self.terminal:
@@ -563,13 +569,19 @@ def pair(child: subprocess.Popen[bytes], path: Path, channel: Path) -> socket.so
         probe.settimeout(2)
         probe.connect(str(path))
         expected = parent_pid(peer_pid(probe))
+    peers = peer_addresses(child.pid, timeout=2)
+    if not peers:
+        raise ValueError("terminal has no connected Unix sockets")
+    payload = json.dumps({"op": "terminal", "child": child.pid, "peers": peers}).encode() + b"\n"
+    if len(payload) >= CONTROL_LIMIT:
+        raise ValueError("terminal socket list exceeds control limit")
     stream = socket.socket(socket.AF_UNIX)
     try:
         stream.settimeout(3)
         stream.connect(str(channel))
         if peer_pid(stream) != expected:
             raise ValueError("terminal and server have different launch owners")
-        stream.sendall(json.dumps({"op": "terminal", "child": child.pid}).encode() + b"\n")
+        stream.sendall(payload)
         with stream.makefile("rb", buffering=0) as response:
             if response.readline(128) != b"paired\n":
                 raise ValueError("terminal registration refused")
