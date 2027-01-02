@@ -11,7 +11,7 @@ import sys
 import sysconfig
 import tempfile
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import closing, contextmanager, nullcontext, redirect_stdout
 from datetime import UTC, datetime
 from pathlib import Path
@@ -280,6 +280,7 @@ def test_pair_checks_owner_and_preserves_coalesced_drain(
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(host, "parent_pid", lambda _: os.getpid() if same_owner else 17)
     monkeypatch.setattr(host, "peer_pid", lambda _: os.getpid())
+    monkeypatch.setattr(host, "peer_addresses", lambda *_, **__: ["0xaa", "0xbb"])
     received: list[bytes] = []
     with socket.socket(socket.AF_UNIX) as probe, socket.socket(socket.AF_UNIX) as control:
         probe.bind("server")
@@ -311,7 +312,7 @@ def test_pair_checks_owner_and_preserves_coalesced_drain(
         finally:
             worker.join(4)
     if same_owner:
-        assert json.loads(received[0]) == {"op": "terminal", "child": 42}
+        assert json.loads(received[0]) == {"op": "terminal", "child": 42, "peers": ["0xaa", "0xbb"]}
     else:
         assert received == [b""]
 
@@ -943,3 +944,160 @@ def test_unavailable_dispatch_evidence_does_not_record(
     launch.on_session = seen.append
     launch.poll_session()
     assert seen == []
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        (["0xaa"], frozenset({"0xaa"})),
+        (["0xAA", "0xaa", "0x01"], frozenset({"0xAA", "0xaa", "0x01"})),
+        ([], None),
+        (None, None),
+        ("0xaa", None),
+        ({"peers": ["0xaa"]}, None),
+        (["->0xaa"], None),
+        (["0xzz"], None),
+        ([123], None),
+    ],
+)
+def test_valid_peers_checks_nonempty_hex_addresses(
+    raw: object, expected: frozenset[str] | None
+) -> None:
+    assert codex_transport.valid_peers(raw) == expected
+
+
+def test_peer_and_socket_addresses_parse_lsof_rows(monkeypatch: pytest.MonkeyPatch) -> None:
+    timeouts: list[float] = []
+
+    def fake_files(
+        pid: int, fields: str, *selection: str, timeout: float = 2
+    ) -> list[dict[str, str]]:
+        timeouts.append(timeout)
+        assert selection == ("-U",)
+        if pid == 21 and fields == "ftn":
+            return [
+                {"f": "3", "t": "unix", "n": "->0xbb"},
+                {"f": "4", "t": "unix", "n": "->0xaa"},
+                {"f": "5", "t": "unix", "n": "->0xaa"},
+                {"f": "6", "t": "unix", "n": "/fixture/server.sock"},
+                {"f": "7", "t": "unix", "n": "->bad"},
+                {"f": "8", "t": "REG", "n": "->0xcc"},
+            ]
+        if pid == 42 and fields == "ftd":
+            return [
+                {"f": "3", "t": "unix", "d": "0xbb"},
+                {"f": "4", "t": "unix"},
+                {"f": "5", "t": "PIPE", "d": "0xdd"},
+            ]
+        return []
+
+    monkeypatch.setattr(codex_transport, "files", fake_files)
+    assert codex_transport.peer_addresses(21, timeout=0.5) == ["0xaa", "0xbb"]
+    assert codex_transport.socket_addresses(42, timeout=0.4) == {"0xbb"}
+    assert codex_transport.connected_terminal(21, 42, remaining=lambda: 0.7) is True
+    assert codex_transport.connected_terminal(99, 42, remaining=lambda: 0.3) is False
+    assert timeouts == [0.5, 0.4, 0.7, 0.7, 0.3]
+
+
+def _send_control(launch: host.Launch, payload: Mapping[str, object]) -> bytes:
+    with tempfile.TemporaryDirectory(prefix="codex-ctl-", dir="/tmp") as socket_dir:
+        channel = Path(socket_dir) / "control.sock"
+        with host.control_listener(channel) as listener, socket.socket(socket.AF_UNIX) as client:
+            client.settimeout(2)
+            client.connect(str(channel))
+            client.sendall(json.dumps(payload).encode() + b"\n")
+            launch.serve_connection(listener)
+            return client.recv(128)
+
+
+def test_serve_connection_registers_matching_peer_addresses(
+    launch: host.Launch, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(host, "peer_pid", lambda _: 20)
+    monkeypatch.setattr(
+        host, "socket_addresses", lambda pid: {"0xaa", "0xbb"} if pid == 42 else set()
+    )
+    monkeypatch.setattr(host, "connected_terminal", pytest.fail)
+    try:
+        assert (
+            _send_control(launch, {"op": "terminal", "child": 21, "peers": ["0xbb"]}) == b"paired\n"
+        )
+        assert launch.terminal is not None and launch.terminal.child == 21
+    finally:
+        if launch.terminal is not None:
+            launch.terminal.stream.close()
+
+
+@pytest.mark.parametrize("peers", [["0xff"], [], None, ["->0xaa"], ["bad"]])
+def test_serve_connection_refuses_unmatched_or_invalid_peer_addresses(
+    launch: host.Launch, monkeypatch: pytest.MonkeyPatch, peers: object
+) -> None:
+    monkeypatch.setattr(host, "peer_pid", lambda _: 20)
+    monkeypatch.setattr(host, "socket_addresses", lambda pid: {"0xaa"} if pid == 42 else set())
+    monkeypatch.setattr(host, "connected_terminal", pytest.fail)
+    reply = _send_control(launch, {"op": "terminal", "child": 21, "peers": peers})
+    assert json.loads(reply) == {"status": "refused"}
+    assert launch.terminal is None
+
+
+@pytest.mark.parametrize("claimed_pid", [42, 60])
+def test_serve_connection_refuses_host_lying_about_child_pid(
+    launch: host.Launch, monkeypatch: pytest.MonkeyPatch, claimed_pid: int
+) -> None:
+    monkeypatch.setattr(host, "peer_pid", lambda _: 20)
+    monkeypatch.setattr(host, "socket_addresses", lambda pid: {"0xaa"} if pid == 42 else set())
+    reply = _send_control(launch, {"op": "terminal", "child": claimed_pid, "peers": ["0xaa"]})
+    assert json.loads(reply) == {"status": "refused"}
+    assert launch.terminal is None
+
+
+@pytest.mark.parametrize("legacy_match", [True, False])
+def test_serve_connection_without_peers_key_uses_legacy_check(
+    launch: host.Launch, monkeypatch: pytest.MonkeyPatch, legacy_match: bool
+) -> None:
+    monkeypatch.setattr(host, "peer_pid", lambda _: 20)
+    legacy = Mock(return_value=legacy_match)
+    monkeypatch.setattr(host, "connected_terminal", legacy)
+    monkeypatch.setattr(host, "socket_addresses", pytest.fail)
+    try:
+        reply = _send_control(launch, {"op": "terminal", "child": 21})
+        legacy.assert_called_once_with(21, 42)
+        if legacy_match:
+            assert reply == b"paired\n"
+            assert launch.terminal is not None and launch.terminal.child == 21
+        else:
+            assert json.loads(reply) == {"status": "refused"}
+            assert launch.terminal is None
+    finally:
+        if launch.terminal is not None:
+            launch.terminal.stream.close()
+
+
+@pytest.mark.parametrize("problem", ["empty", "limit"])
+def test_pair_refuses_empty_or_oversized_peer_list(
+    monkeypatch: pytest.MonkeyPatch, problem: str
+) -> None:
+    with tempfile.TemporaryDirectory(prefix="codex-pair-", dir="/tmp") as socket_dir:
+        server = Path(socket_dir) / "server.sock"
+        control = Path(socket_dir) / "control.sock"
+        monkeypatch.setattr(host, "parent_pid", lambda _: os.getpid())
+        monkeypatch.setattr(host, "peer_pid", lambda _: os.getpid())
+        if problem == "empty":
+            peers: list[str] = []
+            match = "no connected Unix sockets"
+        else:
+            overhead = (
+                len(json.dumps({"op": "terminal", "child": 42, "peers": ["0x"]}).encode()) + 1
+            )
+            peers = ["0x" + "a" * (host.CONTROL_LIMIT - overhead)]
+            assert (
+                len(json.dumps({"op": "terminal", "child": 42, "peers": peers}).encode()) + 1
+                == host.CONTROL_LIMIT
+            )
+            match = "exceeds control limit"
+        monkeypatch.setattr(host, "peer_addresses", lambda *_, **__: peers)
+        with socket.socket(socket.AF_UNIX) as probe:
+            probe.bind(str(server))
+            probe.listen()
+            with pytest.raises(ValueError, match=match):
+                host.pair(Mock(pid=42), server, control)

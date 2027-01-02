@@ -61,18 +61,46 @@ def parent_pid(pid: int) -> int:
     return int(result.stdout.strip())
 
 
+UNIX_ADDRESS = re.compile(r"0x[0-9a-fA-F]+")
+
+
+def valid_peers(raw: object) -> frozenset[str] | None:
+    if not isinstance(raw, list) or not raw:
+        return None
+    if any(not isinstance(item, str) or UNIX_ADDRESS.fullmatch(item) is None for item in raw):
+        return None
+    return frozenset(raw)
+
+
+def peer_addresses(pid: int, *, timeout: float = 2) -> list[str]:
+    return sorted(
+        {
+            addr
+            for r in files(pid, "ftn", "-U", timeout=timeout)
+            if r.get("t") == "unix"
+            and (name := r.get("n", "")).startswith("->")
+            and UNIX_ADDRESS.fullmatch(addr := name[2:]) is not None
+        }
+    )
+
+
+def socket_addresses(pid: int, *, timeout: float = 2) -> set[str]:
+    return {
+        r["d"]
+        for r in files(pid, "ftd", "-U", timeout=timeout)
+        if r.get("t") == "unix" and "d" in r
+    }
+
+
 def connected_terminal(
     pid: int, server: int, *, remaining: Callable[[], float] | None = None
 ) -> bool:
-    peers = {
-        r.get("n", "").removeprefix("->")
-        for r in files(pid, "ftn", "-U", timeout=remaining() if remaining else 2)
-        if r.get("t") == "unix" and re.fullmatch(r"->0x[0-9a-fA-F]+", r.get("n", ""))
-    }
+    peers = set(peer_addresses(pid, timeout=remaining() if remaining else 2))
     if not peers:
         return False
-    ends = files(server, "ftd", "-U", timeout=remaining() if remaining else 2)
-    return bool(peers.intersection(r.get("d") for r in ends if r.get("t") == "unix"))
+    return bool(
+        peers.intersection(socket_addresses(server, timeout=remaining() if remaining else 2))
+    )
 
 
 def files(pid: int, fields: str, *selection: str, timeout: float = 2) -> list[dict[str, str]]:

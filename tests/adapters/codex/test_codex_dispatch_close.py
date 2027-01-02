@@ -794,7 +794,15 @@ def test_shutdown_writer_contention_requires_a_new_native_observation(case: Case
 
 
 @pytest.mark.parametrize(
-    "changed", ["terminal-exit", "different-pair", "thread", "disconnected", "transport"]
+    "changed",
+    [
+        "terminal-exit",
+        "different-pair",
+        "start-changed",
+        "parent-changed",
+        "thread",
+        "disconnected",
+    ],
 )
 def test_uncertain_dispatch_pair_cannot_accept_close(case: Case, changed: str) -> None:
     directory = case.worker.directory
@@ -807,13 +815,16 @@ def test_uncertain_dispatch_pair_cannot_accept_close(case: Case, changed: str) -
                 case.worker.table[22] = Process(TERMINAL_OWNER, STAMP, "fixture")
                 with transaction(directory, initialize=False) as db:
                     db.execute("UPDATE attempt_processes SET pid=22 WHERE pid=?", (TERMINAL,))
+            case "start-changed":
+                case.worker.table[TERMINAL] = Process(
+                    TERMINAL_OWNER, STAMP.replace(second=1), "fixture"
+                )
+            case "parent-changed":
+                case.worker.table[TERMINAL] = Process(1, STAMP, "fixture")
             case "thread":
                 case.worker.move_handle_to(str(uuid4()))
             case "disconnected":
                 ui.close()
-            case "transport":
-                case.transport.side_effect = None
-                case.transport.return_value = False
             case _:
                 pytest.fail(f"unknown test case {changed}")
         case.poll()
@@ -825,6 +836,19 @@ def test_uncertain_dispatch_pair_cannot_accept_close(case: Case, changed: str) -
             SERVER,
             TERMINAL_OWNER,
         }
+
+
+def test_pinned_pair_closes_even_if_terminal_socket_dropped(
+    case: Case, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    directory = case.worker.directory
+    assert request_shutdown(directory, case.receipt) == "requested"
+    with case.registered():
+        case.transport.side_effect = pytest.fail
+        monkeypatch.setattr(host, "socket_addresses", lambda *_, **__: set())
+        case.poll()
+    assert request_shutdown(directory, case.receipt) == "accepted"
+    case.child.send_signal.assert_called_once_with(signal.SIGHUP)
 
 
 def test_terminal_outside_saved_root_cannot_register(
@@ -907,7 +931,7 @@ def test_replaced_dispatch_store_cannot_authorize_close(case: Case) -> None:
 
 
 @pytest.mark.parametrize(
-    "changes_during", ["transport", "processes", "final-native", "receipt-reread", "deadline"]
+    "changes_during", ["processes", "final-native", "receipt-reread", "deadline"]
 )
 def test_close_requires_fresh_observations_and_a_pending_request(
     case: Case, monkeypatch: pytest.MonkeyPatch, changes_during: str
@@ -915,16 +939,13 @@ def test_close_requires_fresh_observations_and_a_pending_request(
     directory = case.worker.directory
     assert request_shutdown(directory, case.receipt) == "requested"
     with case.registered():
-        if changes_during in ("transport", "processes"):
+        if changes_during == "processes":
 
             def change_thread(*_: object, **__: object) -> dict[int, Process]:
                 case.worker.move_handle_to(str(uuid4()))
                 return dict(case.worker.table)
 
-            if changes_during == "processes":
-                monkeypatch.setattr(host, "processes", change_thread)
-            else:
-                case.transport.side_effect = lambda *a, **k: bool(change_thread(*a, **k))
+            monkeypatch.setattr(host, "processes", change_thread)
         else:
             native = case.native.side_effect
             now = 0.0
