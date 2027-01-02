@@ -141,6 +141,7 @@ class Snapshot:
     codex: bool = False
     harness: str | None = None
     phase: str | None = None
+    ended: str | None = None
 
 
 def confirmed_exit(
@@ -191,7 +192,7 @@ def snapshot(
     if state == "failed" and sid not in seen and not any(s.get("agent") == agent for s in listed):
         reason = bound.get("detail")
         if confirmed_exit(reason, sid, codex_gone):
-            return Snapshot(None, seen, cause, codex=reason in CODEX_EXITS)
+            return Snapshot(None, seen, cause, codex=reason in CODEX_EXITS, ended=sid)
         if isinstance(reason, str) and (
             reason == "start failed: the agent's tmux pane closed before it was ready"
             or reason.startswith(

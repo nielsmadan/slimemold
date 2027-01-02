@@ -16,8 +16,14 @@ NO_RECORD_REMEDY = "Without it this command starts nothing; start the agents by 
 WAITING_REMEDY = "It names agents that waited for their provider. Correct it, or start them by hand and remove it."
 AGAIN = "Run this again"
 ALONE = " Send them no message until the last line: a second start can open a second session."
-Presence = Literal["back", "earlier", "absent", "unclear"]
+Presence = Literal["back", "earlier", "exited", "absent", "unclear"]
 Reply = Literal["requested", "failed", "unknown"]
+
+
+class RoundEvidence(Protocol):
+    def note_live(self, agent: str, session_id: str) -> None: ...
+    def exited_session(self, agent: str, view: Snapshot, earlier: frozenset[str]) -> str | None: ...
+    def set_exited(self, agents: Sequence[str]) -> None: ...
 
 
 class Requester(Protocol):
@@ -45,6 +51,7 @@ class Starter(Requester, Protocol):
 class Observed:
     presence: Presence
     detail: str = ""
+    session_id: str | None = None
 
 
 def prompt(cycle_id: str) -> str:
@@ -76,24 +83,38 @@ def read(view: Snapshot | str, earlier: frozenset[str]) -> Observed:
     if isinstance(view, str):
         return Observed("unclear", plain(view))
     if view.live is not None:
-        return Observed("earlier" if view.live in earlier else "back")
+        return Observed("earlier" if view.live in earlier else "back", session_id=view.live)
     return Observed("unclear", plain(view.blocked)) if view.blocked else Observed("absent")
 
 
-def looked(services: Starter, cycle: Cycle, names: Sequence[str]) -> dict[str, Observed]:
+def looked(
+    services: Starter,
+    cycle: Cycle,
+    names: Sequence[str],
+    evidence: RoundEvidence | None = None,
+) -> dict[str, Observed]:
     if not names:
         return {}
     try:
         views = services.views(names)
     except LOOK_ERRORS as exc:
         return {agent: Observed("unclear", plain(exc)) for agent in names}
-    return {
-        agent: read(
-            views[agent],
-            frozenset(item.session_id for item in cycle.sessions if item.agent == agent),
-        )
-        for agent in names
-    }
+    found: dict[str, Observed] = {}
+    for agent in names:
+        earlier = frozenset(item.session_id for item in cycle.sessions if item.agent == agent)
+        view = views[agent]
+        obs = read(view, earlier)
+        if evidence is not None and not isinstance(view, str):
+            if obs.presence == "back" and obs.session_id is not None:
+                evidence.note_live(agent, obs.session_id)
+            elif (
+                obs.presence == "absent"
+                and not view.failed_before_ready
+                and (sid := evidence.exited_session(agent, view, earlier)) is not None
+            ):
+                obs = Observed("exited", session_id=sid)
+        found[agent] = obs
+    return found
 
 
 def request_reply(  # noqa: PLR0913
@@ -144,6 +165,8 @@ def first_line(agent: str, seen: Observed) -> str:
         return f"{agent}: already running"
     if seen.presence == "earlier":
         return f"{agent}: still runs its session from before the shutdown; not started"
+    if seen.presence == "exited":
+        return f"{agent}: bound after shutdown, since exited (exit reason unknown); not started"
     return f"{agent}: not started: {seen.detail}"
 
 
@@ -167,6 +190,7 @@ def verdict(
     out += f" {AGAIN} then to start what waits." if holds else ""
     if not final:
         return f"{head}: nothing was started.{out or ' The shutdown recorded no session.'}"
+    exited = [a for a, seen in final.items() if seen.presence == "exited"]
     groups = {
         "not back": [a for a, seen in final.items() if seen.presence == "absent"],
         "still in the session from before the shutdown": [
@@ -175,13 +199,26 @@ def verdict(
         "could not be confirmed": [
             f"{a} ({seen.detail})" for a, seen in final.items() if seen.presence == "unclear"
         ],
+        "returned and since exited (exit reason unknown)": exited,
     }
+    back = sum(seen.presence == "back" for seen in final.values())
+    exited_note = (
+        " Do not assume those exits were clean; check their sessions before starting them again."
+        if exited
+        else ""
+    )
     open_ = "; ".join(f"{what}: {', '.join(who)}" for what, who in groups.items() if who)
     if not open_:
         return f"{head}: all {len(final)} agents are running.{out}"
-    back = sum(seen.presence == "back" for seen in final.values())
+    if (
+        len(groups["not back"])
+        + len(groups["still in the session from before the shutdown"])
+        + len(groups["could not be confirmed"])
+        == 0
+    ):
+        return f"{head}: {back} of {len(final)} agents are running; {open_}.{exited_note}{out}"
     return (
-        f"{head}: {back} of {len(final)} agents are running; {open_}. "
+        f"{head}: {back} of {len(final)} agents are running; {open_}.{exited_note} "
         f"{AGAIN} once it is clear. An agent whose state stays unclear has to be "
         f"checked and started by hand; docs/user/pausing-and-stopping.md says how.{out}"
     )
@@ -242,12 +279,47 @@ def note_waiting(directory: Path, cycle: Cycle, waits: Collection[str]) -> None:
         (directory / WAITING).unlink(missing_ok=True)
 
 
-def start(
+def _conclude_start(  # noqa: PLR0913
+    directory: Path,
+    record: Recorded,
+    last: Mapping[str, Observed],
+    holds: Mapping[str, str],
+    *,
+    left_out: Sequence[str],
+    console: Console,
+    evidence: RoundEvidence | None,
+) -> tuple[int, str]:
+    cycle = record.cycle
+    returned = {agent for agent, seen in last.items() if seen.presence in ("back", "exited")}
+    active_holds = {agent: why for agent, why in holds.items() if agent not in returned}
+    final = {
+        agent: seen
+        for agent, seen in last.items()
+        if agent not in active_holds or seen.presence != "absent"
+    }
+    if evidence is not None:
+        evidence.set_exited(sorted(a for a, seen in final.items() if seen.presence == "exited"))
+    text = verdict(cycle, final, left_out, active_holds)
+    if record.problem is not None:
+        text += f" {record.problem}"
+    console.say(text)
+    if record.problem is None:
+        note_waiting(directory, cycle, active_holds.keys() | (record.earlier - returned))
+    if final.keys() - returned or record.problem is not None:
+        return EXIT_UNFINISHED, text
+    if (directory / NAME).exists():
+        (directory / NAME).replace(directory / DONE)
+    return 0, text
+
+
+def start(  # noqa: PLR0913
     services: Starter,
     directory: Path,
     console: Console,
     run: str,
     held: Callable[[], str | None] = lambda: None,
+    *,
+    evidence: RoundEvidence | None = None,
 ) -> tuple[int, str]:
     record = recorded(directory)
     cycle = record.cycle
@@ -261,7 +333,7 @@ def start(
     budget = console.wait if console.ask_within is None else console.ask_within
     asking = console.elapsed() + budget
     deadline = console.elapsed() + console.wait
-    first = looked(services, cycle, names)
+    first = looked(services, cycle, names, evidence)
     waiting: list[str] = []
     holds: dict[str, str] = {}
     for agent in names:
@@ -290,22 +362,7 @@ def start(
         if reply != "failed":
             waiting.append(agent)
     waited(services, cycle, waiting, console, deadline)
-    last = looked(services, cycle, names)
-    back = {agent for agent, seen in last.items() if seen.presence == "back"}
-    holds = {agent: why for agent, why in holds.items() if agent not in back}
-    final = {
-        agent: seen
-        for agent, seen in last.items()
-        if agent not in holds or seen.presence != "absent"
-    }
-    text = verdict(cycle, final, left_out, holds)
-    if record.problem is not None:
-        text += f" {record.problem}"
-    console.say(text)
-    if record.problem is None:
-        note_waiting(directory, cycle, holds.keys() | (record.earlier - back))
-    if final.keys() - back or record.problem is not None:
-        return EXIT_UNFINISHED, text
-    if (directory / NAME).exists():
-        (directory / NAME).replace(directory / DONE)
-    return 0, text
+    last = looked(services, cycle, names, evidence)
+    return _conclude_start(
+        directory, record, last, holds, left_out=left_out, console=console, evidence=evidence
+    )

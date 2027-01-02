@@ -90,6 +90,22 @@ def test_failed_pane_outcomes(
         lambda _: gone,
     )
     assert (bool(view.blocked), view.failed_before_ready) == (blocked, retryable)
+    expected_ended = "old" if not blocked and not retryable else None
+    assert view.ended == expected_ended
+
+
+def test_snapshot_ended_omits_missing_session_id() -> None:
+    view = snapshot(
+        "test",
+        listing({"state": "failed", "session_id": None, "detail": "process exited"}, "pi"),
+        {"sessions": []},
+    )
+    assert (view.live, view.blocked, view.failed_before_ready, view.ended) == (
+        None,
+        None,
+        False,
+        None,
+    )
 
 
 @pytest.mark.parametrize(

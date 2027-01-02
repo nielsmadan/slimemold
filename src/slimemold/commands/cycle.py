@@ -27,7 +27,7 @@ from slimemold.fleet_cycle import (
     cycle_shutdown,
     cycle_start,
 )
-from slimemold.runtime.events import STDOUT, Sink, printable, stamp
+from slimemold.runtime.events import STDOUT, Sink, printable, render, stamp
 from slimemold.runtime.layout import load_agents
 from slimemold.runtime.store import (
     FINISH_WAIT,
@@ -230,8 +230,25 @@ def start_held() -> str | None:
     return f"starts are no longer allowed ({decision.reason})"
 
 
+def _give_up_under_lock(
+    directory: Path, status: str, exc: Exception, *, only_recheck: bool
+) -> cycle_request_start.Step | None:
+    if only_recheck:
+        try:
+            note = cycle_request_start.load(directory / cycle_request_start.NAME)
+        except (OSError, ValueError):
+            pass
+        else:
+            if note is None or note.asked_at is None:
+                return None
+    return cycle_request_start.gave_up(directory, status, exc)
+
+
 def request_start_step(
-    policy: service_policy.ClockPolicy, paths: _common.ClockPaths
+    policy: service_policy.ClockPolicy,
+    paths: _common.ClockPaths,
+    *,
+    only_recheck: bool = False,
 ) -> cycle_request_start.Step | None:
     directory = paths.state_dir
     if not cycle_request_start.pending(directory):
@@ -239,33 +256,82 @@ def request_start_step(
     console = replace(_common.cycle_console(0), say=unspoken)
     try:
         with _common.cycle_lock(paths):
-            services = _common.cycle_services(paths, policy).services
-            return cycle_request_start.step(services, directory, console, uuid4().hex, start_held)
+            try:
+                services = _common.cycle_services(paths, policy).services
+                return cycle_request_start.step(
+                    services, directory, console, uuid4().hex, start_held, only_recheck=only_recheck
+                )
+            except _common.Refused as exc:
+                return _give_up_under_lock(directory, "refused", exc, only_recheck=only_recheck)
+            except Exception as exc:  # noqa: BLE001
+                return _give_up_under_lock(directory, "failed", exc, only_recheck=only_recheck)
     except _common.CycleBusy:
         return cycle_request_start.Step({"status": "busy-lock"})
-    except _common.Refused as exc:
-        return cycle_request_start.gave_up(directory, "refused", exc)
     except Exception as exc:  # noqa: BLE001
-        return cycle_request_start.gave_up(directory, "failed", exc)
+        return cycle_request_start.Step({"status": "failed", "reason": cycle_record.plain(exc)})
 
 
-def start_after_request(
-    policy: service_policy.ClockPolicy, paths: _common.ClockPaths, sink: Sink, faults: list[Alert]
+def emit_start_step(
+    paths: _common.ClockPaths,
+    found: cycle_request_start.Step,
+    sink: Sink,
+    faults: list[Alert],
 ) -> None:
-    found = request_start_step(policy, paths)
-    if found is None:
-        return
     now = int(time.time())
     sink.write(stamp({"event": "cycle-start", **found.event}, now))
     if found.alert is None:
         return
     report = Alert(f"slimemold-cycle-start-{uuid4().hex}", found.alert, 0)
     problem = start_report_problem(
-        paths, report, faults, failed=found.event["status"] != cycle_request_start.BACK
+        paths,
+        report,
+        faults,
+        failed=found.event["status"] != cycle_request_start.BACK,
     )
     if problem is not None:
         failed = {"event": "cycle-start-report", "status": "error", "error": problem}
         _common.to_stderr(json.dumps(stamp(failed, now)))
+
+
+def start_after_request(
+    policy: service_policy.ClockPolicy,
+    paths: _common.ClockPaths,
+    sink: Sink,
+    faults: list[Alert],
+    *,
+    only_recheck: bool = False,
+) -> None:
+    found = request_start_step(policy, paths, only_recheck=only_recheck)
+    if found is None:
+        return
+    emit_start_step(paths, found, sink, faults)
+
+
+def confirm_after_request() -> int:
+    try:
+        policy = service_policy.installed_policy()
+        if service_policy.pause_decision(policy.pause_marker).decision != "allowed":
+            return 0
+        paths = _common.service_clock_paths()
+        found = request_start_step(policy, paths, only_recheck=True)
+        if found is None:
+            return 0
+        faults: list[Alert] = []
+        with (
+            _common.recorded(paths.state_dir / NAME, "clock-cycle-start", service=True) as run,
+            _common.failing(run),
+        ):
+            emit_start_step(paths, found, Sink(record=run.record), faults)
+        _clock_jobs.copy_faults(
+            paths,
+            faults,
+            lambda row: _common.to_stderr(render(row, time.time())),
+            as_clock=True,
+        )
+        return 1 if run.failure else run.exit
+    except _common.CLOCK_ERRORS as exc:
+        _common.to_stderr(json.dumps(_common.error_event("cycle-start", exc)))
+        return 1
 
 
 def run_cycle_start(args: argparse.Namespace) -> int:
@@ -343,3 +409,7 @@ def run_cycle(args: argparse.Namespace) -> int:
     except (*STORE_ERRORS, ServiceError, subprocess.SubprocessError) as exc:
         print(f"{name}: {printable(exc)}", file=sys.stderr)
         return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(confirm_after_request())
