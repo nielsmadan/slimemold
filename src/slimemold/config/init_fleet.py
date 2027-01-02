@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Literal
 
 from slimemold.config import service_policy, sync
+from slimemold.runtime import layout
 
 MANIFEST_NAME = ".slimemold-init.json"
 MANIFEST_SCHEMA_VERSION = 1
@@ -212,10 +213,7 @@ def _allowed_sync_targets(paths: InitPaths) -> frozenset[Path]:
     return frozenset({paths.prompt_file, paths.schedule_file})
 
 
-def _extract_bellhop_managed_block(path: Path) -> str | None:
-    if not path.is_file():
-        return None
-    text = path.read_text(encoding="utf-8")
+def _extract_bellhop_managed_block_from_text(text: str) -> str | None:
     if sync.BEGIN not in text or sync.END not in text:
         return None
     lines = text.splitlines(keepends=True)
@@ -232,6 +230,12 @@ def _extract_bellhop_managed_block(path: Path) -> str | None:
             if stripped == sync.END:
                 return "".join(block)
     return None
+
+
+def _extract_bellhop_managed_block(path: Path) -> str | None:
+    if not path.is_file():
+        return None
+    return _extract_bellhop_managed_block_from_text(path.read_text(encoding="utf-8"))
 
 
 def _is_under_allowed_root(path: Path, roots: Sequence[Path]) -> bool:
@@ -335,7 +339,7 @@ def _write_exclusive(target: Path, content: bytes) -> None:
         raise
 
 
-def _verify_config_and_agents(paths: InitPaths) -> sync.Settings:
+def _verify_config_and_agents(paths: InitPaths) -> tuple[sync.Settings, list[layout.Agent]]:
     settings = sync.load_settings(paths.config_file)
     reject_symlinks(settings.prompt_dir)
     reject_symlinks(settings.bellhop_config)
@@ -358,24 +362,43 @@ def _verify_config_and_agents(paths: InitPaths) -> sync.Settings:
             "config.toml was redirected away from the init-managed fleet paths; "
             "run `slimemold sync` directly instead"
         )
-    agent_dirs = sorted(
-        child.name
-        for child in settings.agents_dir.iterdir()
-        if child.is_dir() and (child / "agent.toml").is_file()
-    )
-    if agent_dirs != ["gardener"]:
+    agents = layout.load_agents(settings.agents_dir)
+    names = [agent.name for agent in agents]
+    if names != ["gardener"]:
         raise ValueError(
-            f"unexpected agent definitions in {settings.agents_dir}: {', '.join(agent_dirs)}; "
+            f"unexpected agent definitions in {settings.agents_dir}: {', '.join(names)}; "
             "run `slimemold sync` directly instead"
         )
-    return settings
+    return settings, agents
+
+
+def _expected_sync_hashes(
+    settings: sync.Settings, agents: list[layout.Agent], paths: InitPaths
+) -> tuple[str, str, str | None]:
+    rendering = sync.render(
+        settings,
+        agents,
+        lambda agent: agent.engines[0],
+        {},
+        0.0,
+        config_path=paths.config_file,
+    )
+    prompt_sha = _sha256_bytes(agents[0].prompt.encode("utf-8"))
+    schedule_sha = _sha256_bytes(sync.render_schedule(agents).encode("utf-8"))
+    block = (
+        _extract_bellhop_managed_block_from_text(rendering.bellhop)
+        if rendering.bellhop is not None
+        else None
+    )
+    block_sha = _sha256_bytes(block.encode("utf-8")) if block is not None else None
+    return prompt_sha, schedule_sha, block_sha
 
 
 def plan_sync_step(paths: InitPaths) -> Literal["run", "skip"]:
     manifest = _load_manifest(paths)
     if manifest is None:
         raise FileNotFoundError(f"no init manifest found at {paths.manifest_path}")
-    settings = _verify_config_and_agents(paths)
+    settings, agents = _verify_config_and_agents(paths)
     sync_outputs_raw = manifest.get("sync_outputs", {})
     owned_sync: dict[str, str] = (
         {str(k): str(v) for k, v in sync_outputs_raw.items()}
@@ -383,9 +406,8 @@ def plan_sync_step(paths: InitPaths) -> Literal["run", "skip"]:
         else {}
     )
     owned_bellhop_sha = manifest.get("bellhop_block_sha256")
-    in_progress = bool(manifest.get("sync_in_progress", False))
 
-    if owned_sync and isinstance(owned_bellhop_sha, str) and not in_progress:
+    if owned_sync and isinstance(owned_bellhop_sha, str):
         for raw_path, expected_sha in owned_sync.items():
             target = Path(raw_path)
             if not target.is_file() or _sha256_file(target) != expected_sha:
@@ -406,22 +428,25 @@ def plan_sync_step(paths: InitPaths) -> Literal["run", "skip"]:
             )
         return "skip"
 
-    if not in_progress:
-        collisions: list[Path] = []
-        for candidate in (paths.prompt_file, paths.schedule_file):
-            if candidate.exists() and str(candidate) not in owned_sync:
-                collisions.append(candidate)
-        if collisions:
-            raise InitCollisionError(collisions)
-        existing_block = _extract_bellhop_managed_block(settings.bellhop_config)
-        if existing_block is not None and owned_bellhop_sha is None:
-            raise InitCollisionError(
-                (settings.bellhop_config,),
-                f"refusing to overwrite existing slimemold managed block in {settings.bellhop_config}",
-            )
-
-    manifest["sync_in_progress"] = True
-    _write_manifest(paths.manifest_path, manifest)
+    prompt_sha, schedule_sha, block_sha = _expected_sync_hashes(settings, agents, paths)
+    for candidate, expected_sha in (
+        (paths.prompt_file, prompt_sha),
+        (paths.schedule_file, schedule_sha),
+    ):
+        if candidate.exists() and (
+            not candidate.is_file() or _sha256_file(candidate) != expected_sha
+        ):
+            raise InitCollisionError((candidate,))
+    existing_block = _extract_bellhop_managed_block(settings.bellhop_config)
+    if (
+        existing_block is not None
+        and block_sha is not None
+        and (_sha256_bytes(existing_block.encode("utf-8")) != block_sha)
+    ):
+        raise InitCollisionError(
+            (settings.bellhop_config,),
+            f"refusing to overwrite existing slimemold managed block in {settings.bellhop_config}",
+        )
     return "run"
 
 
@@ -437,7 +462,6 @@ def record_sync_outputs(paths: InitPaths) -> None:
     block = _extract_bellhop_managed_block(settings.bellhop_config)
     manifest["sync_outputs"] = sync_outputs
     manifest["bellhop_block_sha256"] = _sha256_bytes(block.encode("utf-8")) if block else None
-    manifest["sync_in_progress"] = False
     _write_manifest(paths.manifest_path, manifest)
 
 

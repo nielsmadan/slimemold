@@ -161,37 +161,63 @@ def test_plan_sync_step_refuses_edits_to_prompt_and_managed_block(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setattr(sync, "installed_program", lambda _path, **_kw: True)
+    bin_dir = tmp_path / "stubs"
+    bin_dir.mkdir()
+    stub = bin_dir / "slimemold"
+    stub.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    stub.chmod(0o755)
+    monkeypatch.setenv("PATH", str(bin_dir))
+
     env = {"HOME": str(tmp_path)}
     paths = _make_paths(tmp_path)
     init_fleet.prepare_minimal(paths, env=env)
     assert init_fleet.plan_sync_step(paths) == "run"
 
-    paths.prompt_file.parent.mkdir(parents=True, exist_ok=True)
-    paths.prompt_file.write_text("original\n", encoding="utf-8")
-    paths.schedule_file.write_text("gardener 09:00\n", encoding="utf-8")
-    paths.bellhop_config.parent.mkdir(parents=True, exist_ok=True)
-    paths.bellhop_config.write_text(
-        f'{sync.BEGIN}\n[agents.gardener]\ncmd = "x"\n{sync.END}\n',
-        encoding="utf-8",
+    # Simulate interrupted sync before record_sync_outputs with exact expected outputs -> resumable.
+    settings, agents = init_fleet._verify_config_and_agents(paths)
+    rendering = sync.render(
+        settings, agents, lambda a: a.engines[0], {}, 0.0, config_path=paths.config_file
     )
-    init_fleet.record_sync_outputs(paths)
+    rendering.write()
+    assert init_fleet.plan_sync_step(paths) == "run"
 
-    # Intact -> skip sync.
-    assert init_fleet.plan_sync_step(paths) == "skip"
-
-    # Edit prompt -> refused, edit preserved.
+    # Interrupted sync + user edit to prompt -> refused, edit preserved.
     paths.prompt_file.write_text("edited by user\n", encoding="utf-8")
-    with pytest.raises(init_fleet.InitCollisionError, match="modified or removed"):
+    with pytest.raises(init_fleet.InitCollisionError):
         init_fleet.plan_sync_step(paths)
     assert paths.prompt_file.read_text(encoding="utf-8") == "edited by user\n"
 
-    # Restore prompt, edit managed Bellhop block -> refused.
-    paths.prompt_file.write_text("original\n", encoding="utf-8")
-    paths.bellhop_config.write_text(
-        f'{sync.BEGIN}\n# user note\n[agents.gardener]\ncmd = "x"\n{sync.END}\n',
-        encoding="utf-8",
+    # Restore exact prompt, add comment in managed Bellhop block -> refused, comment preserved.
+    rendering.write()
+    bellhop_text = paths.bellhop_config.read_text(encoding="utf-8").replace(
+        sync.BEGIN, f"{sync.BEGIN}\n# user note", 1
     )
+    paths.bellhop_config.write_text(bellhop_text, encoding="utf-8")
     with pytest.raises(init_fleet.InitCollisionError, match="managed block"):
+        init_fleet.plan_sync_step(paths)
+    assert "# user note" in paths.bellhop_config.read_text(encoding="utf-8")
+
+    # Restore exact outputs, record, then intact -> skip.
+    rendering.write()
+    init_fleet.record_sync_outputs(paths)
+    assert init_fleet.plan_sync_step(paths) == "skip"
+
+
+def test_plan_sync_step_rejects_nested_extra_agent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path))
+    env = {"HOME": str(tmp_path)}
+    paths = _make_paths(tmp_path)
+    init_fleet.prepare_minimal(paths, env=env)
+    nested = paths.fleet_dir / "definitions" / "nested" / "extra"
+    nested.mkdir(parents=True)
+    (nested / "agent.toml").write_text(
+        'harness = "claude"\nmodel = "haiku"\neffort = "low"\n', encoding="utf-8"
+    )
+
+    with pytest.raises(ValueError, match="unexpected agent definitions"):
         init_fleet.plan_sync_step(paths)
 
 
