@@ -221,7 +221,7 @@ def _read_version_link(link: Path) -> str | None:
     if not is_version_dir_name(target):
         raise InstallError(
             f"{link} has non-canonical target {target!r}; "
-            f"expected a relative version name like 0.6.1 or main-<12-char sha>"
+            f"expected a relative version name like X.Y.Z or main-<12-char sha>"
         )
     return target
 

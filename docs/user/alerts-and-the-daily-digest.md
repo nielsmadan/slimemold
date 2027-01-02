@@ -25,7 +25,8 @@ in [In full](#in-full).
 - the setup from steps 1 to 6 of [Getting started](getting-started.md), with `~/first-fleet` in
   place and `slimemold` on your `PATH`;
 - for automatic delivery: the clock running as a service (see
-  [Schedules and the clock](schedules-and-the-clock.md) and [Clock service](../clock-service.md)).
+  [Schedules and the clock](schedules-and-the-clock.md) and
+  [Clock service internals](../clock-service.md)).
   Interactive `slimemold nudge --apply` does **not** send alerts or
   the daily digest;
 - either [stagedoor](https://github.com/nielsmadan/stagedoor) on the clock's `PATH`, or your own

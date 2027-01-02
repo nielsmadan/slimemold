@@ -144,7 +144,8 @@ Run the supervised clock service loop.
   conflict checks; rejects `--state-dir`, `--pause-marker`, `--no-conflict-check`, `--entrypoint`,
   and relative `--config`), `--config`, `--state-dir`, `--label`, `--entrypoint`, `--pause-marker`,
   `--no-conflict-check`.
-- **Output:** supervisor logs to stderr and rotated `supervisor.log`. No `--json`.
+- **Output:** supervisor events to the rotated `tick.log`. Under `launchd`, stdout and stderr go
+  to `supervisor.log`, which `launchd` appends to without rotation. No `--json`.
 - **Exit codes:** `0` clean stop, `1` startup/config/policy error, busy supervisor lock, or launchd
   conflict.
 
