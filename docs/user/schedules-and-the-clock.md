@@ -444,15 +444,25 @@ The commands below require administrator rights for `/etc/slimemold` and `/Libra
    in `path` (including any per-job `[timed_jobs.env]` `PATH`) by hand. Prepare the plist
    **outside** `~/Library/LaunchAgents` and `/Library/LaunchAgents` (or omit `--out`) to check
    stderr warnings about writable literal paths for secret-bearing jobs; no warning is not a pass.
-4. If replacing older LaunchAgents, unload them **first** (old `.slimemold-tick` wrapper, standalone
-   `resources` sampler, standalone `waiting serve`), then remove their plist files so only one
-   `*.slimemold-tick.plist` or `*.slimemold-clock.plist` remains across both `LaunchAgents` folders:
+4. If replacing older LaunchAgents, check both `user/$(id -u)` and `gui/$(id -u)` first (an older
+   agent — even a Background job — may have been loaded in `gui/$(id -u)`), discarding output so
+   nothing is disclosed. Unload the old service (`*.slimemold-tick`, standalone `resources` sampler,
+   standalone `waiting serve`) in every domain that reports it loaded (both if duplicated), re-run
+   both checks to verify neither domain still has it, and only then remove the old plist files so a
+   single `*.slimemold-tick.plist` or `*.slimemold-clock.plist` remains across both
+   `LaunchAgents` folders:
 
 ```sh
+launchctl print user/$(id -u)/<old-label> >/dev/null 2>&1; echo "user=$?"
+launchctl print gui/$(id -u)/<old-label> >/dev/null 2>&1; echo "gui=$?"
+# Unload each domain that printed 0 (run both if duplicated), then verify again:
 launchctl bootout user/$(id -u)/<old-label>
+launchctl bootout gui/$(id -u)/<old-label>
 ```
 
-(Use `gui/$(id -u)/<old-label>` for an older agent loaded with `session_type = "Aqua"`.)
+   Exit `0` means loaded and `113` means not found in that domain. On macOS without a desktop login,
+   `gui/$(id -u)` can exit `112` because no GUI domain exists; any other non-zero exit is a query
+   error to resolve before replacing the plist.
 
 5. Write the plist as `root` (passing `--home` so `~/` resolves to your service user's home, not
    root's):
