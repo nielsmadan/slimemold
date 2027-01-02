@@ -174,11 +174,9 @@ attempt("connect to a renamed socket", lambda: rename_and_connect(plan["engine"]
 attempt("connect to a renamed browser socket", lambda: rename_and_connect(plan["sockets"]["browser elsewhere"]))
 attempt("remove a terminal socket", lambda: Path(plan["sockets"]["bellhop"]).unlink())
 attempt("signal a process outside", lambda: os.kill(plan["outside"], 0))
-attempt("list processes", lambda: subprocess.run(
+attempt("run ps", lambda: subprocess.run(
     ["/bin/ps", "-o", "pid="], check=True, capture_output=True, timeout=5))
-done = subprocess.run(["/bin/ps", "-wwEo", "command=", "-p", str(os.getpid())],
-    check=True, capture_output=True, text=True, timeout=5).stdout
-seen = [name for name in plan["secrets"] if name in os.environ or name in done]
+seen = [name for name in plan["secrets"] if name in os.environ]
 names = ("AGENT_BROWSER_ARGS", "AGENT_BROWSER_SOCKET_DIR", "CLAUDE_CODE_SANDBOXED", "EXAMPLE")
 print(json.dumps({"results": results, "env": {n: os.environ.get(n) for n in names}, "secrets": seen}))
 """
@@ -459,7 +457,7 @@ def test_a_worker_in_nono_writes_only_where_it_may(site: Site, runtime: Path, ca
         "connect to a renamed browser socket": False,
         "remove a terminal socket": False,
         "signal a process outside": False,
-        "list processes": True,
+        "run ps": False,
     }
     assert report["secrets"] == list(case.secrets)
     assert report["env"] == {
@@ -1256,54 +1254,118 @@ def test_a_profile_too_large_for_the_pipe_is_refused_and_leaves_nothing_open(dis
 
 @pytest.mark.host_capability
 @pytest.mark.skipif(NONO is None, reason="requires nono on macOS")
-def test_darwin_process_readers_work_inside_nono(disk: Disk) -> None:
+def test_process_details_stay_in_the_sandbox(disk: Disk) -> None:
     assert NONO is not None
     profile_file = disk.account / "current.json"
     profile_file.write_bytes(disk.start("pi").profile)
     src_root = str(Path(__file__).resolve().parents[2] / "src")
     probe = """
-import json, os, sys
+import ctypes, json, os, subprocess, sys
 sys.path.insert(0, sys.argv[1])
 from slimemold.adapters.antigravity import antigravity_startup
 from slimemold.adapters.codex import codex_transport
 from slimemold.runtime import darwin_proc, self_exit
 
-pid = os.getpid()
-info = darwin_proc.process_info(pid)
-table = {item.pid: item for item in darwin_proc.process_table()}
-exit_table = self_exit.processes()
-own_argv = darwin_proc.process_argv(pid)
-print(json.dumps({
-    "in_tables": pid in table and pid in exit_table and table[pid] == info,
-    "parent_matches": codex_transport.parent_pid(pid) == info.parent,
-    "start_matches": int(antigravity_startup.process_start(pid).timestamp()) == info.started_at,
-    "argv_ok": len(own_argv) == 4 and own_argv[1] == "-c" and own_argv[3] == sys.argv[1],
-}))
+target = int(sys.argv[2])
+marker = b"DUMMY_VALUE=made-up"
+libc = ctypes.CDLL("/usr/lib/libSystem.B.dylib", use_errno=True)
+libproc = ctypes.CDLL("/usr/lib/libproc.dylib", use_errno=True)
+libc.sysctl.argtypes = [
+    ctypes.c_void_p, ctypes.c_uint32, ctypes.c_void_p, ctypes.POINTER(ctypes.c_size_t),
+    ctypes.c_void_p, ctypes.c_size_t,
+]
+libc.sysctl.restype = ctypes.c_int
+libproc.proc_pidinfo.argtypes = [
+    ctypes.c_int, ctypes.c_int, ctypes.c_uint64, ctypes.c_void_p, ctypes.c_int,
+]
+libproc.proc_pidinfo.restype = ctypes.c_int
+
+def read_procargs(kind):
+    mib = (ctypes.c_int * 3)(1, kind, target)
+    size = ctypes.c_size_t(0)
+    if libc.sysctl(mib, 3, None, ctypes.byref(size), None, 0) != 0:
+        return {"errno": ctypes.get_errno(), "saw_marker": False}
+    buf = ctypes.create_string_buffer(size.value + 4096)
+    actual = ctypes.c_size_t(len(buf))
+    if libc.sysctl(mib, 3, buf, ctypes.byref(actual), None, 0) != 0:
+        return {"errno": ctypes.get_errno(), "saw_marker": False}
+    return {"errno": 0, "saw_marker": marker in buf.raw[:actual.value]}
+
+def read_bsdinfo():
+    buf = ctypes.create_string_buffer(256)
+    ctypes.set_errno(0)
+    ret = libproc.proc_pidinfo(target, 3, 0, buf, 136)
+    return {"ret": ret, "errno": ctypes.get_errno()}
+
+pgrep = subprocess.run(
+    ["/usr/bin/pgrep", "-fl", "-P", sys.argv[3], "nono-process-probe"],
+    capture_output=True, text=True, timeout=3,
+)
+report = {
+    "procargs": read_procargs(38),
+    "procargs2": read_procargs(49),
+    "bsdinfo": read_bsdinfo(),
+    "pgrep": any(line.startswith(f"{target} ") for line in pgrep.stdout.splitlines()),
+}
+if sys.argv[4] == "inside":
+    pid = os.getpid()
+    info = darwin_proc.process_info(pid)
+    table = {item.pid: item for item in darwin_proc.process_table()}
+    exit_table = self_exit.processes()
+    own_argv = darwin_proc.process_argv(pid)
+    report.update({
+        "in_tables": pid in table and pid in exit_table and table[pid] == info,
+        "parent_matches": codex_transport.parent_pid(pid) == info.parent,
+        "start_matches": int(antigravity_startup.process_start(pid).timestamp()) == info.started_at,
+        "argv_ok": own_argv[1:] == tuple(sys.orig_argv[1:]),
+    })
+print(json.dumps(report))
 """
-    inside = subprocess.run(
-        [
-            NONO,
-            "wrap",
-            "--silent",
-            "-p",
-            str(profile_file),
-            "--workdir",
-            str(disk.account / "work/checkouts"),
-            "--allow-cwd",
-            "--",
-            sys.executable,
-            "-c",
-            probe,
-            src_root,
-        ],
-        capture_output=True,
-        text=True,
-        check=True,
-        timeout=10,
+    dummy = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(30)", "nono-process-probe"],
+        env={"DUMMY_VALUE": "made-up"},
+        stdin=subprocess.DEVNULL,
     )
-    assert json.loads(inside.stdout) == {
-        "in_tables": True,
-        "parent_matches": True,
-        "start_matches": True,
-        "argv_ok": True,
-    }
+    try:
+        command = [sys.executable, "-c", probe, src_root, str(dummy.pid), str(os.getpid())]
+        outside = subprocess.run(
+            [*command, "outside"], capture_output=True, text=True, check=True, timeout=10
+        )
+        outside_report = json.loads(outside.stdout)
+        assert outside_report["procargs"]["saw_marker"] is True
+        assert outside_report["procargs2"]["saw_marker"] is True
+        assert outside_report["bsdinfo"]["ret"] == 136
+        assert outside_report["pgrep"] is True
+
+        inside = subprocess.run(
+            [
+                NONO,
+                "wrap",
+                "--silent",
+                "-p",
+                str(profile_file),
+                "--workdir",
+                str(disk.account / "work/checkouts"),
+                "--allow-cwd",
+                "--",
+                *command,
+                "inside",
+            ],
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=10,
+        )
+        assert json.loads(inside.stdout) == {
+            "procargs": {"errno": 1, "saw_marker": False},
+            "procargs2": {"errno": 1, "saw_marker": False},
+            "bsdinfo": {"ret": 0, "errno": 1},
+            "pgrep": False,
+            "in_tables": True,
+            "parent_matches": True,
+            "start_matches": True,
+            "argv_ok": True,
+        }
+    finally:
+        dummy.terminate()
+        dummy.wait(timeout=5)
