@@ -937,8 +937,8 @@ Retire an unfinished or dropped attempt and verify its spore exited.
   checkout's origin that holds the saved work). Only accepted after the retirement has a verified
   exit; verifies `COMMIT` is a reachable commit on the origin and stops requiring older reflog
   entries for that run while still keeping the checkout for any unpushed `HEAD` or local ref, stash,
-  Git operation in progress, staged/uncommitted/untracked files, submodules, or running process.
-  Nothing extra is stored.
+  Git operation in progress, staged/uncommitted/non-ignored untracked files, submodules, or running
+  process. Nothing extra is stored.
 - **Output:** ordinary and OpenCode JSON: `attempt`, `receipt`, `state`, `queued`, optional
   `checkout`. Antigravity JSON matches `spore close`.
 - **Exit codes:** `0` ok, `1` exit unverified, post-send failure, or error.

@@ -602,7 +602,7 @@ def _has_stash_log(metadata: int) -> bool:
             opened_directory("logs", parent=metadata) as saved,
             opened_directory("refs", parent=saved) as refs_dir,
         ):
-            return bool(log_objects(read_metadata(refs_dir, "stash"), include_old=False))
+            return bool(read_metadata(refs_dir, "stash"))
     except FileNotFoundError:
         return False
 

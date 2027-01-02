@@ -613,24 +613,31 @@ def verified_exit(
             loaded = _load_opencode(db, oc_target)
             if loaded is None or loaded[0].exited_at is None:
                 raise not_exited_error(attempt)
-            return loaded[0], lambda _p: not opencode_control.live_generations(oc_target.start)
+            oc_records = failed_start.recorded_processes(db, attempt, None)
+
+            def oc_exited(_path: Path) -> bool:
+                if opencode_control.live_generations(oc_target.start):
+                    return False
+                return not oc_records or not failed_start.remaining_recorded(
+                    oc_records, read_processes=attempt_exit.snapshot_processes
+                )
+
+            return loaded[0], oc_exited
         target = retirement_target(db, attempt, lead)
         retirement = load(db, attempt, target)
         if retirement is None or retirement.exited_at is None:
             raise not_exited_error(attempt)
-        records = (
-            failed_start.recorded_processes(db, attempt, target.launch)
-            if target.failed and target.session is None
-            else ()
-        )
+        records = failed_start.recorded_processes(db, attempt, target.launch)
+        if target.unpinned is not None:
+            records = tuple(dict.fromkeys((*records, *target.unpinned.records)))
 
     def exited(_path: Path) -> bool:
-        if target.launch is not None and target.session is not None:
-            return not remaining_processes(target.launch)
-        if target.failed and target.session is None:
-            return not failed_start.remaining_recorded(
-                records, read_processes=attempt_exit.snapshot_processes
-            )
-        return True
+        if not records:
+            return False
+        if target.launch is not None and remaining_processes(target.launch):
+            return False
+        return not failed_start.remaining_recorded(
+            records, read_processes=attempt_exit.snapshot_processes
+        )
 
     return retirement, exited

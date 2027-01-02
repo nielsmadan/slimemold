@@ -162,8 +162,8 @@ def add_dispatch(commands: "argparse._SubParsersAction[argparse.ArgumentParser]"
             "the spore's private terminal. Retry with the same attempt ID to check progress. "
             "After a verified exit, pass --saved-commit COMMIT to skip older reflog entries once "
             "the named origin commit is verified, while still keeping the checkout for unpushed "
-            "HEAD or local refs, stashes, Git operations, dirty or untracked files, submodules, "
-            "or running processes."
+            "HEAD or local refs, stashes, Git operations, dirty or non-ignored untracked files, "
+            "submodules, or running processes."
         ),
     )
     retire.add_argument(
@@ -180,7 +180,8 @@ def add_dispatch(commands: "argparse._SubParsersAction[argparse.ArgumentParser]"
         help=(
             "full lower-case commit ID on the origin holding the saved work; after a verified "
             "retirement exit, skips older reflog entries while still checking HEAD, local refs, "
-            "stashes, Git operations, files and running processes"
+            "stashes, Git operations, non-ignored untracked and modified files, and running "
+            "processes"
         ),
     )
     listed = actions.add_parser("list", help="list recorded dispatches and their outcomes")

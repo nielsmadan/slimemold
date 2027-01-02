@@ -2,7 +2,9 @@ import json
 import os
 from collections.abc import Iterator
 from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from uuid import uuid4
 
 import pytest
 
@@ -14,9 +16,12 @@ from slimemold.runtime.bindings import BINDINGS_FILE
 from slimemold.runtime.self_exit import Process
 from slimemold.spores import (
     attempt_exit,
+    attempt_opencode,
     attempt_origin,
     attempt_origin_shutdown,
     attempt_retire,
+    failed_start,
+    opencode_control,
     spore_checkout,
 )
 from slimemold.spores.dispatch import Request, begin_attempt, record_request, transaction
@@ -159,6 +164,7 @@ UNSAVED_CASES = [
     ("untracked", "uncommitted changes"),
     ("stash", "stash"),
     ("stash-log", "stash"),
+    ("stash-log-deleted", "stash"),
     ("merge-op", "Git operation in progress"),
     ("head-unpushed", "'HEAD'"),
     ("side-branch", "refs/heads/side"),
@@ -174,6 +180,7 @@ UNSAVED_CASES = [
         "untracked",
         "pushed-stash",
         "orphaned-stash-log",
+        "stash-log-delete-entry",
         "merge-in-progress",
         "head-unpushed",
         "side-branch-unpushed",
@@ -208,6 +215,14 @@ def test_retire_saved_commit_keeps_checkout_for_unsaved_state(
         git(checkout, "update-ref", "-d", "refs/stash")
         stash_log.parent.mkdir(parents=True, exist_ok=True)
         stash_log.write_bytes(saved_log)
+    elif case == "stash-log-deleted":
+        stash_log = checkout / ".git/logs/refs/stash"
+        stash_log.parent.mkdir(parents=True, exist_ok=True)
+        stash_log.write_bytes(
+            f"{saved} {'0' * 40} Fixture <fixture@example.test> 1767225600 +0000\tdrop\n".encode(
+                "ascii"
+            )
+        )
     elif case == "merge-op":
         (checkout / ".git/MERGE_HEAD").write_text(f"{saved}\n", encoding="utf-8")
     elif case == "head-unpushed":
@@ -414,6 +429,139 @@ def test_retire_saved_commit_antigravity_origin_path(
 
     with transaction(retire_env.state, initialize=False) as db:
         attempt_origin_shutdown.save_exit(db, "retire", receipt)
+
+    code2, out2, err2 = _run_retire(capsys, attempt, "--saved-commit", saved)
+    assert code2 == 0, err2
+    payload = json.loads(out2)
+    assert payload["state"] == "exited"
+    assert payload["checkout"] == {"path": str(checkout), "state": "removed"}
+    assert not checkout.exists()
+
+
+def _record_root(state: Path, attempt: str, pid: int, started_at: int) -> None:
+    with transaction(state, initialize=False) as db:
+        db.execute(
+            "CREATE TABLE IF NOT EXISTS attempt_roots ("
+            "attempt_id TEXT NOT NULL, role TEXT NOT NULL, pid INTEGER NOT NULL, "
+            "started_at INTEGER NOT NULL, PRIMARY KEY (attempt_id, role)) STRICT"
+        )
+        db.execute(
+            "INSERT INTO attempt_roots(attempt_id, role, pid, started_at) VALUES (?,?,?,?)",
+            (attempt, "pi", pid, started_at),
+        )
+
+
+def test_retire_saved_commit_keeps_checkout_for_live_recorded_root(
+    retire_env: RetireEnv,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    worker, checkout = _retired_worker(retire_env, monkeypatch, task="live-root")
+    assert checkout is not None
+    _, saved = _amend_and_push(checkout)
+    root_pid = 9001
+    _record_root(retire_env.state, worker.attempt, root_pid, int(STAMP.timestamp()))
+    table = {
+        1: Process(0, STAMP, "/init"),
+        os.getpid(): Process(1, STAMP, "tool"),
+        root_pid: Process(1, STAMP, "pi-root"),
+    }
+    monkeypatch.setattr(attempt_exit, "snapshot_processes", lambda *, timeout=3.0: table)
+
+    code, out, err = _run_retire(capsys, worker.attempt, "--saved-commit", saved)
+    assert code == 0, err
+    payload = json.loads(out)
+    assert payload["checkout"]["state"] == "retained"
+    assert "startup processes exit" in payload["checkout"]["detail"]
+    assert spore_checkout.RETRY_SAVED_COMMIT in payload["checkout"]["detail"]
+    assert checkout.is_dir()
+
+
+def test_retire_saved_commit_allows_reused_root_pid_with_new_start_time(
+    retire_env: RetireEnv,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    worker, checkout = _retired_worker(retire_env, monkeypatch, task="reused-root-pid")
+    assert checkout is not None
+    _, saved = _amend_and_push(checkout)
+    root_pid = 9002
+    _record_root(retire_env.state, worker.attempt, root_pid, int(STAMP.timestamp()))
+    newer = datetime(2027, 1, 2, 12, 0, tzinfo=UTC)
+    assert newer > STAMP + timedelta(hours=1)
+    table = {
+        1: Process(0, STAMP, "/init"),
+        os.getpid(): Process(1, STAMP, "tool"),
+        root_pid: Process(1, newer, "unrelated-process"),
+    }
+    monkeypatch.setattr(attempt_exit, "snapshot_processes", lambda *, timeout=3.0: table)
+
+    code, out, err = _run_retire(capsys, worker.attempt, "--saved-commit", saved)
+    assert code == 0, err
+    payload = json.loads(out)
+    assert payload["checkout"] == {"path": str(checkout), "state": "removed"}
+    assert not checkout.exists()
+
+
+def test_retire_saved_commit_opencode_path(
+    retire_env: RetireEnv,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    req = Request("project", "oc-retire", "lead", "profile", "brief")
+    attempt = begin_attempt(retire_env.state, record_request(retire_env.state, req)).id
+    checkout = spore_checkout.prepare(
+        retire_env.state,
+        attempt,
+        retire_env.root,
+        retire_env.origin.as_uri(),
+        "fixture-digest",
+        retire_env.env,
+    ).path
+    _, saved = _amend_and_push(checkout)
+    birth = int(STAMP.timestamp())
+    with transaction(retire_env.state, initialize=False) as db:
+        db.execute(attempt_opencode.SCHEMA)
+        db.execute(
+            "INSERT INTO attempt_opencode(attempt_id, cwd, deadline, challenge, "
+            "tmux_pid, tmux_started_at, pane_pid, pane_started_at, pid, started_at, "
+            "session, message_id, delivered, answered, failure) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,1,1,NULL)",
+            (
+                attempt,
+                str(checkout),
+                9_999_999_999,
+                uuid4().hex,
+                501,
+                birth,
+                502,
+                birth,
+                503,
+                birth,
+                f"ses_{attempt}",
+                uuid4().hex,
+            ),
+        )
+        start = attempt_opencode.stored(db, attempt)
+        assert start is not None
+        db.execute(attempt_opencode.RETIREMENTS_SCHEMA)
+        db.execute(
+            "INSERT INTO attempt_opencode_retirements(attempt_id, receipt, session, failed, "
+            "launch, requested_at, exited_at) VALUES (?,?,?,0,?,?,NULL)",
+            (attempt, uuid4().hex, f"ses_{attempt}", attempt_opencode.signature(start), birth),
+        )
+    monkeypatch.setattr(failed_start, "recorded_processes", lambda _db, _a, _l=None: ())
+
+    code1, _, err1 = _run_retire(capsys, attempt, "--saved-commit", saved)
+    assert code1 == 1
+    assert "verified exit" in err1
+
+    with transaction(retire_env.state, initialize=False) as db:
+        db.execute(
+            "UPDATE attempt_opencode_retirements SET exited_at=? WHERE attempt_id=?",
+            (birth + 10, attempt),
+        )
+    monkeypatch.setattr(opencode_control, "live_generations", lambda _start: ())
 
     code2, out2, err2 = _run_retire(capsys, attempt, "--saved-commit", saved)
     assert code2 == 0, err2

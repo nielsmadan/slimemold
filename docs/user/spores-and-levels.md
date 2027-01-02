@@ -836,9 +836,9 @@ Keep the store and use a new task key for any replacement spore.
   requiring older reflog entries for that run. Nothing extra is stored; if the checkout is kept,
   fix the reported condition and repeat the command with `--saved-commit COMMIT`. A checkout is
   still kept if `HEAD` or any local ref is not on the origin, if a stash (`refs/stash` or
-  `logs/refs/stash`), Git operation in progress, staged or uncommitted change, untracked file, or
-  submodule exists, or if any process of the attempt is still running. `spore close` and `retire`
-  without `--saved-commit` are unchanged.
+  `logs/refs/stash`), Git operation in progress, staged or uncommitted change, non-ignored untracked
+  file, or submodule exists, or if any process of the attempt is still running. `spore close` and
+  `retire` without `--saved-commit` are unchanged.
 
 <a id="idle-and-silent-worker-notices"></a>
 
