@@ -231,7 +231,12 @@ def start_held() -> str | None:
 
 
 def _give_up_under_lock(
-    directory: Path, status: str, exc: Exception, *, only_recheck: bool
+    directory: Path,
+    status: str,
+    exc: Exception,
+    *,
+    only_recheck: bool,
+    now: int,
 ) -> cycle_request_start.Step | None:
     if only_recheck:
         try:
@@ -240,6 +245,12 @@ def _give_up_under_lock(
             pass
         else:
             if note is None or note.asked_at is None:
+                return None
+            if (
+                status == "failed"
+                and isinstance(exc, OSError)
+                and 0 <= now - note.asked_at < cycle_request_start.BACK_WITHIN
+            ):
                 return None
     return cycle_request_start.gave_up(directory, status, exc)
 
@@ -262,11 +273,15 @@ def request_start_step(
                     services, directory, console, uuid4().hex, start_held, only_recheck=only_recheck
                 )
             except _common.Refused as exc:
-                return _give_up_under_lock(directory, "refused", exc, only_recheck=only_recheck)
+                return _give_up_under_lock(
+                    directory, "refused", exc, only_recheck=only_recheck, now=int(console.now())
+                )
             except Exception as exc:  # noqa: BLE001
-                return _give_up_under_lock(directory, "failed", exc, only_recheck=only_recheck)
+                return _give_up_under_lock(
+                    directory, "failed", exc, only_recheck=only_recheck, now=int(console.now())
+                )
     except _common.CycleBusy:
-        return cycle_request_start.Step({"status": "busy-lock"})
+        return None if only_recheck else cycle_request_start.Step({"status": "busy-lock"})
     except Exception as exc:  # noqa: BLE001
         return cycle_request_start.Step({"status": "failed", "reason": cycle_record.plain(exc)})
 
@@ -337,10 +352,13 @@ def confirm_after_request() -> int:
 def run_cycle_start(args: argparse.Namespace) -> int:
     clock = _common.cycle_clock(needs_pause=False)
     run = uuid4().hex
-    with _common.cycle_lock(clock.paths):
+    started = time.monotonic()
+    lock_wait = min(_common.CYCLE_LOCK_WAIT, max(0.0, float(args.wait)))
+    with _common.cycle_lock(clock.paths, wait=lock_wait):
+        remaining = max(0.0, args.wait - (time.monotonic() - started))
         cycle_request_start.drop(clock.paths.state_dir / cycle_request_start.NAME)
         status, verdict = cycle_start.start(
-            clock.services, clock.paths.state_dir, _common.cycle_console(args.wait), run
+            clock.services, clock.paths.state_dir, _common.cycle_console(remaining), run
         )
     faults: list[Alert] = []
     report = Alert(f"slimemold-cycle-start-{run}", verdict, 0)

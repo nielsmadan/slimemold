@@ -1,3 +1,4 @@
+import argparse
 import json
 import os
 import sqlite3
@@ -22,6 +23,7 @@ from slimemold.commands import clock_service as _cmd_clock_service
 from slimemold.commands import common as _cmd_common
 from slimemold.commands import cycle as _cmd_cycle
 from slimemold.commands import poll as _cmd_poll
+from slimemold.commands import restart as _cmd_restart
 from slimemold.config import clock_install, clock_service, service_policy
 from slimemold.diagnostics import health
 from slimemold.diagnostics.alerts import forced_alerts, lock
@@ -2037,6 +2039,158 @@ def test_delayed_recheck_lock_error_never_drops_note_outside_lock(
     found = _cmd_cycle.request_start_step(policy, paths, only_recheck=True)
     assert found is not None and found.event["status"] == "failed"
     assert (requested.state / NOTE).exists()
+
+
+def test_delayed_recheck_retries_transient_oserror_until_back_within(
+    requested: Installed, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    real_services = _cmd_common.cycle_services
+    monkeypatch.setattr(
+        _cmd_common,
+        "cycle_console",
+        lambda wait: Console(print, lambda: 1010, lambda: 0.0, lambda _s: None, wait),
+    )
+    cycle_request_start.save(requested.state / NOTE, cycle_request_start.Note(ID, 1000))
+
+    def flaky_services(*args: object) -> object:
+        raise OSError("config swapped mid-read")
+
+    monkeypatch.setattr(_cmd_common, "cycle_services", flaky_services)
+    assert _cmd_cycle.confirm_after_request() == 0
+    assert (requested.state / NOTE).exists()
+    assert not (requested.state / HISTORY).exists()
+    assert [r for r in requested.reports if r[0] != "tick"] == []
+
+    monkeypatch.setattr(_cmd_common, "cycle_services", real_services)
+    requested.wire.running("alder", "new-alder", f"cycle {ID[:8]}")
+    requested.wire.running("birch", "new-birch", f"cycle {ID[:8]}")
+    assert _cmd_cycle.confirm_after_request() == 0
+    assert not (requested.state / NOTE).exists()
+    assert (requested.state / DONE).exists()
+    rows = [
+        r.entry.body
+        for r in read(requested.state / HISTORY).records
+        if r.entry.body.get("event") == "cycle-start"
+    ]
+    assert len(rows) == 1 and rows[0]["status"] == "back"
+
+
+def test_delayed_recheck_fails_transient_oserror_once_past_back_within(
+    requested: Installed, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    now = 1000 + cycle_request_start.BACK_WITHIN
+    monkeypatch.setattr(
+        _cmd_common,
+        "cycle_console",
+        lambda wait: Console(print, lambda: now, lambda: 0.0, lambda _s: None, wait),
+    )
+    cycle_request_start.save(requested.state / NOTE, cycle_request_start.Note(ID, 1000))
+
+    def broken_services(*args: object) -> object:
+        raise OSError("config unreadable")
+
+    monkeypatch.setattr(_cmd_common, "cycle_services", broken_services)
+    assert _cmd_cycle.confirm_after_request() == 0
+    assert not (requested.state / NOTE).exists()
+    rows = [
+        r.entry.body
+        for r in read(requested.state / HISTORY).records
+        if r.entry.body.get("event") == "cycle-start"
+    ]
+    assert len(rows) == 1 and rows[0]["status"] == "failed"
+    assert len([r for r in requested.reports if r[0] != "tick"]) == 1
+
+
+def test_delayed_recheck_is_silent_on_busy_lock(requested: Installed) -> None:
+    cycle_request_start.save(
+        requested.state / NOTE, cycle_request_start.Note(ID, int(time.time()) - 10)
+    )
+    policy = service_policy.installed_policy()
+    paths = _cmd_common.service_clock_paths()
+    with lock(requested.state / LOCK):
+        assert _cmd_cycle.confirm_after_request() == 0
+        assert (requested.state / NOTE).exists()
+        assert not (requested.state / HISTORY).exists()
+        assert _cmd_cycle.request_start_step(policy, paths, only_recheck=False) == (
+            cycle_request_start.Step({"status": "busy-lock"})
+        )
+
+
+def test_cycle_lock_waits_for_release_and_times_out(requested: Installed) -> None:
+    paths = _cmd_common.service_clock_paths()
+    held = threading.Event()
+    released = threading.Event()
+
+    def hold() -> None:
+        with lock(requested.state / LOCK):
+            held.set()
+            time.sleep(0.2)
+        released.set()
+
+    thread = threading.Thread(target=hold)
+    thread.start()
+    assert held.wait(timeout=2.0)
+    try:
+        started = time.monotonic()
+        with _cmd_common.cycle_lock(paths, wait=1.0):
+            assert released.is_set()
+        assert time.monotonic() - started >= 0.15
+    finally:
+        thread.join(timeout=2.0)
+
+    with lock(requested.state / LOCK):
+        started = time.monotonic()
+        with pytest.raises(_cmd_common.CycleBusy), _cmd_common.cycle_lock(paths, wait=0.15):
+            pytest.fail("lock should not have been acquired")
+        assert 0.1 <= time.monotonic() - started < 1.0
+
+
+def test_manual_cycle_start_waits_for_release_and_respects_wait_deadline(
+    stopped: Installed, capsys: pytest.CaptureFixture[str]
+) -> None:
+    stopped.wire.running("alder", "new-alder", f"cycle {ID[:8]}")
+    stopped.wire.running("birch", "new-birch", f"cycle {ID[:8]}")
+    with lock(stopped.state / LOCK):
+        started = time.monotonic()
+        assert main(["cycle", "start", "--wait", "0"]) == 2
+        assert time.monotonic() - started < 1.0
+        assert "another cycle command" in capsys.readouterr().err
+
+    held = threading.Event()
+    released = threading.Event()
+
+    def hold() -> None:
+        with lock(stopped.state / LOCK):
+            held.set()
+            time.sleep(0.2)
+        released.set()
+
+    thread = threading.Thread(target=hold)
+    thread.start()
+    assert held.wait(timeout=2.0)
+    try:
+        assert main(["cycle", "start", "--wait", "5"]) == 0
+        assert released.is_set()
+    finally:
+        thread.join(timeout=2.0)
+
+
+def test_restart_uses_bounded_cycle_lock_wait(
+    stopped: Installed, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    seen: list[float] = []
+
+    @contextmanager
+    def record_turn(_paths: object, *, wait: float = 0.0) -> Iterator[None]:
+        seen.append(wait)
+        raise _cmd_common.CycleBusy("busy")
+        yield
+
+    monkeypatch.setattr(_cmd_restart, "restart_turn", record_turn)
+    args = argparse.Namespace(force=False, force_unseen=False, json=False)
+    with pytest.raises(_cmd_common.CycleBusy):
+        _cmd_restart.apply_restart(args)
+    assert seen == [_cmd_common.CYCLE_LOCK_WAIT]
 
 
 def _lane_parts(

@@ -174,7 +174,7 @@ def apply_restart(args: argparse.Namespace) -> int:
         raise _common.Refused(reason)
     console = replace(_common.cycle_console(0), say=_common.to_stderr if args.json else say_now)
     ending = "force" if args.force else "force-unseen" if args.force_unseen else None
-    with restart_turn(paths):
+    with restart_turn(paths, wait=_common.CYCLE_LOCK_WAIT):
         view = restart_view(args)
         if view.scope.earlier is not None and view.scope.everyone:
             console.say("Continuing the restart that was begun and not finished.")
@@ -193,8 +193,8 @@ def apply_restart(args: argparse.Namespace) -> int:
 
 
 @contextmanager
-def restart_turn(paths: _common.ClockPaths) -> Iterator[None]:
-    with _common.cycle_lock(paths):
+def restart_turn(paths: _common.ClockPaths, *, wait: float = 0.0) -> Iterator[None]:
+    with _common.cycle_lock(paths, wait=wait):
         if cycle_request_start.pending(paths.state_dir):
             raise _common.Refused("the clock is starting the fleet after a shutdown on request")
         yield

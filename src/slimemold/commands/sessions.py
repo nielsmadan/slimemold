@@ -108,7 +108,7 @@ def attach_started(agent: str, ready: terminal.Ready) -> terminal.Place:
     if reason := _common.state_store_mismatch(os.environ, paths.env, command="attach"):
         raise _common.Refused(reason)
     clock = _common.attach_services(paths, policy, agent)
-    with _common.cycle_lock(paths):
+    with _common.cycle_lock(paths, wait=_common.CYCLE_LOCK_WAIT):
         blocked, requested_agents = _pending_request_targets(paths.state_dir)
         if blocked:
             raise _common.Refused("the clock is starting the fleet after a shutdown on request")

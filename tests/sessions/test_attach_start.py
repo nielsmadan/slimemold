@@ -5,6 +5,7 @@ import shutil
 import sqlite3
 import subprocess
 import sys
+import threading
 import time
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import closing
@@ -1290,3 +1291,28 @@ def test_attach_to_eligible_agent_in_cycle_waiting_stays_blocked(
     assert attach(desk, "alder") == attach_start.REFUSED
     assert "the clock is starting the fleet after a shutdown on request" in capsys.readouterr().err
     assert desk.installed.wire.calls == []
+
+
+def test_attach_waits_briefly_for_cycle_lock_release(desk: Desk) -> None:
+    held = threading.Event()
+    released = threading.Event()
+
+    def hold() -> None:
+        with lock(desk.installed.state / LOCK):
+            held.set()
+            time.sleep(0.2)
+        released.set()
+
+    thread = threading.Thread(target=hold)
+    thread.start()
+    assert held.wait(timeout=2.0)
+    try:
+        started = time.monotonic()
+        attach(desk, "alder")
+        elapsed = time.monotonic() - started
+        assert released.is_set()
+        assert elapsed >= 0.15
+        assert desk.execs == opened(desk, "$1")
+        assert noted(desk) == [("alder", "requested"), ("alder", "running")]
+    finally:
+        thread.join(timeout=2.0)
