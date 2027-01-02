@@ -13,8 +13,8 @@ from typing import Any
 
 from slimemold.commands import common as _common
 from slimemold.commands import poll_rounds as _poll_rounds
+from slimemold.commands import release_notices, waiting_answer, waiting_push
 from slimemold.commands import spores as _spores
-from slimemold.commands import waiting_answer, waiting_push
 from slimemold.config import recipient_list, service_policy
 from slimemold.config.sync import Settings as SyncSettings
 from slimemold.config.sync import load_settings
@@ -398,12 +398,25 @@ def run_poll(config: Path, paths: _common.ClockPaths, recipients: frozenset[str]
             wf_evaluated=wf_evaluated,
             wf_read=wf_read,
         )
+        releases_began = time.monotonic()
+        release_lines = release_notices.preview(
+            config,
+            settings,
+            read,
+            state,
+            int(now),
+            memory=memory,
+            claims=claims,
+            recipients=recipients,
+            bounded_send=bounded_send,
+        )
     except (OSError, ValueError) as exc:
         _common.to_stderr(json.dumps(_common.error_event("poll", exc)))
         return 1
+    deadline += time.monotonic() - releases_began
     if finding_targets is None:
         STDOUT.write(stamp({"event": "poll", "status": "dispatch-unread"}, now))
-    for line in (*diagnostics, *lines, *waiting, *workflow_lines, *reminder_lines):
+    for line in (*diagnostics, *lines, *waiting, *workflow_lines, *reminder_lines, *release_lines):
         STDOUT.write(stamp(line, now))
     idle_failed = _poll_rounds.preview_idle(config, paths, recipients, deadline)
     _poll_rounds.task_preview(
@@ -1707,7 +1720,11 @@ def ordinary_round(
             wf_before=wf_before,
             workflow_read=wf_read or {},
         )
-    return int(bool(code) or failed or workflows_failed or reminders_failed), listed
+        releases_failed = release_notices.notice_round(
+            config, reminders_delivery, snapshots, sink, deadline, bounded_send=bounded_send
+        )
+    unsound = failed or workflows_failed or reminders_failed or releases_failed
+    return int(bool(code) or unsound), listed
 
 
 def refresh_updates(  # noqa: PLR0913

@@ -571,9 +571,9 @@ See [Schedules and the clock](schedules-and-the-clock.md#unread-messages).
    - Goes by the poll's saves in `releases.json`, not by the time of publishing, so a release
      between the last poll and the digest is in the next one, once.
    - Names the repositories whose releases were not read once since the last digest, or only says how
-     many when there are more than 3. Prints
-     `Released: unavailable` when `releases.json` is missing, unreadable or more than a day old; the
-     next digest then covers the time since the last one that could tell.
+     many when there are more than 3. Prints `Released: unavailable` when `releases.json` is missing,
+     unreadable or more than a day old; the next digest then covers the time since the last one that
+     could tell.
 3. **Major features delivered**, **4. Major features likely to be picked up next**, and
    **5. Decisions that hold up further development:**
    - Supplied by `text_job`'s newest terminal shared run (`item_key = ''`) in `dispatch.sqlite3`
@@ -632,9 +632,10 @@ update `digest-tasks.json`.
 
 **Saved digest and rollback:** before sending, the digest text, key and state are saved in
 `digest.json` and retried unchanged until delivered, marked `send_uncertain` (which also counts as
-reported), or marked `undeliverable`. `digest.json` adds optional top-level `last_at`, `merges_at` and `releases_at` (Unix epoch seconds of
-the last delivered digest's draft time, poll `read_at` cutoff and last save of `releases.json`),
-optional `pending.drafted_at`, `pending.merges_at` and `pending.releases_at`, and optional `pending.markdown` (omitted when `false`); older builds ignore
+reported), or marked `undeliverable`. `digest.json` adds optional top-level `last_at`, `merges_at`
+and `releases_at` (Unix epoch seconds of the last delivered digest's draft time, poll `read_at`
+cutoff and last save of `releases.json`), optional `pending.drafted_at`, `pending.merges_at` and
+`pending.releases_at`, and optional `pending.markdown` (omitted when `false`); older builds ignore
 these extra keys and still read and deliver saved digests (including any legacy `follow_up` split
 message) unchanged. An undelivered saved digest always goes out first, unchanged, and only one
 digest is sent per day.

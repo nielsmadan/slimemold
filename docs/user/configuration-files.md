@@ -37,6 +37,7 @@ the key names and links to that table. For commands, see [Commands](commands.md)
 | [`ready-tasks.toml`](#ready-taskstoml) | `~/.config/slimemold/` or `rules/` | Ready-task wake command, owner field and pacing policy |
 | [`recipients.toml`](#recipientstoml) | `~/.config/slimemold/` or `rules/` | Reviewed list of agents the clock may message |
 | [`red-reminders.toml`](#red-reminderstoml) | `~/.config/slimemold/` or `rules/` | Interval in days for reminding about red branches/PRs |
+| [`releases.toml`](#releasestoml) | `~/.config/slimemold/` or `rules/` | When a project's agent is told that a release is due |
 | [`resources.toml`](#resourcestoml) | `~/.config/slimemold/` or `rules/` | Monitor agent and disk/build-tier thresholds |
 | [`reviewed-merges.toml`](#reviewed-mergestoml) | `~/.config/slimemold/` or `rules/` | Label marking maintainer-reviewed merges |
 | [`spores/levels.toml`](#sporeslevelstoml) | definitions repo | Spore capability levels mapped to subscription profiles |
@@ -61,7 +62,7 @@ Slime Mold reads from five places.
 | Folder | Default path | What lives here | How to change it |
 | --- | --- | --- | --- |
 | Definitions repository | set by `agents_dir` in `config.toml` | `AGENTS.md`, optional `APPROVAL.md`, agent folders (`agent.toml`, `AGENTS.md`), `strengths.toml`, `spores/`, `jobs/`, optional `rules/` | `agents_dir` in `config.toml` |
-| Rules source | `<repo-root>/rules/` | Up to 23 reviewed rule files installed by `slimemold sync --rules-commit` | Must be `rules/` at the root of the Git repository holding `agents_dir` |
+| Rules source | `<repo-root>/rules/` | Up to 24 reviewed rule files installed by `slimemold sync --rules-commit` | Must be `rules/` at the root of the Git repository holding `agents_dir` |
 | Config directory | `~/.config/slimemold/` | `config.toml`, `launcher.toml`, `clock-service.toml` (interactive), `watches.toml`, `digest-tasks.toml`, installed or hand-written rule files, `.slimemold-rules/`, and provider records | `XDG_CONFIG_HOME` (changes the parent of `slimemold/`), or per-command `--config` where supported. `--as-clock` uses the real account home. |
 | Clock state directory | `~/.local/state/slimemold/clock/` | `history.sqlite3`, `dispatch.sqlite3`, `watches.sqlite3`, `launches/`, `cleanup/runs/`, `resources/`, journals, locks and rule ledgers | `XDG_STATE_HOME` (changes the parent of `slimemold/clock/`), or per-command `--state-dir` where supported. `--as-clock` uses the real account home. |
 | Administrator policy | `/etc/slimemold/` | `clock.toml`, `clock-service.toml` (service), `resource-cleanup.toml`, `restart.toml` | Fixed path. Cannot be overridden for service runs. |
@@ -83,11 +84,11 @@ them into `<config_dir>/.slimemold-rules/generation-<id>/`. It updates `.slimemo
 atomically and symlinks each managed file in `~/.config/slimemold/` to
 `.slimemold-rules/current/<name>`.
 
-Only these 23 filenames are accepted in `rules/`:
+Only these 24 filenames are accepted in `rules/`:
 
 `alert-copies.toml`, `alerts.toml`, `attached-idle.toml`, `cleanup.toml`, `digest.toml`,
 `leftover-alerts.toml`, `leftover-coverage-alerts.toml`, `pace.toml`, `poll.toml`,
-`ready-tasks.toml`, `recipients.toml`, `red-reminders.toml`, `resources.toml`,
+`ready-tasks.toml`, `recipients.toml`, `red-reminders.toml`, `releases.toml`, `resources.toml`,
 `reviewed-merges.toml`, `stale-pulls.toml`, `stalled-tasks.toml`, `standards.toml`,
 `tasks.toml`, `updates.toml`, `usage.toml`, `waiting.toml`, `work.toml`, `worker-idle.toml`.
 
@@ -664,6 +665,25 @@ See [Schedules and the clock](schedules-and-the-clock.md#2-set-the-recipient-lis
 | `remind_days` | yes (only key) | Integer `>= 1`. |
 
 See [GitHub poll](github-poll.md#red-reminders).
+
+### `releases.toml`
+
+- **Where:** `~/.config/slimemold/releases.toml` (or `rules/releases.toml`).
+- **Who may write:** you (or `sync --rules-commit`).
+- **Symlink / `rules/`:** accepts symlinks; allowed in `rules/`.
+- **Without it:** no notice that a release is due. The digest's `Released` section does not need it.
+- **Unknown key:** refused.
+
+| Key | Needed | Rule |
+| --- | --- | --- |
+| `commits` | yes | Integer `>= 1`. |
+| `days` | yes | Integer `>= 1`. |
+| `min_days_between` | yes | Integer `>= 1`. |
+| `remind_days` | yes | Integer `>= 1`. |
+| `repos` | yes | Non-empty list of different `owner/name` repositories. |
+
+See [GitHub poll](github-poll.md#due-releases) and the
+[example file](../../examples/project-leads/config/releases.toml).
 
 ### `resources.toml`
 

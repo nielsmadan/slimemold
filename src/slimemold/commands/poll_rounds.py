@@ -27,6 +27,7 @@ from slimemold.reviews import (
     poll_memory,
     poll_ready,
     poll_red_reminders,
+    poll_releases,
     poll_silent,
     poll_stale,
     poll_stalled,
@@ -843,6 +844,27 @@ class RedReminderQueue:
         poll_red_reminders.save(self.path, self.ledger)
 
 
+@dataclass
+class ReleaseQueue:
+    path: Path
+    ledger: poll_releases.Ledger
+    sink: Sink
+
+    def keep(self, current: poll_releases.Ledger) -> None:
+        if current == self.ledger:
+            return
+        triggers = {n.trigger_id for n in current.pending}
+        gone = [n for n in self.ledger.pending if n.trigger_id not in triggers]
+        poll_releases.save(self.path, current)
+        self.ledger = current
+        for n in gone:
+            self.sink.write(stamp(poll_memory.withdrawn(n), time.time()))
+
+    def persist(self, pending: tuple[Notice, ...], finished: Sequence[Notice]) -> None:
+        self.ledger = poll_releases.settled(self.ledger, pending, finished, int(time.time()))
+        poll_releases.save(self.path, self.ledger)
+
+
 def deliver_red_reminders(  # noqa: PLR0913
     queue: RedReminderQueue,
     view: poll_red_reminders.View | None,
@@ -868,7 +890,7 @@ def deliver_red_reminders(  # noqa: PLR0913
 
 
 def deliver_queue(
-    queue: "IdleQueue[poll_idle.Ledger] | IdleQueue[poll_silent.Ledger] | StaleQueue | OwnerQueue | WorkflowQueue | RedReminderQueue",
+    queue: "IdleQueue[poll_idle.Ledger] | IdleQueue[poll_silent.Ledger] | StaleQueue | OwnerQueue | WorkflowQueue | RedReminderQueue | ReleaseQueue",
     send: Callable[[Posting], None],
     delivery: _common.PollDelivery,
     deadline: float,

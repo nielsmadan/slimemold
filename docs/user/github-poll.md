@@ -237,7 +237,7 @@ link the pull request to its attempt; see [Spores and levels](spores-and-levels.
 
 ## 4. Reminders and making it quieter
 
-Four optional settings keep standing failures visible without flooding agents:
+Five optional settings keep standing work visible without flooding agents:
 
 - **Remind about staying red (`red-reminders.toml`):** create
   `~/.config/slimemold/red-reminders.toml` beside `poll.toml`:
@@ -275,6 +275,25 @@ Four optional settings keep standing failures visible without flooding agents:
   **The pull request's agent** runs `slimemold pr park <url> --reason "<why>"` inside its own
   session to pause those nudges (and `slimemold pr unpark <url>` to resume them).
 
+- **Say when a release is due (`releases.toml`):** create `~/.config/slimemold/releases.toml`
+  beside `poll.toml`:
+
+  ```toml
+  commits = 10
+  days = 14
+  min_days_between = 1
+  remind_days = 7
+  repos = ["owner/garden"]
+  ```
+
+  Once the default branch has 10 commits that the newest release does not contain, or at least one
+  and the release is 14 days old, the `lead` or one owner gets a DM. Slime Mold never releases
+  anything itself:
+
+  ```text
+  From the clock: a release of owner/garden is due: 12 commits since the last one, v1.4.0, 4 days ago.
+  ```
+
 - **Ignore one noisy commit status:** add `ignored_status` under the repository table when an
   external service always posts a failing status unrelated to your code (both `context` and
   `description` must match verbatim):
@@ -300,12 +319,14 @@ Remove only the files you created for this guide. Existing files and saved state
 delete them yourself (you run this at your terminal):
 
 ```sh
-rm -f ~/.config/slimemold/poll.toml ~/.config/slimemold/red-reminders.toml ~/.config/slimemold/stale-pulls.toml
+rm -f ~/.config/slimemold/poll.toml ~/.config/slimemold/red-reminders.toml \
+  ~/.config/slimemold/releases.toml ~/.config/slimemold/stale-pulls.toml
 ```
 
 Removing `poll.toml` turns the poll off (`slimemold poll` prints `"status": "disabled"` again).
 State files under `~/.local/state/slimemold/clock/` (`poll.json`, `poll-cancelled.json`,
-`claims.json`, `pulls.json`, `releases.json`, `parked.json`, `poll-red-reminders.json`, `poll-stale.json`,
+`claims.json`, `pulls.json`, `releases.json`, `parked.json`, `poll-red-reminders.json`,
+`poll-releases.json`, `poll-stale.json`,
 `poll-workflows.json`, `poll-updates.json`, `poll-workers.json`, `poll-identity.json`,
 `poll-approved.json`, `poll-told.json`) remain in place if you turn the poll back on later. Any
 existing `reviewed-merges.json` left by an older build is left untouched.
@@ -383,6 +404,7 @@ updates. One line of JSON is printed per finding (`kind`, `repo`, `number`, `to`
 | `red-main` | default branch head commit has failed checks | commit | `lead`, else PR author agent, else one owner chosen deterministically from commit and owner names (stays the same unless removed from config) |
 | `workflow-red` | newest finished decisive default-branch run of a `schedule`, `workflow_dispatch` or `dynamic` workflow failed (`failure`, `timed_out`, `startup_failure`) within 40 days | failing streak and workflow | `lead` or one owner (grouped into one DM per recipient) |
 | `red-reminder` | default branch, dependency update or workflow stayed red for `remind_days` without a new notice (`red-reminders.toml`) | `remind_days` from last notice (or first sighting) | current `lead` or owner (one DM per recipient) |
+| `release-due` | `commits` commits since the newest release, or one and the release is `days` old (`releases.toml`) | release, then every `remind_days` | `lead`, else one owner chosen as for `red-main` (one DM per recipient) |
 | `update-red` | configured bot's open, non-draft update has failed checks (`updates.toml`, `notify = true`) | head commit | `lead` or one owner |
 | `update-stuck` | configured bot's open, non-draft update passed checks, has auto-merge on, and opened >= 24 hours ago (`updates.toml`, `notify = true`) | head commit | `lead` or one owner |
 | `task-pickup` | waiting task listed by `tasks.toml` | task UID and recipient until removed | area recipient or triage (see [Tasks and open work](tasks-and-open-work.md)) |
@@ -480,6 +502,35 @@ Without the file, reminders are off (stored receipts still settle).
 - One Callboard DM per recipient per round, oldest first, up to 15 items.
 - State is in `poll-red-reminders.json` under `red-reminders.lock`; an unreadable file fails the
   round with `red-reminders-error`. Older builds ignore all three files.
+
+### Due releases
+
+`releases.toml` beside `poll.toml` takes five keys, all required. Without the file nothing is
+counted or sent (stored receipts still settle).
+
+| Key | Meaning |
+| --- | --- |
+| `commits` | Integer >= 1. This many commits since the newest release make one due |
+| `days` | Integer >= 1. So does one commit, once the newest release is this many full days old |
+| `min_days_between` | Integer >= 1. No notice while the newest release is younger than this |
+| `remind_days` | Integer >= 1. Days from one notice to the next if nothing was released |
+| `repos` | Repositories it applies to, as `owner/name`. One that `poll.toml` does not watch is logged as `releases-unwatched` and skipped |
+
+- **Counting:** commits on the default branch that the newest release's tag does not contain. The
+  newest is the one published last, whatever its tag, so a repository that releases several parts
+  (`go/v0.2.0`, `rust-v0.2.1`) counts from its newest release of any part. Pre-releases count as
+  described under [Releases](#releases). A repository that never released is not due.
+- **When:** at most one notice per release and `remind_days`. A new release ends it. It waits while
+  the default branch's checks have failed, are unfinished or cannot be read; a repository without
+  checks does not wait.
+- **To:** the `lead`, or one owner chosen as for `red-main`, who then also gets the reminders. One
+  Callboard DM per recipient and round, with a sentence for each repository, up to 15.
+- **Cost:** one more GitHub query of 1 point per repository, only when the default branch or the
+  newest release has changed and a notice is possible. A failed one is logged as
+  `releases-uncounted`, sends nothing and is asked again in the next round. The preview has no stored
+  releases, so it also asks for those of the listed repositories.
+- State is in `poll-releases.json` under `releases.lock`; an unreadable file fails the round with
+  `releases-due-error`. Older builds ignore all three files.
 
 ### Reviewed merge summaries
 
