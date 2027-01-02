@@ -321,7 +321,7 @@ def test_launchd_state_is_read_or_reported_unavailable(
             return subprocess.CompletedProcess(argv, code, output, "")
         return subprocess.CompletedProcess(argv, 113, "", "")
 
-    monkeypatch.setattr("slimemold.diagnostics.health.subprocess.run", fake)
+    monkeypatch.setattr("slimemold.config.clock_service.subprocess.run", fake)
     assert launchd_state("sample", 501) == expected
     assert asked == [
         ["/bin/launchctl", "print", "user/501/sample"],
@@ -436,7 +436,7 @@ def test_health_correlates_the_installed_label_without_a_flag(
             )
         return subprocess.CompletedProcess(argv, 113, "", "")
 
-    monkeypatch.setattr("slimemold.diagnostics.health.subprocess.run", launchctl)
+    monkeypatch.setattr("slimemold.config.clock_service.subprocess.run", launchctl)
     assert main(["health", "--state-dir", str(tmp_path)]) == 0
     tick, nudge = json.loads(capsys.readouterr().out)["jobs"]
     assert (tick["name"], tick["launchd_last_exit"]) == ("clock-tick", 0)
@@ -925,7 +925,7 @@ def test_launchd_state_supervised_handles_never_exited_and_unloaded(
             return subprocess.CompletedProcess(argv, code, output, "")
         return subprocess.CompletedProcess(argv, 113, "", "")
 
-    monkeypatch.setattr("slimemold.diagnostics.health.subprocess.run", fake)
+    monkeypatch.setattr("slimemold.config.clock_service.subprocess.run", fake)
     assert launchd_state("sample", 501, supervised=True) == expected
     assert asked == [
         ["/bin/launchctl", "print", "user/501/sample"],
@@ -939,7 +939,7 @@ def test_launchd_state_reports_conflict_and_second_domain_errors(
     def both_loaded(argv: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
         return subprocess.CompletedProcess(argv, 0, "\tstate = running\n\tlast exit code = 0\n", "")
 
-    monkeypatch.setattr("slimemold.diagnostics.health.subprocess.run", both_loaded)
+    monkeypatch.setattr("slimemold.config.clock_service.subprocess.run", both_loaded)
     assert launchd_state("sample", 501, supervised=True) == Launchd(
         None,
         state=None,
@@ -957,7 +957,7 @@ def test_launchd_state_reports_conflict_and_second_domain_errors(
             )
         return subprocess.CompletedProcess(argv, 125, "SECRET_RAW_STDOUT", "SECRET_RAW_STDERR")
 
-    monkeypatch.setattr("slimemold.diagnostics.health.subprocess.run", user_ok_gui_no_login_error)
+    monkeypatch.setattr("slimemold.config.clock_service.subprocess.run", user_ok_gui_no_login_error)
     errored = launchd_state("sample", 501, supervised=True)
     assert errored == Launchd(
         None,
@@ -975,12 +975,99 @@ def test_launchd_state_reports_conflict_and_second_domain_errors(
             )
         raise subprocess.TimeoutExpired(argv, 5)
 
-    monkeypatch.setattr("slimemold.diagnostics.health.subprocess.run", user_ok_gui_timeout)
+    monkeypatch.setattr("slimemold.config.clock_service.subprocess.run", user_ok_gui_timeout)
     timed_out = launchd_state("sample", 501, supervised=True)
     assert timed_out.conflict is False
     assert timed_out.warning is not None
     assert timed_out.warning.startswith("launchd evidence unavailable: gui/501: ")
     assert "timed out" in timed_out.warning
+
+
+def test_launchd_state_allows_absent_gui_domain_and_refuses_mismatch(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def user_ok_gui_absent(argv: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        if argv == ["/bin/launchctl", "print", "user/501/sample"]:
+            return subprocess.CompletedProcess(
+                argv, 0, "\tstate = running\n\tlast exit code = 0\n", ""
+            )
+        return subprocess.CompletedProcess(
+            argv, 112, "", "Could not find domain for user gui: 501\n"
+        )
+
+    monkeypatch.setattr("slimemold.config.clock_service.subprocess.run", user_ok_gui_absent)
+    assert launchd_state("sample", 501, supervised=True) == Launchd(0, "running", supervised=True)
+
+    def user_missing_gui_absent(
+        argv: list[str], **kwargs: object
+    ) -> subprocess.CompletedProcess[str]:
+        if argv == ["/bin/launchctl", "print", "user/501/sample"]:
+            return subprocess.CompletedProcess(argv, 113, "", "")
+        return subprocess.CompletedProcess(
+            argv, 112, "", "Could not find domain for user gui: 501\n"
+        )
+
+    monkeypatch.setattr("slimemold.config.clock_service.subprocess.run", user_missing_gui_absent)
+    assert launchd_state("sample", 501, supervised=True) == Launchd(
+        None, state=None, supervised=True, unloaded=True
+    )
+
+    def user_ok_gui_wrong_uid(
+        argv: list[str], **kwargs: object
+    ) -> subprocess.CompletedProcess[str]:
+        if argv == ["/bin/launchctl", "print", "user/501/sample"]:
+            return subprocess.CompletedProcess(
+                argv, 0, "\tstate = running\n\tlast exit code = 0\n", ""
+            )
+        return subprocess.CompletedProcess(
+            argv, 112, "", "Could not find domain for user gui: 502\n"
+        )
+
+    monkeypatch.setattr("slimemold.config.clock_service.subprocess.run", user_ok_gui_wrong_uid)
+    wrong_uid = launchd_state("sample", 501, supervised=True)
+    assert wrong_uid == Launchd(
+        None,
+        state=None,
+        warning="launchd evidence unavailable: gui/501: launchctl exited 112 for sample",
+        supervised=True,
+    )
+    assert "502" not in (wrong_uid.warning or "")
+
+
+def test_health_paused_semantics_with_user_113_and_absent_gui_domain(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    record_service_runs(tmp_path / NAME)
+    label = "org.example.slimemold-clock"
+    uid = os.getuid()
+    monkeypatch.setattr(
+        "slimemold.config.clock_install.discover",
+        lambda home, uid: ClockInstallation(label, supervised=True),
+    )
+
+    def user_113_gui_absent(argv: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        if argv[2].startswith("user/"):
+            return subprocess.CompletedProcess(argv, 113, "", "")
+        return subprocess.CompletedProcess(
+            argv, 112, "", f"Could not find domain for user gui: {uid}\n"
+        )
+
+    monkeypatch.setattr("slimemold.config.clock_service.subprocess.run", user_113_gui_absent)
+    monkeypatch.setattr(
+        "slimemold.config.service_policy.installed_start_decision",
+        lambda: StartDecision("paused", "pause marker present"),
+    )
+    code = main(["health", "--json", "--state-dir", str(tmp_path)])
+    result = json.loads(capsys.readouterr().out)
+    assert (code, result["warnings"]) == (0, [])
+
+    monkeypatch.setattr(
+        "slimemold.config.service_policy.installed_start_decision",
+        lambda: StartDecision("allowed", "pause marker absent"),
+    )
+    code = main(["health", "--json", "--state-dir", str(tmp_path)])
+    result = json.loads(capsys.readouterr().out)
+    assert (code, result["warnings"]) == (0, ["supervisor LaunchAgent is not loaded"])
 
 
 def test_health_marks_clock_tick_unhealthy_on_dual_domain_conflict(
@@ -996,7 +1083,7 @@ def test_health_marks_clock_tick_unhealthy_on_dual_domain_conflict(
     def both_domains(argv: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
         return subprocess.CompletedProcess(argv, 0, "\tstate = running\n\tlast exit code = 0\n", "")
 
-    monkeypatch.setattr("slimemold.diagnostics.health.subprocess.run", both_domains)
+    monkeypatch.setattr("slimemold.config.clock_service.subprocess.run", both_domains)
     code = main(["health", "--json", "--state-dir", str(tmp_path)])
     result = json.loads(capsys.readouterr().out)
     assert code == 1
@@ -1058,7 +1145,7 @@ def test_supervised_running_launchd_is_healthy_with_null_launchd_exit_and_superv
             )
         return subprocess.CompletedProcess(argv, 113, "", "")
 
-    monkeypatch.setattr("slimemold.diagnostics.health.subprocess.run", launchctl)
+    monkeypatch.setattr("slimemold.config.clock_service.subprocess.run", launchctl)
     code = main(["health", "--json", "--state-dir", str(tmp_path)])
     result = json.loads(capsys.readouterr().out)
     assert code == 0
@@ -1158,7 +1245,7 @@ def test_supervised_startup_error_marks_clock_tick_unhealthy_immediately(
             )
         return subprocess.CompletedProcess(argv, 113, "", "")
 
-    monkeypatch.setattr("slimemold.diagnostics.health.subprocess.run", launchctl)
+    monkeypatch.setattr("slimemold.config.clock_service.subprocess.run", launchctl)
     code = main(["health", "--json", "--state-dir", str(tmp_path)])
     result = json.loads(capsys.readouterr().out)
     assert code == 1
@@ -1316,7 +1403,7 @@ def test_supervised_corrupt_state_file_is_reported_in_warnings(
         lambda home, uid: ClockInstallation(label, supervised=True),
     )
     monkeypatch.setattr(
-        "slimemold.diagnostics.health.subprocess.run",
+        "slimemold.config.clock_service.subprocess.run",
         lambda argv, **kwargs: subprocess.CompletedProcess(
             argv,
             0 if argv[2].startswith("user/") else 113,
@@ -1403,7 +1490,7 @@ def test_legacy_health_ignores_leftover_supervisor_state_on_disk(
         "slimemold.config.clock_install.discover", lambda home, uid: ClockInstallation(label)
     )
     monkeypatch.setattr(
-        "slimemold.diagnostics.health.subprocess.run",
+        "slimemold.config.clock_service.subprocess.run",
         lambda argv, **kwargs: subprocess.CompletedProcess(
             argv,
             0 if argv[2].startswith("user/") else 113,
@@ -1563,7 +1650,7 @@ def test_supervised_launchd_pause_marker_behavior(
             return subprocess.CompletedProcess(argv, 113, "", "")
         return subprocess.CompletedProcess(argv, returncode, stdout, "")
 
-    monkeypatch.setattr("slimemold.diagnostics.health.subprocess.run", fake_launchctl)
+    monkeypatch.setattr("slimemold.config.clock_service.subprocess.run", fake_launchctl)
     monkeypatch.setattr(
         "slimemold.config.service_policy.installed_start_decision",
         lambda: decision,
@@ -1636,7 +1723,7 @@ def test_health_with_explicit_label_surfaces_discovery_errors(
         raise AssertionError(f"launchctl should not run: {argv}")
 
     monkeypatch.setattr("slimemold.config.clock_install.discover_label", broken)
-    monkeypatch.setattr("slimemold.diagnostics.health.subprocess.run", fail_if_called)
+    monkeypatch.setattr("slimemold.config.clock_service.subprocess.run", fail_if_called)
 
     code = main(
         [
@@ -1771,7 +1858,7 @@ def test_supervised_health_propagates_configured_tick_interval_secs(
         lambda path, home, **kwargs: loaded,
     )
     monkeypatch.setattr(
-        "slimemold.diagnostics.health.subprocess.run",
+        "slimemold.config.clock_service.subprocess.run",
         lambda argv, **kwargs: subprocess.CompletedProcess(
             argv,
             0 if argv[2].startswith("user/") else 113,
@@ -1898,7 +1985,7 @@ def test_health_fails_on_multiple_clock_agents_without_guessing(
         raise AssertionError(f"launchctl should not run: {argv}")
 
     monkeypatch.setattr("slimemold.config.clock_install.discover", raise_multiple)
-    monkeypatch.setattr("slimemold.diagnostics.health.subprocess.run", fail_if_called)
+    monkeypatch.setattr("slimemold.config.clock_service.subprocess.run", fail_if_called)
 
     code = main(["health", "--json", "--state-dir", str(tmp_path)])
     result = json.loads(capsys.readouterr().out)

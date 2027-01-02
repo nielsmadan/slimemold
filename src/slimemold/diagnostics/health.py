@@ -379,18 +379,7 @@ def _legacy_launchd_state(label: str, result: subprocess.CompletedProcess[str]) 
 
 
 def launchd_state(label: str, uid: int, *, supervised: bool = False) -> Launchd:
-    lookup = clock_service.query_launchd_label(
-        label,
-        uid,
-        timeout_secs=clock_service.LAUNCHCTL_TIMEOUT_SECS,
-        runner=lambda argv: subprocess.run(
-            list(argv),
-            capture_output=True,
-            text=True,
-            timeout=clock_service.LAUNCHCTL_TIMEOUT_SECS,
-            check=False,
-        ),
-    )
+    lookup = clock_service.query_launchd_label(label, uid)
     fallback_state = None if supervised else IDLE
     if lookup.conflict:
         return Launchd(

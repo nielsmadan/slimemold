@@ -36,7 +36,7 @@ class Machine:
             'default_cwd = "c"\n[homes]\n'
         )
         monkeypatch.setattr("slimemold.config.service_policy.installed_policy", self.policy)
-        monkeypatch.setattr("slimemold.diagnostics.selfcheck.subprocess.run", self.launchctl)
+        monkeypatch.setattr("slimemold.config.clock_service.subprocess.run", self.launchctl)
 
     def policy(self) -> ClockPolicy:
         return ClockPolicy(frozenset({"sample"}), self.pause_marker)
@@ -529,10 +529,49 @@ def test_background_hit_does_not_mask_desktop_timeout(
             return subprocess.CompletedProcess(argv, 0, "", "")
         raise subprocess.TimeoutExpired(argv, 5)
 
-    monkeypatch.setattr("slimemold.diagnostics.selfcheck.subprocess.run", timeout_gui)
+    monkeypatch.setattr("slimemold.config.clock_service.subprocess.run", timeout_gui)
     message = failed(machine, capsys, "jobs_loaded")
     assert f"ValueError: could not ask launchd about sample.clock: gui/{uid}: " in message
     assert "timed out" in message
+
+
+def test_absent_gui_domain_allows_background_and_retains_paused_semantics(
+    machine: Machine,
+    marker_dir: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    uid = os.getuid()
+
+    def gui_absent(user_code: int, gui_stderr: str) -> None:
+        def fake(argv: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+            if argv[2].startswith("user/"):
+                return subprocess.CompletedProcess(argv, user_code, "", "")
+            return subprocess.CompletedProcess(argv, 112, "", gui_stderr)
+
+        monkeypatch.setattr("slimemold.config.clock_service.subprocess.run", fake)
+
+    gui_absent(0, f"Could not find domain for user gui: {uid}\n")
+    code, checks = machine.check(capsys)
+    assert (code, checks["jobs_loaded"]) == (0, (True, "launchd has loaded 1 of 1 jobs"))
+
+    gui_absent(113, f"Could not find domain for user gui: {uid}\n")
+    assert "0 of 1 jobs: sample.clock is not loaded" in failed(machine, capsys, "jobs_loaded")
+
+    machine.pause_marker = marker_dir / "paused"
+    machine.pause_marker.write_text("held")
+    code, checks = machine.check(capsys)
+    assert (code, checks["jobs_loaded"]) == (
+        0,
+        (True, "sample.clock is not loaded while the pause marker is present"),
+    )
+
+    gui_absent(0, f"Could not find domain for user gui: {uid + 1}\n")
+    message = failed(machine, capsys, "jobs_loaded")
+    assert message == (
+        f"ValueError: could not ask launchd about sample.clock: gui/{uid}: launchctl exited 112"
+    )
+    assert str(uid + 1) not in message
 
 
 def test_an_unloaded_launch_agent_fails_the_jobs_check(
@@ -578,7 +617,7 @@ def test_a_launchctl_that_cannot_run_fails_the_jobs_check(
     def missing(argv: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
         raise FileNotFoundError("/bin/launchctl")
 
-    monkeypatch.setattr("slimemold.diagnostics.selfcheck.subprocess.run", missing)
+    monkeypatch.setattr("slimemold.config.clock_service.subprocess.run", missing)
     assert "FileNotFoundError" in failed(machine, capsys, "jobs_loaded")
 
 

@@ -51,6 +51,7 @@ MAX_NICE = 20
 PLIST_THROTTLE_INTERVAL = 5
 PLIST_EXIT_TIMEOUT_BUFFER_SECS = 30
 PLIST_MODE = 0o644
+DOMAIN_NOT_FOUND = 112
 NOT_FOUND = 113
 LAUNCHD_DOMAINS = ("user", "gui")
 LAUNCHCTL_TIMEOUT_SECS = 5
@@ -948,6 +949,14 @@ class LaunchdLookup:
         return "; ".join(parts)
 
 
+def _is_absent_domain(domain: str, uid: int, result: subprocess.CompletedProcess[str]) -> bool:
+    return (
+        domain == "gui"
+        and result.returncode == DOMAIN_NOT_FOUND
+        and f"Could not find domain for user gui: {uid}" in (result.stderr or "").splitlines()
+    )
+
+
 def query_launchd_label(
     label: str,
     uid: int,
@@ -969,7 +978,7 @@ def query_launchd_label(
             continue
         if result.returncode == 0:
             found.append(LaunchdDomainProbe(domain=domain, result=result))
-        elif result.returncode != NOT_FOUND:
+        elif result.returncode != NOT_FOUND and not _is_absent_domain(domain, uid, result):
             errors.append(LaunchdDomainProbe(domain=domain, result=result))
     return LaunchdLookup(
         label=label,

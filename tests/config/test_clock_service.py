@@ -997,6 +997,65 @@ def test_conflicting_launchd_labels_detects_same_supervised_label_in_both_domain
     )
 
 
+def test_conflicting_launchd_labels_allows_background_when_gui_domain_absent() -> None:
+    def runner(argv: Sequence[str]) -> subprocess.CompletedProcess[str]:
+        if argv == ["/bin/launchctl", "list"]:
+            return completed(0, stdout=_launchctl_list_stdout(LABEL_CLOCK))
+        if argv == ["/bin/launchctl", "print", f"user/{SERVICE_UID}/{LABEL_CLOCK}"]:
+            return completed(0, stdout=_launchctl_supervised_stdout())
+        if argv == ["/bin/launchctl", "print", f"gui/{SERVICE_UID}/{LABEL_CLOCK}"]:
+            return completed(112, stderr=f"Could not find domain for user gui: {SERVICE_UID}\n")
+        return completed(113)
+
+    assert conflicting_launchd_labels(SERVICE_UID, own_label=LABEL_CLOCK, runner=runner) == ()
+
+
+def test_conflicting_launchd_labels_fails_closed_on_ambiguous_112_or_absent_user_domain() -> None:
+    def gui_112_wrong_stderr(argv: Sequence[str]) -> subprocess.CompletedProcess[str]:
+        if argv == ["/bin/launchctl", "list"]:
+            return completed(0, stdout=_launchctl_list_stdout(LABEL_CLOCK))
+        if argv == ["/bin/launchctl", "print", f"user/{SERVICE_UID}/{LABEL_CLOCK}"]:
+            return completed(0, stdout=_launchctl_supervised_stdout())
+        return completed(112, stderr="SECRET_OTHER_ERROR\n")
+
+    with pytest.raises(ValueError) as exc_info:
+        conflicting_launchd_labels(SERVICE_UID, own_label=LABEL_CLOCK, runner=gui_112_wrong_stderr)
+    assert f"gui/{SERVICE_UID}: launchctl exited 112" in str(exc_info.value)
+    assert "SECRET_OTHER_ERROR" not in str(exc_info.value)
+
+    def user_112_absent_msg(argv: Sequence[str]) -> subprocess.CompletedProcess[str]:
+        if argv == ["/bin/launchctl", "list"]:
+            return completed(0, stdout=_launchctl_list_stdout(LABEL_CLOCK))
+        if argv == ["/bin/launchctl", "print", f"user/{SERVICE_UID}/{LABEL_CLOCK}"]:
+            return completed(112, stderr=f"Could not find domain for user: {SERVICE_UID}\n")
+        return completed(0, stdout=_launchctl_supervised_stdout())
+
+    with pytest.raises(ValueError, match=f"user/{SERVICE_UID}: launchctl exited 112"):
+        conflicting_launchd_labels(SERVICE_UID, own_label=LABEL_CLOCK, runner=user_112_absent_msg)
+
+    def gui_125_with_domain_text(argv: Sequence[str]) -> subprocess.CompletedProcess[str]:
+        if argv == ["/bin/launchctl", "list"]:
+            return completed(0, stdout=_launchctl_list_stdout(LABEL_CLOCK))
+        if argv == ["/bin/launchctl", "print", f"user/{SERVICE_UID}/{LABEL_CLOCK}"]:
+            return completed(0, stdout=_launchctl_supervised_stdout())
+        return completed(125, stderr=f"Could not find domain for user gui: {SERVICE_UID}\n")
+
+    with pytest.raises(ValueError, match=f"gui/{SERVICE_UID}: launchctl exited 125"):
+        conflicting_launchd_labels(
+            SERVICE_UID, own_label=LABEL_CLOCK, runner=gui_125_with_domain_text
+        )
+
+    def gui_112_wrong_uid(argv: Sequence[str]) -> subprocess.CompletedProcess[str]:
+        if argv == ["/bin/launchctl", "list"]:
+            return completed(0, stdout=_launchctl_list_stdout(LABEL_CLOCK))
+        if argv == ["/bin/launchctl", "print", f"user/{SERVICE_UID}/{LABEL_CLOCK}"]:
+            return completed(0, stdout=_launchctl_supervised_stdout())
+        return completed(112, stderr=f"Could not find domain for user gui: {SERVICE_UID + 1}\n")
+
+    with pytest.raises(ValueError, match=f"gui/{SERVICE_UID}: launchctl exited 112"):
+        conflicting_launchd_labels(SERVICE_UID, own_label=LABEL_CLOCK, runner=gui_112_wrong_uid)
+
+
 def test_conflicting_launchd_labels_fails_closed_when_second_domain_errors_after_hit() -> None:
     def gui_unavailable(argv: Sequence[str]) -> subprocess.CompletedProcess[str]:
         if argv == ["/bin/launchctl", "list"]:

@@ -145,18 +145,7 @@ def store_opens(path: Path) -> str:
 
 
 def jobs_loaded(label: str, uid: int) -> str:
-    lookup = clock_service.query_launchd_label(
-        label,
-        uid,
-        timeout_secs=clock_service.LAUNCHCTL_TIMEOUT_SECS,
-        runner=lambda argv: subprocess.run(
-            list(argv),
-            capture_output=True,
-            text=True,
-            timeout=clock_service.LAUNCHCTL_TIMEOUT_SECS,
-            check=False,
-        ),
-    )
+    lookup = clock_service.query_launchd_label(label, uid)
     if lookup.conflict:
         raise ValueError(
             f"launchd has loaded 2 of 1 jobs: {label} is loaded in both {lookup.conflict_domains()}"
