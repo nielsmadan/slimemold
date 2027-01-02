@@ -237,8 +237,8 @@ out. It uses the same sender as alerts (`stagedoor` or `SLIMEMOLD_ALERT_COMMAND`
 The digest is one short message with six parts in order:
 
 1. **Numbers:** tasks done since the last digest (and how many the operator asked for when
-   `asked_field` and `asked_value` are set), plus up to 5 repositories with the most merged pull
-   requests by the agents and their counts.
+   `asked_field` and `asked_value` are set, and what the rest was for when `[kinds]` is set), plus
+   up to 5 repositories with the most merged pull requests by the agents and their counts.
 2. **Released**, if anything was: each repository with the versions released since the last digest.
 3. **Major features delivered**, if any (from `text_job`).
 4. **Major features likely to be picked up next** (from `text_job`).
@@ -314,6 +314,8 @@ Each item below is optional and uses the same alert sender or daily digest:
 - **Summary text in the digest (`text_job`):** inserts the newest successful shared result of a
   named job (cut at the last whole line within 2,000 characters with `…` if longer) as parts 3 to 5;
   see [Daily digest in full](#daily-digest-in-full).
+- **Kinds of tasks in the digest (`[kinds]`):** breaks down the finished tasks the operator did not
+  ask for, as sorted by `text_job`; see [Daily digest in full](#daily-digest-in-full).
 - **Usage in the digest (`usage.toml`):** summarizes the last closed day's tokens and list price
   in total and by group; see [Usage and limits](usage-and-limits.md).
 - **Merged pull requests in the digest (`poll.toml`):** counts merged pull requests by the agents
@@ -547,6 +549,7 @@ See [Schedules and the clock](schedules-and-the-clock.md#unread-messages).
 | `markdown` | no | Boolean (default `false`); when `true`, passes `--markdown` to the alert command and formats headings/bold text |
 | `text_job` | no | Valid job name whose newest successful shared result since the last digest supplies parts 3 to 5 |
 | `[tasks]` | no | Task-count table (`finished_command`, optional `asked_field` and `asked_value`) |
+| `[kinds]` | no | Kinds of finished tasks, as `name = "Label"`, in the order shown; needs `text_job` and task counts |
 
 **The six parts** (in order, in one message capped at 3,500 characters):
 
@@ -624,6 +627,69 @@ asked_value = "operator"
   `staged`). Legacy `surplus_seen` and `surplus_staged` keys are tolerated on load and omitted on
   save. `digest-tasks-day` reserves the day (`YYYY-MM-DD`) so removing and re-adding `digest.toml`
   cannot reuse the same day's key.
+
+**Kinds of tasks (`[kinds]`):** shows what the finished tasks were for that the operator did not ask
+for. You name the kinds, `text_job` sorts the tasks, and Slime Mold counts them. The example
+`digest.toml` holds the settings as comments; remove the `# ` in front of them and set your own job,
+command and kinds:
+
+```toml
+room = "digest"
+at = "08:00"
+
+# Break down the finished tasks nobody asked for. Needs task counts and a job that sorts them.
+# text_job = "summary"
+#
+# [tasks]
+# finished_command = ["/usr/local/bin/team-list", "completed"]
+# asked_field = "requested_by"
+# asked_value = "operator"
+#
+# [kinds]
+# feature = "New features"
+# repair = "Repairs"
+# upkeep = "Upkeep"
+```
+
+The job gets its tasks from `slimemold digest --tasks`, which prints the key and title of each task to
+sort. It ends its result with one fenced block with the info string `kinds`, one line for each task:
+its `key` from `finished_command`, a space, and the name of a kind:
+
+~~~text
+Major features delivered
+- Search finds archived notes.
+
+```kinds
+DEMO-12 feature
+DEMO-15 upkeep
+DEMO-16 upkeep
+```
+~~~
+
+The digest then shows, below **Tasks done**, each kind with a count above zero:
+
+```text
+Tasks done: 5 (1 asked for by the operator)
+What the other 4 were for:
+- New features: 1
+- Upkeep: 2
+- not sorted: 1
+```
+
+- The counts cover the tasks this digest reports as done, without those asked for, and always add up
+  to that number. When none was asked for, or that count is missing, they cover all of them and the
+  heading is `What they were for:`. Lines for other tasks are
+  ignored.
+- `not sorted` counts tasks that the block does not name, names with an unknown kind, or names with
+  two different kinds. A line that is not exactly a key and a kind is skipped.
+- The block is taken out of the text before the 2,000-character cut, with or without `[kinds]`, so it
+  never appears in the message. A block that is not closed runs to the end of the result. The whole
+  result may be up to 512 KiB.
+- Without `[kinds]`, without a block, after a failed run, or when the block sorts none of the tasks,
+  there is no breakdown. It is also left out when the message with it would exceed 3,500 characters.
+- At most 10 kinds. Names have no spaces; labels have at most 64 characters. `sync --rules-commit`
+  refuses a faulty `[kinds]`. In a hand-written file the clock logs `kinds-ignored` and sends the
+  digest without the breakdown.
 
 **Previewing (`slimemold digest`):** prints the next digest to stdout without sending or writing any
 state. If an undelivered digest is saved in `digest.json`, it prints that message; otherwise it

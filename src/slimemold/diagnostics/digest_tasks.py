@@ -2,7 +2,7 @@ import hashlib
 import json
 import tomllib
 from collections.abc import Mapping
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from datetime import date
 from pathlib import Path
 
@@ -25,6 +25,8 @@ def settings(path: Path) -> TaskSettings | None:
 @dataclass(frozen=True)
 class Task:
     asked: bool | None = None
+    key: str = field(default="", compare=False)
+    title: str = field(default="", compare=False)
 
 
 def tasks(rows: list[object], config: TaskSettings) -> dict[str, Task]:
@@ -53,7 +55,7 @@ def tasks(rows: list[object], config: TaskSettings) -> dict[str, Task]:
             if isinstance(raw_asked, str) and bool(raw_asked.strip())
             else None
         )
-        item = Task(asked=is_asked)
+        item = Task(asked=is_asked, key=key, title=name)
         digest = hashlib.sha256(uid.encode()).hexdigest()
         if result.setdefault(digest, item) != item:
             raise ValueError("conflicting tasks")
@@ -106,6 +108,31 @@ def reserved_day(path: Path) -> str | None:
     return day
 
 
+@dataclass(frozen=True)
+class Found:
+    previous: Memory | None
+    finished: dict[str, Task]
+    seen: tuple[str, ...]
+    staged: tuple[str, ...]
+
+
+def find(config: TaskSettings, path: Path, env: Mapping[str, str], *, initialized: bool) -> Found:
+    previous = load(path)
+    if initialized and previous is None:
+        raise ValueError("digest task memory is missing")
+    finished = tasks(task_list.rows(config.finished, env), config)
+    seen = previous.seen if previous is not None else tuple(finished)
+    known = set(seen)
+    return Found(previous, finished, seen, tuple(sorted(finished.keys() - known)))
+
+
+def not_asked(found: Found) -> list[Task]:
+    staged = set(found.staged)
+    return [
+        task for uid, task in found.finished.items() if uid in staged and task.asked is not True
+    ]
+
+
 def prepare(  # noqa: PLR0913
     source: Path | TaskSettings,
     path: Path,
@@ -119,13 +146,8 @@ def prepare(  # noqa: PLR0913
         config = settings(source) if isinstance(source, Path) else source
         if config is None:
             return None
-        previous = load(path)
-        if initialized and previous is None:
-            return TaskCounts(0, readable=False)
-        finished = tasks(task_list.rows(config.finished, env), config)
-        seen = previous.seen if previous is not None else tuple(finished)
-        known = set(seen)
-        staged = tuple(sorted(uid for uid in finished if uid not in known))
+        found = find(config, path, env, initialized=initialized)
+        finished, staged = found.finished, found.staged
         asked = (
             sum(1 for uid in staged if finished[uid].asked is True)
             if config.asked_field is not None
@@ -133,10 +155,16 @@ def prepare(  # noqa: PLR0913
             else None
         )
         batch = hashlib.sha256((day + "".join(staged)).encode()).hexdigest() if staged else None
-        memory = Memory(seen, batch, staged)
-        if write and memory != previous:
+        memory = Memory(found.seen, batch, staged)
+        if write and memory != found.previous:
             save(path, memory)
-        return TaskCounts(done=len(staged), asked=asked, batch=batch, readable=True)
+        return TaskCounts(
+            done=len(staged),
+            asked=asked,
+            batch=batch,
+            readable=True,
+            not_asked=tuple(task.key for task in not_asked(found)),
+        )
     except (TypeError, ValueError, OSError, RecursionError):
         return TaskCounts(0, readable=False)
 

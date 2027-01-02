@@ -304,3 +304,9 @@ def test_tasks_validates_rows_conflicts_and_limits(rows: list[object], match: st
     )
     with pytest.raises((TypeError, ValueError), match=match):
         digest_tasks.tasks(rows, config)
+
+
+def test_one_task_listed_twice_under_two_keys_still_counts_once() -> None:
+    config = task_settings({"finished_command": ["cat"]})
+    first = task(1)
+    assert len(digest_tasks.tasks([first, {**first, "key": "P-other"}], config)) == 1

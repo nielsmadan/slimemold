@@ -57,6 +57,7 @@ from slimemold.diagnostics.digest import (
     Sources,
     TaskCounts,
     TaskSettings,
+    clean_field,
     digest_since,
     draft,
     due,
@@ -69,6 +70,7 @@ from slimemold.diagnostics.digest import (
     summarize_usage,
 )
 from slimemold.diagnostics.digest import load_settings as load_digest
+from slimemold.diagnostics.digest_kinds import count_kinds
 from slimemold.diagnostics.health import (
     JOBS,
 )
@@ -253,6 +255,14 @@ def warn_ignored_digest(
             "keys": list(settings.ignored_keys),
         }
         _common.to_stderr(render(ignored_keys, time.time()))
+    if settings.kinds_problem is not None:
+        ignored_kinds = {
+            "event": "digest",
+            "status": "kinds-ignored",
+            "file": config_path.name,
+            "error": settings.kinds_problem,
+        }
+        _common.to_stderr(render(ignored_kinds, time.time()))
     if settings.tasks and old.exists(follow_symlinks=False):
         ignored = {"event": "digest", "status": "old-task-file-ignored", "file": old.name}
         _common.to_stderr(render(ignored, time.time()))
@@ -349,7 +359,19 @@ def digest_sources(  # noqa: PLR0913
     )
     usage = summarize_usage(usage_doc, now=now, incomplete_days=incomplete_days)
     released = listed_releases(config_dir, paths.state_dir, releases_since(progress, now), now_ts)
-    return Sources(tasks=tasks, merges=merges, job_text=job_text, usage=usage, released=released)
+    kinds = count_kinds(
+        settings.kinds,
+        tasks.not_asked if tasks is not None else (),
+        job_text.kinds if job_text is not None else None,
+    )
+    return Sources(
+        tasks=tasks,
+        merges=merges,
+        job_text=job_text,
+        usage=usage,
+        released=released,
+        kinds=kinds,
+    )
 
 
 def deliver_digest(paths: _common.ClockPaths, now: datetime) -> None:
@@ -485,6 +507,28 @@ def preview_digest(
     return drafted.pending.text
 
 
+def unreported_tasks(paths: _common.ClockPaths, config_path: Path) -> list[str]:
+    settings = load_digest(config_path)
+    if settings is None:
+        raise ValueError(f"the daily digest is off: {config_path} does not exist")
+    try:
+        source = settings.tasks or digest_tasks.settings(config_path.parent / digest_tasks.CONFIG)
+        if source is None:
+            raise ValueError(f"no task list is configured in {config_path}")
+        found = digest_tasks.find(
+            source,
+            paths.state_dir / digest_tasks.STATE,
+            paths.env,
+            initialized=digest_tasks.reserved_day(paths.state_dir / digest_tasks.DAY) is not None,
+        )
+    except TypeError as exc:
+        raise ValueError(str(exc)) from None
+    return [
+        f"{clean_field(task.key)}\t{clean_field(task.title)}"
+        for task in digest_tasks.not_asked(found)
+    ]
+
+
 def add_digest(commands: "argparse._SubParsersAction[argparse.ArgumentParser]") -> None:
     parser = commands.add_parser(
         "digest", help="print the next daily digest without sending or storing anything"
@@ -500,6 +544,11 @@ def add_digest(commands: "argparse._SubParsersAction[argparse.ArgumentParser]") 
         help="digest config; sibling poll.toml, usage.toml and digest-tasks.toml are read beside it (interactive only)",
     )
     parser.add_argument("--state-dir", type=Path, help="clock state directory (interactive only)")
+    parser.add_argument(
+        "--tasks",
+        action="store_true",
+        help="print only the finished tasks not reported yet that nobody asked for, as key, tab, title",
+    )
 
 
 def run_digest(args: argparse.Namespace) -> int:
@@ -508,6 +557,10 @@ def run_digest(args: argparse.Namespace) -> int:
         if args.as_clock:
             paths = _common.service_paths(paths)
         config = args.config or paths.config_home / "slimemold/digest.toml"
+        if args.tasks:
+            for line in unreported_tasks(paths, config):
+                print(line)
+            return 0
         print(preview_digest(paths, config, _common.datetime.now(), as_clock=args.as_clock))
     except (OSError, ValueError, RuntimeError) as exc:
         print(f"slimemold digest: {printable(exc)}", file=sys.stderr)
