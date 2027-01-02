@@ -515,6 +515,9 @@ past the version that added them:
   200 characters, so a snooze on a longer reason may end once after rolling back.
 - **`worker-idle.toml` (`silent_minutes`) and `ready-tasks.toml` (`[pace]`):** remove explicit
   `silent_minutes` or `[pace]` before rolling back to builds without them.
+- **`ready-tasks.toml` (`[pace].dispatch_high`):** older builds refuse the whole file, so no
+  ready-task notice goes out. Replace the key with `slow` and `stop`, or remove `[pace]`, before
+  rolling back. The ledgers stay readable; a task that was waiting for room is announced once more.
 - **In-flight restart:** finish an interrupted `slimemold restart` first; older builds ignore
   `restart.json`. For Codex agents, run `prepare-rollback` (see [`codex-restart.md`](../codex-restart.md)).
 - **Five-part digest keys (`markdown`, `text_job`, `asked_field`, `asked_value`):** older builds

@@ -745,6 +745,8 @@ def test_non_string_priority_keeps_list_valid_and_diagnoses_only_absent_candidat
         '[pace]\nslow = ["high", "high"]\nstop = ["max"]\n',
         '[pace]\nslow = [""]\nstop = ["max"]\n',
         '[pace]\npriority_field = ""\nslow = ["high"]\nstop = ["max"]\n',
+        '[pace]\ndispatch_high = "high"\n',
+        '[pace]\ndispatch_high = ["high"]\nslow = ["high"]\nstop = ["max"]\n',
     ],
 )
 def test_invalid_pace_config_rejected(tmp_path: Path, bad_pace: str) -> None:

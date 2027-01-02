@@ -14,6 +14,7 @@ from slimemold.reviews.poll_memory import Notice
 from slimemold.runtime.files import read_file, replace_file
 from slimemold.runtime.layout import valid_name
 from slimemold.sessions import terminal
+from slimemold.spores import spore_levels
 
 CONFIG = "ready-tasks.toml"
 NAME = "poll-ready-tasks.json"
@@ -27,7 +28,7 @@ EXPECTED = (
 )
 PACE_EXPECTED = (
     "[pace]: expected slow and stop priority lists, optional ok priority list, "
-    "and optional priority_field"
+    "and optional priority_field; or dispatch_high and optional priority_field"
 )
 BELLHOP_ID = re.compile(r"bh_[0-9a-f]{12}")
 BELLHOP_KEY = re.compile(r"slimemold-ready-[0-9a-f]{32}")
@@ -50,11 +51,17 @@ class PacePolicy:
 
 
 @dataclass(frozen=True)
+class RoomPolicy:
+    priority_field: str
+    high: frozenset[str]
+
+
+@dataclass(frozen=True)
 class Settings:
     command: tuple[str, ...]
     field: str
     minutes: int
-    pace: PacePolicy | None = None
+    pace: PacePolicy | RoomPolicy | None = None
 
 
 def _priorities(value: object, key: str) -> frozenset[str]:
@@ -70,11 +77,14 @@ def _priorities(value: object, key: str) -> frozenset[str]:
     return frozenset(value)
 
 
-def _pace_policy(value: object) -> PacePolicy:
+def _pace_policy(value: object) -> PacePolicy | RoomPolicy:
+    by_room = isinstance(value, dict) and "dispatch_high" in value
+    required = {"dispatch_high"} if by_room else {"slow", "stop"}
+    optional = {"priority_field"} if by_room else {"priority_field", "ok"}
     if (
         not isinstance(value, dict)
-        or not {"slow", "stop"} <= value.keys()
-        or value.keys() - {"priority_field", "ok", "slow", "stop"}
+        or not required <= value.keys()
+        or value.keys() - (required | optional)
     ):
         raise ValueError(PACE_EXPECTED)
     priority_field = value.get("priority_field", "priority")
@@ -85,6 +95,8 @@ def _pace_policy(value: object) -> PacePolicy:
         or "\x00" in priority_field
     ):
         raise ValueError("[pace].priority_field: expected a non-empty field name")
+    if by_room:
+        return RoomPolicy(priority_field, _priorities(value["dispatch_high"], "dispatch_high"))
     ok = _priorities(value["ok"], "ok") if "ok" in value else None
     slow = _priorities(value["slow"], "slow")
     stop = _priorities(value["stop"], "stop")
@@ -263,13 +275,34 @@ def pace_gate(
 
 
 @dataclass(frozen=True)
+class RoomGate:
+    policy: RoomPolicy
+    room: spore_levels.Room | None = None
+    error: str | None = None
+
+    def refusal(self, priority: str | None) -> str | None:
+        if self.room is None:
+            return None
+        return self.room.high if priority in self.policy.high else self.room.normal
+
+
+def room_gate(
+    policy: RoomPolicy, agents_dir: Path, config_dir: Path, state_dir: Path, now: float
+) -> RoomGate:
+    try:
+        return RoomGate(policy, spore_levels.room(agents_dir, config_dir, state_dir, now))
+    except (ValueError, OSError) as exc:
+        return RoomGate(policy, error=str(exc))
+
+
+@dataclass(frozen=True)
 class View:
     tasks: Mapping[str, Task]
     recipients: frozenset[str]
     activity: poll_stalled.Activity | None
     now: int
     minutes: int
-    pace: PaceGate | None = None
+    pace: PaceGate | RoomGate | None = None
 
     def running_session(self, owner: str | None) -> str | None:
         if owner is None or self.activity is None:
@@ -285,10 +318,56 @@ class View:
             return True
         if task.priority_invalid:
             return False
+        if isinstance(self.pace, RoomGate):
+            return self.pace.error is None and self.pace.refusal(task.priority) is None
         return self.pace.allows(task.owner, task.priority)
 
+    def pace_error(self, task: Task) -> str | None:
+        if self.pace is None or task.owner is None:
+            return None
+        if isinstance(self.pace, RoomGate):
+            if self.pace.error is not None:
+                return self.pace.error
+        elif task.owner in self.pace.errors:
+            return self.pace.errors[task.owner]
+        elif task.owner in self.pace.held:
+            return None
+        if task.priority_invalid:
+            return f"{task.key}: invalid {self.pace.policy.priority_field}"
+        return None
 
-def _evaluate(ledger: Ledger, view: View) -> tuple[Ledger, tuple[Notice, ...], dict[str, str]]:
+    def no_room(self, task: Task) -> str | None:
+        if not isinstance(self.pace, RoomGate) or task.priority_invalid:
+            return None
+        return self.pace.refusal(task.priority)
+
+
+@dataclass(frozen=True)
+class Held:
+    owner: str
+    task: str
+    reason: str
+
+
+@dataclass(frozen=True)
+class Evaluation:
+    ledger: Ledger
+    ready: tuple[Notice, ...]
+    errors: Mapping[str, str]
+    held: tuple[Held, ...]
+
+
+def _keeps_mark(
+    key: str, mark: poll_stalled.Mark, eligible: Mapping[str, Task], view: View
+) -> bool:
+    task = eligible.get(key.partition(".")[0])
+    if task is None:
+        return False
+    # Without its mark, a task still listed is announced again once there is room.
+    return mark.reason != poll_stalled.TOLD or view.no_room(task) is None
+
+
+def _evaluate(ledger: Ledger, view: View) -> Evaluation:
     sessions = view.activity.sessions if view.activity else {}
     absent = {
         name: min(ledger.absent.get(name, view.now), view.now)
@@ -302,7 +381,9 @@ def _evaluate(ledger: Ledger, view: View) -> tuple[Ledger, tuple[Notice, ...], d
         if session.present and session.session_id is not None
     }
     eligible = {uid: task for uid, task in view.tasks.items() if not task.waiting}
-    marks = {key: mark for key, mark in ledger.marks.items() if key.partition(".")[0] in eligible}
+    marks = {
+        key: mark for key, mark in ledger.marks.items() if _keeps_mark(key, mark, eligible, view)
+    }
     free = (
         frozenset(uid for uid, task in eligible.items() if task.linked)
         if ledger.free is None
@@ -317,6 +398,7 @@ def _evaluate(ledger: Ledger, view: View) -> tuple[Ledger, tuple[Notice, ...], d
     }
     ready: list[Notice] = []
     errors: dict[str, str] = {}
+    held: list[Held] = []
     for uid, task in sorted(eligible.items(), key=lambda item: item[1].key):
         if task.owner is None or task.owner not in view.recipients:
             continue
@@ -328,32 +410,30 @@ def _evaluate(ledger: Ledger, view: View) -> tuple[Ledger, tuple[Notice, ...], d
         if mark in marks or mark in written:
             continue
         if absent_due and not view.pace_allows(task):
-            if view.pace is not None:
-                if task.owner in view.pace.errors:
-                    errors.setdefault(task.owner, view.pace.errors[task.owner])
-                elif task.owner not in view.pace.held and task.priority_invalid:
-                    errors.setdefault(
-                        task.owner,
-                        f"{task.key}: invalid {view.pace.policy.priority_field}",
-                    )
+            if (error := view.pace_error(task)) is not None:
+                errors.setdefault(task.owner, error)
+            elif (reason := view.no_room(task)) is not None:
+                held.append(Held(task.owner, task.key, reason))
             continue
         previous = unsent.pop(mark, None)
         ready.append(
             Notice(task.owner, KIND, task.key, None, mark, tries=previous.tries if previous else 0)
         )
     base = poll_stalled.Ledger(absent, marks, (*receipts, *unsent.values(), *ready))
-    return Ledger(base, free, ledger.receipts), tuple(ready), errors
+    return Evaluation(Ledger(base, free, ledger.receipts), tuple(ready), errors, tuple(held))
 
 
 def advance(ledger: Ledger, view: View) -> tuple[Ledger, tuple[Notice, ...]]:
-    current, ready, _ = _evaluate(ledger, view)
-    return current, ready
+    found = _evaluate(ledger, view)
+    return found.ledger, found.ready
 
 
-def pace_errors(ledger: Ledger, view: View) -> dict[str, str]:
-    if view.pace is None:
-        return {}
-    return _evaluate(ledger, view)[2]
+def pace_errors(ledger: Ledger, view: View) -> Mapping[str, str]:
+    return _evaluate(ledger, view).errors
+
+
+def held_tasks(ledger: Ledger, view: View) -> tuple[Held, ...]:
+    return _evaluate(ledger, view).held
 
 
 def settled(

@@ -610,8 +610,9 @@ Keys: `dev`, `review`, `maintainer`, `alerts_room`, `maintainer_notices` (boolea
 - **Without it:** ready-task notices are off.
 - **Unknown key:** refused in top level and `[pace]`.
 
-Keys: `list_command`, `owner_field`, `absent_minutes`, optional `[pace]` (`priority_field`, `ok`,
-`slow`, `stop`). See
+Keys: `list_command`, `owner_field`, `absent_minutes`, optional `[pace]` (`priority_field` with either
+`slow`, `stop` and optional `ok` for the owner's own subscription, or `dispatch_high` for room on any
+subscription that could take a spore). See
 [Tasks and open work](tasks-and-open-work.md#ready-tasks-ready-taskstoml-in-full).
 
 ### `recipients.toml`

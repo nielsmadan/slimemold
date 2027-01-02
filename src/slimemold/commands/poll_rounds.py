@@ -1427,6 +1427,16 @@ class OwnerRound:
             return poll_ready.settings(self.switch) == self.rule
         return poll_stalled.settings(self.switch) == self.rule
 
+    def gate(
+        self, agents: Sequence[str], agents_dir: Path, now: float
+    ) -> poll_ready.PaceGate | poll_ready.RoomGate | None:
+        if not isinstance(self.rule, poll_ready.Settings) or self.rule.pace is None:
+            return None
+        policy, config, state = self.rule.pace, self.sync.parent, self.paths.state_dir
+        if isinstance(policy, poll_ready.RoomPolicy):
+            return poll_ready.room_gate(policy, agents_dir, config, state, now)
+        return poll_ready.pace_gate(policy, config, state, agents, now)
+
     def look(self, deadline: float) -> OwnerSample | None:
         if time.monotonic() + stalled_probe.READ_SECONDS > deadline:
             return None
@@ -1463,17 +1473,7 @@ class OwnerRound:
         activity = observed.activity if observed else None
         now = observed.observation_time if observed else int(time.time())
         if isinstance(self.rule, poll_ready.Settings):
-            gate = (
-                poll_ready.pace_gate(
-                    self.rule.pace,
-                    self.sync.parent,
-                    self.paths.state_dir,
-                    [agent.name for agent in agents],
-                    now,
-                )
-                if self.rule.pace is not None
-                else None
-            )
+            gate = self.gate([agent.name for agent in agents], sync.agents_dir, now)
             return OwnerSample(
                 poll_ready.View(ready, recipients, activity, now, self.rule.minutes, pace=gate),
                 observed,
@@ -1555,6 +1555,18 @@ def preview_owners(
                         )
                     )
                     failed = True
+                for held in poll_ready.held_tasks(ledger, sample.view):
+                    if allowed is not None and held.owner not in allowed:
+                        continue
+                    row: dict[str, object] = {
+                        "event": "poll",
+                        "status": "held",
+                        "kind": rule.kind,
+                        "target": held.owner,
+                        "task": held.task,
+                        "reason": held.reason,
+                    }
+                    STDOUT.write(stamp(row, time.time()))
             for agent in dict.fromkeys(n.to for n in ready if n.to is not None):
                 if allowed is not None and agent not in allowed:
                     continue
@@ -2026,21 +2038,15 @@ def owner_recipients(
 
 
 def pace_recheck_sample(round_: OwnerRound, sample: OwnerSample, agent: str) -> OwnerSample | None:
-    if (
-        not isinstance(round_.rule, poll_ready.Settings)
-        or round_.rule.pace is None
-        or not isinstance(sample.view, poll_ready.View)
-        or sample.view.pace is None
-    ):
+    if not isinstance(sample.view, poll_ready.View) or sample.view.pace is None:
         return None
-    one = poll_ready.pace_gate(
-        round_.rule.pace,
-        round_.sync.parent,
-        round_.paths.state_dir,
-        (agent,),
-        time.time(),
-    )
+    sync = load_settings(round_.sync, account_home=round_.paths.home)
+    one = round_.gate((agent,), sync.agents_dir, time.time())
     prior = sample.view.pace
+    if isinstance(one, poll_ready.RoomGate):
+        return replace(sample, view=replace(sample.view, pace=one))
+    if one is None or isinstance(prior, poll_ready.RoomGate):
+        return None
     levels = {name: level for name, level in prior.levels.items() if name != agent}
     if agent in one.levels:
         levels[agent] = one.levels[agent]
