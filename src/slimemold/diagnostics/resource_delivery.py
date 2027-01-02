@@ -22,6 +22,7 @@ OUTAGE_WAIT = 15 * 60
 OUTAGE_GAP = 15 * 60
 CRITICAL_DISK_COOLDOWN = 60 * 60
 DISK_STAGE = "disk-critical-"
+DISK_SEVERE_STAGE = f"{DISK_STAGE}severe-"
 RETRY_DELAY = 5 * 60
 RETRY_WINDOW = 2 * 60 * 60
 RETENTION = 3 * 24 * 60 * 60
@@ -353,35 +354,37 @@ def _critical_target(
     finding: Finding,
     phases: Mapping[tuple[str, str], Phase],
     cooling: bool,
+    severe_cooling: bool,
 ) -> tuple[str, Phase | None, bool]:
     stage = finding.critical_stage
     critical = phases.get((finding.episode, stage))
     if finding.kind != "disk":
         return stage, critical, False
-    severe_stage = f"{DISK_STAGE}severe-{finding.critical_since or 0}"
+    severe_stage = f"{DISK_SEVERE_STAGE}{finding.critical_since or 0}"
     severe = phases.get((finding.episode, severe_stage))
     if finding.disk_severe:
         if critical is not None and critical.token is not None:
             return stage, critical, False
-        return severe_stage, severe, False
+        return severe_stage, severe, severe_cooling
     if severe is not None:
         return severe_stage, severe, cooling
     return stage, critical, cooling
 
 
-def finding_signal(
+def finding_signal(  # noqa: PLR0913
     finding: Finding,
     phases: Mapping[tuple[str, str], Phase],
     tracked: frozenset[str] | None,
     now: int,
     *,
     cooling: bool = False,
+    severe_cooling: bool = False,
 ) -> Signal | None:
     if finding.recovering:
         return None
     episode, label = finding.episode, KINDS[finding.kind]
     initial = phases.get((episode, "initial"))
-    stage, critical, held_back = _critical_target(finding, phases, cooling)
+    stage, critical, held_back = _critical_target(finding, phases, cooling, severe_cooling)
     accepted = max(
         (
             phase.accepted
@@ -412,13 +415,15 @@ def finding_signal(
     return None
 
 
-def disk_cooling(db: sqlite3.Connection, monitor: str, now: int) -> bool:
+def disk_cooling(
+    db: sqlite3.Connection, monitor: str, now: int, *, prefix: str = DISK_STAGE
+) -> bool:
     latest = db.execute(
         "SELECT MAX(COALESCE(phases.accepted, wakes.created)) FROM phases "
         "LEFT JOIN wakes ON wakes.token = phases.token "
         "WHERE phases.monitor = ? AND phases.stage LIKE ? || '%' "
         "AND (phases.accepted IS NOT NULL OR wakes.message IS NOT NULL)",
-        (monitor, DISK_STAGE),
+        (monitor, prefix),
     ).fetchone()[0]
     return latest is not None and 0 <= now - latest < CRITICAL_DISK_COOLDOWN
 
@@ -533,10 +538,16 @@ def prepare(
     )
     db.execute("DELETE FROM phases WHERE token IS NULL AND seen < ?", (now - RETENTION,))
     cooling = disk_cooling(db, monitor, now)
+    severe_cooling = disk_cooling(db, monitor, now, prefix=DISK_SEVERE_STAGE)
     findings = [
         signal
         for finding in view.findings
-        if (signal := finding_signal(finding, phases, tracked, now, cooling=cooling)) is not None
+        if (
+            signal := finding_signal(
+                finding, phases, tracked, now, cooling=cooling, severe_cooling=severe_cooling
+            )
+        )
+        is not None
     ]
     signals = sorted(
         [*coverage, *checks, *owner_reviews, *findings], key=lambda item: item.priority

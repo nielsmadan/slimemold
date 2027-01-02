@@ -591,8 +591,9 @@ running if already active).
 2 critical readings (memory), 80% of a known process/file counter limit for 5 minutes (counter),
 free space below `free_floor_gib` on the first reading or available space below
 `available_warning_gib` for `window_seconds` (disk; two healthy readings resolve; critical wakes at
-most once an hour; an open disk finding closes as `unknown` after 15 minutes of failed readings or
-missing available space). Under `warning` or `critical` memory pressure on macOS, the sampler also
+most once an hour, except one early severe-drop wake when free space falls below half of
+`free_floor_gib`, which then cools severe wakes for an hour; an open disk finding closes as
+`unknown` after 15 minutes of failed readings or missing available space). Under `warning` or `critical` memory pressure on macOS, the sampler also
 runs `/usr/bin/top -l 1 -o mem -n 10 -stats pid,command,mem,cmprs` (4-second timeout) to capture
 `memory_processes` (PID, name, footprint, compressed memory only; omitted from monitor wakes).
 

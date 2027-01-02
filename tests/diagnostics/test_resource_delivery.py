@@ -1099,3 +1099,81 @@ def test_disk_cooling_requires_accepted_or_queued_wake(
         )
         assert resource_delivery.disk_cooling(db, MONITOR, START + NUDGE) is cooling_now
         assert resource_delivery.disk_cooling(db, MONITOR, START + HOUR) is False
+
+
+@pytest.mark.parametrize(
+    ("stage", "wake_state", "cooling_now"),
+    [
+        pytest.param(
+            f"{resource_delivery.DISK_SEVERE_STAGE}{START}",
+            ("tok-draft", None, None),
+            False,
+            id="unaccepted-unsent-severe-draft",
+        ),
+        pytest.param(
+            f"{resource_delivery.DISK_STAGE}{START}",
+            (None, START, None),
+            False,
+            id="accepted-mild-wake-does-not-cool-severe",
+        ),
+        pytest.param(
+            f"{resource_delivery.DISK_SEVERE_STAGE}{START}",
+            ("tok-queued", None, "bh_000000000001"),
+            True,
+            id="queued-severe-wake",
+        ),
+        pytest.param(
+            f"{resource_delivery.DISK_SEVERE_STAGE}{START}",
+            (None, START, None),
+            True,
+            id="accepted-severe-wake",
+        ),
+    ],
+)
+def test_severe_disk_cooling_boundary(
+    tmp_path: Path,
+    stage: str,
+    wake_state: tuple[str | None, int | None, str | None],
+    cooling_now: bool,
+) -> None:
+    token, accepted, message = wake_state
+    prefix = resource_delivery.DISK_SEVERE_STAGE
+    with closing(resource_delivery.ledger(tmp_path / "delivery.sqlite3")) as db, db:
+        if token is not None:
+            db.execute(
+                "INSERT INTO wakes (token, monitor, body, created, due, message) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
+                (token, MONITOR, "notice", START, START, message),
+            )
+        db.execute(
+            "INSERT INTO phases (monitor, episode, stage, token, accepted, seen) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            (MONITOR, MEMORY, stage, token, accepted, START),
+        )
+        assert (
+            resource_delivery.disk_cooling(db, MONITOR, START + NUDGE, prefix=prefix) is cooling_now
+        )
+        assert resource_delivery.disk_cooling(db, MONITOR, START + HOUR, prefix=prefix) is False
+
+
+@pytest.mark.parametrize(
+    "pattern",
+    [
+        pytest.param((1, 1, 1, 1, 16), id="same-finding-refreshed-critical-since"),
+        pytest.param((1, 16, 16, 16, 16), id="new-finding-ids"),
+    ],
+)
+def test_oscillating_severe_drops_wake_once_per_hour(
+    configured: Scenario, pattern: tuple[int, ...]
+) -> None:
+    def reading(minute: int) -> DiskReading:
+        return DiskReading("/", 1_000, pattern[minute % len(pattern)], 900, "macos_important")
+
+    assert simulate(configured, 60, reading).count("Review critical disk space") == 1
+    policy = DiskPolicy(available_warning_bytes=100, free_floor_bytes=15)
+    elapsed = 60 * 60
+    sample = Sample("boot", START + elapsed, float(elapsed), "normal", (), {}, (), disk=reading(60))
+    assert resource_history.record(configured.readings, sample, {}, (), policy)
+    configured.step(elapsed)
+    prompts = "\n".join(prompt for _, prompt in launches(configured))
+    assert prompts.count("Review critical disk space") == 2
