@@ -230,6 +230,7 @@ file it does not accept, it refuses the whole commit (`refused rules entry`) or 
 | File or feature | Since | What an older version does | Action |
 | --- | --- | --- | --- |
 | `rules/cleanup.toml` | after `0.6.2` | Ignores `cleanup.toml` and `cleanup/`; refuses it in commits/manifests | Way **A** |
+| Antigravity spores in `nono` | after `0.6.2` | Refuses `antigravity_auth_dir` and Antigravity `"nono"` profiles | [Rolling back past Antigravity spore sandbox support](#rolling-back-past-antigravity-spore-sandbox-support) |
 | Codex spores in `nono` | after `0.6.2` | Refuses `codex_auth_dir` and Codex `"nono"` profiles | [Rolling back past Codex spore sandbox support](#rolling-back-past-codex-spore-sandbox-support) |
 | `rules/tasks.toml` | `0.6.2` | Cannot read the link (logs `tasks-unread`); refuses it in commits/manifests | Way **B** (or **C**) |
 | `rules/work.toml` | `0.6.2` | Fails on the link (`O_NOFOLLOW`: `work` unreadable, waiting list stalls, digest omits stalled tasks); refuses it in commits/manifests | Way **B** (or **C**) |
@@ -450,6 +451,24 @@ current build before switching versions.
    [Ending, closing and automatic cleanup](spores-and-levels.md#ending-closing-and-automatic-cleanup).
 2. Remove those Codex entries from `[spore_sandbox.profiles]` and remove `codex_auth_dir` from
    `[spore_sandbox.nono]`. Keep the settings for other harnesses that the older build supports.
+3. Switch versions and keep dispatch stopped for the affected profiles. A profile without a
+   sandbox entry starts unsandboxed.
+
+<a id="rolling-back-past-antigravity-spore-sandbox-support"></a>
+
+### Rolling back past Antigravity spore sandbox support
+
+Older builds refuse both `antigravity_auth_dir` and Antigravity profiles that select `"nono"`.
+Prepare on the current build before switching versions.
+
+1. Stop submitting and scheduling work for the affected Antigravity profiles. Let queued and
+   running work finish on the current build, then verify spore exit and clean up their private homes
+   and checkouts through the usual close or retirement flow so conversations move into the shared
+   Antigravity home and `attempt_managed_origins.app_home` points back to it. See
+   [Ending, closing and automatic cleanup](spores-and-levels.md#ending-closing-and-automatic-cleanup).
+2. Remove those Antigravity entries from `[spore_sandbox.profiles]` and remove
+   `antigravity_auth_dir` from `[spore_sandbox.nono]`. Keep the settings for other harnesses that
+   the older build supports.
 3. Switch versions and keep dispatch stopped for the affected profiles. A profile without a
    sandbox entry starts unsandboxed.
 

@@ -587,7 +587,10 @@ def test_sync_refuses_session_dir_for_unsupported_harnesses(
 @pytest.mark.parametrize(
     ("worker", "reason"),
     [
-        ('maple = "nono"', "the nono sandbox is not supported for antigravity"),
+        (
+            'maple = { sandbox = "nono", save_login = true }',
+            "save_login is not supported for antigravity",
+        ),
         (
             'spruce = { sandbox = "nono", save_login = true }',
             "save_login is not supported for claude",

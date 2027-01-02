@@ -189,13 +189,18 @@ list with absolute `command[0]` containing `{workdir}` and optional `{session_di
 `[spore_sandbox.nono]` (required if any profile uses `"nono"`): `program` (required path), `tools`
 (subset of `cargo`, `npm`, `pnpm`, `swift`, `mise`, `gh`, `uv`, `browser`, `caches`), `write`,
 `read_protected`, `deny_read` (path lists), `codex_auth_dir` (optional path to an existing spore-only
-Codex sign-in directory), and `env` (fixed map; refuses `TMUX_TMPDIR` and `CLAUDE_CODE_SANDBOXED`).
+Codex sign-in directory), `antigravity_auth_dir` (optional path to an existing spore-only
+Antigravity sign-in directory), and `env` (fixed map; refuses `TMUX_TMPDIR` and `CLAUDE_CODE_SANDBOXED`).
 
-`"nono"` supports Claude Code, Codex and Pi. `save_login` is Pi-only, and custom sandbox commands
-accept `{session_dir}` for Claude Code and Pi only. For a `"nono"` Codex profile, set `[codex].home`
-to match `[homes].codex` in the sync config. A saved sign-in requires a separate, owned mode `0700`
-directory with a file-store `auth.json`. See
-[sign-in for sandboxed Codex spores](secrets.md#sign-in-for-sandboxed-codex-spores).
+`"nono"` supports Claude Code, Codex, Pi and Antigravity. `save_login` is Pi-only, and custom
+sandbox commands accept `{session_dir}` for Claude Code and Pi only. For a `"nono"` Codex profile,
+set `[codex].home` to match `[homes].codex` in the sync config. A saved Codex sign-in requires a
+separate, owned mode `0700` directory with a file-store `auth.json`. See
+[sign-in for sandboxed Codex spores](secrets.md#sign-in-for-sandboxed-codex-spores). For a `"nono"`
+Antigravity profile, match `[antigravity].home` to `[homes].antigravity` and
+`[antigravity_spore].home`, and configure either `AGY_LLM_GATEWAY_URL` with
+`AGY_LLM_GATEWAY_API_KEY` or `antigravity_auth_dir` holding a separate `antigravity-oauth-token`.
+See [sign-in for sandboxed Antigravity spores](secrets.md#sign-in-for-sandboxed-antigravity-spores).
 
 **Reserved variables and overlap rules:** `HOME`, `PATH`, `SSH_AUTH_SOCK`,
 `OPENCODE_CONFIG_CONTENT`, `SLIMEMOLD_*`, `PRATFALL_RUN_LOG`, `TMUX`, `TMUX_PANE`, the five

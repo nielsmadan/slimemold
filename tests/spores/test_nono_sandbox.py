@@ -18,6 +18,7 @@ from fixtures.launch_fixture import SECRETS, Installation, build_runtime
 from fixtures.non_temp import non_temp_dir
 from slimemold.config.launcher_file import LauncherFile, NonoWorker, parse_launcher_file
 from slimemold.spores import nono_sandbox, spore_checkout, spore_sandbox
+from slimemold.spores.antigravity_worker_home import AntigravityHome
 from slimemold.spores.dispatch import Request, begin_attempt, record_request
 from slimemold.spores.nono_profile import Folders
 from slimemold.spores.spore_start import launcher_for
@@ -747,6 +748,142 @@ def test_codex_provider_key_must_be_selected_as_a_secret(tmp_path: Path) -> None
     assert nono_sandbox.codex_provider_key(tmp_path, frozenset({"OTHER_KEY"})) is None
 
 
+def _antigravity_table(account: Path, **extra: object) -> dict[str, object]:
+    return {
+        "home": "~/antigravity",
+        "fleet_root": str(account),
+        "hooklinesinker": str(account / "programs/hooklinesinker"),
+        **extra,
+    }
+
+
+@pytest.mark.parametrize(
+    "location",
+    [
+        "~/antigravity",
+        "~/antigravity/saved",
+        "~/work/checkouts/auth",
+    ],
+    ids=["shared home", "inside shared home", "in checkout root"],
+)
+def test_antigravity_login_refuses_overlap(disk: Disk, location: str) -> None:
+    file = disk.file(
+        {"antigravity_auth_dir": location},
+        {"antigravity": _antigravity_table(disk.account)},
+    )
+    with pytest.raises(ValueError, match=r"antigravity_auth_dir: a spore must not write"):
+        nono_sandbox.checked_folders(
+            file, disk.caller({}), "antigravity", saved_antigravity_login=True
+        )
+
+
+def test_antigravity_folders_deny_shared_home_and_gate_auth_dir(disk: Disk) -> None:
+    auth = disk.account / "ag-auth"
+    file = disk.file(
+        {"antigravity_auth_dir": "~/ag-auth"},
+        {"antigravity": _antigravity_table(disk.account)},
+    )
+    saved = nono_sandbox.checked_folders(
+        file, disk.caller({}), "antigravity", saved_antigravity_login=True
+    )
+    assert saved.antigravity_auth == auth and auth in saved.all_granted
+    assert disk.account / "antigravity" in saved.denied
+    gateway = nono_sandbox.checked_folders(file, disk.caller({}), "antigravity")
+    assert auth in gateway.denied
+    assert disk.account / "antigravity" in gateway.denied
+    pi = nono_sandbox.checked_folders(file, disk.caller({}), "pi")
+    assert auth in pi.denied
+
+
+def test_antigravity_requires_auth_dir_without_gateway(disk: Disk) -> None:
+    file = disk.file({}, {"antigravity": _antigravity_table(disk.account)})
+    with pytest.raises(ValueError, match=r"set spore_sandbox\.nono\.antigravity_auth_dir"):
+        nono_sandbox.checked_folders(
+            file, disk.caller({}), "antigravity", saved_antigravity_login=True
+        )
+
+
+def test_antigravity_gateway_requires_key_when_url_is_set(disk: Disk) -> None:
+    without_key = disk.file(
+        {},
+        {
+            "antigravity": _antigravity_table(
+                disk.account, env={"AGY_LLM_GATEWAY_URL": "http://127.0.0.1:9"}
+            )
+        },
+    )
+    with pytest.raises(ValueError, match="AGY_LLM_GATEWAY_API_KEY"):
+        nono_sandbox.antigravity_uses_gateway(without_key, {}, frozenset())
+
+    with_secret = disk.file(
+        {},
+        {
+            "antigravity": _antigravity_table(
+                disk.account,
+                env={"AGY_LLM_GATEWAY_URL": "http://127.0.0.1:9"},
+                required_secrets=["AGY_LLM_GATEWAY_API_KEY"],
+            )
+        },
+    )
+    assert nono_sandbox.antigravity_uses_gateway(
+        with_secret, {}, frozenset({"AGY_LLM_GATEWAY_API_KEY"})
+    )
+    with pytest.raises(ValueError, match="AGY_LLM_GATEWAY_API_KEY"):
+        nono_sandbox.antigravity_uses_gateway(with_secret, {}, frozenset())
+
+
+@pytest.mark.parametrize("kind", ["missing", "mode", "token-missing", "token-link", "hardlink"])
+def test_antigravity_login_refuses_unsafe_auth_dir(tmp_path: Path, kind: str) -> None:
+    auth = tmp_path / "auth"
+    if kind != "missing":
+        auth.mkdir(mode=0o755 if kind == "mode" else 0o700)
+    token = auth / "antigravity-oauth-token"
+    if kind == "token-link":
+        other = tmp_path / "other"
+        other.write_text("{}")
+        token.symlink_to(other)
+    elif kind == "hardlink":
+        other = tmp_path / "other"
+        other.write_text("{}")
+        os.link(other, token)
+    with pytest.raises(ValueError, match="antigravity_auth_dir"):
+        nono_sandbox.prepare_antigravity_login(auth)
+
+
+def test_antigravity_profile_rules_isolate_siblings_and_protect_seeded_files(disk: Disk) -> None:
+    checkout = disk.account / "work/checkouts" / f"spore-{'a' * 32}"
+    own = disk.account / "work/checkouts" / f".spore-{'a' * 32}.antigravity"
+    settings = own / ".gemini/antigravity-cli/settings.json"
+    hooks = own / ".gemini/config/hooks.json"
+    file = disk.file({}, {"antigravity": _antigravity_table(disk.account)})
+    folders = nono_sandbox.checked_folders(file, disk.caller({}), "antigravity")
+    ag = AntigravityHome(own, disk.account / "antigravity", (settings, hooks), None)
+    started = nono_sandbox.start(
+        file,
+        NonoWorker(),
+        "antigravity",
+        folders,
+        home=disk.account / "antigravity",
+        checkout=checkout,
+        session=own,
+        caller=disk.caller({}),
+        antigravity=ag,
+    )
+    rules = json.loads(started.profile)["unsafe_macos_seatbelt_rules"]
+    assert any(
+        "\\.spore-[0-9a-f]+\\.antigravity(/|$)" in rule
+        and f'(require-not (subpath "{own}"))' in rule
+        for rule in rules
+    )
+    assert any(
+        rule.startswith("(deny file-write* file-clone (require-any ")
+        and f'(subpath "{settings}")' in rule
+        and f'(subpath "{hooks}")' in rule
+        for rule in rules
+    )
+    assert not any("vnode-type SYMLINK" in rule and f'(subpath "{own}")' in rule for rule in rules)
+
+
 def test_the_check_before_the_clone_uses_only_what_the_worker_gets(disk: Disk) -> None:
     config = disk.account / ".config/slimemold"
     for name in ("agents/spores", "bin"):
@@ -1306,4 +1443,118 @@ print(json.dumps({
         "parent_matches": True,
         "start_matches": True,
         "argv_ok": True,
+    }
+
+
+@pytest.mark.host_capability
+@pytest.mark.skipif(NONO is None, reason="requires nono on macOS")
+def test_antigravity_nono_profile_enforces_boundaries(disk: Disk) -> None:
+    assert NONO is not None
+    shared = disk.account / "antigravity"
+    shared_cli = shared / ".gemini/antigravity-cli"
+    shared_cli.mkdir(parents=True, mode=0o700)
+    (shared_cli / "settings.json").write_text('{"enableTerminalSandbox": true}')
+    (shared_cli / "outside.json").write_text('{"secret": "outside"}')
+    root = disk.account / "work/checkouts"
+    checkout = root / f"spore-{'a' * 32}"
+    checkout.mkdir(mode=0o700)
+    own = root / f".spore-{'a' * 32}.antigravity"
+    (own / ".gemini/antigravity-cli").mkdir(parents=True, mode=0o700)
+    (own / ".gemini/config").mkdir(parents=True, mode=0o700)
+    own_settings = own / ".gemini/antigravity-cli/settings.json"
+    own_hooks = own / ".gemini/config/hooks.json"
+    own_settings.write_text('{"enableTerminalSandbox": true}')
+    own_hooks.write_text("{}")
+    sibling = root / f".spore-{'b' * 32}.antigravity"
+    sibling.mkdir(mode=0o700)
+    (sibling / "peer.txt").write_text("peer")
+    account_file = disk.account / "account-note.txt"
+    account_file.write_text("account")
+
+    file = disk.file({}, {"antigravity": _antigravity_table(disk.account)})
+    folders = nono_sandbox.checked_folders(file, disk.caller({}), "antigravity")
+    ag = AntigravityHome(own, shared, (own_settings, own_hooks), None)
+    started = nono_sandbox.start(
+        file,
+        NonoWorker(),
+        "antigravity",
+        folders,
+        home=shared,
+        checkout=checkout,
+        session=own,
+        caller=disk.caller({}),
+        antigravity=ag,
+    )
+    profile_file = disk.account / "antigravity.json"
+    profile_file.write_bytes(started.profile)
+    probe = """
+import json, os
+from pathlib import Path
+
+checkout, own, shared, sibling, account_file = map(Path, __import__("sys").argv[1:6])
+
+def refused(action):
+    try:
+        action()
+    except PermissionError:
+        return True
+    return False
+
+(checkout / "ok.txt").write_text("ok")
+(own / "log").mkdir()
+(own / "log/cli.log").write_text("log")
+(own / "cli.log").symlink_to(own / "log/cli.log")
+results = {
+    "checkout_write": (checkout / "ok.txt").read_text() == "ok",
+    "private_symlink": (own / "cli.log").read_text() == "log",
+    "own_settings_write": refused(lambda: (own / ".gemini/antigravity-cli/settings.json").write_text("{}")),
+    "own_settings_unlink": refused(lambda: os.unlink(own / ".gemini/antigravity-cli/settings.json")),
+    "own_cli_rename": refused(lambda: os.rename(own / ".gemini/antigravity-cli", own / ".gemini/moved")),
+    "own_hooks_write": refused(lambda: (own / ".gemini/config/hooks.json").write_text("{}")),
+    "shared_read": refused(lambda: (shared / ".gemini/antigravity-cli/outside.json").read_text()),
+    "shared_settings_write": refused(lambda: (shared / ".gemini/antigravity-cli/settings.json").write_text("{}")),
+    "sibling_read": refused(lambda: (sibling / "peer.txt").read_text()),
+    "sibling_write": refused(lambda: (sibling / "new.txt").write_text("x")),
+    "account_write": refused(lambda: account_file.write_text("x")),
+}
+print(json.dumps(results))
+"""
+    inside = subprocess.run(
+        [
+            NONO,
+            "wrap",
+            "--silent",
+            "-p",
+            str(profile_file),
+            "--workdir",
+            str(checkout),
+            "--allow-cwd",
+            "--",
+            sys.executable,
+            "-c",
+            probe,
+            str(checkout),
+            str(own),
+            str(shared),
+            str(sibling),
+            str(account_file),
+        ],
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=10,
+    )
+    assert json.loads(inside.stdout) == {
+        "checkout_write": True,
+        "private_symlink": True,
+        "own_settings_write": True,
+        "own_settings_unlink": True,
+        "own_cli_rename": True,
+        "own_hooks_write": True,
+        "shared_read": True,
+        "shared_settings_write": True,
+        "sibling_read": True,
+        "sibling_write": True,
+        "account_write": True,
     }

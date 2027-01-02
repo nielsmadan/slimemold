@@ -53,8 +53,8 @@ without a sandbox.
 
 ## 2. Turn on the built-in `nono` sandbox
 
-Slime Mold can generate a per-spore `nono` profile for **Claude Code**, **Codex** and **Pi** on
-macOS.
+Slime Mold can generate a per-spore `nono` profile for **Claude Code**, **Codex**, **Pi** and
+**Antigravity** on macOS.
 
 1. Create a private checkout root outside `/tmp` and `$TMPDIR`:
 
@@ -113,6 +113,8 @@ macOS.
      `[injector]`.
    - For **Codex**, use an injected key for the active custom provider or set up a separate
      spore sign-in. See [Add a Codex spore](#add-a-codex-spore).
+   - For **Antigravity**, configure a gateway URL and API key or set up a separate spore sign-in.
+     See [Add an Antigravity spore](#add-an-antigravity-spore).
    - For **Git over HTTPS**, inject `GH_TOKEN` and point `GIT_CONFIG_GLOBAL` and `GH_CONFIG_DIR`
      under `[spore_sandbox.nono.env]` at spore-only paths so `gh` does not trip on a denied
      `~/.config/gh`. (SSH origins can be cloned, but the spore cannot push to them.)
@@ -189,14 +191,53 @@ spore's `session_index.jsonl` stays private, so history readers
 that fall back to the first prompt show it as the session's title. For locking and sandbox internals,
 see [Codex spores in nono](../launcher.md#codex-spores-in-nono).
 
+<a id="add-an-antigravity-spore"></a>
+
+### Add an Antigravity spore
+
+Choose a profile with `harness = "antigravity"` in `spores/profiles.toml`, such as
+`antigravity-boxed`. Select `"nono"` for it and keep `[antigravity].home` equal to
+`[homes].antigravity` and `[antigravity_spore].home` in `config.toml`.
+
+```toml
+[spore_sandbox.profiles]
+antigravity-boxed = "nono"
+
+[antigravity]
+home = "~/first-fleet/antigravity"
+```
+
+Configure either `AGY_LLM_GATEWAY_URL` with `AGY_LLM_GATEWAY_API_KEY` or a separate
+`antigravity_auth_dir`, then run `slimemold sync`. See
+[sign-in for sandboxed Antigravity spores](secrets.md#sign-in-for-sandboxed-antigravity-spores).
+
+Each spore runs in a private mode `0700` home beside its checkout (`.spore-<attempt>.antigravity`)
+on the same filesystem as the shared Antigravity home, with `--no-server`,
+`"enableTerminalSandbox": false` and `"trustedWorkspaces": ["<checkout>"]`.
+Shared configuration is copied without symlinks (leaving out `agents/`, `projects/` and
+`slimemold.antigravity_exit_hook` handlers) and stays read-only inside `nono`, while
+`cache/onboarding.json` stays writable as private cache. The spore cannot
+read, write or connect to the shared Antigravity home or another spore's private home.
+
+While a spore runs, its conversation stays in its private home, so other readers (such as
+Hooklinesinker history views, Slimetrail and Slugline) see the conversation only after close. After
+verified exit, cleanup validates each conversation UUID before moving anything and moves `brain/`,
+`annotations/` and `conversations/<uuid>.db` (last, with no SQLite side files or recovery files at
+the destination) into the shared home
+without overwriting existing files, updates Slime Mold's recorded home so transcripts remain
+readable, and removes the private home. `conversation_summaries.db` stays private, so readers fall
+back to `conversations/<uuid>.db`. Any unsafe entry, conflict or changed sign-in link retains the
+private home with a reason. For internals, see
+[Antigravity spores in nono](../launcher.md#antigravity-spores-in-nono).
+
 ## 3. What it allows and refuses
 
 | Area | Allowed inside `nono` | Refused or closed |
 | --- | --- | --- |
 | Filesystem reads | `/` except denied paths | `nono`'s `deny_credentials` group (`nono profile groups deny_credentials` lists it), `deny_read`, `injector.store` and `forbidden_stores`, and container engine folders (Docker, Colima, Lima, OrbStack, Rancher Desktop, Podman) |
-| Filesystem writes | Assigned clone (`spore-<attempt>`), spore's own session directory, private Codex home, temporary folders, `tools` and `write`, plus required state (`slimemold`, `bellhop`, `hooklinesinker`, `callboard`, Bellhop runtime) | Everything else, including other repositories, shared agent program settings (except Claude `sessions/` registry files and Pi lock files), and moving/replacing granted or parent folders |
-| Network | Outbound network | Outbound connections to default tmux sockets, Bellhop tmux sockets, default `agent-browser` sockets and container engine sockets |
-| Credentials | `required_secrets` / `optional_secrets` allowed by `secrets`, Pi sign-in, spore-only Codex sign-in when configured and selected | macOS keychain, SSH keys, ordinary Codex sign-in for Codex spores, and withheld secrets for that agent program |
+| Filesystem writes | Assigned clone (`spore-<attempt>`), spore's own session directory, private Codex or Antigravity home, temporary folders, `tools` and `write`, plus required state (`slimemold`, `bellhop`, `hooklinesinker`, `callboard`, Bellhop runtime) | Everything else, including other repositories, shared agent program settings (except Claude `sessions/` registry files and Pi lock files), copied Antigravity config files, and moving/replacing granted or parent folders |
+| Network | Outbound network | Outbound connections to default tmux sockets, Bellhop tmux sockets, default `agent-browser` sockets, container engine sockets, and other Antigravity homes |
+| Credentials | `required_secrets` / `optional_secrets` allowed by `secrets`, Pi sign-in, spore-only Codex or Antigravity sign-in when configured and selected | macOS keychain, SSH keys, ordinary Codex and Antigravity sign-ins for those spores, and withheld secrets for that agent program |
 
 `deny_read` names files and folders that these spores can neither read nor write, nor connect to a
 socket there. Links that lead there do not help a spore, and it cannot make a hard link to such a
@@ -222,7 +263,7 @@ file by file.
 
 ## 4. What does not work in `nono`
 
-- **Antigravity and OpenCode:** the built-in `nono` sandbox refuses their profiles.
+- **OpenCode:** the built-in `nono` sandbox refuses OpenCode profiles.
 - **Nested sandboxes on macOS:** macOS cannot run a second sandbox inside `nono`.
   - With `tools = ["browser"]`, Slime Mold sets `AGENT_BROWSER_ARGS=--no-sandbox` and a per-spore
     `AGENT_BROWSER_SOCKET_DIR` under `/tmp`. `~/.agent-browser` stays read-only, so install the
@@ -357,6 +398,9 @@ from the dispatcher even if named in `pass`. Missing tool folders are created at
   local clones, program folders, settings, runtime, `read_protected`) is refused.
 - `codex_auth_dir` names an optional private directory for a spore-only Codex file-store sign-in. See
   [sign-in for sandboxed Codex spores](secrets.md#sign-in-for-sandboxed-codex-spores).
+- `antigravity_auth_dir` names an optional private directory for a spore-only Antigravity sign-in
+  (`antigravity-oauth-token`) when not using gateway mode. See
+  [sign-in for sandboxed Antigravity spores](secrets.md#sign-in-for-sandboxed-antigravity-spores).
 - `env`: fixed non-secret values passed on the command line to `nono` (never secrets).
   `TMUX_TMPDIR`, `CLAUDE_CODE_SANDBOXED` and the standard launcher reserved names are refused here.
 - `save_login` allows a Pi spore to write `auth.json` so a refreshed login persists. It is off by
@@ -464,6 +508,11 @@ pi-other = ["/opt/example/bin/confine", "--workdir", "{workdir}", "--allow", "{s
 
 ### Rollback
 
+- **Past Antigravity `nono` support.** Stop dispatching to the affected profiles. Finish their
+  queued work and clean up their spores (so conversations move to the shared home) before removing
+  the Antigravity profile entries and `antigravity_auth_dir`. Keep compatible settings for other
+  harnesses. See
+  [rolling back past Antigravity spore sandbox support](updating-and-rolling-back.md#rolling-back-past-antigravity-spore-sandbox-support).
 - **Past Codex `nono` support.** Stop dispatching to the affected profiles. Finish their queued
   work and clean up their spores before removing the Codex profile entries and `codex_auth_dir`.
   Keep compatible settings for other harnesses. See

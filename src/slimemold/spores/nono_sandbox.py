@@ -18,6 +18,15 @@ from slimemold.config.launcher_file import (
 )
 from slimemold.config.sandbox_tools import BROWSER, tool_env, tool_folders
 from slimemold.runtime.bindings import configured_runtime_path
+from slimemold.spores.antigravity_worker_home import (
+    AUTH_FILE as ANTIGRAVITY_AUTH_FILE,
+)
+from slimemold.spores.antigravity_worker_home import (
+    SEEDED_CLI_FILE as ANTIGRAVITY_SETTINGS,
+)
+from slimemold.spores.antigravity_worker_home import (
+    AntigravityHome,
+)
 from slimemold.spores.codex_worker_home import CODEX_CONFIG, CodexHome
 from slimemold.spores.nono_profile import (
     CONTAINER_FOLDERS,
@@ -36,6 +45,9 @@ SESSION_FOLDERS = ("projects", "sessions")
 WHERE = "spore_sandbox.nono"
 CODEX_AUTH_DIR = f"{WHERE}.codex_auth_dir"
 CODEX_LOCKS = ("auth.lock", "auth.json.lock")
+ANTIGRAVITY_AUTH_DIR = f"{WHERE}.antigravity_auth_dir"
+ANTIGRAVITY_GATEWAY_URL = "AGY_LLM_GATEWAY_URL"
+ANTIGRAVITY_GATEWAY_KEY = "AGY_LLM_GATEWAY_API_KEY"
 PRIVATE_DIRECTORY_MODE = 0o700
 
 
@@ -121,7 +133,12 @@ def codex_ca_default(
 
 
 def checked_folders(
-    file: LauncherFile, caller: Caller, harness: str, *, saved_codex_login: bool = False
+    file: LauncherFile,
+    caller: Caller,
+    harness: str,
+    *,
+    saved_codex_login: bool = False,
+    saved_antigravity_login: bool = False,
 ) -> Folders:
     nono, account = settings(file), true_path(caller.account)
     env = worker_env(file, harness, caller.env)
@@ -148,6 +165,7 @@ def checked_folders(
     engines = _engines(home=account, config=config, data=data)
     browsers = _route(account / ".agent-browser")
     codex_config, codex_login = _codex_paths(file, harness)
+    antigravity_denied = _antigravity_paths(file, harness)
     kept = _places((*_kept(file, caller, config, state), *codex_config), account)
     programs = _places(_programs(file), account)
     searched = _places(_searched(file, caller.env.get("PATH", ""), harness), account)
@@ -169,14 +187,28 @@ def checked_folders(
     if saved_codex_login and auth is None:
         raise ValueError(f"set {CODEX_AUTH_DIR} to a directory with a saved login for Codex spores")
     auth_place = ((CODEX_AUTH_DIR, auth),) if auth is not None else ()
+    ag_auth = _antigravity_auth_folder(
+        nono, file, account, (*kept, *closed, *auth_place), (*programs, *searched)
+    )
+    if saved_antigravity_login and ag_auth is None:
+        raise ValueError(
+            f"set {ANTIGRAVITY_AUTH_DIR} to a mode 0700 directory with a dedicated Antigravity "
+            f"sign-in ({ANTIGRAVITY_AUTH_FILE}) for Antigravity spores, or configure "
+            f"{ANTIGRAVITY_GATEWAY_URL} and {ANTIGRAVITY_GATEWAY_KEY}"
+        )
+    ag_auth_place = ((ANTIGRAVITY_AUTH_DIR, ag_auth),) if ag_auth is not None else ()
     if reason := (
-        refusal(own, (*kept, *auth_place), programs)
-        or refusal(chosen, (*kept, *closed, *auth_place), (*programs, *searched))
+        refusal(own, (*kept, *auth_place, *ag_auth_place), programs)
+        or refusal(chosen, (*kept, *closed, *auth_place, *ag_auth_place), (*programs, *searched))
     ):
         raise ValueError(reason)
-    hidden_auth = () if saved_codex_login else auth_place
+    hidden_auth = (
+        *(() if saved_codex_login else auth_place),
+        *(() if saved_antigravity_login else ag_auth_place),
+    )
     routes = tuple(
-        (source, _route(path)) for source, path in (*_denied(file), *codex_login, *hidden_auth)
+        (source, _route(path))
+        for source, path in (*_denied(file), *codex_login, *antigravity_denied, *hidden_auth)
     )
     denied = tuple((source, route[-1]) for source, route in routes)
     needed = (
@@ -189,6 +221,11 @@ def checked_folders(
             for name in ("auth.json", *CODEX_LOCKS)
             if auth is not None and saved_codex_login
         ),
+        *(
+            ((ANTIGRAVITY_AUTH_DIR, ag_auth / ANTIGRAVITY_AUTH_FILE),)
+            if ag_auth is not None and saved_antigravity_login
+            else ()
+        ),
     )
     if reason := _hidden(denied, needed):
         raise ValueError(reason)
@@ -196,9 +233,23 @@ def checked_folders(
         if folder.exists() and not folder.is_dir():
             raise ValueError(f"{source}: expected a folder: {folder}")
     codex_auth = auth if saved_codex_login else None
-    writable = tuple(folder for _, folder in (*own, *chosen, *(auth_place if codex_auth else ())))
+    antigravity_auth = ag_auth if saved_antigravity_login else None
+    writable = tuple(
+        folder
+        for _, folder in (
+            *own,
+            *chosen,
+            *(auth_place if codex_auth else ()),
+            *(ag_auth_place if antigravity_auth else ()),
+        )
+    )
     folders = Folders(
-        granted=(*states, *write, *((codex_auth,) if codex_auth else ())),
+        granted=(
+            *states,
+            *write,
+            *((codex_auth,) if codex_auth else ()),
+            *((antigravity_auth,) if antigravity_auth else ()),
+        ),
         tools=tuple(folder for _, folder in tools),
         tmpdir=tmpdir,
         runtime=runtime,
@@ -213,6 +264,7 @@ def checked_folders(
         browser=BROWSER in nono.tools,
         browsers=browsers,
         codex_auth=codex_auth,
+        antigravity_auth=antigravity_auth,
     )
     require_names(
         (
@@ -244,6 +296,82 @@ def _codex_paths(
         ),
         tuple(("shared Codex sign-in", entry.home / name) for name in ("auth.json", *CODEX_LOCKS)),
     )
+
+
+def _antigravity_paths(file: LauncherFile, harness: str) -> tuple[tuple[str, Path], ...]:
+    if harness != "antigravity" or (entry := file.harnesses.get("antigravity")) is None:
+        return ()
+    return (("the shared Antigravity home", entry.home),)
+
+
+def _antigravity_auth_folder(
+    nono: NonoSandbox,
+    file: LauncherFile,
+    account: Path,
+    kept: tuple[tuple[str, Path], ...],
+    programs: tuple[tuple[str, Path], ...],
+) -> Path | None:
+    if nono.antigravity_auth_dir is None:
+        return None
+    folder = _direct(ANTIGRAVITY_AUTH_DIR, nono.antigravity_auth_dir)
+    if account.is_relative_to(folder):
+        raise ValueError(
+            f"{ANTIGRAVITY_AUTH_DIR}: the sign-in directory would open the account home"
+        )
+    if (antigravity := file.harnesses.get("antigravity")) is not None:
+        kept = (*kept, ("the shared Antigravity home", true_path(antigravity.home)))
+    if reason := refusal(((ANTIGRAVITY_AUTH_DIR, folder),), kept, programs):
+        raise ValueError(reason)
+    return folder
+
+
+def antigravity_uses_gateway(
+    file: LauncherFile, caller_env: Mapping[str, str], allowed_secrets: frozenset[str]
+) -> bool:
+    env = worker_env(file, "antigravity", caller_env)
+    url = env.get(ANTIGRAVITY_GATEWAY_URL, "").strip()
+    if not url:
+        return False
+    if env.get(ANTIGRAVITY_GATEWAY_KEY, "").strip() or ANTIGRAVITY_GATEWAY_KEY in allowed_secrets:
+        return True
+    raise ValueError(
+        f"{ANTIGRAVITY_GATEWAY_URL} is set without {ANTIGRAVITY_GATEWAY_KEY}; "
+        f"list {ANTIGRAVITY_GATEWAY_KEY} under [antigravity].required_secrets or "
+        "optional_secrets (and in the profile's secrets list if set)"
+    )
+
+
+def prepare_antigravity_login(folder: Path) -> None:
+    try:
+        info = folder.lstat()
+    except FileNotFoundError:
+        raise ValueError(
+            f"{ANTIGRAVITY_AUTH_DIR}: the spore sign-in directory is missing"
+        ) from None
+    if (
+        not stat.S_ISDIR(info.st_mode)
+        or info.st_uid != os.getuid()
+        or stat.S_IMODE(info.st_mode) != PRIVATE_DIRECTORY_MODE
+    ):
+        raise ValueError(
+            f"{ANTIGRAVITY_AUTH_DIR}: expected a mode 0700 directory owned by this user"
+        )
+    path = folder / ANTIGRAVITY_AUTH_FILE
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        raise ValueError(
+            f"{ANTIGRAVITY_AUTH_DIR}: missing {ANTIGRAVITY_AUTH_FILE} in the spore sign-in directory"
+        ) from None
+    if (
+        not stat.S_ISREG(info.st_mode)
+        or info.st_uid != os.getuid()
+        or info.st_nlink != 1
+        or info.st_mode & 0o022
+    ):
+        raise ValueError(
+            f"{ANTIGRAVITY_AUTH_DIR}: expected an owned regular file with no links at {path}"
+        )
 
 
 def _codex_auth_folder(
@@ -377,7 +505,7 @@ def _needed(
     yield "Slime Mold's settings", config / "slimemold"
     yield "the launcher file", caller.launcher_file
     yield "Bellhop's settings", config / "bellhop"
-    if home := file.harnesses.get(harness):
+    if harness != "antigravity" and (home := file.harnesses.get(harness)):
         yield from (("the session folders", home.home / name) for name in SESSION_FOLDERS)
     if sandbox := file.spore_sandbox:
         yield "the checkout root", sandbox.root
@@ -525,6 +653,7 @@ def start(  # noqa: PLR0913
     session: Path,
     caller: Caller,
     codex: CodexHome | None = None,
+    antigravity: AntigravityHome | None = None,
 ) -> Start:
     nono, env = settings(file), worker_env(file, harness, caller.env)
     paths = worker_paths(
@@ -552,6 +681,25 @@ def start(  # noqa: PLR0913
                     )
                 ),
                 *((auth / name for name in CODEX_LOCKS) if auth is not None else ()),
+            ),
+        )
+    if antigravity is not None:
+        ag_auth = folders.antigravity_auth
+        paths = replace(
+            paths,
+            private_home=antigravity.home,
+            readonly_files=antigravity.readonly_files,
+            isolate_antigravity_siblings=True,
+            fixed=(
+                antigravity.home / ".gemini/config",
+                antigravity.home / ".gemini/antigravity-cli",
+                antigravity.home / ".gemini/antigravity-cli" / ANTIGRAVITY_SETTINGS,
+                antigravity.home / ".gemini/config/hooks.json",
+                *(
+                    (antigravity.home / ".gemini/antigravity-cli" / ANTIGRAVITY_AUTH_FILE,)
+                    if ag_auth is not None
+                    else ()
+                ),
             ),
         )
     document = profile(folders, paths)

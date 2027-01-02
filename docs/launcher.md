@@ -79,7 +79,7 @@ The sandbox starts after credential injection and executes the agent program in 
 
 ### The sandbox with nono
 
-Slime Mold generates a `nono` profile per Claude Code, Codex or Pi spore on macOS and passes it over an anonymous pipe. See [Sandboxes and private projects](user/sandboxes-and-private-projects.md#2-turn-on-the-built-in-nono-sandbox) for setup, limits and rollback, and [Secrets](user/secrets.md#sign-in-for-sandboxed-codex-spores) for sign-in.
+Slime Mold generates a `nono` profile per Claude Code, Codex, Pi or Antigravity spore on macOS and passes it over an anonymous pipe. See [Sandboxes and private projects](user/sandboxes-and-private-projects.md#2-turn-on-the-built-in-nono-sandbox) for setup, limits and rollback, [Secrets](user/secrets.md#sign-in-for-sandboxed-codex-spores) for Codex sign-in, and [Secrets](user/secrets.md#sign-in-for-sandboxed-antigravity-spores) for Antigravity sign-in.
 
 <a id="codex-workers-in-nono"></a>
 
@@ -90,6 +90,18 @@ User setup and transcript locations are in [Sandboxes and private projects](user
 - Both Codex processes run under `nono`, which confines them and their tools; the launcher sets `sandbox_mode = "danger-full-access"` inside `nono` to turn off Codex's inner sandbox.
 - With saved sign-in, `auth.lock` and `auth.json.lock` both live in `codex_auth_dir`. The private home links to `auth.json` and `auth.lock` there. The `auth.json.lock` path follows the resolved `auth.json` path, so spores use the same locks and Codex can atomically replace `auth.json` there on renewal. The locks serialize file updates; the provider can still receive concurrent renewal requests.
 - A native probe with Codex 0.179.0 and nono 0.84.0 checked the session link, ordinary resume, and shared locking and renewal with a synthetic sign-in.
+
+<a id="antigravity-workers-in-nono"></a>
+
+#### Antigravity spores in nono
+
+User setup and conversation locations are in [Sandboxes and private projects](user/sandboxes-and-private-projects.md#add-an-antigravity-spore) and [Secrets](user/secrets.md#sign-in-for-sandboxed-antigravity-spores).
+
+- `nono` wraps `agy` in place, keeping the process identity that the origin observer verifies. The launcher sets `HOME` and `ANTIGRAVITY_HOME` to a mode `0700` private directory beside the checkout (`.spore-<attempt>.antigravity`), passes `--no-server`, and passes `--settings` with `"enableTerminalSandbox": false` and `"trustedWorkspaces": ["<checkout>"]`.
+- The private home copies configuration from the shared home without symlinks (`.gemini/{AGENTS.md,GEMINI.md}`, `.gemini/config/{hooks.json,AGENTS.md,GEMINI.md,skills,config.json,mcp_config.json,.migrated}`, `.gemini/antigravity-cli/settings.json`, and `.gemini/antigravity-cli/cache/onboarding.json` where present), excluding `agents/` and `projects/` and stripping `slimemold.antigravity_exit_hook` entries from the copied `hooks.json`. Those copied configuration files are write-denied inside `nono`, while `cache/onboarding.json` stays writable as the spore's own cache; the shared Antigravity home and sibling `.spore-*.antigravity` homes cannot be read, written or connected to.
+- While running, `attempt_managed_origins.app_home` points at the private home, and `brain/`, `conversations/`, `annotations/` and `conversation_summaries.db` stay there. The shared home and checkout root must reside on the same filesystem. After verified exit, cleanup validates all entries before moving (canonical UUIDs only, owned regular files and directories, no symlinks, hard links, special files or SQLite side files, every UUID requiring its `.db` and refusing existing destinations or recovery files at the destination), moves per UUID in the order `brain/`, `annotations/`, and `conversations/<uuid>.db` last, updates `attempt_managed_origins.app_home` to the shared home, and removes the private home. `conversation_summaries.db` stays private, so readers fall back to `conversations/<uuid>.db`. Any unsafe entry, conflict or replaced sign-in link retains the private home with a reason.
+- With saved sign-in, the private home symlinks `antigravity-oauth-token` to `antigravity_auth_dir`. The private link path cannot be unlinked or replaced; `antigravity_auth_dir` itself allows replacing `antigravity-oauth-token` on renewal, matching `codex_auth_dir`. Real OAuth token renewal was not observed in trials.
+- Native probes with Antigravity 1.6.2 and 1.6.7 and nono 0.84.0 checked startup, folder trust, a tool turn, boundary refusals, outside message delivery, promotion after close, and two concurrent workers (1.6.2) using a loopback gateway.
 
 ## Optional wrappers
 

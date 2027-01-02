@@ -293,17 +293,22 @@ def _antigravity_argv(
     permanent_settings: Mapping[str, object] | None,
     *,
     sandboxed: bool,
+    sandbox_checkout: Path | None = None,
 ) -> tuple[str, ...]:
     if launch.dispatched:
         if initial is None:
             raise ValueError("dispatched Antigravity spore requires an initial message")
+        settings: dict[str, object] = {"enableTerminalSandbox": False}
+        if sandbox_checkout is not None:
+            settings["trustedWorkspaces"] = [str(sandbox_checkout)]
         return (
             "agy",
             "--model",
             launch.model,
             "--effort",
             launch.effort,
-            *(("--settings", json.dumps({"enableTerminalSandbox": False})) if sandboxed else ()),
+            *(("--no-server",) if sandbox_checkout is not None else ()),
+            *(("--settings", json.dumps(settings)) if sandboxed else ()),
             "--prompt-interactive",
             initial,
         )
@@ -327,13 +332,26 @@ def _run_log(launch: Invocation, record: Launch | None, clock: Path) -> dict[str
     return {} if record is None else {RUN_LOG: str(log_path(clock, record.agent, record.id))}
 
 
-def exec_antigravity(  # noqa: PLR0915
+def _select_app_home(
+    account: Path, app: Path, sandbox_app_home: Path | None, *, dispatched: bool
+) -> Path:
+    if sandbox_app_home is None:
+        return app
+    if not dispatched:
+        raise ValueError("sandboxed Antigravity home is only valid for a dispatched spore")
+    app_directory(account, sandbox_app_home)
+    return sandbox_app_home
+
+
+def exec_antigravity(  # noqa: PLR0913, PLR0915
     handoff: str,
     args: Sequence[str],
     *,
     env: Mapping[str, str],
     sandbox: tuple[str, ...] = (),
     sandbox_exec: Callable[[Sequence[str], Mapping[str, str]], Never] | None = None,
+    sandbox_app_home: Path | None = None,
+    sandbox_checkout: Path | None = None,
 ) -> Never:
     python = str(
         runtime_python(Path(sys.prefix), Path(__file__), isolated=bool(sys.flags.isolated))
@@ -352,6 +370,7 @@ def exec_antigravity(  # noqa: PLR0915
     account, app = path_field(data.get("account_home")), path_field(data.get("app_home"))
     if list(app_directory(account, app)) != data.get("app_id"):
         raise ValueError("the Antigravity home changed during injection")
+    app = _select_app_home(account, app, sandbox_app_home, dispatched=launch.dispatched)
     state = path_field(data.get("state_home"))
     assignment = data.get("assignment")
     if not isinstance(assignment, dict):
@@ -394,7 +413,13 @@ def exec_antigravity(  # noqa: PLR0915
     child[STARTUP_FILE] = str(slot)
     argv = (
         *sandbox,
-        *_antigravity_argv(launch, initial, permanent_settings, sandboxed=bool(sandbox)),
+        *_antigravity_argv(
+            launch,
+            initial,
+            permanent_settings,
+            sandboxed=bool(sandbox),
+            sandbox_checkout=sandbox_checkout,
+        ),
     )
     try:
         if deadline is not None:

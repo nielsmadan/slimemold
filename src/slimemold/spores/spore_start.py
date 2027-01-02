@@ -127,6 +127,12 @@ def native_observer(  # noqa: PLR0913, PLR0917
     if home != config.home or home.name != "antigravity":
         raise ValueError("expected a canonical dedicated antigravity home")
     require_private_directory(home.lstat())
+    app_home = home
+    launch_home: Path | None = None
+    if worker is not None and worker.antigravity_home is not None:
+        app_home = worker.antigravity_home.resolve(strict=True)
+        require_private_directory(app_home.lstat())
+        launch_home = home
     bootstrap = executable_program(
         config.bootstrap_python or Path(sys.executable), "bootstrap_python"
     )
@@ -166,7 +172,8 @@ def native_observer(  # noqa: PLR0913, PLR0917
             command,
             python,
             native,
-            home,
+            app_home,
+            launch_home,
         ),
     )
 

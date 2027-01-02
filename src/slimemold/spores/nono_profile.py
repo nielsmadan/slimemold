@@ -41,6 +41,7 @@ class HarnessNeeds:
 
 
 HARNESSES = {
+    "antigravity": HarnessNeeds(),
     # Undocumented: skips the folder trust prompt, whose answer read-only settings cannot keep.
     "claude": HarnessNeeds(env={"CLAUDE_CODE_SANDBOXED": "1"}, registry="sessions"),
     "codex": HarnessNeeds(),
@@ -70,6 +71,7 @@ class Folders:
     browser: bool = False
     browsers: tuple[Path, ...] = ()
     codex_auth: Path | None = None
+    antigravity_auth: Path | None = None
 
     @property
     def temporary(self) -> tuple[Path, ...]:
@@ -93,6 +95,8 @@ class WorkerPaths:
     private_home: Path | None = None
     archived_sessions: Path | None = None
     fixed: tuple[Path, ...] = ()
+    readonly_files: tuple[Path, ...] = ()
+    isolate_antigravity_siblings: bool = False
 
     @property
     def writable(self) -> tuple[Path, ...]:
@@ -176,6 +180,7 @@ def profile(folders: Folders, worker: WorkerPaths) -> dict[str, object]:
             *_sockets(folders.runtime, folders.browsers),
             *_container_keys(folders.unreadable),
             *_denied(folders.denied),
+            *_antigravity_rules(worker),
             _folder_clones(folders, worker),
         ],
     }
@@ -235,7 +240,7 @@ def _links(folders: Folders, worker: WorkerPaths) -> Iterable[str]:
     yield f"(deny file-write-unlink file-clone {_literals((*kept, *login))})"
     if worker.private_home is not None:
         for folder in (worker.session, worker.archived_sessions):
-            if folder is not None:
+            if folder is not None and folder != worker.private_home:
                 yield (
                     "(deny file-write-create (require-all (vnode-type SYMLINK) "
                     f'(subpath "{_plain(folder)}")))'
@@ -274,6 +279,20 @@ def _denied(paths: Iterable[Path]) -> Iterable[str]:
             "(deny file-read-data file-read-xattr file-write* file-clone network-outbound "
             f'(subpath "{_plain(path)}"))'
         )
+
+
+def _antigravity_rules(worker: WorkerPaths) -> Iterable[str]:
+    if worker.isolate_antigravity_siblings and worker.private_home is not None:
+        root = re.escape(_plain(worker.checkout.parent))
+        own = _plain(worker.private_home)
+        yield (
+            "(deny file-read-data file-read-xattr file-write* file-clone network-outbound "
+            f'(require-all (regex #"^{root}/\\.spore-[0-9a-f]+\\.antigravity(/|$)") '
+            f'(require-not (subpath "{own}"))))'
+        )
+    if worker.readonly_files:
+        clauses = " ".join(f'(subpath "{_plain(path)}")' for path in worker.readonly_files)
+        yield f"(deny file-write* file-clone (require-any {clauses}))"
 
 
 # A worker clones whole folders only within the places it may write to.

@@ -319,6 +319,27 @@ injected secrets. `save_login` is for Pi. See
 [Add a Codex spore](sandboxes-and-private-projects.md#add-a-codex-spore) (and
 [Codex spores in nono](../launcher.md#codex-spores-in-nono) for locking internals).
 
+<a id="sign-in-for-sandboxed-antigravity-spores"></a>
+
+### Sign-in for sandboxed Antigravity spores
+
+- **Gateway.** When `AGY_LLM_GATEWAY_URL` is set for Antigravity, list `AGY_LLM_GATEWAY_API_KEY`
+  under `[antigravity].required_secrets` or `optional_secrets` (and keep it in the profile's
+  `secrets` list if you set one). Setting the URL without the key is refused, naming
+  `AGY_LLM_GATEWAY_API_KEY`. In gateway mode, `antigravity_auth_dir` stays closed to the spore.
+- **Saved sign-in.** Without a gateway URL, set `antigravity_auth_dir` under `[spore_sandbox.nono]`
+  to an existing plain directory owned by the dispatching user with mode `0700`. Choose a directory
+  that neither contains nor lies inside the shared Antigravity home, the checkout root or another
+  write grant, and place a separate `antigravity-oauth-token` there (an owned regular file with a
+  single link, writable only by its owner). Without the setting, the start refuses and names
+  `spore_sandbox.nono.antigravity_auth_dir`.
+
+The shared Antigravity home and its sign-in are closed to sandboxed Antigravity spores.
+`antigravity_auth_dir` lets the spore replace `antigravity-oauth-token` on renewal; real OAuth
+token renewal was **not** observed in trials. See
+[Add an Antigravity spore](sandboxes-and-private-projects.md#add-an-antigravity-spore) (and
+[Antigravity spores in nono](../launcher.md#antigravity-spores-in-nono)).
+
 ## 4. Check that a key arrived without printing it
 
 Never run `env`, `printenv`, `set`, `export -p`, or `echo "$NAME"` to check a secret. A filter over
