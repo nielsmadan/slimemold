@@ -200,6 +200,17 @@ def configured_wrapper(wrapper_dir: Path, harness: str) -> Path:
     return wrapper
 
 
+def opencode_cwd_note(cwd: Path) -> str:
+    return (
+        "# OpenCode working directory\n\n"
+        f"Keep your OpenCode session in its startup working directory ({cwd}). "
+        "Do not call `session_move` to move the session into a git worktree or subdirectory; "
+        "work in other directories by path or with `git -C` instead. "
+        "`slimemold spore claim`, `slimemold spore finish`, and shutdown checks verify that "
+        "the session stays in this startup working directory."
+    )
+
+
 def prepare_role(  # noqa: PLR0913
     directory: Path,
     root: Path,
@@ -418,12 +429,16 @@ def launcher_for(  # noqa: PLR0913
         else:
             launch_env[HOME_KEYS[harness]] = str(settings.homes[harness])
         spawn = spawner(directory, cwd, launch_env, managed=managed)
+    notes = (
+        *(worker.notes if worker is not None else ()),
+        *((opencode_cwd_note(opencode_cwd),) if opencode_cwd is not None else ()),
+    )
     role = prepare_role(
         directory,
         root,
         name,
         worker.checkout.path if worker is not None else None,
-        notes=worker.notes if worker is not None else (),
+        notes=notes,
         role_file=Path("jobs/AGENTS.md") if is_job else Path("spores/AGENTS.md"),
     )
     relay = export_relay(role, launch_env) if harness == "claude" else None
