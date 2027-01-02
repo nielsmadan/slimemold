@@ -58,7 +58,7 @@ def fleet() -> Iterator[Fleet]:
         )
         bins = f.path / "bin"
         version = subprocess.check_output(
-            [node, "--version"], env=f.env, text=True, timeout=3
+            [node, "--version"], env=f.env, text=True, timeout=30
         ).strip()
         if tuple(map(int, version.removeprefix("v").split(".")[:2])) < (22, 18):
             pytest.skip("Pi spore fixture needs Node 22.18 or newer")
