@@ -20,6 +20,7 @@ from slimemold.spores import (
     attempt_origin,
     attempt_origin_acceptance,
     attempt_origin_shutdown,
+    dispatch_records,
     job_links,
     retirement_record,
     spore_checkout,
@@ -166,7 +167,8 @@ def _standard_candidates(
     )
     placeholders = ",".join("?" for _ in STANDARD_HARNESSES)
     sql = (
-        f"SELECT c.attempt_id, f.receipt, f.report, acc.outcome, {exited_expr}, {tried_col} "  # noqa: S608
+        f"SELECT c.attempt_id, a.receipt, r.project, r.task, r.lead, r.profile, r.brief, "  # noqa: S608
+        f"f.receipt, f.report, acc.outcome, {exited_expr}, {tried_col} "
         "FROM attempt_checkouts c "
         "JOIN attempt_finishes f USING(attempt_id) "
         "JOIN attempt_shutdowns s ON s.finish_receipt = f.receipt "
@@ -180,10 +182,22 @@ def _standard_candidates(
         f"{filters}"
         "ORDER BY c.attempt_id ASC"
     )
+    directory = dispatch_records.directory_for_connection(db)
     found: list[PendingCleanup] = []
-    for attempt_id, receipt, report, accepted_outcome, exited, last_tried in db.execute(
-        sql, STANDARD_HARNESSES
-    ):
+    for (
+        attempt_id,
+        req_receipt,
+        project,
+        task_name,
+        lead,
+        profile,
+        brief,
+        receipt,
+        report,
+        accepted_outcome,
+        exited,
+        last_tried,
+    ) in db.execute(sql, STANDARD_HARNESSES):
         if _report_outcome(report) != accepted_outcome:
             continue
         if retirement_record.requested(db, attempt_id):
@@ -191,6 +205,17 @@ def _standard_candidates(
         try:
             checked_attempt = checked_id(attempt_id, "attempt ID")
             checked_receipt = checked_id(receipt, "finish receipt")
+            if directory is not None:
+                dispatch_records.verify_attempt(directory, checked_attempt, req_receipt)
+                dispatch_records.verify_request(
+                    directory,
+                    req_receipt,
+                    project=project,
+                    task=task_name,
+                    lead=lead,
+                    profile=profile,
+                    brief=brief,
+                )
         except ValueError:
             continue
         found.append(
@@ -213,8 +238,8 @@ def _origin_candidates(
     if not all(table_exists(db, table) for table in required):
         return []
     sql = (
-        f"SELECT c.attempt_id, s.receipt, e.report, s.exited_at, "  # noqa: S608
-        f"r.project, r.task, r.lead, {tried_col} "
+        f"SELECT c.attempt_id, a.receipt, s.receipt, e.report, s.exited_at, "  # noqa: S608
+        f"r.project, r.task, r.lead, r.profile, r.brief, {tried_col} "
         "FROM attempt_checkouts c "
         "JOIN attempt_origin_shutdowns s USING(attempt_id) "
         "JOIN attempt_origin_finish_exchanges e USING(attempt_id) "
@@ -229,15 +254,19 @@ def _origin_candidates(
         f"{filters}"
         "ORDER BY c.attempt_id ASC"
     )
+    directory = dispatch_records.directory_for_connection(db)
     found: list[PendingCleanup] = []
     for (
         attempt_id,
+        req_receipt,
         receipt,
         report,
         exited_at,
         project,
         task_name,
         lead,
+        profile,
+        brief,
         last_tried,
     ) in db.execute(sql):
         outcome = _report_outcome(report)
@@ -246,6 +275,17 @@ def _origin_candidates(
         try:
             checked_attempt = checked_id(attempt_id, "attempt ID")
             checked_receipt = checked_id(receipt, "finish receipt")
+            if directory is not None:
+                dispatch_records.verify_attempt(directory, checked_attempt, req_receipt)
+                dispatch_records.verify_request(
+                    directory,
+                    req_receipt,
+                    project=project,
+                    task=task_name,
+                    lead=lead,
+                    profile=profile,
+                    brief=brief,
+                )
             task = attempt_finish.Task(checked_attempt, project, task_name, lead)
             accepted = attempt_origin_acceptance.prior_acceptance(db, task)
         except ValueError:
@@ -538,6 +578,7 @@ def cleanup_closed_checkouts(  # noqa: PLR0913
             if not acquired:
                 return []
             attempt_exit.verify_pending_closes(directory, limit)
+            dispatch_records.ensure_backfilled(directory)
             with transaction(
                 directory, initialize=False, read_only=True, timeout=limit.left(5.0)
             ) as db:

@@ -138,8 +138,9 @@ def checked_folders(
     tmpdir = _direct("TMPDIR", Path(env["TMPDIR"])) if env.get("TMPDIR") else None
     tool_hint = "set the tool's own variable to that folder, or list it under write instead"
     states = _state_folders(
-        *(state / name for name in ("slimemold", "bellhop", "hooklinesinker")), data / "callboard"
+        *(state / name for name in ("bellhop", "hooklinesinker")), data / "callboard"
     )
+    own_state = state / "slimemold"
     write = tuple(_write_folder(folder) for folder in nono.write)
     tools = tuple(
         (f"{WHERE}.tools: {tool}", _direct(f"{WHERE}.tools: {tool}", folder, tool_hint))
@@ -148,7 +149,11 @@ def checked_folders(
     engines = _engines(home=account, config=config, data=data)
     browsers = _route(account / ".agent-browser")
     codex_config, codex_login = _codex_paths(file, harness)
-    kept = _places((*_kept(file, caller, config, state), *codex_config), account)
+    kept_base = _places((*_kept(file, caller, config, state), *codex_config), account)
+    kept = _places(
+        (*_kept(file, caller, config, state), ("Slime Mold's state", own_state), *codex_config),
+        account,
+    )
     programs = _places(_programs(file), account)
     searched = _places(_searched(file, caller.env.get("PATH", ""), harness), account)
     closed = (
@@ -171,6 +176,7 @@ def checked_folders(
     auth_place = ((CODEX_AUTH_DIR, auth),) if auth is not None else ()
     if reason := (
         refusal(own, (*kept, *auth_place), programs)
+        or refusal((("state folder", own_state),), (*kept_base, *auth_place), programs)
         or refusal(chosen, (*kept, *closed, *auth_place), (*programs, *searched))
     ):
         raise ValueError(reason)
@@ -181,6 +187,7 @@ def checked_folders(
     denied = tuple((source, route[-1]) for source, route in routes)
     needed = (
         *own,
+        ("Slime Mold's state", own_state),
         *chosen,
         *_needed(file, caller, harness, config),
         *codex_config,
@@ -508,6 +515,44 @@ def prepare_registry(home: Path, harness: str, *, create: bool) -> None:
         raise ValueError(f"the nono sandbox needs a folder and no link at {folder}")
 
 
+def prepare_state(clock: Path, harness: str) -> None:
+    parent = clock.parent
+    if not os.path.lexists(parent):
+        parent.mkdir(mode=PRIVATE_DIRECTORY_MODE, parents=True, exist_ok=True)
+    parent_info = parent.lstat()
+    if (
+        not stat.S_ISDIR(parent_info.st_mode)
+        or parent_info.st_uid != os.getuid()
+        or parent_info.st_mode & 0o022
+    ):
+        raise ValueError(f"the nono sandbox needs a directory and no link at {parent}")
+    dirs = (
+        clock,
+        clock / "launches",
+        clock / "spore-start-notes",
+        clock / "child-runs",
+        *((clock / "codex-start-failures",) if harness == "codex" else ()),
+    )
+    for folder in dirs:
+        if not os.path.lexists(folder):
+            folder.mkdir(mode=PRIVATE_DIRECTORY_MODE, parents=True, exist_ok=True)
+        info = folder.lstat()
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+            raise ValueError(f"the nono sandbox needs a private folder and no link at {folder}")
+    for name in ("launch.lock", "claims.lock"):
+        lock = clock / name
+        if not os.path.lexists(lock):
+            os.close(os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600))
+        info = lock.lstat()
+        if (
+            not stat.S_ISREG(info.st_mode)
+            or info.st_uid != os.getuid()
+            or info.st_nlink != 1
+            or info.st_mode & 0o077
+        ):
+            raise ValueError(f"the nono sandbox needs a private regular file at {lock}")
+
+
 def make_tool_folders(folders: Folders) -> None:
     for folder in folders.tools:
         folder.mkdir(parents=True, exist_ok=True)
@@ -525,6 +570,8 @@ def start(  # noqa: PLR0913
     session: Path,
     caller: Caller,
     codex: CodexHome | None = None,
+    clock: Path | None = None,
+    attempt: str | None = None,
 ) -> Start:
     nono, env = settings(file), worker_env(file, harness, caller.env)
     paths = worker_paths(
@@ -533,6 +580,8 @@ def start(  # noqa: PLR0913
         checkout=true_path(checkout),
         session=true_path(session),
         save_login=worker.save_login,
+        clock=true_path(clock) if clock is not None else None,
+        attempt=attempt,
     )
     if codex is not None:
         auth = folders.codex_auth

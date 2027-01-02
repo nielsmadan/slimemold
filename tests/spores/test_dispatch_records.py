@@ -1,0 +1,417 @@
+import json
+import sqlite3
+from contextlib import closing
+from pathlib import Path
+
+import pytest
+
+from fixtures.non_temp import non_temp_dir
+from slimemold.jobs import store as job_store
+from slimemold.spores import (
+    attempt_checkout_cleanup,
+    attempt_start,
+    dispatch,
+    dispatch_records,
+    spore_checkout,
+    spore_sandbox,
+    spore_start,
+)
+from slimemold.spores.dispatch import Request, begin_attempt, record_request, transaction
+
+
+def _sample_checkout(
+    attempt: str, receipt: str, root: Path, repository: str = "file:///origin"
+) -> dispatch_records.CheckoutRecord:
+    return dispatch_records.CheckoutRecord(
+        attempt=attempt,
+        receipt=receipt,
+        root=str(root),
+        repository=repository,
+        launcher_digest="d" * 64,
+        root_identity=(10, 20),
+        identity=(10, 30),
+    )
+
+
+@pytest.mark.parametrize(
+    ("field", "changed"),
+    [
+        ("project", "other"),
+        ("task", "other"),
+        ("lead", "other"),
+        ("profile", "huge"),
+        ("brief", "tampered brief"),
+        ("is_job", True),
+    ],
+)
+def test_verify_request_refuses_each_changed_field(
+    tmp_path: Path, field: str, changed: object
+) -> None:
+    request = Request("widgets", "task-a", "lead", "small", "original brief")
+    receipt = record_request(tmp_path, request)
+    actual: dict[str, object] = {
+        "project": request.project,
+        "task": request.task,
+        "lead": request.lead,
+        "profile": request.profile,
+        "brief": request.brief,
+        "is_job": False,
+    }
+    actual[field] = changed
+    with pytest.raises(ValueError, match=rf"request {receipt}: {field} differs"):
+        dispatch_records.verify_request(
+            tmp_path,
+            receipt,
+            project=str(actual["project"]),
+            task=str(actual["task"]),
+            lead=str(actual["lead"]),
+            profile=str(actual["profile"]),
+            brief=str(actual["brief"]),
+            is_job=bool(actual["is_job"]),
+        )
+
+
+def test_write_request_never_overwrites_an_existing_record(tmp_path: Path) -> None:
+    receipt = "a" * 32
+    original = dispatch_records.RequestRecord(
+        receipt, "widgets", "task-a", "lead", "small", "brief", False
+    )
+    dispatch_records.write_request(tmp_path, original)
+    dispatch_records.write_request(tmp_path, original)
+    altered = dispatch_records.RequestRecord(
+        receipt, "widgets", "task-a", "lead", "large", "brief", False
+    )
+    with pytest.raises(ValueError, match="already exists: profile differs"):
+        dispatch_records.write_request(tmp_path, altered)
+
+
+@pytest.mark.parametrize(
+    ("field", "changed"),
+    [
+        ("receipt", "b" * 32),
+        ("root", "/elsewhere"),
+        ("repository", "file:///other"),
+        ("launcher_digest", "e" * 64),
+        ("root_identity", (99, 20)),
+        ("identity", (10, 99)),
+    ],
+)
+def test_verify_checkout_refuses_each_changed_field(
+    tmp_path: Path, field: str, changed: object
+) -> None:
+    attempt, receipt = "c" * 32, "a" * 32
+    record = _sample_checkout(attempt, receipt, tmp_path)
+    dispatch_records.write_checkout(tmp_path, record)
+    values: dict[str, object] = {
+        "receipt": record.receipt,
+        "root": record.root,
+        "repository": record.repository,
+        "launcher_digest": record.launcher_digest,
+        "root_identity": record.root_identity,
+        "identity": record.identity,
+    }
+    values[field] = changed
+    with pytest.raises(ValueError, match=rf"checkout {attempt}: {field} differs"):
+        dispatch_records.verify_checkout(
+            tmp_path,
+            attempt,
+            str(values["receipt"]),
+            root=str(values["root"]),
+            repository=str(values["repository"]),
+            launcher_digest=str(values["launcher_digest"]),
+            root_identity=values["root_identity"],  # type: ignore[arg-type]
+            identity=values["identity"],  # type: ignore[arg-type]
+        )
+
+
+def test_backfill_migrates_existing_store_once_and_refuses_later_unrecorded_rows(
+    tmp_path: Path,
+) -> None:
+    receipt_old, attempt_old = "1" * 32, "2" * 32
+    receipt_new = "3" * 32
+    db_path = tmp_path / dispatch.NAME
+    with closing(sqlite3.connect(db_path)) as db, db:
+        db.execute(dispatch.SCHEMA)
+        db.execute(dispatch.ATTEMPTS_SCHEMA)
+        db.execute(spore_checkout.SCHEMA)
+        db.execute("PRAGMA user_version = 1")
+        db.execute(
+            "INSERT INTO requests VALUES (?,?,?,?,?,?)",
+            ("widgets", "old", "lead", "small", "old brief", receipt_old),
+        )
+        db.execute("INSERT INTO attempts VALUES (?,?)", (receipt_old, attempt_old))
+        db.execute(
+            "INSERT INTO attempt_checkouts VALUES (?,?,?,?,?,?,?,?,'ready')",
+            (attempt_old, str(tmp_path), "file:///origin", "d" * 64, 1, 2, 3, 4),
+        )
+    assert not (tmp_path / "requests" / ".backfilled").exists()
+    dispatch_records.ensure_backfilled(tmp_path)
+    assert (tmp_path / "requests" / ".backfilled").is_file()
+    assert (tmp_path / "requests" / f"{receipt_old}.json").is_file()
+    assert (tmp_path / "attempts" / f"{attempt_old}.json").is_file()
+    assert (tmp_path / "checkouts" / f"{attempt_old}.json").is_file()
+    with transaction(tmp_path, initialize=False, read_only=True) as db:
+        assert attempt_start.request_for(db, receipt_old).profile == "small"
+
+    # A row added after backfill (e.g. after rollback to an older build) has no record.
+    with transaction(tmp_path, initialize=False) as db:
+        db.execute(
+            "INSERT INTO requests VALUES (?,?,?,?,?,?)",
+            ("widgets", "post-rollback", "lead", "small", "brief", receipt_new),
+        )
+    dispatch_records.ensure_backfilled(tmp_path)
+    assert not (tmp_path / "requests" / f"{receipt_new}.json").exists()
+    with pytest.raises(
+        ValueError,
+        match=rf"dispatch request {receipt_new} has no immutable record; drop it and dispatch again",
+    ):
+        begin_attempt(tmp_path, receipt_new)
+
+
+def test_tampered_request_and_attempt_rows_are_refused(tmp_path: Path) -> None:
+    request = Request("widgets", "task-b", "lead", "small", "safe brief")
+    receipt = record_request(tmp_path, request)
+    attempt = begin_attempt(tmp_path, receipt).id
+    with transaction(tmp_path, initialize=False) as db:
+        db.execute("UPDATE requests SET profile='admin' WHERE receipt=?", (receipt,))
+    with pytest.raises(ValueError, match=r"profile differs"):
+        begin_attempt(tmp_path, receipt)
+    with pytest.raises(ValueError, match=r"profile differs"):
+        record_request(tmp_path, Request("widgets", "task-b", "lead", "admin", "safe brief"))
+    with transaction(tmp_path, initialize=False) as db:
+        db.execute("UPDATE requests SET profile='small' WHERE receipt=?", (receipt,))
+        db.execute("UPDATE requests SET brief='other' WHERE receipt=?", (receipt,))
+    with (
+        pytest.raises(ValueError, match=r"brief differs"),
+        transaction(tmp_path, initialize=False, read_only=True) as db,
+    ):
+        attempt_start.request_for(db, receipt)
+    other_receipt = record_request(tmp_path, Request("widgets", "task-c", "lead", "small", "other"))
+    with transaction(tmp_path, initialize=False) as db:
+        db.execute("UPDATE requests SET brief='safe brief' WHERE receipt=?", (receipt,))
+        db.execute("UPDATE attempts SET receipt=? WHERE attempt_id=?", (other_receipt, attempt))
+    with pytest.raises(ValueError, match=r"receipt differs"):
+        dispatch_records.verify_attempt(tmp_path, attempt, other_receipt)
+
+
+def test_preparing_checkout_with_changed_root_is_refused_before_removal(tmp_path: Path) -> None:
+    receipt = record_request(tmp_path, Request("widgets", "prep", "lead", "small", "brief"))
+    attempt = begin_attempt(tmp_path, receipt).id
+    with non_temp_dir("dispatch-records-") as base:
+        victim_root = base / "victim"
+        victim = victim_root / f"spore-{attempt}"
+        victim.mkdir(parents=True, mode=0o700)
+        real_root = base / "real"
+        real_root.mkdir(mode=0o700)
+        root_info = victim_root.lstat()
+        dir_info = victim.lstat()
+        with transaction(tmp_path, initialize=False) as db:
+            db.execute(spore_checkout.SCHEMA)
+            db.execute(
+                "INSERT INTO attempt_checkouts VALUES (?,?,?,?,?,?,?,?,'preparing')",
+                (
+                    attempt,
+                    str(victim_root.resolve()),
+                    "file:///origin",
+                    "d" * 64,
+                    root_info.st_dev,
+                    root_info.st_ino,
+                    dir_info.st_dev,
+                    dir_info.st_ino,
+                ),
+            )
+        with pytest.raises(ValueError, match="spore checkout settings changed"):
+            spore_checkout.prepare(
+                tmp_path, attempt, real_root, "file:///origin", "d" * 64, {"TMPDIR": str(tmp_path)}
+            )
+        assert victim.is_dir()
+
+
+def test_cleanup_refuses_tampered_checkout_record_without_removing_folder(tmp_path: Path) -> None:
+    receipt = record_request(tmp_path, Request("widgets", "clean", "lead", "small", "brief"))
+    attempt = begin_attempt(tmp_path, receipt).id
+    victim_root = tmp_path / "victim"
+    victim = victim_root / f"spore-{attempt}"
+    victim.mkdir(parents=True, mode=0o700)
+    root_info, dir_info = victim_root.lstat(), victim.lstat()
+    dispatch_records.write_checkout(
+        tmp_path,
+        dispatch_records.CheckoutRecord(
+            attempt,
+            receipt,
+            str(tmp_path / "other"),
+            "file:///origin",
+            "d" * 64,
+            (root_info.st_dev, root_info.st_ino),
+            (dir_info.st_dev, dir_info.st_ino),
+        ),
+    )
+    with transaction(tmp_path, initialize=False) as db:
+        db.execute(spore_checkout.SCHEMA)
+        db.execute(
+            "INSERT INTO attempt_checkouts VALUES (?,?,?,?,?,?,?,?,'ready')",
+            (
+                attempt,
+                str(victim_root.resolve()),
+                "file:///origin",
+                "d" * 64,
+                root_info.st_dev,
+                root_info.st_ino,
+                dir_info.st_dev,
+                dir_info.st_ino,
+            ),
+        )
+    with pytest.raises(ValueError, match=r"root differs"):
+        spore_checkout.cleanup(tmp_path, attempt, {})
+    assert victim.is_dir()
+
+
+def test_cleanup_candidates_skip_tampered_request_rows(tmp_path: Path) -> None:
+    receipt = record_request(tmp_path, Request("widgets", "cand", "lead", "small", "brief"))
+    attempt = begin_attempt(tmp_path, receipt).id
+    with transaction(tmp_path, initialize=False) as db:
+        db.execute(spore_checkout.SCHEMA)
+        db.execute("CREATE TABLE attempt_finishes (attempt_id TEXT, receipt TEXT, report TEXT)")
+        db.execute("CREATE TABLE attempt_shutdowns (finish_receipt TEXT)")
+        db.execute("CREATE TABLE attempt_acceptances (attempt_id TEXT, lead TEXT, outcome TEXT)")
+        db.execute("CREATE TABLE attempt_launches (attempt_id TEXT, harness TEXT)")
+        db.execute(
+            "INSERT INTO attempt_checkouts VALUES (?,?,?,?,?,?,?,?,'ready')",
+            (attempt, str(tmp_path), "file:///origin", "d" * 64, 1, 2, 3, 4),
+        )
+        db.execute(
+            "INSERT INTO attempt_finishes VALUES (?,?,?)",
+            (attempt, "f" * 32, json.dumps({"outcome": "merged"})),
+        )
+        db.execute("INSERT INTO attempt_shutdowns VALUES (?)", ("f" * 32,))
+        db.execute("INSERT INTO attempt_acceptances VALUES (?,?,?)", (attempt, "lead", "merged"))
+        db.execute("INSERT INTO attempt_launches VALUES (?,?)", (attempt, "pi"))
+        db.execute("UPDATE requests SET lead='other' WHERE receipt=?", (receipt,))
+        assert attempt_checkout_cleanup._pending_candidates(db) == []
+
+
+def test_backfill_marks_job_requests_with_is_job_true(tmp_path: Path) -> None:
+    receipt, attempt = "4" * 32, "5" * 32
+    with closing(sqlite3.connect(tmp_path / dispatch.NAME)) as db, db:
+        db.execute(dispatch.SCHEMA)
+        db.execute(dispatch.ATTEMPTS_SCHEMA)
+        db.execute(job_store.JOB_RUNS_SCHEMA)
+        db.execute(job_store.JOB_RUN_ATTEMPTS_SCHEMA)
+        db.execute("PRAGMA user_version = 1")
+        db.execute(
+            "INSERT INTO requests VALUES (?,?,?,?,?,?)",
+            ("widgets", "job-task", "lead", "small", "job brief", receipt),
+        )
+        db.execute("INSERT INTO attempts VALUES (?,?)", (receipt, attempt))
+        db.execute(
+            "INSERT INTO job_runs (run_id, job, source, state, limit_minutes, created_at) "
+            "VALUES ('run-1', 'nightly', 'manual', 'starting', 10, 1)"
+        )
+        db.execute(
+            "INSERT INTO job_run_attempts (attempt_id, run_id, receipt, job, try_number) "
+            "VALUES (?, 'run-1', ?, 'nightly', 1)",
+            (attempt, receipt),
+        )
+    dispatch_records.ensure_backfilled(tmp_path)
+    assert dispatch_records.read_request(tmp_path, receipt).is_job is True
+    assert spore_start._verify_launcher_attempt(tmp_path, attempt) is True
+    with transaction(tmp_path, initialize=False) as db:
+        db.execute("DELETE FROM job_run_attempts WHERE attempt_id=?", (attempt,))
+    with pytest.raises(ValueError, match=r"is_job differs"):
+        spore_start._verify_launcher_attempt(tmp_path, attempt)
+
+
+def test_prepare_worker_assigned_and_register_wrapper_refuse_tampered_records(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    state = tmp_path / "state"
+    clock = state / "slimemold" / "clock"
+    clock.mkdir(parents=True, mode=0o700)
+    launcher_path = tmp_path / "launcher.toml"
+    root = tmp_path / "checkouts"
+    root.mkdir(mode=0o700)
+    pi_home = tmp_path / "pi"
+    pi_home.mkdir(mode=0o700)
+    launcher_path.write_text(
+        f"""
+[injector]
+command = ["/bin/echo"]
+[pi]
+home = {json.dumps(str(pi_home))}
+[spore_sandbox]
+root = {json.dumps(str(root))}
+[spore_sandbox.profiles]
+small = ["/bin/echo", "{{workdir}}"]
+[spore_sandbox.repositories]
+widgets = "file:///origin"
+"""
+    )
+    resolved_path, file = spore_sandbox.config_file(launcher_path, tmp_path)
+    assert file is not None
+    request = Request("widgets", "task-s", "lead", "small", "safe brief")
+    receipt = record_request(clock, request)
+    attempt = begin_attempt(clock, receipt).id
+    checkout_dir = root / f"spore-{attempt}"
+    checkout_dir.mkdir(mode=0o700)
+    root_info, dir_info = root.lstat(), checkout_dir.lstat()
+    dispatch_records.write_checkout(
+        clock,
+        dispatch_records.CheckoutRecord(
+            attempt,
+            receipt,
+            str(root.resolve()),
+            "file:///origin",
+            file.digest,
+            (root_info.st_dev, root_info.st_ino),
+            (dir_info.st_dev, dir_info.st_ino),
+        ),
+    )
+    with transaction(clock, initialize=False) as db:
+        db.execute(spore_checkout.SCHEMA)
+        db.execute(
+            "INSERT INTO attempt_checkouts VALUES (?,?,?,?,?,?,?,?,'ready')",
+            (
+                attempt,
+                str(root.resolve()),
+                "file:///origin",
+                file.digest,
+                root_info.st_dev,
+                root_info.st_ino,
+                dir_info.st_dev,
+                dir_info.st_ino,
+            ),
+        )
+    role = clock / "spores" / "rev" / f"spore-{attempt}.md"
+    role.parent.mkdir(parents=True, mode=0o700)
+    role.write_text("role\n")
+    monkeypatch.chdir(checkout_dir.resolve())
+    assert spore_sandbox._assigned(file, state, ("pi", "-p", str(role)), attempt) == (
+        "small",
+        checkout_dir.resolve(),
+    )
+
+    with transaction(clock, initialize=False) as db:
+        db.execute("UPDATE requests SET profile='admin' WHERE receipt=?", (receipt,))
+    with pytest.raises(ValueError, match=r"profile differs"):
+        spore_sandbox.prepare_worker(
+            clock,
+            resolved_path,
+            file,
+            request,
+            attempt,
+            {"HOME": str(tmp_path)},
+            None,
+            harness="pi",
+        )
+    with pytest.raises(ValueError, match=r"profile differs"):
+        spore_sandbox._assigned(file, state, ("pi", "-p", str(role)), attempt)
+
+    with transaction(clock, initialize=False) as db:
+        db.execute("UPDATE requests SET profile='small' WHERE receipt=?", (receipt,))
+        db.execute(
+            "UPDATE attempt_checkouts SET repository='file:///other' WHERE attempt_id=?", (attempt,)
+        )
+    with pytest.raises(ValueError, match=r"repository differs"):
+        spore_sandbox._assigned(file, state, ("pi", "-p", str(role)), attempt)
+    with pytest.raises(ValueError, match=r"repository differs"):
+        spore_sandbox.register_wrapper(clock, attempt, "pi")

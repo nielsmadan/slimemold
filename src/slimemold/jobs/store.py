@@ -13,7 +13,7 @@ from slimemold.runtime.launch_records import PROCESS_LIST_PREFIX
 from slimemold.runtime.layout import valid_name
 from slimemold.runtime.leftover_sessions import Generation
 from slimemold.runtime.self_exit import Process
-from slimemold.spores import attempt_members, dispatch, job_links
+from slimemold.spores import attempt_members, dispatch, dispatch_records, job_links
 from slimemold.spores.dispatch import Choice, check_brief_size, checked_id, table_exists
 from slimemold.spores.job_links import JobLink
 
@@ -903,6 +903,15 @@ def insert_job_attempt(  # noqa: PLR0913
         ") VALUES (?,?,?,?,?,?,?)",
         (attempt_id, run_id, receipt, job, try_number, last_result_path, input_path),
     )
+    directory = dispatch_records.directory_for_connection(db)
+    if directory is not None:
+        dispatch_records.write_request(
+            directory,
+            dispatch_records.RequestRecord(
+                receipt, project, task, lead, selected.profile, brief, True
+            ),
+        )
+        dispatch_records.write_attempt(directory, attempt_id, receipt)
     return CreatedAttempt(
         run_id=run_id,
         receipt=receipt,
@@ -935,8 +944,9 @@ def create_job_attempt(  # noqa: PLR0913
     input_path: str | None = None,
     now: int | None = None,
 ) -> CreatedAttempt:
+    dispatch_records.ensure_backfilled(directory)
     with job_transaction(directory, initialize=True) as db:
-        return insert_job_attempt(
+        created = insert_job_attempt(
             db,
             run_id=run_id,
             job=job,
@@ -950,6 +960,8 @@ def create_job_attempt(  # noqa: PLR0913
             input_path=input_path,
             now=now,
         )
+        dispatch_records.mark_backfilled(directory)
+        return created
 
 
 def attempts_for_run(db: sqlite3.Connection, run_id: str) -> list[JobLink]:

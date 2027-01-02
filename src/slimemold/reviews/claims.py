@@ -56,7 +56,7 @@ def claimed(settings: Settings, claims: Claims, slug: str, number: int, agent: s
 
 def save(path: Path, claims: Claims) -> None:
     text = {slug: {str(n): held[n] for n in sorted(held)} for slug, held in claims.items()}
-    replace_file(path, json.dumps(text, sort_keys=True) + "\n")
+    replace_file(path, json.dumps(text, sort_keys=True) + "\n", prefix=".claims-")
 
 
 @contextmanager

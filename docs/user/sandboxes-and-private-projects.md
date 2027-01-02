@@ -367,6 +367,18 @@ from the dispatcher even if named in `pass`. Missing tool folders are created at
 
 ### Path and symlink guards
 
+- Within `$XDG_STATE_HOME/slimemold`, only the shared files under `clock/` (`dispatch.sqlite3`
+  with its side files, `launch.lock`, `claims.json`, `claims.lock`, and temporary claim files) and
+  the spore's own attempt-named files in `clock/launches/`, `clock/spore-start-notes/`,
+  `clock/child-runs/`, and (for Codex) `clock/codex-start-failures/` are writable. The rest of
+  `$XDG_STATE_HOME/slimemold` — including `clock/spores/`, `clock/requests/`, `clock/attempts/`,
+  `clock/checkouts/`, `clock/spore-diagnostics/`, and `clock/attempt-checkout-locks/` — stays
+  read-only, and those folders cannot be renamed or replaced.
+- At dispatch and checkout completion, Slime Mold writes immutable records under `clock/requests/`,
+  `clock/attempts/`, and `clock/checkouts/` outside the sandbox (never overwritten). Every start,
+  retry, and checkout cleanup — sandboxed or not, including custom sandbox commands — checks
+  `dispatch.sqlite3` against those records and refuses any difference (naming the differing field)
+  or any missing record (asking to drop and re-dispatch it).
 - `write`, `tools`, `TMPDIR` and Bellhop's runtime folder are refused if a non-system symlink leads
   to them, or if they contain or lie inside the checkout root, agent program homes, Slime
   Mold/Bellhop/nono settings or state, agent definitions, wrapper folder, or Slime Mold's
@@ -391,9 +403,11 @@ from the dispatcher even if named in `pass`. Missing tool folders are created at
 
 ### Known limits
 
-- **Shared Slime Mold state:** spores share `dispatch.sqlite3` and state folders. This sandbox
-  holds back mistakes and ordinary misbehaviour, not an attacker trying to take over the
-  installation.
+- **Shared Slime Mold state:** `dispatch.sqlite3` stays readable and writable for spores, and
+  spores share `claims.json` and `claims.lock`. A spore can read rows from the database or damage
+  them so that another task does not start or is reported wrongly; a task starts as it was asked
+  for, or not at all. This sandbox holds back mistakes and ordinary misbehaviour, not an attacker
+  trying to take over the installation.
 - **Shared temporary and `tools` caches:** spores share `/tmp` and `tools` folders with each other
   and with your sessions outside. Code changed in `~/.npm`, pnpm's `package-manager-store` or mise
   trusted configs can affect outside sessions. Name only the tools your spores need.

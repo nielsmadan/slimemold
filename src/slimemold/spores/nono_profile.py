@@ -28,6 +28,25 @@ TMUX_FOLDER = r"^/private/tmp/tmux-[0-9]+"
 BELLHOP_FOLDER = r"^/private/tmp/bellhop-[0-9]+"
 # <pid>.json and <pid>.<hash>.key, which appears as <pid>.<hash>.key.tmp.<hex> first.
 REGISTERED = r"[0-9]+\.([^/]*\.)?(json|key)(\.tmp\.[0-9a-f]+)?$"
+STATE_DIRS = ("launches", "spore-start-notes", "child-runs")
+READONLY_STATE_DIRS = (
+    "requests",
+    "attempts",
+    "checkouts",
+    "spores",
+    "spore-diagnostics",
+    "attempt-checkout-locks",
+)
+STATE_FILES = (
+    "dispatch.sqlite3",
+    "dispatch.sqlite3-journal",
+    "dispatch.sqlite3-wal",
+    "dispatch.sqlite3-shm",
+    "launch.lock",
+    "claims.json",
+    "claims.lock",
+)
+KEPT_STATE_FILES = ("dispatch.sqlite3", "launch.lock", "claims.lock")
 _EXPANDED = frozenset('$*?"\\')
 
 
@@ -90,6 +109,9 @@ class WorkerPaths:
     locks: tuple[Path, ...] = ()
     login: Path | None = None
     registry: Path | None = None
+    clock: Path | None = None
+    attempt: str | None = None
+    harness: str | None = None
     private_home: Path | None = None
     archived_sessions: Path | None = None
     fixed: tuple[Path, ...] = ()
@@ -103,8 +125,15 @@ class WorkerPaths:
         )
 
 
-def worker_paths(
-    harness: str, home: Path, *, checkout: Path, session: Path, save_login: bool
+def worker_paths(  # noqa: PLR0913
+    harness: str,
+    home: Path,
+    *,
+    checkout: Path,
+    session: Path,
+    save_login: bool,
+    clock: Path | None = None,
+    attempt: str | None = None,
 ) -> WorkerPaths:
     needs = HARNESSES[harness]
     return WorkerPaths(
@@ -113,6 +142,54 @@ def worker_paths(
         locks=tuple(home / name for name in needs.locks),
         login=home / needs.login if save_login and needs.login else None,
         registry=home / needs.registry if needs.registry else None,
+        clock=clock,
+        attempt=attempt,
+        harness=harness,
+    )
+
+
+def attempt_state_rules(clock: Path, attempt: str, harness: str) -> tuple[str, ...]:
+    if re.fullmatch(r"[0-9a-f]{32}", attempt) is None:
+        raise ValueError("invalid dispatch attempt ID for nono profile")
+    base = re.escape(_plain(clock))
+    shared = tuple(clock / name for name in STATE_FILES)
+    kept = tuple(clock / name for name in KEPT_STATE_FILES)
+    launch_id = r"[0-9a-f]+"
+    patterns = [
+        rf"^{base}/\.claims-[a-z0-9_]+$",
+        rf"^{base}/launches/spore-{attempt}\.{launch_id}\.[a-z-]+\.[0-9a-f]+\.json$",
+        rf"^{base}/launches/\.spore-{attempt}\.[a-z0-9_]+$",
+        rf"^{base}/spore-start-notes/{attempt}\.txt$",
+        rf"^{base}/spore-start-notes/\.{attempt}\.note-[0-9a-f]+$",
+        rf"^{base}/child-runs/spore-{attempt}\.{launch_id}\.jsonl$",
+    ]
+    if harness == "codex":
+        patterns.extend(
+            (
+                rf"^{base}/codex-start-failures/{attempt}\.json$",
+                rf"^{base}/codex-start-failures/\.{attempt}-[a-z0-9_]+$",
+            )
+        )
+    return (
+        f"(allow file-write* {_literals(shared)})",
+        *(
+            f'(allow file-write* (require-all (vnode-type REGULAR-FILE) (regex #"{pattern}")))'
+            for pattern in patterns
+        ),
+        f"(deny file-write-unlink {_literals(kept)})",
+        f"(deny file-write-create (require-all (vnode-type SYMLINK) {_literals(shared)}))",
+    )
+
+
+def _state_fixed_paths(clock: Path | None, harness: str | None) -> tuple[Path, ...]:
+    if clock is None:
+        return ()
+    codex = (clock / "codex-start-failures",) if harness == "codex" else ()
+    return (
+        clock.parent,
+        clock,
+        *(clock / name for name in (*STATE_DIRS, *READONLY_STATE_DIRS)),
+        *codex,
     )
 
 
@@ -172,6 +249,7 @@ def profile(folders: Folders, worker: WorkerPaths) -> dict[str, object]:
             *_programs(),
             *(_browser() if folders.browser else ()),
             *_harness_files(worker),
+            *_state_files(worker),
             *_links(folders, worker),
             *_sockets(folders.runtime, folders.browsers),
             *_container_keys(folders.unreadable),
@@ -213,6 +291,12 @@ def _harness_files(worker: WorkerPaths) -> Iterable[str]:
         yield f'(deny file-write-unlink (regex #"^{folder}/[^/]*\\.(json|key)$"))'
 
 
+def _state_files(worker: WorkerPaths) -> Iterable[str]:
+    if worker.clock is None or worker.attempt is None or worker.harness is None:
+        return ()
+    return attempt_state_rules(worker.clock, worker.attempt, worker.harness)
+
+
 # So that each start opens the folders that the launcher file names.
 def _links(folders: Folders, worker: WorkerPaths) -> Iterable[str]:
     fixed = (
@@ -225,6 +309,7 @@ def _links(folders: Folders, worker: WorkerPaths) -> Iterable[str]:
         worker.checkout,
         *worker.writable,
         *worker.fixed,
+        *_state_fixed_paths(worker.clock, worker.harness),
     )
     kept = dict.fromkeys(place for path in fixed for place in (path, *path.parents[:-1]))
     login = (worker.login,) if worker.login else ()

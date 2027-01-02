@@ -26,7 +26,13 @@ from slimemold.runtime.launch_records import clock_directory
 from slimemold.runtime.leftover_sessions import Generation
 from slimemold.runtime.self_exit import processes
 from slimemold.runtime.session_dirs import claude_project_folder, pi_project_folder
-from slimemold.spores import attempt_origin, nono_sandbox, spore_checkout, spore_diagnostics
+from slimemold.spores import (
+    attempt_origin,
+    dispatch_records,
+    nono_sandbox,
+    spore_checkout,
+    spore_diagnostics,
+)
 from slimemold.spores.attempt_readiness import saved_exchange
 from slimemold.spores.codex_worker_home import prepare_codex_home, verified_codex_home
 from slimemold.spores.dispatch import NAME, Request, checked_id, table_exists, transaction
@@ -238,6 +244,34 @@ def prepare_worker(  # noqa: PLR0913, PLR0917
 ) -> Worker | None:
     sandbox = file.spore_sandbox if file is not None else None
     repository = repository_for(sandbox, request.project, request.profile)
+    if (directory / NAME).exists():
+        dispatch_records.ensure_backfilled(directory)
+        with transaction(directory, initialize=False, read_only=True) as db:
+            attempt_row = db.execute(
+                "SELECT a.receipt, r.project, r.task, r.lead, r.profile, r.brief "
+                "FROM attempts a JOIN requests r USING(receipt) WHERE a.attempt_id=?",
+                (attempt,),
+            ).fetchone()
+            if attempt_row is not None:
+                receipt, proj, task, lead, prof, brief = attempt_row
+                is_job = (
+                    table_exists(db, "job_run_attempts")
+                    and db.execute(
+                        "SELECT 1 FROM job_run_attempts WHERE attempt_id=?", (attempt,)
+                    ).fetchone()
+                    is not None
+                )
+                dispatch_records.verify_attempt(directory, attempt, receipt)
+                dispatch_records.verify_request(
+                    directory,
+                    receipt,
+                    project=proj,
+                    task=task,
+                    lead=lead,
+                    profile=prof,
+                    brief=brief,
+                    is_job=is_job,
+                )
     if file is None or sandbox is None or repository is None:
         if (directory / NAME).exists():
             with transaction(directory, initialize=False, read_only=True) as db:
@@ -369,8 +403,10 @@ def _launch(  # noqa: PLR0913
         session = (
             codex.sessions if codex else prepare_session_dir(home, harness, checkout, create=create)
         )
+        clock = clock_directory(state)
         if create:
             nono_sandbox.prepare_registry(home, harness, create=True)
+            nono_sandbox.prepare_state(clock, harness)
             nono_sandbox.make_tool_folders(nono.folders)
         start = nono_sandbox.start(
             file,
@@ -382,6 +418,8 @@ def _launch(  # noqa: PLR0913
             session=session,
             caller=caller,
             codex=codex,
+            clock=clock,
+            attempt=attempt,
         )
         return (
             start,
@@ -401,6 +439,7 @@ def _assigned(
 ) -> tuple[str, Path]:
     checked_id(attempt, "sandbox attempt ID")
     directory = clock_directory(state)
+    dispatch_records.ensure_backfilled(directory)
     match args:
         case (_, _, prompt, *_):
             role = Path(prompt)
@@ -411,20 +450,47 @@ def _assigned(
     with transaction(directory, initialize=False, read_only=True) as db:
         checkout = spore_checkout.recorded(db, attempt)
         row = db.execute(
-            "SELECT profile FROM requests JOIN attempts USING(receipt) WHERE attempt_id=?",
+            "SELECT a.receipt, r.project, r.task, r.lead, r.profile, r.brief "
+            "FROM requests r JOIN attempts a USING(receipt) WHERE a.attempt_id=?",
             (attempt,),
         ).fetchone()
-    if (
-        file.spore_sandbox is None
-        or checkout is None
-        or row is None
-        or checkout.launcher_digest != file.digest
-    ):
+        is_job = (
+            table_exists(db, "job_run_attempts")
+            and db.execute(
+                "SELECT 1 FROM job_run_attempts WHERE attempt_id=?", (attempt,)
+            ).fetchone()
+            is not None
+        )
+    if file.spore_sandbox is None or checkout is None or row is None:
         raise ValueError("the sandbox launch no longer matches the recorded checkout")
-    if row[0] not in file.spore_sandbox.profiles or Path.cwd() != checkout.path:
+    receipt, project, task, lead, profile, brief = row
+    dispatch_records.verify_attempt(directory, attempt, receipt)
+    req_record = dispatch_records.verify_request(
+        directory,
+        receipt,
+        project=project,
+        task=task,
+        lead=lead,
+        profile=profile,
+        brief=brief,
+        is_job=is_job,
+    )
+    checkout_record = dispatch_records.verify_checkout(
+        directory,
+        attempt,
+        receipt,
+        root=str(checkout.path.parent),
+        repository=checkout.repository,
+        launcher_digest=checkout.launcher_digest,
+        root_identity=checkout.root_identity,
+        identity=checkout.identity,
+    )
+    if checkout_record.launcher_digest != file.digest:
+        raise ValueError("the sandbox launch no longer matches the recorded checkout")
+    if req_record.profile not in file.spore_sandbox.profiles or Path.cwd() != checkout.path:
         raise ValueError("the sandbox launch is outside its assigned checkout or profile")
     spore_checkout.verify(checkout)
-    return row[0], checkout.path
+    return req_record.profile, checkout.path
 
 
 def _harness_home(file: LauncherFile, harness: str) -> Path:
@@ -456,14 +522,30 @@ def register_wrapper(directory: Path, attempt: str, role: str) -> None:
         raise ValueError("could not observe the sandbox launcher's process")
     with transaction(directory, initialize=False) as db:
         checkout = spore_checkout.recorded(db, attempt)
+        attempt_row = db.execute(
+            "SELECT receipt FROM attempts WHERE attempt_id=?", (attempt,)
+        ).fetchone()
         ordinary, origin = saved_exchange(db, attempt), attempt_origin.stored(db, attempt)
         if (
             checkout is None
+            or attempt_row is None
             or checkout.state != "ready"
             or (ordinary is not None and ordinary.failure is not None)
             or (origin is not None and origin.failure is not None)
         ):
             raise ValueError("the checkout can no longer start a sandbox wrapper")
+        receipt = checked_id(attempt_row[0], "receipt")
+        dispatch_records.verify_attempt(directory, attempt, receipt)
+        dispatch_records.verify_checkout(
+            directory,
+            attempt,
+            receipt,
+            root=str(checkout.path.parent),
+            repository=checkout.repository,
+            launcher_digest=checkout.launcher_digest,
+            root_identity=checkout.root_identity,
+            identity=checkout.identity,
+        )
         db.execute(SCHEMA)
         db.execute(
             "INSERT INTO attempt_sandbox_wrappers VALUES (?,?,?,?)",

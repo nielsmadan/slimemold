@@ -210,7 +210,9 @@ def _replay(
             "`slimemold spore list`, and only if its spore has exited, dispatch under a new task key"
         )
     if choice is None or isinstance(request, Request):
+        _verify_replay_record(db, receipt, request.project, request.task, lead, profile, brief)
         return {"receipt": receipt}
+    _verify_replay_record(db, receipt, request.project, request.task, lead, profile, brief)
     level, subscription, priority, reason = choice
     return {
         "receipt": receipt,
@@ -220,6 +222,24 @@ def _replay(
         "priority": priority,
         "reason": reason,
     }
+
+
+def _verify_replay_record(  # noqa: PLR0913, PLR0917
+    db: sqlite3.Connection,
+    receipt: str,
+    project: str,
+    task: str,
+    lead: str,
+    profile: str,
+    brief: str,
+) -> None:
+    from slimemold.spores import dispatch_records  # noqa: PLC0415
+
+    directory = dispatch_records.directory_for_connection(db)
+    if directory is not None:
+        dispatch_records.verify_request(
+            directory, receipt, project=project, task=task, lead=lead, profile=profile, brief=brief
+        )
 
 
 def _select(
@@ -262,6 +282,9 @@ def record_dispatch(
         _optional_text(engine.effort),
     )
 
+    from slimemold.spores import dispatch_records  # noqa: PLC0415
+
+    dispatch_records.ensure_backfilled(directory)
     initial = None
     if not (directory / NAME).exists(follow_symlinks=False):
         if require_level:
@@ -279,13 +302,16 @@ def record_dispatch(
     with transaction(directory, initialize=not require_level, read_only=require_level) as db:
         existing = _replay(db, request, require_level=require_level)
         if existing is None:
-            return _insert(db, request, initial, require_level, dispatched_at, recorded_caller)
+            return _insert(
+                directory, db, request, initial, require_level, dispatched_at, recorded_caller
+            )
     if isinstance(request, LevelRequest) and request.check_replay is not None:
         request.check_replay(existing["profile"])
     return existing
 
 
 def _insert(  # noqa: PLR0913, PLR0917
+    directory: Path,
     db: sqlite3.Connection,
     request: Request | LevelRequest,
     initial: Choice | None,
@@ -293,6 +319,8 @@ def _insert(  # noqa: PLR0913, PLR0917
     dispatched_at: int,
     recorded_caller: tuple[str | None, str | None, str | None],
 ) -> dict[str, str]:
+    from slimemold.spores import dispatch_records  # noqa: PLC0415
+
     if require_level:
         raise ValueError(USE_LEVEL)
     choice = _select(db, request, initial) if isinstance(request, LevelRequest) else {}
@@ -320,6 +348,19 @@ def _insert(  # noqa: PLR0913, PLR0917
         "VALUES (?,?,?,?,?)",
         (receipt, dispatched_at, *recorded_caller),
     )
+    dispatch_records.write_request(
+        directory,
+        dispatch_records.RequestRecord(
+            receipt,
+            request.project,
+            request.task,
+            request.lead,
+            profile,
+            request.brief,
+            False,
+        ),
+    )
+    dispatch_records.mark_backfilled(directory)
     return {"receipt": receipt, **choice}
 
 
@@ -342,17 +383,36 @@ CREATE TABLE IF NOT EXISTS attempts (
 
 
 def begin_attempt(directory: Path, receipt: str, *, lead: str | None = None) -> Attempt:
+    from slimemold.spores import dispatch_records  # noqa: PLC0415
+
     checked_id(receipt, "receipt")
+    dispatch_records.ensure_backfilled(directory)
     with transaction(directory, initialize=False) as db:
-        owner = db.execute("SELECT lead FROM requests WHERE receipt = ?", (receipt,)).fetchone()
+        owner = db.execute(
+            "SELECT project, task, lead, profile, brief FROM requests WHERE receipt = ?",
+            (receipt,),
+        ).fetchone()
         if owner is None:
             raise ValueError("unknown dispatch receipt")
-        if lead is not None and lead != owner[0]:
+        project, task, req_lead, profile, brief = owner
+        dispatch_records.verify_request(
+            directory,
+            receipt,
+            project=project,
+            task=task,
+            lead=req_lead,
+            profile=profile,
+            brief=brief,
+        )
+        if lead is not None and lead != req_lead:
             raise ValueError("only the dispatching lead can start this receipt")
         db.execute(ATTEMPTS_SCHEMA)
         row = db.execute("SELECT attempt_id FROM attempts WHERE receipt = ?", (receipt,)).fetchone()
         if row is not None:
-            return Attempt(checked_id(row[0], "attempt ID"), created=False)
+            attempt_id = checked_id(row[0], "attempt ID")
+            dispatch_records.verify_attempt(directory, attempt_id, receipt)
+            return Attempt(attempt_id, created=False)
         attempt_id = uuid.uuid4().hex
         db.execute("INSERT INTO attempts(receipt, attempt_id) VALUES (?, ?)", (receipt, attempt_id))
+        dispatch_records.write_attempt(directory, attempt_id, receipt)
         return Attempt(attempt_id, created=True)

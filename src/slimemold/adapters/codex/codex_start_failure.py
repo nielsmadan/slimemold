@@ -86,7 +86,7 @@ def write_failure(env: dict[str, str], version: str) -> None:
     temporary = None
     try:
         with tempfile.NamedTemporaryFile(
-            mode="w", encoding="utf-8", dir=path, delete=False
+            mode="w", encoding="utf-8", prefix=f".{attempt}-", dir=path, delete=False
         ) as file:
             temporary = Path(file.name)
             json.dump(record, file)

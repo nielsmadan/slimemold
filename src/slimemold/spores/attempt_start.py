@@ -24,6 +24,7 @@ from slimemold.spores import (
     attempt_origin,
     attempt_retain,
     attempt_start_notice,
+    dispatch_records,
     failed_start,
     job_links,
     retirement_record,
@@ -676,11 +677,27 @@ def record_refusal(
                 )
 
 
-def request_for(db: sqlite3.Connection, receipt: str) -> Request:
+def request_for(db: sqlite3.Connection, receipt: str, *, is_job: bool | None = None) -> Request:
     row = db.execute(
         "SELECT project,task,lead,profile,brief FROM requests WHERE receipt=?", (receipt,)
     ).fetchone()
-    return Request(*row)
+    if row is None:
+        raise ValueError("unknown dispatch receipt")
+    project, task, lead, profile, brief = row
+    directory = dispatch_records.directory_for_connection(db)
+    if directory is not None:
+        dispatch_records.ensure_backfilled(directory)
+        dispatch_records.verify_request(
+            directory,
+            receipt,
+            project=project,
+            task=task,
+            lead=lead,
+            profile=profile,
+            brief=brief,
+            is_job=is_job,
+        )
+    return Request(project, task, lead, profile, brief)
 
 
 def _record_sandbox_failure(  # noqa: PLR0913
@@ -804,6 +821,32 @@ def prepare_origin(  # noqa: PLR0913
     return PreparedOrigin(start, (*args, "--", message), launcher.observe_origin)
 
 
+def _verify_attempt_records(
+    db: sqlite3.Connection,
+    directory: Path,
+    attempt_id: str,
+    receipt: str,
+    *,
+    is_job: bool,
+) -> Request:
+    dispatch_records.verify_attempt(directory, attempt_id, receipt)
+    request = request_for(db, receipt, is_job=is_job)
+    if (saved_checkout := spore_checkout.recorded(db, attempt_id)) is not None and (
+        saved_checkout.state != "preparing"
+    ):
+        dispatch_records.verify_checkout(
+            directory,
+            attempt_id,
+            receipt,
+            root=str(saved_checkout.path.parent),
+            repository=saved_checkout.repository,
+            launcher_digest=saved_checkout.launcher_digest,
+            root_identity=saved_checkout.root_identity,
+            identity=saved_checkout.identity,
+        )
+    return request
+
+
 @overload
 def _try_start(
     directory: Path,
@@ -833,9 +876,13 @@ def _try_start(
 ) -> StartResult | PreparedOrigin | Request:
     launch: tuple[FleetLauncher, LaunchPlan] | None = None
     roots: dict[Kind, Generation] = {}
+    dispatch_records.ensure_backfilled(directory)
     with transaction(directory, initialize=False) as db:
         require_attempt(db, attempt_id)
         job_link = job_links.link_for_attempt(db, attempt_id)
+        request_checked = _verify_attempt_records(
+            db, directory, attempt_id, receipt, is_job=job_link is not None
+        )
         existing = stored(db, attempt_id) if has_ownership_tables(db) else None
         if attempt_origin.stored(db, attempt_id) is not None or (
             launcher is not None and launcher.observe_origin is not None
@@ -871,7 +918,7 @@ def _try_start(
         if isinstance(saved_deadline, StartResult):
             return saved_deadline
         if row is None:
-            request = request_for(db, receipt)
+            request = request_checked
             if launcher is None:
                 # Bind the deadline and start marker together after preparation.
                 db.rollback()

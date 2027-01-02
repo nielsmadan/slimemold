@@ -1559,11 +1559,11 @@ def test_wake_waiting_on_switch_off_lock_rechecks_entry_and_defers(
         with real_lock(state_dir, agent, wait=wait):
             yield
 
-    def paused_replace(path: Path, text: str, **kw: bool) -> None:
+    def paused_replace(path: Path, text: str, *, durable: bool = False) -> None:
         if path.resolve() == bh_cfg.resolve():
             paused_before_write.set()
             assert release_write.wait(timeout=5.0)
-        real_replace_file(path, text, **kw)
+        real_replace_file(path, text, durable=durable)
 
     monkeypatch.setattr(cmd, "_resolve_paths", lambda _arg: (cfg_path, paths, False))
     monkeypatch.setattr(

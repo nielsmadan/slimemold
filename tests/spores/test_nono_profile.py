@@ -6,8 +6,11 @@ from typing import Any
 import pytest
 
 from slimemold.spores.nono_profile import (
+    READONLY_STATE_DIRS,
+    STATE_DIRS,
     Folders,
     WorkerPaths,
+    attempt_state_rules,
     conflict,
     profile,
     refusal,
@@ -275,3 +278,58 @@ def test_a_refusal_names_the_setting_the_folder_and_the_reason() -> None:
     assert refusal(folders, [("the root", Path("/work/root"))], []) == (
         "write: a spore must not write to /work: it contains the root (/work/root)"
     )
+
+
+@pytest.mark.parametrize("harness", ["pi", "claude", "codex"])
+def test_attempt_state_rules_scope_writes_to_the_attempt(harness: str) -> None:
+    clock = Path("/account/.local/state/slimemold/clock")
+    own, other = "a" * 32, "b" * 32
+    worker = worker_paths(
+        harness,
+        Path("/account/home"),
+        checkout=Path("/work/spore-1"),
+        session=Path("/account/home/sessions/one"),
+        save_login=False,
+        clock=clock,
+        attempt=own,
+    )
+    document = built(worker=worker)
+    allow_rules = list(rules(document, "allow file-write*"))
+    joined = " ".join(allow_rules)
+    patterns = re.findall(r'#"([^"]+)"', joined)
+    assert any(
+        re.search(p, f"{clock}/launches/spore-{own}.{'1' * 8}.{harness}.{'2' * 32}.json")
+        for p in patterns
+    )
+    assert any(re.search(p, f"{clock}/launches/.spore-{own}.ab12_cd") for p in patterns)
+    assert any(re.search(p, f"{clock}/spore-start-notes/{own}.txt") for p in patterns)
+    assert any(re.search(p, f"{clock}/spore-start-notes/.{own}.note-{'3' * 32}") for p in patterns)
+    assert any(re.search(p, f"{clock}/child-runs/spore-{own}.{'1' * 8}.jsonl") for p in patterns)
+    assert any(re.search(p, f"{clock}/.claims-ab12_cd") for p in patterns)
+    assert any(re.search(p, f"{clock}/codex-start-failures/{own}.json") for p in patterns) == (
+        harness == "codex"
+    )
+    for forbidden in (
+        f"{clock}/launches/spore-{other}.{'1' * 8}.{harness}.{'2' * 32}.json",
+        f"{clock}/spore-start-notes/{other}.txt",
+        f"{clock}/child-runs/spore-{other}.{'1' * 8}.jsonl",
+        f"{clock}/codex-start-failures/{other}.json",
+        f"{clock}/requests/{'1' * 32}.json",
+        f"{clock}/attempts/{own}.json",
+        f"{clock}/checkouts/{own}.json",
+        f"{clock}/spores/rev/spore-{own}.md",
+        f"{clock}/attempt-origins/{own}.json",
+    ):
+        assert not any(re.search(p, forbidden) for p in patterns), forbidden
+    fixed = named(document, "deny file-write-unlink")
+    for folder in (*STATE_DIRS, *READONLY_STATE_DIRS):
+        assert str(clock / folder) in fixed
+    assert str(clock) in fixed and str(clock.parent) in fixed
+    assert str(clock / "dispatch.sqlite3") in fixed
+    assert str(clock / "launch.lock") in fixed
+    assert str(clock / "claims.lock") in fixed
+
+
+def test_attempt_state_rules_refuses_an_invalid_attempt() -> None:
+    with pytest.raises(ValueError, match="invalid dispatch attempt ID"):
+        attempt_state_rules(Path("/clock"), "not-hex", "pi")

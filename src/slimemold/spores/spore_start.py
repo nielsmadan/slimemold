@@ -34,7 +34,13 @@ from slimemold.runtime.layout import (
     with_approval,
 )
 from slimemold.scheduler.clock_io import JSON, child_environment
-from slimemold.spores import failed_start, job_links, spore_policy, spore_sandbox
+from slimemold.spores import (
+    dispatch_records,
+    failed_start,
+    job_links,
+    spore_policy,
+    spore_sandbox,
+)
 from slimemold.spores.attempt_origin import require_private_directory
 from slimemold.spores.attempt_readiness import rejected_push, retain_refusal
 from slimemold.spores.attempt_start import FleetLauncher
@@ -337,6 +343,33 @@ def require_worker_home(settings: Settings, file: LauncherFile | None, harness: 
         raise ValueError(f"expected a configured {harness.capitalize()} home")
 
 
+def _verify_launcher_attempt(directory: Path, attempt: str) -> bool:
+    if not (directory / NAME).exists(follow_symlinks=False):
+        return False
+    dispatch_records.ensure_backfilled(directory)
+    with transaction(directory, initialize=False, read_only=True) as db:
+        is_job = job_links.link_for_attempt(db, attempt) is not None
+        row = db.execute(
+            "SELECT a.receipt, r.project, r.task, r.lead, r.profile, r.brief "
+            "FROM attempts a JOIN requests r USING(receipt) WHERE a.attempt_id=?",
+            (attempt,),
+        ).fetchone()
+    if row is not None:
+        receipt, project, task, lead, req_profile, brief = row
+        dispatch_records.verify_attempt(directory, attempt, receipt)
+        dispatch_records.verify_request(
+            directory,
+            receipt,
+            project=project,
+            task=task,
+            lead=lead,
+            profile=req_profile,
+            brief=brief,
+            is_job=is_job,
+        )
+    return is_job
+
+
 def launcher_for(  # noqa: PLR0913
     directory: Path,
     env: Mapping[str, str],
@@ -364,10 +397,7 @@ def launcher_for(  # noqa: PLR0913
     if bellhop_config.resolve() != settings.bellhop_config.resolve():
         raise ValueError("bellhop_config does not match the current bellhop instance")
     root = settings.agents_dir
-    is_job = False
-    if (directory / NAME).exists(follow_symlinks=False):
-        with transaction(directory, initialize=False, read_only=True) as db:
-            is_job = job_links.link_for_attempt(db, attempt) is not None
+    is_job = _verify_launcher_attempt(directory, attempt)
     out = provider_record.load(resolved_config_dir).active(time.time())
     path, file = spore_sandbox.config_file(settings.launcher_file, account)
     project = spore_policy.project_for(

@@ -577,6 +577,19 @@ def _clone_origin_repo(source: Path, dest: Path) -> Path:
     return dest
 
 
+def _retarget_checkout_repository(state: Path, attempt: str, repository: str) -> None:
+    with transaction(state, initialize=False) as db:
+        db.execute(
+            "UPDATE attempt_checkouts SET repository=? WHERE attempt_id=?",
+            (repository, attempt),
+        )
+    record_path = state / "checkouts" / f"{attempt}.json"
+    if record_path.exists():
+        data = json.loads(record_path.read_text())
+        data["repository"] = repository
+        record_path.write_text(json.dumps(data, sort_keys=True) + "\n")
+
+
 def test_always_slow_first_candidate_rotates_behind_fast_and_reports_once_after_three_tries(
     sandbox_env: SandboxEnv,
     monkeypatch: pytest.MonkeyPatch,
@@ -594,11 +607,7 @@ def test_always_slow_first_candidate_rotates_behind_fast_and_reports_once_after_
         (first_dir, second_dir) if first.attempt < second.attempt else (second_dir, first_dir)
     )
     # Point the alphabetically first attempt at slow_origin so it starts at index 0.
-    with transaction(sandbox_env.state, initialize=False) as db:
-        db.execute(
-            "UPDATE attempt_checkouts SET repository=? WHERE attempt_id=?",
-            (slow_origin.as_uri(), slow.attempt),
-        )
+    _retarget_checkout_repository(sandbox_env.state, slow.attempt, slow_origin.as_uri())
     empty_table = {1: Process(0, STAMP, "/init"), os.getpid(): Process(1, STAMP, "tool")}
     monkeypatch.setattr(attempt_exit, "processes", lambda *, timeout=3: empty_table)
 
@@ -689,11 +698,7 @@ def test_later_candidate_cut_off_by_budget_leaves_no_record(
     earlier_dir, later_dir = (
         (first_dir, second_dir) if first.attempt < second.attempt else (second_dir, first_dir)
     )
-    with transaction(sandbox_env.state, initialize=False) as db:
-        db.execute(
-            "UPDATE attempt_checkouts SET repository=? WHERE attempt_id=?",
-            (slow_origin.as_uri(), later.attempt),
-        )
+    _retarget_checkout_repository(sandbox_env.state, later.attempt, slow_origin.as_uri())
     empty_table = {1: Process(0, STAMP, "/init"), os.getpid(): Process(1, STAMP, "tool")}
     monkeypatch.setattr(attempt_exit, "processes", lambda *, timeout=3: empty_table)
 
@@ -749,11 +754,7 @@ def test_alive_candidate_before_slow_does_not_prevent_rotation_and_failed_post_w
     ]
     workers.sort(key=lambda entry: entry[0].attempt)
     (alive, _, alive_dir), (slow, _, slow_dir), (fast, _, fast_dir) = workers
-    with transaction(sandbox_env.state, initialize=False) as db:
-        db.execute(
-            "UPDATE attempt_checkouts SET repository=? WHERE attempt_id=?",
-            (slow_origin.as_uri(), slow.attempt),
-        )
+    _retarget_checkout_repository(sandbox_env.state, slow.attempt, slow_origin.as_uri())
     # Keep `alive` running while `slow` and `fast` have exited.
     monkeypatch.setattr(attempt_exit, "processes", lambda *, timeout=3: alive.table)
 

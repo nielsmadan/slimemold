@@ -23,7 +23,7 @@ from slimemold.runtime.bounded_run import (
 )
 from slimemold.runtime.events import printable
 from slimemold.runtime.files import acquire_lock
-from slimemold.spores import spore_diagnostics
+from slimemold.spores import dispatch_records, spore_diagnostics
 from slimemold.spores.attempt_members import require_attempt
 from slimemold.spores.attempt_origin import require_private_directory
 from slimemold.spores.dispatch import checked_id, table_exists, transaction
@@ -384,8 +384,58 @@ def populate(
                 db.execute("DELETE FROM attempt_checkouts WHERE attempt_id=?", (attempt,))
         raise
     with transaction(directory, initialize=False) as db:
+        attempt_row = db.execute(
+            "SELECT receipt FROM attempts WHERE attempt_id=?", (attempt,)
+        ).fetchone()
+        if attempt_row is None:
+            raise ValueError("unknown dispatch attempt")
+        receipt = checked_id(attempt_row[0], "receipt")
+        dispatch_records.verify_attempt(directory, attempt, receipt)
+        dispatch_records.write_checkout(
+            directory,
+            dispatch_records.CheckoutRecord(
+                attempt,
+                receipt,
+                str(checkout.path.parent),
+                checkout.repository,
+                checkout.launcher_digest,
+                checkout.root_identity,
+                checkout.identity,
+            ),
+        )
         db.execute("UPDATE attempt_checkouts SET state='ready' WHERE attempt_id=?", (attempt,))
     return replace(checkout, state="ready")
+
+
+def _check_previous_checkout(  # noqa: PLR0913, PLR0917
+    directory: Path,
+    attempt: str,
+    receipt: str,
+    previous: Checkout,
+    root: Path,
+    repository: str,
+    launcher_digest: str,
+) -> None:
+    if (
+        previous.state != "preparing"
+        or dispatch_records.read_checkout(directory, attempt) is not None
+    ):
+        dispatch_records.verify_checkout(
+            directory,
+            attempt,
+            receipt,
+            root=str(previous.path.parent),
+            repository=previous.repository,
+            launcher_digest=previous.launcher_digest,
+            root_identity=previous.root_identity,
+            identity=previous.identity,
+        )
+    if (previous.path.parent, previous.repository, previous.launcher_digest) != (
+        root,
+        repository,
+        launcher_digest,
+    ):
+        raise ValueError("spore checkout settings changed for this attempt")
 
 
 def prepare(  # noqa: PLR0913, PLR0917
@@ -413,28 +463,34 @@ def prepare(  # noqa: PLR0913, PLR0917
             raise ValueError("the spore repository changed after the public access check")
         # A Git insteadOf rule could redirect a verified public URL to another repository.
         env = {**env, "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}
+    dispatch_records.ensure_backfilled(directory)
     with locked(directory, attempt):
         with transaction(directory, initialize=False) as db:
             require_attempt(db, attempt)
+            receipt_row = db.execute(
+                "SELECT receipt FROM attempts WHERE attempt_id=?", (attempt,)
+            ).fetchone()
+            if receipt_row is None:
+                raise ValueError("unknown dispatch attempt")
+            receipt = checked_id(receipt_row[0], "receipt")
+            dispatch_records.verify_attempt(directory, attempt, receipt)
             db.execute(SCHEMA)
             previous = recorded(db, attempt)
-            if previous is not None and previous.state == "preparing":
-                try:
-                    with owned(previous) as (parent, _):
-                        remove(previous, parent)
-                except FileNotFoundError:
-                    if os.path.lexists(previous.path):
-                        raise
-                db.execute("DELETE FROM attempt_checkouts WHERE attempt_id=?", (attempt,))
-            elif previous is not None:
-                if (previous.path.parent, previous.repository, previous.launcher_digest) != (
-                    root,
-                    repository,
-                    launcher_digest,
-                ):
-                    raise ValueError("spore checkout settings changed for this attempt")
-                verify(previous)
-                return previous
+            if previous is not None:
+                _check_previous_checkout(
+                    directory, attempt, receipt, previous, root, repository, launcher_digest
+                )
+                if previous.state == "preparing":
+                    try:
+                        with owned(previous) as (parent, _):
+                            remove(previous, parent)
+                    except FileNotFoundError:
+                        if os.path.lexists(previous.path):
+                            raise
+                    db.execute("DELETE FROM attempt_checkouts WHERE attempt_id=?", (attempt,))
+                else:
+                    verify(previous)
+                    return previous
             path = root / f"spore-{attempt}"
             with opened_directory(root) as parent:
                 root_info = os.fstat(parent)
@@ -741,6 +797,41 @@ def _remove_codex_home(parent: int, name: str, expected: tuple[int, int]) -> Non
         remove_directory(parent, name, expected)
 
 
+def _verified_cleanup_record(
+    directory: Path, attempt: str, deadline: Deadline | None
+) -> tuple[Checkout, CodexDirectories | None] | None:
+    try:
+        tx_timeout = remaining(deadline, 5.0)
+        with transaction(directory, initialize=False, read_only=True, timeout=tx_timeout) as db:
+            checkout = recorded(db, attempt)
+            attempt_row = db.execute(
+                "SELECT receipt FROM attempts WHERE attempt_id=?", (attempt,)
+            ).fetchone()
+            codex = recorded_codex_directories(db, attempt)
+    except sqlite3.Error:
+        if deadline is not None and deadline.expired():
+            raise BudgetExpired("checkout cleanup time budget expired") from None
+        raise
+    if checkout is None:
+        return None
+    if attempt_row is None:
+        raise ValueError("unknown dispatch attempt")
+    receipt = checked_id(attempt_row[0], "receipt")
+    dispatch_records.verify_attempt(directory, attempt, receipt)
+    if checkout.state != "preparing":
+        dispatch_records.verify_checkout(
+            directory,
+            attempt,
+            receipt,
+            root=str(checkout.path.parent),
+            repository=checkout.repository,
+            launcher_digest=checkout.launcher_digest,
+            root_identity=checkout.root_identity,
+            identity=checkout.identity,
+        )
+    return checkout, codex
+
+
 def cleanup(  # noqa: PLR0913
     directory: Path,
     attempt: str,
@@ -751,6 +842,7 @@ def cleanup(  # noqa: PLR0913
     deadline: Deadline | None = None,
 ) -> dict[str, str] | None:
     checked_id(attempt, "attempt ID")
+    dispatch_records.ensure_backfilled(directory)
     try:
         tx_timeout = remaining(deadline, 5.0)
         with transaction(directory, initialize=False, read_only=True, timeout=tx_timeout) as db:
@@ -761,17 +853,10 @@ def cleanup(  # noqa: PLR0913
             raise BudgetExpired("checkout cleanup time budget expired") from None
         raise
     with locked(directory, attempt, deadline=deadline):
-        try:
-            tx_timeout = remaining(deadline, 5.0)
-            with transaction(directory, initialize=False, read_only=True, timeout=tx_timeout) as db:
-                checkout = recorded(db, attempt)
-                codex = recorded_codex_directories(db, attempt)
-        except sqlite3.Error:
-            if deadline is not None and deadline.expired():
-                raise BudgetExpired("checkout cleanup time budget expired") from None
-            raise
-        if checkout is None:
+        loaded = _verified_cleanup_record(directory, attempt, deadline)
+        if loaded is None:
             return None
+        checkout, codex = loaded
         result = {"path": str(checkout.path), "state": "removed"}
         if checkout.state == "removed":
             return result
