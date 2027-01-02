@@ -257,6 +257,65 @@ def test_undo_after_interrupted_sync_cleans_exact_outputs(
     assert not paths.manifest_path.exists()
 
 
+def test_undo_allows_removed_shipped_example_file(tmp_path: Path) -> None:
+    env = {"HOME": str(tmp_path)}
+    paths = _make_paths(tmp_path)
+    init_fleet.prepare_minimal(paths, env=env)
+
+    # Simulate a legacy file from an older shipped example under work/.
+    legacy = paths.work_dir / "legacy-example.csv"
+    legacy_bytes = b"legacy,data\n"
+    legacy.write_bytes(legacy_bytes)
+    manifest = json.loads(paths.manifest_path.read_text(encoding="utf-8"))
+    manifest["files"][str(legacy)] = init_fleet._sha256_bytes(legacy_bytes)
+    paths.manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+
+    result = init_fleet.undo_minimal(paths)
+    assert legacy in result.removed
+    assert not legacy.exists()
+
+
+def test_undo_preflight_refuses_damaged_end_marker_and_symlink_before_deleting(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path))
+    env = {"HOME": str(tmp_path)}
+    paths = _make_paths(tmp_path)
+    init_fleet.prepare_minimal(paths, env=env)
+
+    paths.bellhop_config.parent.mkdir(parents=True, exist_ok=True)
+    paths.bellhop_config.write_text(
+        f'{sync.BEGIN}\n[agents.gardener]\ncmd = "x"\n{sync.END}\n',
+        encoding="utf-8",
+    )
+    init_fleet.record_sync_outputs(paths)
+
+    # Corrupt the END marker -> must refuse before removing launcher.toml or manifest.
+    paths.bellhop_config.write_text(
+        f'{sync.BEGIN}\n[agents.gardener]\ncmd = "x"\n# END edited\n',
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="damaged or was modified"):
+        init_fleet.undo_minimal(paths)
+    assert paths.launcher_file.is_file()
+    assert paths.manifest_path.is_file()
+
+    # Restore valid block, replace work/plants.csv with symlink -> must refuse before deleting launcher.toml.
+    paths.bellhop_config.write_text(
+        f'{sync.BEGIN}\n[agents.gardener]\ncmd = "x"\n{sync.END}\n',
+        encoding="utf-8",
+    )
+    outside = tmp_path / "outside.csv"
+    outside.write_text("x\n", encoding="utf-8")
+    plants = paths.work_dir / "plants.csv"
+    plants.unlink()
+    plants.symlink_to(outside)
+    with pytest.raises(init_fleet.InitSymlinkError):
+        init_fleet.undo_minimal(paths)
+    assert paths.launcher_file.is_file()
+    assert paths.manifest_path.is_file()
+
+
 def test_undo_minimal_rejects_tampered_manifest_paths(tmp_path: Path) -> None:
     paths = _make_paths(tmp_path)
     paths.fleet_dir.mkdir(parents=True)

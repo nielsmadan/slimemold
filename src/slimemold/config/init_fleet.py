@@ -618,11 +618,35 @@ def strip_owned_bellhop_block(path: Path, expected_sha256: str | None) -> bool:
     return True
 
 
+def _check_undo_bellhop_block(bellhop_path: Path, expected_block_sha: str | None) -> None:
+    if expected_block_sha is None or not bellhop_path.is_file():
+        return
+    text = bellhop_path.read_text(encoding="utf-8")
+    if sync.BEGIN in text or sync.END in text:
+        existing_block = _extract_bellhop_managed_block_from_text(text)
+        if (
+            existing_block is None
+            or _sha256_bytes(existing_block.encode("utf-8")) != expected_block_sha
+        ):
+            raise ValueError(
+                f"refusing undo: managed block in {bellhop_path} is damaged or was modified after init"
+            )
+
+
 def _check_undo_preflight(
     paths: InitPaths,
     manifest: dict[str, object],
+    tracked: Mapping[str, str],
+    created_dirs: Sequence[Path],
     bellhop_path: Path,
 ) -> tuple[dict[str, str], str | None]:
+    reject_symlinks(bellhop_path)
+    reject_symlinks(paths.fleet_dir / "prompts")
+    for directory in created_dirs:
+        reject_symlinks(directory)
+    for raw_path in tracked:
+        reject_symlinks(Path(raw_path))
+
     defs_dir = paths.fleet_dir / "definitions"
     if defs_dir.is_dir() and not defs_dir.is_symlink():
         agents = layout.load_agents(defs_dir)
@@ -643,6 +667,7 @@ def _check_undo_preflight(
     pending_raw = manifest.get("pending_sync_hashes")
     if isinstance(pending_raw, dict) and not sync_outputs and expected_block_sha is None:
         for candidate in (paths.prompt_file, paths.schedule_file):
+            reject_symlinks(candidate)
             expected = pending_raw.get(str(candidate))
             if isinstance(expected, str) and candidate.exists():
                 if not candidate.is_file() or _sha256_file(candidate) != expected:
@@ -652,22 +677,11 @@ def _check_undo_preflight(
                 sync_outputs[str(candidate)] = expected
         pending_block = pending_raw.get("bellhop_block")
         if isinstance(pending_block, str):
-            existing_block = _extract_bellhop_managed_block(bellhop_path)
-            if existing_block is not None:
-                if _sha256_bytes(existing_block.encode("utf-8")) != pending_block:
-                    raise ValueError(
-                        f"refusing undo: managed block in {bellhop_path} does not match expected hash"
-                    )
-                expected_block_sha = pending_block
+            expected_block_sha = pending_block
 
-    if expected_block_sha is not None and bellhop_path.is_file():
-        existing_block = _extract_bellhop_managed_block(bellhop_path)
-        if existing_block is not None and (
-            _sha256_bytes(existing_block.encode("utf-8")) != expected_block_sha
-        ):
-            raise ValueError(
-                f"refusing undo: managed block in {bellhop_path} was modified after init"
-            )
+    for raw_path in sync_outputs:
+        reject_symlinks(Path(raw_path))
+    _check_undo_bellhop_block(bellhop_path, expected_block_sha)
     return sync_outputs, expected_block_sha
 
 
@@ -690,7 +704,9 @@ def undo_minimal(paths: InitPaths) -> UndoResult:
         else []
     )
     bellhop_path = Path(str(manifest.get("bellhop_config", paths.bellhop_config)))
-    sync_outputs, expected_block_sha = _check_undo_preflight(paths, manifest, bellhop_path)
+    sync_outputs, expected_block_sha = _check_undo_preflight(
+        paths, manifest, tracked, created_dirs, bellhop_path
+    )
 
     removed: list[Path] = []
     preserved: list[Path] = []
