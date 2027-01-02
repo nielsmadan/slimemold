@@ -612,6 +612,32 @@ stop = ["max"]
   priorities; `priority_field` reads a top-level key on each task row, default `"priority"`, not
   under `fields`). Unmanaged providers and stale/missing readings without pins are allowed. Paced
   tasks wait without consuming their notice or resetting the absence timer.
+- For owners that hand their tasks to spores, `[pace]` can ask for room on any subscription instead
+  of the owner's own. Use `dispatch_high` in place of `slow`, `stop` and `ok`:
+
+  ```toml
+  [pace]
+  dispatch_high = ["high", "max"]
+  ```
+
+  An absent owner is then woken only while `slimemold dispatch` would find a subscription for the
+  task, by the same check: pins, outages, reserves, surplus and `[use_up]` included. The list names
+  the task priorities you dispatch with `--priority high`; all others count as `normal`, and `[]`
+  makes every task `normal`. It needs `pace.toml` and `spores/levels.toml`, and counts the
+  subscriptions that appear in both, at any level. A provider without figures in `pace.toml` does
+  not count, because it would always have room; if no subscription appears in both, nothing is
+  held. Project rules and the level a task needs are not known here, so a dispatch can still be
+  refused. Missing or stale readings allow the wake.
+- `dispatch_high` holds every listed task of an absent owner, also one that no spore can do, such as
+  a release or a decision of the owner. Leave such tasks off this list, or give them a priority
+  named in `dispatch_high`, which waits only while every subscription is out, full or reserved.
+  Without `[pace]`, owners are woken whatever the room.
+- With `dispatch_high`, an owner is woken again each time room comes back after it was gone, as long
+  as the task is still listed and the owner has been absent for `absent_minutes`. While room stays,
+  nothing is repeated. A reading that goes stale after there was no room counts as room here too,
+  because `dispatch` would accept the task then. Take a started task off the list. A preview shows
+  each held task of an absent owner as a line with `"status": "held"` and the `reason` that
+  `dispatch` would give, with the time of the next try.
 - Task JSON accepts optional `depends_on` and `waits`: non-empty `waits` keeps a task waiting;
   non-empty `depends_on` with empty/omitted `waits` marks a linked task free.
 - Absent owners are woken by Callboard DM after `absent_minutes` of verified absence (resets on any
@@ -622,7 +648,8 @@ stop = ["max"]
 - Batches up to 15 keys, 3 failure retries; a failed command or invalid list logs `ready-task-error`
   and forgets no tasks. Ledgers: `poll-ready-tasks.json` and
   `poll-ready-tasks-free.json` under `ready-tasks.lock` (8 MiB cap each). Remove `[pace]` before
-  rolling back to a build without ready-task pacing.
+  rolling back to a build without ready-task pacing, and `dispatch_high` before rolling back to one
+  without that key. The ledgers keep their format.
 
 ### Stalled tasks (`stalled-tasks.toml`) in full
 

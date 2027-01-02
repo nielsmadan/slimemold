@@ -267,6 +267,48 @@ def choose(  # noqa: PLR0913
 
 
 @dataclass(frozen=True)
+class Room:
+    normal: str | None
+    high: str | None
+
+
+def room(root: Path, config: Path, directory: Path, now: float) -> Room:
+    settings = pace_config.load_settings(config / pace_config.CONFIG)
+    if settings is None:
+        raise ValueError(f"{pace_config.CONFIG}: missing pace config")
+    levels = load_levels(root)
+    if not levels:
+        raise ValueError(f"{LEVELS}: missing or empty")
+    paced = {
+        subscription: name
+        for entries in levels.values()
+        for subscription, name in entries.items()
+        if subscription in settings.subscriptions
+    }
+    if not paced:
+        return Room(None, None)
+    standings = pace.standings(directory, settings, now)
+    out = provider_record.load(config).active(now)
+
+    def refusal(priority: str) -> str | None:
+        try:
+            choose(
+                paced,
+                standings,
+                out,
+                previous=None,
+                priority=priority,
+                now=now,
+                settings=settings,
+            )
+        except Deferred as exc:
+            return str(exc)
+        return None
+
+    return Room(refusal("normal"), refusal("high"))
+
+
+@dataclass(frozen=True)
 class DispatchPolicy:
     root: Path | None
     project: str | None
