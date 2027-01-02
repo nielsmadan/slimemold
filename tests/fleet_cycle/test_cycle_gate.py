@@ -43,10 +43,13 @@ def test_calling_agent_picks_the_nearest_bound_ancestor_not_alphabetical(tmp_pat
     }
     assert calling_agent(db, 210, table) == "birch"
     twin_a: Bound = ("alder", "claude", "s1", "live", None, 100, None, STARTED)
-    twin_b: Bound = ("birch", "claude", "s2", "live", None, 100, None, STARTED)
+    twin_b: Bound = ("cedar", "claude", "s2", "live", None, 100, None, STARTED)
     shared = store(tmp_path / "shared.sqlite", twin_a, twin_b)
     with pytest.raises(ValueError, match="two live bindings share a recorded process"):
         calling_agent(shared, 160, TABLE)
+    assert calling_agent(shared, 310, TABLE) is None
+    with_near = store(tmp_path / "near.sqlite", twin_a, twin_b, BIRCH_LIVE)
+    assert calling_agent(with_near, 210, table) == "birch"
 
 
 def test_a_caller_that_cannot_be_placed_is_not_taken_for_a_person(tmp_path: Path) -> None:

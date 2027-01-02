@@ -9,14 +9,19 @@ from slimemold.sessions.terminal import bound_sessions
 def calling_agent(store: Path, pid: int, table: Mapping[int, Process]) -> str | None:
     chain = ancestors(pid, table)
     bound = bound_sessions(store)
-    by_owner: dict[int, str] = {}
+    by_owner: dict[int, list[str]] = {}
     for agent, binding in sorted(bound.items()):
         if binding.owner is None:
             raise ValueError("a live binding has no recorded process")
-        if binding.owner in by_owner:
+        by_owner.setdefault(binding.owner, []).append(agent)
+    for ancestor in chain:
+        agents = by_owner.get(ancestor)
+        if not agents:
+            continue
+        if len(agents) > 1:
             raise ValueError("two live bindings share a recorded process")
-        by_owner[binding.owner] = agent
-    return next((by_owner[ancestor] for ancestor in chain if ancestor in by_owner), None)
+        return agents[0]
+    return None
 
 
 def pause_refusal(pause: StartDecision, *, paused: bool) -> str | None:
