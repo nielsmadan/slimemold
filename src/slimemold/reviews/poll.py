@@ -359,6 +359,14 @@ class Merge:
 
 
 @dataclass(frozen=True)
+class Release:
+    tag: str
+    commit: str | None
+    published: str
+    prerelease: bool = False
+
+
+@dataclass(frozen=True)
 class Snapshot:
     main: str
     main_checks: str | None
@@ -373,6 +381,7 @@ class Snapshot:
     closed_cut_at: str | None = None
     merged_cut_at: str | None = None
     status_unread: tuple[str, ...] = ()
+    releases: tuple[Release, ...] | None = None
 
     def commits_in(self, wanted: str) -> int:
         commits = [

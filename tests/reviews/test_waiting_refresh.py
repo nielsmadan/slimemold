@@ -58,7 +58,14 @@ def open_pull(  # noqa: PLR0913
 
 def listed_snap(*pulls: poll.Pull, truncated: bool = False) -> poll.Snapshot:
     return poll.Snapshot(
-        "m" * 40, "SUCCESS", None, pulls, (), truncated=truncated, has_listing=True
+        "m" * 40,
+        "SUCCESS",
+        None,
+        pulls,
+        (),
+        truncated=truncated,
+        has_listing=True,
+        releases=(),
     )
 
 

@@ -28,6 +28,7 @@ from slimemold.reviews.poll import (
     Merge,
     Pull,
     ReadDeadline,
+    Release,
     Review,
     Snapshot,
     branch_name,
@@ -140,6 +141,11 @@ orderBy: {{field: UPDATED_AT, direction: DESC}}) {{
       }}
     }}
 """
+RELEASES_FIRST = 20
+RELEASES = f"""    releases(first: {RELEASES_FIRST}, orderBy: {{field: CREATED_AT, direction: DESC}}) {{
+      nodes {{ tagName publishedAt isDraft isPrerelease tagCommit {{ oid }} }}
+    }}
+"""
 
 CHECKS_PAGE = """
 fragment Checks on Commit {
@@ -173,6 +179,10 @@ class Answered(Unreachable):
 
 
 class Unexpected(ValueError):
+    pass
+
+
+class ReleasesUnread(ValueError):
     pass
 
 
@@ -419,6 +429,7 @@ def whole(connection: Mapping[str, object]) -> bool:
 class Level:
     label: str | None
     listing: bool
+    releases: bool = False
 
 
 PLAIN = Level(None, False)
@@ -429,7 +440,8 @@ def widened(query: str, level: Level) -> str:
         open_fields = OPEN_NODE.replace("\n", " title body createdAt updatedAt\n")
         listed = query.replace(OPEN_NODE, open_fields).replace(MERGED_NODE, LISTED_MERGED)
         first = "    merged: pullRequests(states: MERGED"
-        query = listed.replace(first, CLOSED + first)
+        more = CLOSED + RELEASES if level.releases else CLOSED
+        query = listed.replace(first, more + first)
         return query if level.label else query.replace(" body ", " ")
     return query
 
@@ -671,6 +683,36 @@ def closed_page(found: Mapping[str, object]) -> tuple[tuple[Closed, ...], str | 
     return gone, None if whole(connection) else oldest
 
 
+def releases(found: Mapping[str, object]) -> tuple[Release, ...] | None:
+    """The published releases and pre-releases, or `None` if the answer does not say."""
+    try:
+        nodes: list[Mapping[str, object]] = found["releases"]["nodes"]  # type: ignore[index]
+        return tuple(
+            Release(
+                release_tag(n["tagName"]),
+                tagged_commit(n),
+                moment(n["publishedAt"]),
+                n["isPrerelease"] is True,
+            )
+            for n in nodes
+            if n["isDraft"] is False
+        )
+    except (KeyError, TypeError, ValueError, AttributeError):
+        return None
+
+
+def release_tag(value: object) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise Unexpected("invalid release tag")
+    return value
+
+
+def tagged_commit(node: Mapping[str, object]) -> str | None:
+    commit = node["tagCommit"]
+    oid = commit.get("oid") if isinstance(commit, dict) else None
+    return oid if isinstance(oid, str) and commit_id(oid) else None
+
+
 def first_page(
     found: Mapping[str, object],
     updates: bool = False,
@@ -697,6 +739,7 @@ def first_page(
         has_listing=level.listing,
         closed=gone,
         closed_cut_at=closed_cut_at,
+        releases=releases(found) if level.releases else None,
     )
     return snapshot, oldest, cursor
 
@@ -746,6 +789,15 @@ def optional_bodies(reply: object) -> object:
     return {**reply, "errors": remaining}
 
 
+def without_release_faults(reply: object) -> object:
+    errors = reply.get("errors") if isinstance(reply, dict) else None
+    for error in errors if isinstance(errors, list) else ():
+        match error.get("path") if isinstance(error, dict) else None:
+            case ["repository", "releases", *_]:
+                raise ReleasesUnread("GitHub did not answer about the releases")
+    return reply
+
+
 def fetch(  # noqa: PLR0913
     slug: str,
     token: str,
@@ -760,7 +812,7 @@ def fetch(  # noqa: PLR0913
 ) -> Snapshot:
     ask = asking(slug, token, send)
     levels = (
-        *([Level(label, True)] if listing else []),
+        *([Level(label, True, True), Level(label, True)] if listing else []),
         Level(None, False),
     )
     at = 0
@@ -774,7 +826,9 @@ def fetch(  # noqa: PLR0913
         while at < len(levels) - 1:
             try:
                 return repository(
-                    optional_bodies(ask(widened(query, levels[at]), variables)),
+                    optional_bodies(
+                        without_release_faults(ask(widened(query, levels[at]), variables))
+                    ),
                     partial(parse, levels[at]),
                 )
             except (ValueError, Unreachable) as exc:
@@ -787,7 +841,7 @@ def fetch(  # noqa: PLR0913
                     raise
                 if expired():
                     raise ReadDeadline from None
-                at += 1
+                at += 1 if isinstance(exc, ReleasesUnread) else len(levels) - 1 - at
         return repository(ask(query, variables), partial(parse, levels[at]))
 
     (found, oldest, cursor), red = page(

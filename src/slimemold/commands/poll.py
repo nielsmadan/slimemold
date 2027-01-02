@@ -31,6 +31,7 @@ from slimemold.reviews import (
     poll_worker,
     poll_workflows,
     pull_list,
+    releases,
     reviewed_merges,
     stale_pulls,
     task_list,
@@ -1916,6 +1917,7 @@ def poll_once(
         now=int(time.time()),
     )
     listed = store_pull_list(state, reading, sink, review_config.with_name(stale_pulls.CONFIG))
+    store_releases(state / releases.NAME, reading, sink)
     return int(found.failed or delivery_failed or review_failed), found.snapshots, listed
 
 
@@ -1930,6 +1932,28 @@ def store_pull_list(state: Path, reading: pull_list.Reading, sink: Sink, switch:
             sink, "pulls-error", ValueError(printable(f"{type(exc).__name__}: {exc}"))
         )
     return listed
+
+
+def store_releases(path: Path, reading: pull_list.Reading, sink: Sink) -> None:
+    unread = sorted(
+        s for s, found in reading.snapshots.items() if found.has_listing and found.releases is None
+    )
+    if unread:
+        line = {"event": "poll", "status": "releases-unread", "repos": unread}
+        sink.write(stamp(line, reading.now))
+    try:
+        try:
+            before = releases.load(path)
+        except ValueError as exc:
+            _poll_rounds.update_error(sink, "releases-error", exc)
+            before = None
+        slugs = [repo.slug for repo in reading.settings.repos]
+        stored = releases.refreshed(
+            before or releases.Store(), slugs, reading.snapshots, reading.now
+        )
+        releases.save(path, stored)
+    except (OSError, ValueError) as exc:
+        _poll_rounds.update_error(sink, "releases-error", exc)
 
 
 def keep_pull_list(

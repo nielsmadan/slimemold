@@ -112,7 +112,8 @@ class Fleet(World):
     ) -> Snapshot:
         if slug in self.down:
             raise Unreachable("fixture outage")
-        return replace(self.read[slug], has_listing=listing and slug not in self.unlisted)
+        whole = listing and slug not in self.unlisted
+        return replace(self.read[slug], has_listing=whole, releases=() if whole else None)
 
     def show(self, *more: str) -> int:
         return cli.main(

@@ -305,7 +305,7 @@ rm -f ~/.config/slimemold/poll.toml ~/.config/slimemold/red-reminders.toml ~/.co
 
 Removing `poll.toml` turns the poll off (`slimemold poll` prints `"status": "disabled"` again).
 State files under `~/.local/state/slimemold/clock/` (`poll.json`, `poll-cancelled.json`,
-`claims.json`, `pulls.json`, `parked.json`, `poll-red-reminders.json`, `poll-stale.json`,
+`claims.json`, `pulls.json`, `releases.json`, `parked.json`, `poll-red-reminders.json`, `poll-stale.json`,
 `poll-workflows.json`, `poll-updates.json`, `poll-workers.json`, `poll-identity.json`,
 `poll-approved.json`, `poll-told.json`) remain in place if you turn the poll back on later. Any
 existing `reviewed-merges.json` left by an older build is left untouched.
@@ -558,6 +558,25 @@ missing/unreadable:
 | `checks` | `null` | checks still running or unknown |
 | `merge` | the agent | non-draft, mergeable, no maintainer review outstanding |
 | `author` | the agent | anything else (for example a green draft) |
+
+### Releases
+
+`slimemold poll --apply` also reads each repository's releases and keeps them in `releases.json`,
+for the `Released` section of the
+[daily digest](alerts-and-the-daily-digest.md#daily-digest-in-full). There is nothing to switch on.
+
+- The pull-list query asks for the 20 newest releases. Drafts are left out; tags are kept as they
+  are. A repository that has nothing but pre-releases among them is judged by those; as soon as it
+  has one full release, only full ones count.
+- Measured with GitHub's `rateLimit` field, the query costs 3 points per repository with and
+  without the releases, and 8,341 nodes instead of 8,321.
+- Each release keeps `published_at` and `seen_at`, the save that first had it. On the first look at
+  a repository, `seen_at` is the publishing time, so older releases are not announced.
+- An answer without releases is unknown, never "no release": the last good read stays, the round
+  logs `releases-unread` with the repositories and goes on. If GitHub reports a fault in the
+  releases alone, the poll asks once more without them, so findings and the pull request list stay
+  whole.
+- An unreadable `releases.json` logs `releases-error` and is rebuilt. Older builds ignore the file.
 
 ### Stale pull requests
 

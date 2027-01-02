@@ -2,7 +2,8 @@ import json
 import os
 import shlex
 import sys
-from datetime import UTC, datetime, time
+from dataclasses import replace
+from datetime import UTC, datetime, time, timedelta
 from pathlib import Path
 
 import pytest
@@ -22,6 +23,7 @@ from slimemold.diagnostics.digest import (
     MergedRepos,
     Pending,
     Progress,
+    ReleasedRepos,
     Sources,
     TaskCounts,
     TaskSettings,
@@ -36,13 +38,16 @@ from slimemold.diagnostics.digest import (
     load_progress,
     load_settings,
     merged_repos,
+    released_repos,
+    released_section,
     sanitize_job_text,
     save_progress,
     summarize_usage,
     truncate_lines,
 )
 from slimemold.jobs import store as job_store
-from slimemold.reviews import pull_list
+from slimemold.reviews import pull_list, releases
+from slimemold.reviews.poll import Snapshot
 from slimemold.spores import dispatch
 
 NOW = datetime(2027, 1, 15, 8, 5, tzinfo=UTC)
@@ -818,6 +823,7 @@ def test_progress_round_trip_and_older_build_compatibility(tmp_path: Path) -> No
         json.dumps({"sent": None, "seen": {}, "last_at": True}),
         json.dumps({"sent": None, "seen": {}, "last_at": -1}),
         json.dumps({"sent": None, "seen": {}, "merges_at": "1"}),
+        json.dumps({"sent": None, "seen": {}, "releases_at": "1"}),
         json.dumps({"sent": None, "seen": {}, "pending": {"date": "2027-01-15"}}),
         json.dumps(
             {
@@ -1110,6 +1116,165 @@ def test_deliver_digest_hands_off_merges_at_and_keeps_it_when_unreadable(
     saved2 = load_progress(state / "digest.json")
     assert saved2 is not None
     assert saved2.merges_at == day2_ts - 60
+
+
+def release(tag: str, seen_at: int, published_at: int | None = None) -> releases.Known:
+    return releases.Known(tag, "a" * 40, seen_at if published_at is None else published_at, seen_at)
+
+
+def test_released_repos_lists_tags_first_seen_since_the_last_digest() -> None:
+    stored = releases.Store(
+        NOW_TS - 60,
+        {
+            "org/two": releases.Entry(NOW_TS - 90, (release("v0.1.0", SINCE_TS - 1),)),
+            "org/one": releases.Entry(
+                NOW_TS - 90,
+                (
+                    release("rust-v0.2.1", SINCE_TS + 5),
+                    release("go/v0.2.0", SINCE_TS + 9, SINCE_TS - 50),
+                    release("v0.3.0", SINCE_TS + 9, SINCE_TS + 8),
+                    release("v0.2.9", SINCE_TS),
+                ),
+            ),
+        },
+    )
+    assert released_repos(stored, SINCE_TS, NOW_TS, ["org/two", "org/one"]) == ReleasedRepos(
+        repos=(("one", ("v0.3.0", "rust-v0.2.1", "go/v0.2.0")),), through=NOW_TS - 60
+    )
+
+
+def test_released_repos_names_those_without_a_read_since_the_last_digest() -> None:
+    stored = releases.Store(
+        NOW_TS,
+        {
+            "org/stale": releases.Entry(SINCE_TS),
+            "org/once": releases.Entry(SINCE_TS + 1),
+        },
+    )
+    found = released_repos(stored, SINCE_TS, NOW_TS, ["org/stale", "org/once", "org/never"])
+    assert found == ReleasedRepos(unread=("never", "stale"), through=NOW_TS)
+
+
+def test_released_repos_just_after_a_digest_miss_nobody() -> None:
+    stored = releases.Store(NOW_TS, {"org/one": releases.Entry(NOW_TS - 40)})
+    assert released_repos(stored, NOW_TS, NOW_TS, ["org/one"]) == ReleasedRepos(through=NOW_TS)
+
+
+@pytest.mark.parametrize("later", [NOW_TS, NOW_TS - 1000], ids=["same second", "clock set back"])
+def test_released_repos_tell_a_read_from_a_failed_one_whatever_the_clock_says(later: int) -> None:
+    def saved(before: releases.Store, now: int, *, read: bool) -> releases.Store:
+        found = Snapshot("m", None, None, (), (), releases=() if read else None)
+        return releases.refreshed(before, ["org/one"], {"org/one": found}, now)
+
+    told = saved(releases.Store(), NOW_TS, read=True)
+    unread = [
+        released_repos(saved(told, later, read=read), told.saved_at, NOW_TS, ["org/one"]).unread
+        for read in (True, False)
+    ]
+    assert unread == [(), ("one",)]
+
+
+def test_released_repos_count_prereleases_only_where_there_is_nothing_else() -> None:
+    rc = replace(release("v2-rc", SINCE_TS + 5), prerelease=True)
+    stored = releases.Store(
+        NOW_TS,
+        {
+            "org/both": releases.Entry(NOW_TS, (rc, release("v1", SINCE_TS + 1))),
+            "org/only": releases.Entry(NOW_TS, (rc,)),
+        },
+    )
+    found = released_repos(stored, SINCE_TS, NOW_TS, ["org/both", "org/only"])
+    assert found.repos == (("both", ("v1",)), ("only", ("v2-rc",)))
+
+
+@pytest.mark.parametrize(
+    "stored",
+    [
+        pytest.param(None, id="never written"),
+        pytest.param(releases.Store(NOW_TS - DAY_SECONDS - 1), id="poll stopped"),
+    ],
+)
+def test_released_repos_without_a_current_record_are_unavailable(
+    stored: releases.Store | None,
+) -> None:
+    assert released_repos(stored, SINCE_TS, NOW_TS, ["org/one"]) == ReleasedRepos(readable=False)
+
+
+@pytest.mark.parametrize(
+    ("released", "markdown", "lines"),
+    [
+        pytest.param(None, False, [], id="poll off"),
+        pytest.param(ReleasedRepos(through=1), False, [], id="nothing released"),
+        pytest.param(ReleasedRepos(readable=False), False, ["Released: unavailable"], id="unread"),
+        pytest.param(
+            ReleasedRepos((("one", ("v2", "v1")), ("two", ("go/v1",)))),
+            False,
+            ["Released", "- one: v2, v1", "- two: go/v1"],
+            id="plain",
+        ),
+        pytest.param(
+            ReleasedRepos((("my_repo", ("v1_2",)),)),
+            True,
+            ["## Released", "- **my\\_repo:** v1\\_2"],
+            id="markdown",
+        ),
+        pytest.param(
+            ReleasedRepos(unread=("a", "b", "c")),
+            False,
+            ["Released", "Not read since the last digest: a, b, c"],
+            id="three not read",
+        ),
+        pytest.param(
+            ReleasedRepos(unread=("a", "b", "c", "d")),
+            False,
+            ["Released", "Not read since the last digest: 4 repositories"],
+            id="four not read",
+        ),
+    ],
+)
+def test_released_section(released: ReleasedRepos | None, markdown: bool, lines: list[str]) -> None:
+    assert released_section(released, markdown=markdown) == lines
+
+
+def test_each_release_is_in_one_digest_however_poll_and_digest_interleave(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config, state = tmp_path / "cfg/slimemold", tmp_path / "state"
+    config.mkdir(parents=True)
+    state.mkdir()
+    (config / "digest.toml").write_text('room = "daily"\nat = "08:00"\n')
+    (config / "poll.toml").write_text(
+        'dev = "dev"\nmaintainer = "pat"\nalerts_room = "alerts"\n'
+        '[repo."org/one"]\nowners = ["a"]\nreview = "author"\n'
+    )
+    sent: list[str] = []
+    monkeypatch.setattr(_cmd_common, "send", lambda room, alert, *a, **k: sent.append(alert.text))
+    paths = _cmd_common.ClockPaths(tmp_path, config.parent, state, {"PATH": os.defpath})
+
+    def polled(saved_at: int, *known: releases.Known) -> None:
+        store = releases.Store(saved_at, {"org/one": releases.Entry(saved_at, known)})
+        releases.save(state / releases.NAME, store)
+
+    first = release("v1", NOW_TS - 50)
+    polled(NOW_TS - 40, first)
+    _cmd_clock_jobs.deliver_digest(paths, NOW)
+    assert "\n\nReleased\n- one: v1" in sent[-1]
+
+    after_the_poll = release("v2", NOW_TS - 10, NOW_TS - 45)
+    polled(NOW_TS - 10, first, after_the_poll)
+    (state / releases.NAME).rename(state / "kept.json")
+    _cmd_clock_jobs.deliver_digest(paths, NOW + timedelta(days=1))
+    assert "Released: unavailable" in sent[-1]
+
+    (state / "kept.json").rename(state / releases.NAME)
+    polled(NOW_TS + 2 * DAY_SECONDS - 60, first, after_the_poll)
+    _cmd_clock_jobs.deliver_digest(paths, NOW + timedelta(days=2))
+    assert "\n\nReleased\n- one: v2\n" in sent[-1] + "\n"
+
+    polled(NOW_TS + 3 * DAY_SECONDS - 60, first, after_the_poll)
+    _cmd_clock_jobs.deliver_digest(paths, NOW + timedelta(days=3))
+    assert "Released" not in sent[-1]
+    assert len(sent) == 4
 
 
 def test_cli_digest_prints_without_sending_or_storing(
