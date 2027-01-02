@@ -758,7 +758,10 @@ def unrung(
     # A ring can open a second session for an agent whose restart or start is still under way.
     journal = Journal(paths.state_dir)
     restarting = frozenset(agent for agent in agents if restart_pending(journal, agent))
-    if not (paths.state_dir / cycle_record.NAME).exists():
+    if (
+        not (paths.state_dir / cycle_record.NAME).exists()
+        and not (paths.state_dir / cycle_start.WAITING).exists()
+    ):
         return restarting
 
     members = _cycle_members(paths.state_dir)

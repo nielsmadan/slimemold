@@ -841,8 +841,11 @@ def _clock_paths(tmp_path: Path) -> _cmd_common.ClockPaths:
 
 
 def _save_cycle(state: Path, filename: str, *names: str) -> None:
+    prefix = "1" if filename == NAME else "2"
     sessions = tuple(
-        Asked(name, f"{idx:08x}-aaaa", "claude", 100 + idx, STARTED, "rung", f"cb_{idx:012x}")
+        Asked(
+            name, f"{prefix}{idx:07x}-aaaa", "claude", 100 + idx, STARTED, "rung", f"cb_{idx:012x}"
+        )
         for idx, name in enumerate(names, start=1)
     )
     save(state / filename, Cycle(ID, 1_797_494_400, sessions))
@@ -881,10 +884,40 @@ def test_unrung_includes_cycle_waiting_members(tmp_path: Path) -> None:
     quiet = _cmd_clock_jobs.unrung(
         paths,
         services,  # type: ignore[arg-type]
+        ["alder", "birch", "cedar"],
+        lambda row: None,
+    )
+    assert quiet == frozenset({"alder", "birch"})
+
+
+def test_unrung_checks_only_cycle_waiting_members_when_cycle_json_is_absent(
+    tmp_path: Path,
+) -> None:
+    paths = _clock_paths(tmp_path)
+    _save_cycle(paths.state_dir, WAITING, "birch")
+    services = _FakeBellhop(set())
+    quiet = _cmd_clock_jobs.unrung(
+        paths,
+        services,  # type: ignore[arg-type]
         ["birch", "cedar"],
         lambda row: None,
     )
     assert quiet == frozenset({"birch"})
+
+
+def test_unrung_silences_all_stopped_agents_when_only_cycle_waiting_is_unreadable(
+    tmp_path: Path,
+) -> None:
+    paths = _clock_paths(tmp_path)
+    (paths.state_dir / WAITING).write_text("{not json\n")
+    services = _FakeBellhop({"birch"})
+    quiet = _cmd_clock_jobs.unrung(
+        paths,
+        services,  # type: ignore[arg-type]
+        ["alder", "birch", "cedar"],
+        lambda row: None,
+    )
+    assert quiet == frozenset({"alder", "cedar"})
 
 
 @pytest.mark.parametrize("damaged", [NAME, WAITING])
