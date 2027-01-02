@@ -3,6 +3,7 @@ import shutil
 import sqlite3
 import subprocess
 import sys
+import time
 from collections.abc import Mapping, Sequence
 from contextlib import closing
 from dataclasses import replace
@@ -14,6 +15,7 @@ import pytest
 from fixtures.cleanup_fixture import NOTHING
 from fixtures.dispatch_fixture import Worker, ready_worker
 from fixtures.origin_seed import PROCESS, SESSION, seed
+from slimemold.config import service_policy
 from slimemold.diagnostics import cleanup_use
 from slimemold.diagnostics.cleanup_use import (
     InUse,
@@ -29,6 +31,7 @@ from slimemold.diagnostics.cleanup_use import (
     reason,
     session_paths,
 )
+from slimemold.runtime.layout import Engine
 from slimemold.runtime.leftover_sessions import Generation
 from slimemold.runtime.self_exit import Process
 from slimemold.sessions.attached_records import AttachedRecord, write_record
@@ -315,6 +318,8 @@ def test_origin_retirement_requires_verified_exit(tmp_path: Path, damage: str) -
 def _seed_opencode(  # noqa: PLR0913
     directory: Path,
     *,
+    task: str = "oc-task",
+    brief: str = "OpenCode brief",
     failed: bool = False,
     with_server: bool = True,
     with_terminal: bool = True,
@@ -323,9 +328,10 @@ def _seed_opencode(  # noqa: PLR0913
     exited_at: int | None = 1_700_000_010,
     joined: bool = True,
     failure: str | None = "timed out",
+    pid_offset: int = 0,
 ) -> str:
     receipt = dispatch.record_request(
-        directory, dispatch.Request("widget", "oc-task", "lead", "worker", "OpenCode brief")
+        directory, dispatch.Request("widget", task, "lead", "worker", brief)
     )
     attempt_id = dispatch.begin_attempt(directory, receipt).id
     cwd = directory.resolve()
@@ -345,15 +351,15 @@ def _seed_opencode(  # noqa: PLR0913
                 attempt_id,
                 str(cwd),
                 1_700_000_300,
-                "c" * 32,
-                100 if with_terminal else None,
+                f"c{attempt_id[1:]}",
+                100 + pid_offset if with_terminal else None,
                 tmux_started if with_terminal else None,
-                101 if with_terminal else None,
+                101 + pid_offset if with_terminal else None,
                 pane_started if with_terminal else None,
-                102 if with_server else None,
+                102 + pid_offset if with_server else None,
                 server_started if with_server else None,
                 sid,
-                f"bh_{'a' * 12}" if not failed else None,
+                f"bh_{attempt_id[:12]}" if not failed else None,
                 0 if failed else 1,
                 0 if failed else 1,
                 failure if failed else None,
@@ -389,7 +395,7 @@ def _seed_opencode(  # noqa: PLR0913
                 ") VALUES (?,?,?,?,?,?,?,?,?)",
                 (
                     attempt_id,
-                    "b" * 32,
+                    f"b{attempt_id[1:]}",
                     sid,
                     int(failed),
                     attempt_opencode.signature(start),
@@ -537,11 +543,143 @@ def test_opencode_unexpected_server_birth_is_unknown(tmp_path: Path) -> None:
         open_attempts(tmp_path)
 
 
-def test_opencode_failed_retirement_without_terminal_pins_is_unknown(tmp_path: Path) -> None:
-    _seed_opencode(tmp_path, failed=True, with_server=False, with_terminal=False)
+def test_opencode_pre_tmux_failed_start_retirement_keeps_its_veto(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    receipt = dispatch.record_request(
+        tmp_path, dispatch.Request("widget", "pre-tmux", "lead", "worker", "Pre-tmux brief")
+    )
+    attempt_id = dispatch.begin_attempt(tmp_path, receipt).id
+    role = tmp_path / f"spore-{attempt_id}.md"
+    role.write_text("worker")
+    monkeypatch.setattr(
+        service_policy,
+        "installed_start_decision",
+        lambda: service_policy.StartDecision("allowed", "fixture"),
+    )
+    monkeypatch.setattr(
+        "slimemold.spores.opencode_control.processes",
+        lambda: {os.getpid(): Process(1, datetime(2027, 1, 1, tzinfo=UTC), "python")},
+    )
+    attempt_start.advance_startup(
+        tmp_path,
+        receipt,
+        lambda _req, _att: attempt_start.FleetLauncher(
+            {"worker": Engine("opencode", "provider/model", "none")},
+            role,
+            tmp_path.resolve(),
+            lambda _a: (_ for _ in ()).throw(OSError("tmux failed")),
+            opencode_cwd=tmp_path.resolve(),
+        ),
+        lambda _args: pytest.fail("unexpected service call"),
+        deadline=int(time.time()) + 300,
+        lead="lead",
+        origin_call=lambda *_: pytest.fail("unexpected origin"),
+    )
+    retired = attempt_retire.retire(tmp_path, attempt_id, lambda: "lead", env={})
+    assert retired.state == "exited"
+    _seed_opencode(tmp_path, task="sibling-open", brief="Open brief", with_retirement=False)
+    _seed_opencode(tmp_path, task="sibling-retired", brief="Retired brief", pid_offset=10)
+
+    assert set(open_attempts(tmp_path)) == {
+        OpenAttempt("pre-tmux", "Pre-tmux brief", None),
+        OpenAttempt("sibling-open", "Open brief", None),
+    }
+
+
+def test_opencode_pre_tmux_failed_retirement_with_unexpected_witness_is_unknown(
+    tmp_path: Path,
+) -> None:
+    attempt_id = _seed_opencode(tmp_path, failed=True, with_server=False, with_terminal=False)
+    with dispatch.transaction(tmp_path, initialize=False) as db:
+        db.execute(attempt_opencode.TERMINALS_SCHEMA)
+        db.execute(
+            "INSERT INTO attempt_opencode_terminals ("
+            "attempt_id,socket,device,inode,tmux_birth_us,pane_birth_us,"
+            "session,pane,name,server_birth_us"
+            ") VALUES (?,?,?,?,?,?,?,?,?,?)",
+            (
+                attempt_id,
+                str(tmp_path.resolve() / f"opencode-{attempt_id}.tmux"),
+                1,
+                2,
+                1_700_000_000_123_456,
+                1_700_000_001_123_456,
+                b"$1",
+                b"%1",
+                f"spore-{attempt_id}",
+                None,
+            ),
+        )
 
     with pytest.raises(Unknown, match="open dispatch attempts"):
         open_attempts(tmp_path)
+
+
+def test_opencode_pre_tmux_failed_retirement_with_finish_is_unknown(tmp_path: Path) -> None:
+    attempt_id = _seed_opencode(tmp_path, failed=True, with_server=False, with_terminal=False)
+    with dispatch.transaction(tmp_path, initialize=False) as db:
+        db.execute(attempt_opencode.FINISHES_SCHEMA)
+        db.execute(
+            "INSERT INTO attempt_opencode_finishes (attempt_id,receipt,report) VALUES (?,?,?)",
+            (attempt_id, "f" * 32, "{}"),
+        )
+
+    with pytest.raises(Unknown, match="open dispatch attempts"):
+        open_attempts(tmp_path)
+
+
+@pytest.mark.parametrize(
+    "shutdown_exit",
+    [
+        pytest.param("absent", id="no-shutdown"),
+        pytest.param(None, id="pending-shutdown"),
+        pytest.param(1_700_000_011, id="later-shutdown"),
+    ],
+)
+def test_opencode_retirement_with_same_attempt_finish_is_unknown(
+    tmp_path: Path, shutdown_exit: int | str | None
+) -> None:
+    attempt_id = _seed_opencode(tmp_path)
+    finish_receipt = "f" * 32
+    with dispatch.transaction(tmp_path, initialize=False) as db:
+        db.execute(attempt_opencode.FINISHES_SCHEMA)
+        db.execute(
+            "INSERT INTO attempt_opencode_finishes (attempt_id,receipt,report) VALUES (?,?,?)",
+            (attempt_id, finish_receipt, "{}"),
+        )
+        if shutdown_exit != "absent":
+            db.execute(attempt_opencode.SHUTDOWNS_SCHEMA)
+            db.execute(
+                "INSERT INTO attempt_opencode_shutdowns "
+                "(finish_receipt,requested_at,submission,exited_at) VALUES (?,?,?,?)",
+                (finish_receipt, 1_700_000_006, "submitted", shutdown_exit),
+            )
+
+    with pytest.raises(Unknown, match="open dispatch attempts"):
+        open_attempts(tmp_path)
+
+
+def test_opencode_sibling_finish_does_not_block_retired_attempt(tmp_path: Path) -> None:
+    _seed_opencode(tmp_path, task="retired", brief="Retired brief")
+    sibling_id = _seed_opencode(
+        tmp_path, task="finished", brief="Finished brief", with_retirement=False, pid_offset=10
+    )
+    finish_receipt = "f" * 32
+    with dispatch.transaction(tmp_path, initialize=False) as db:
+        db.execute(attempt_opencode.FINISHES_SCHEMA)
+        db.execute(
+            "INSERT INTO attempt_opencode_finishes (attempt_id,receipt,report) VALUES (?,?,?)",
+            (sibling_id, finish_receipt, "{}"),
+        )
+        db.execute(attempt_opencode.SHUTDOWNS_SCHEMA)
+        db.execute(
+            "INSERT INTO attempt_opencode_shutdowns "
+            "(finish_receipt,requested_at,submission,exited_at) VALUES (?,?,?,?)",
+            (finish_receipt, 1_700_000_006, "submitted", 1_700_000_011),
+        )
+
+    assert open_attempts(tmp_path) == (OpenAttempt("finished", "Finished brief", None),)
 
 
 def test_opencode_retirement_conflicting_attempt_starts_is_unknown(tmp_path: Path) -> None:

@@ -255,11 +255,15 @@ def _verify_opencode_witness(
 
 
 def _verify_opencode_retirement(
-    db: sqlite3.Connection, info: recorded_sessions.Attempt, lead: str
-) -> None:
+    db: sqlite3.Connection, info: recorded_sessions.Attempt, lead: str, exited: int
+) -> bool:
     attempt = info.spore.attempt
     if info.harness != "opencode":
         raise ValueError("retirement does not match an OpenCode attempt")
+    if info.ended != exited:
+        raise ValueError("retirement lacks a verified exit for its launch")
+    if attempt_opencode.has_finish(db, attempt):
+        raise ValueError("retirement conflicts with a finished OpenCode attempt")
     target = attempt_retire.opencode_target(db, attempt, lead)
     if target.is_failed:
         failed = attempt_opencode.failed_row(db, attempt)
@@ -269,7 +273,6 @@ def _verify_opencode_retirement(
         raise ValueError("retirement does not match the OpenCode session")
     if attempt_retire.load_opencode(db, target) is None:
         raise ValueError("retirement does not match the recorded OpenCode attempt")
-    _verify_opencode_witness(attempt, target.start, target.witness)
     member_launch = attempt_members.stored(db, attempt)
     start = (
         db.execute(
@@ -279,23 +282,35 @@ def _verify_opencode_retirement(
         else None
     )
     start_evidence(db, attempt, start, member_launch)
+    if not info.pins:
+        if (
+            target.is_failed
+            and target.start.terminal is None
+            and target.start.pane is None
+            and target.start.server is None
+            and target.session is None
+            and target.witness is None
+        ):
+            return False
+        raise ValueError("retirement lacks a verified exit for its launch")
+    _verify_opencode_witness(attempt, target.start, target.witness)
+    return True
 
 
 def _verify_retirement(
     db: sqlite3.Connection, spore: recorded_sessions.Spore, lead: str, table: str, exited: int
-) -> None:
+) -> bool:
     attempt = checked_id(spore.attempt, "attempt ID")
     info = recorded_sessions.read_attempt(
         db, spore, pinned=attempt_members.has_ownership_tables(db)
     )
+    if table == retirement_record.OPENCODE_TABLE:
+        return _verify_opencode_retirement(db, info, lead, exited)
     if not info.pins or info.ended != exited:
         raise ValueError("retirement lacks a verified exit for its launch")
     if table == retirement_record.ORIGIN_TABLE:
         _verify_origin_retirement(db, info)
-        return
-    if table == retirement_record.OPENCODE_TABLE:
-        _verify_opencode_retirement(db, info, lead)
-        return
+        return True
     target = attempt_retire.retirement_target(db, attempt, lead)
     if target.table != table or attempt_retire.load(db, attempt, target) is None:
         raise ValueError("retirement does not match the recorded attempt")
@@ -304,6 +319,7 @@ def _verify_retirement(
             "SELECT agent,harness,token FROM attempt_starts WHERE attempt_id=?", (attempt,)
         ).fetchone()
         start_evidence(db, attempt, start, target.launch)
+    return True
 
 
 def _read_open(db: sqlite3.Connection | None) -> tuple[OpenAttempt, ...]:
@@ -326,8 +342,8 @@ def _read_open(db: sqlite3.Connection | None) -> tuple[OpenAttempt, ...]:
             table, exited = retirements[attempt]
             if exited is not None:
                 spore = recorded_sessions.Spore(attempt, project, task, "open")
-                _verify_retirement(db, spore, lead, table, exited)
-                continue
+                if _verify_retirement(db, spore, lead, table, exited):
+                    continue
         kept = recorded(db, attempt)
         found.append(OpenAttempt(task or "", brief or "", str(kept.path) if kept else None))
     return tuple(found)
