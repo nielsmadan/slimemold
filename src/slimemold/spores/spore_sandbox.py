@@ -254,13 +254,7 @@ def prepare_worker(  # noqa: PLR0913, PLR0917
             ).fetchone()
             if attempt_row is not None:
                 receipt, proj, task, lead, prof, brief = attempt_row
-                is_job = (
-                    table_exists(db, "job_run_attempts")
-                    and db.execute(
-                        "SELECT 1 FROM job_run_attempts WHERE attempt_id=?", (attempt,)
-                    ).fetchone()
-                    is not None
-                )
+                job_fields = dispatch_records.job_fields_for_attempt(db, attempt)
                 dispatch_records.verify_attempt(directory, attempt, receipt)
                 dispatch_records.verify_request(
                     directory,
@@ -270,7 +264,8 @@ def prepare_worker(  # noqa: PLR0913, PLR0917
                     lead=lead,
                     profile=prof,
                     brief=brief,
-                    is_job=is_job,
+                    is_job=job_fields is not None,
+                    job_fields=job_fields,
                 )
     if file is None or sandbox is None or repository is None:
         if (directory / NAME).exists():
@@ -454,13 +449,7 @@ def _assigned(
             "FROM requests r JOIN attempts a USING(receipt) WHERE a.attempt_id=?",
             (attempt,),
         ).fetchone()
-        is_job = (
-            table_exists(db, "job_run_attempts")
-            and db.execute(
-                "SELECT 1 FROM job_run_attempts WHERE attempt_id=?", (attempt,)
-            ).fetchone()
-            is not None
-        )
+        job_fields = dispatch_records.job_fields_for_attempt(db, attempt)
     if file.spore_sandbox is None or checkout is None or row is None:
         raise ValueError("the sandbox launch no longer matches the recorded checkout")
     receipt, project, task, lead, profile, brief = row
@@ -473,7 +462,8 @@ def _assigned(
         lead=lead,
         profile=profile,
         brief=brief,
-        is_job=is_job,
+        is_job=job_fields is not None,
+        job_fields=job_fields,
     )
     checkout_record = dispatch_records.verify_checkout(
         directory,

@@ -908,7 +908,14 @@ def insert_job_attempt(  # noqa: PLR0913
         dispatch_records.write_request(
             directory,
             dispatch_records.RequestRecord(
-                receipt, project, task, lead, selected.profile, brief, True
+                receipt,
+                project,
+                task,
+                lead,
+                selected.profile,
+                brief,
+                True,
+                dispatch_records.JobFields(job, run_id, last_result_path, input_path),
             ),
         )
         dispatch_records.write_attempt(directory, attempt_id, receipt)

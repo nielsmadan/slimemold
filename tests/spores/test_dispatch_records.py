@@ -12,6 +12,8 @@ from fixtures.non_temp import non_temp_dir
 from slimemold.jobs import store as job_store
 from slimemold.spores import (
     attempt_checkout_cleanup,
+    attempt_drop,
+    attempt_readiness,
     attempt_start,
     dispatch,
     dispatch_records,
@@ -20,7 +22,7 @@ from slimemold.spores import (
     spore_sandbox,
     spore_start,
 )
-from slimemold.spores.dispatch import Request, begin_attempt, record_request, transaction
+from slimemold.spores.dispatch import Choice, Request, begin_attempt, record_request, transaction
 
 
 def _sample_checkout(
@@ -167,7 +169,11 @@ def test_backfill_migrates_existing_store_once_and_refuses_later_unrecorded_rows
     assert not (tmp_path / "requests" / f"{receipt_new}.json").exists()
     with pytest.raises(
         ValueError,
-        match=rf"dispatch request {receipt_new} has no immutable record; drop it and dispatch again",
+        match=(
+            rf"dispatch request {receipt_new} has no immutable record; "
+            r"if it has an attempt, handle it and ensure no worker is running, "
+            r"then dispatch under a new task key \(for a job, start a new run\)"
+        ),
     ):
         begin_attempt(tmp_path, receipt_new)
 
@@ -318,13 +324,46 @@ def test_backfill_marks_job_requests_with_is_job_true(tmp_path: Path) -> None:
             "VALUES ('run-1', 'nightly', 'manual', 'starting', 10, 1)"
         )
         db.execute(
-            "INSERT INTO job_run_attempts (attempt_id, run_id, receipt, job, try_number) "
-            "VALUES (?, 'run-1', ?, 'nightly', 1)",
+            "INSERT INTO job_runs (run_id, job, source, state, limit_minutes, created_at) "
+            "VALUES ('run-2', 'nightly', 'manual', 'succeeded', 10, 2)"
+        )
+        db.execute(
+            "INSERT INTO job_run_attempts "
+            "(attempt_id, run_id, receipt, job, try_number, last_result_path, input_path) "
+            "VALUES (?, 'run-1', ?, 'nightly', 1, '/results/last.md', '/inputs/input.json')",
             (attempt, receipt),
         )
     dispatch_records.ensure_backfilled(tmp_path)
-    assert dispatch_records.read_request(tmp_path, receipt).is_job is True
+    loaded = dispatch_records.read_request(tmp_path, receipt)
+    assert loaded.is_job is True
+    assert loaded.job_fields == dispatch_records.JobFields(
+        "nightly", "run-1", "/results/last.md", "/inputs/input.json"
+    )
     assert spore_start._verify_launcher_attempt(tmp_path, attempt) is True
+    for column, value, field in (
+        ("job", "other-job", "job"),
+        ("run_id", "run-2", "run_id"),
+        ("last_result_path", "/results/other.md", "last_result_path"),
+        ("input_path", "/inputs/other.json", "input_path"),
+    ):
+        with transaction(tmp_path, initialize=False) as db:
+            db.execute(
+                f"UPDATE job_run_attempts SET {column}=? WHERE attempt_id=?",  # noqa: S608
+                (value, attempt),
+            )
+        with pytest.raises(ValueError, match=rf"{field} differs"):
+            spore_start._verify_launcher_attempt(tmp_path, attempt)
+        with transaction(tmp_path, initialize=False) as db:
+            original = {
+                "job": "nightly",
+                "run_id": "run-1",
+                "last_result_path": "/results/last.md",
+                "input_path": "/inputs/input.json",
+            }[column]
+            db.execute(
+                f"UPDATE job_run_attempts SET {column}=? WHERE attempt_id=?",  # noqa: S608
+                (original, attempt),
+            )
     with transaction(tmp_path, initialize=False) as db:
         db.execute("DELETE FROM job_run_attempts WHERE attempt_id=?", (attempt,))
     with pytest.raises(ValueError, match=r"is_job differs"):
@@ -747,3 +786,102 @@ def test_prepare_state_handles_concurrent_lock_and_folder_creation(
     for name in ("launch.lock", "claims.lock"):
         info = (clock / name).lstat()
         assert info.st_mode & 0o077 == 0 and info.st_nlink == 1
+
+
+def test_ready_brief_checks_attempt_and_request_records_read_only(tmp_path: Path) -> None:
+    request = Request("widgets", "oc-task", "lead", "small", "original brief")
+    receipt = record_request(tmp_path, request)
+    attempt = begin_attempt(tmp_path, receipt).id
+    exchange = attempt_readiness.Exchange(9999999999, "c" * 32, "sess-1", True, True, None)
+    with transaction(tmp_path, initialize=False) as db:
+        db.execute(attempt_readiness.SCHEMA)
+        db.execute(
+            "INSERT INTO attempt_readiness VALUES (?,?,?,?,?,?,?)",
+            (attempt, exchange.deadline, exchange.challenge, exchange.session, 1, 1, None),
+        )
+    assert attempt_readiness.ready_brief(tmp_path, attempt, exchange) == (
+        "Task widgets/oc-task from lead:\noriginal brief"
+    )
+    with transaction(tmp_path, initialize=False) as db:
+        db.execute("UPDATE requests SET brief='changed' WHERE receipt=?", (receipt,))
+    with pytest.raises(ValueError, match=r"brief differs"):
+        attempt_readiness.ready_brief(tmp_path, attempt, exchange)
+    with transaction(tmp_path, initialize=False) as db:
+        db.execute("UPDATE requests SET brief='original brief' WHERE receipt=?", (receipt,))
+    req_file = tmp_path / "requests" / f"{receipt}.json"
+    saved_req = req_file.read_bytes()
+    req_file.unlink()
+    with pytest.raises(ValueError, match=rf"dispatch request {receipt} has no immutable record"):
+        attempt_readiness.ready_brief(tmp_path, attempt, exchange)
+    req_file.write_bytes(saved_req)
+    req_file.chmod(0o600)
+    (tmp_path / "attempts" / f"{attempt}.json").unlink()
+    with pytest.raises(ValueError, match=rf"dispatch attempt {attempt} has no immutable record"):
+        attempt_readiness.ready_brief(tmp_path, attempt, exchange)
+
+
+def test_missing_record_recovery_steps_behave_as_documented(tmp_path: Path) -> None:
+    req = Request("widgets", "old-task", "lead", "small", "brief")
+    old_receipt = record_request(tmp_path, req)
+    with pytest.raises(ValueError, match="unknown dispatch attempt"):
+        attempt_drop.record_drop(tmp_path, old_receipt, "stale", lambda: "lead")
+    old_attempt = begin_attempt(tmp_path, old_receipt).id
+    attempt_drop.record_drop(tmp_path, old_attempt, "stale", lambda: "lead")
+    assert record_request(tmp_path, req) == old_receipt
+    new_receipt = record_request(tmp_path, Request("widgets", "new-task", "lead", "small", "brief"))
+    assert new_receipt != old_receipt
+
+    with job_store.job_transaction(tmp_path, initialize=True) as db:
+        run1 = job_store.create_run(
+            db,
+            job="nightly",
+            source="manual",
+            limit_minutes=10,
+            created_at=1,
+            project="widgets",
+        )
+        run2 = job_store.create_run(
+            db,
+            job="nightly",
+            source="manual",
+            limit_minutes=10,
+            created_at=2,
+            item_key="item-2",
+            project="widgets",
+        )
+    choose = lambda _last: Choice("small", "sub", "reason")  # noqa: E731
+    job1 = job_store.create_job_attempt(
+        tmp_path,
+        run_id=run1.run_id,
+        job="nightly",
+        project="widgets",
+        level="mid",
+        priority="normal",
+        brief="job brief",
+        try_number=1,
+        choose=choose,
+        last_result_path="/results/prev.md",
+        input_path="/inputs/in.json",
+        now=1,
+    )
+    with pytest.raises(ValueError, match="job attempts cannot be dropped with spore drop"):
+        attempt_drop.record_drop(tmp_path, job1.attempt_id, "stale", lambda: "job-nightly")
+    job2 = job_store.create_job_attempt(
+        tmp_path,
+        run_id=run2.run_id,
+        job="nightly",
+        project="widgets",
+        level="mid",
+        priority="normal",
+        brief="job brief",
+        try_number=1,
+        choose=choose,
+        now=2,
+    )
+    assert job2.receipt != job1.receipt
+    assert dispatch_records.read_request(tmp_path, job1.receipt).job_fields == (
+        dispatch_records.JobFields("nightly", run1.run_id, "/results/prev.md", "/inputs/in.json")
+    )
+    assert dispatch_records.read_request(tmp_path, job2.receipt).job_fields == (
+        dispatch_records.JobFields("nightly", run2.run_id, None, None)
+    )

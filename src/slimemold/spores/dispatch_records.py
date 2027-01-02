@@ -28,6 +28,14 @@ DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 
 
 @dataclass(frozen=True)
+class JobFields:
+    job: str
+    run_id: str
+    last_result_path: str | None = None
+    input_path: str | None = None
+
+
+@dataclass(frozen=True)
 class RequestRecord:
     receipt: str
     project: str
@@ -36,9 +44,10 @@ class RequestRecord:
     profile: str
     brief: str
     is_job: bool
+    job_fields: JobFields | None = None
 
     def to_payload(self) -> dict[str, object]:
-        return {
+        payload: dict[str, object] = {
             "receipt": self.receipt,
             "project": self.project,
             "task": self.task,
@@ -47,6 +56,18 @@ class RequestRecord:
             "brief": self.brief,
             "is_job": self.is_job,
         }
+        if self.is_job:
+            if self.job_fields is None:
+                raise ValueError("job request record requires job fields")
+            payload.update(
+                {
+                    "job": self.job_fields.job,
+                    "run_id": self.job_fields.run_id,
+                    "last_result_path": self.job_fields.last_result_path,
+                    "input_path": self.job_fields.input_path,
+                }
+            )
+        return payload
 
 
 @dataclass(frozen=True)
@@ -273,7 +294,24 @@ def _mismatch_message(kind: str, identifier: str, diffs: list[str]) -> str:
 
 
 def _missing_message(kind: str, identifier: str) -> str:
-    return f"dispatch {kind} {identifier} has no immutable record; drop it and dispatch again"
+    return (
+        f"dispatch {kind} {identifier} has no immutable record; "
+        "if it has an attempt, handle it and ensure no worker is running, "
+        "then dispatch under a new task key (for a job, start a new run)"
+    )
+
+
+def job_fields_for_attempt(db: sqlite3.Connection, attempt: str) -> JobFields | None:
+    if not table_exists(db, "job_run_attempts"):
+        return None
+    row = db.execute(
+        "SELECT job, run_id, last_result_path, input_path FROM job_run_attempts WHERE attempt_id=?",
+        (attempt,),
+    ).fetchone()
+    if row is None:
+        return None
+    job, run_id, last_result_path, input_path = row
+    return JobFields(job, run_id, last_result_path, input_path)
 
 
 def write_request(directory: Path, record: RequestRecord, *, _locked: bool = False) -> None:
@@ -324,30 +362,45 @@ def directory_for_connection(db: sqlite3.Connection) -> Path | None:
     return Path(row[2]).parent
 
 
-def _collect_backfill(
+def _collect_job_map(db: sqlite3.Connection) -> tuple[dict[str, JobFields], set[str]]:
+    job_by_receipt: dict[str, JobFields] = {}
+    invalid_job_receipts: set[str] = set()
+    if table_exists(db, "job_run_attempts"):
+        for receipt, job, run_id, last_result_path, input_path in db.execute(
+            "SELECT receipt, job, run_id, last_result_path, input_path FROM job_run_attempts"
+        ):
+            if (
+                isinstance(receipt, str)
+                and isinstance(job, str)
+                and isinstance(run_id, str)
+                and (last_result_path is None or isinstance(last_result_path, str))
+                and (input_path is None or isinstance(input_path, str))
+            ):
+                job_by_receipt[receipt] = JobFields(job, run_id, last_result_path, input_path)
+            elif isinstance(receipt, str):
+                invalid_job_receipts.add(receipt)
+    return job_by_receipt, invalid_job_receipts
+
+
+def _collect_backfill(  # noqa: PLR0912
     db: sqlite3.Connection,
 ) -> tuple[list[RequestRecord], list[tuple[str, str]], list[CheckoutRecord]]:
     requests: list[RequestRecord] = []
     attempts: list[tuple[str, str]] = []
     checkouts: list[CheckoutRecord] = []
     if table_exists(db, "requests"):
-        job_receipts = (
-            {
-                row[0]
-                for row in db.execute("SELECT receipt FROM job_run_attempts").fetchall()
-                if isinstance(row[0], str)
-            }
-            if table_exists(db, "job_run_attempts")
-            else set()
-        )
+        job_by_receipt, invalid_job_receipts = _collect_job_map(db)
         for project, task, lead, profile, brief, receipt in db.execute(
             "SELECT project, task, lead, profile, brief, receipt FROM requests"
         ):
             try:
+                if receipt in invalid_job_receipts:
+                    continue
                 if not all(
                     isinstance(value, str) for value in (project, task, lead, profile, brief)
                 ):
                     continue
+                job_fields = job_by_receipt.get(receipt)
                 requests.append(
                     RequestRecord(
                         checked_id(receipt, "receipt"),
@@ -356,7 +409,8 @@ def _collect_backfill(
                         lead,
                         profile,
                         brief,
-                        receipt in job_receipts,
+                        job_fields is not None,
+                        job_fields,
                     )
                 )
             except (TypeError, ValueError):
@@ -452,6 +506,18 @@ def read_request(directory: Path, receipt: str) -> RequestRecord:
         is_job = data["is_job"]
         if type(is_job) is not bool:
             raise ValueError("invalid is_job")
+        job_fields: JobFields | None = None
+        if is_job:
+            job, run_id = data["job"], data["run_id"]
+            last_result_path, input_path = data["last_result_path"], data["input_path"]
+            if (
+                not isinstance(job, str)
+                or not isinstance(run_id, str)
+                or (last_result_path is not None and not isinstance(last_result_path, str))
+                or (input_path is not None and not isinstance(input_path, str))
+            ):
+                raise ValueError("invalid job fields")
+            job_fields = JobFields(job, run_id, last_result_path, input_path)
         return RequestRecord(
             checked_id(data["receipt"], "receipt"),
             str(data["project"]),
@@ -460,6 +526,7 @@ def read_request(directory: Path, receipt: str) -> RequestRecord:
             str(data["profile"]),
             str(data["brief"]),
             is_job,
+            job_fields,
         )
     except (KeyError, TypeError, ValueError) as exc:
         raise ValueError(f"dispatch request {receipt} has an invalid immutable record") from exc
@@ -475,6 +542,7 @@ def verify_request(  # noqa: PLR0913
     profile: str,
     brief: str,
     is_job: bool | None = None,
+    job_fields: JobFields | None = None,
 ) -> RequestRecord:
     record = read_request(directory, receipt)
     actual: dict[str, object] = {
@@ -486,9 +554,20 @@ def verify_request(  # noqa: PLR0913
         "brief": brief,
     }
     fields: tuple[str, ...] = ("receipt", "project", "task", "lead", "profile", "brief")
-    if is_job is not None:
-        actual["is_job"] = is_job
+    effective_is_job = (job_fields is not None) if is_job is None else is_job
+    if is_job is not None or job_fields is not None:
+        actual["is_job"] = effective_is_job
         fields = (*fields, "is_job")
+    if job_fields is not None and record.is_job and effective_is_job:
+        actual.update(
+            {
+                "job": job_fields.job,
+                "run_id": job_fields.run_id,
+                "last_result_path": job_fields.last_result_path,
+                "input_path": job_fields.input_path,
+            }
+        )
+        fields = (*fields, "job", "run_id", "last_result_path", "input_path")
     diffs = _diff_fields(record.to_payload(), actual, fields)
     if diffs:
         raise ValueError(_mismatch_message("request", receipt, diffs))

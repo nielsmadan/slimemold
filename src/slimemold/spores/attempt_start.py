@@ -677,7 +677,13 @@ def record_refusal(
                 )
 
 
-def request_for(db: sqlite3.Connection, receipt: str, *, is_job: bool | None = None) -> Request:
+def request_for(
+    db: sqlite3.Connection,
+    receipt: str,
+    *,
+    is_job: bool | None = None,
+    job_fields: dispatch_records.JobFields | None = None,
+) -> Request:
     row = db.execute(
         "SELECT project,task,lead,profile,brief FROM requests WHERE receipt=?", (receipt,)
     ).fetchone()
@@ -696,6 +702,7 @@ def request_for(db: sqlite3.Connection, receipt: str, *, is_job: bool | None = N
             profile=profile,
             brief=brief,
             is_job=is_job,
+            job_fields=job_fields,
         )
     return Request(project, task, lead, profile, brief)
 
@@ -827,10 +834,17 @@ def _verify_attempt_records(
     attempt_id: str,
     receipt: str,
     *,
-    is_job: bool,
+    job_link: JobLink | None,
 ) -> Request:
     dispatch_records.verify_attempt(directory, attempt_id, receipt)
-    request = request_for(db, receipt, is_job=is_job)
+    job_fields = (
+        dispatch_records.JobFields(
+            job_link.job, job_link.run_id, job_link.last_result_path, job_link.input_path
+        )
+        if job_link is not None
+        else None
+    )
+    request = request_for(db, receipt, is_job=job_link is not None, job_fields=job_fields)
     if (saved_checkout := spore_checkout.recorded(db, attempt_id)) is not None and (
         saved_checkout.state != "preparing"
     ):
@@ -881,7 +895,7 @@ def _try_start(
         require_attempt(db, attempt_id)
         job_link = job_links.link_for_attempt(db, attempt_id)
         request_checked = _verify_attempt_records(
-            db, directory, attempt_id, receipt, is_job=job_link is not None
+            db, directory, attempt_id, receipt, job_link=job_link
         )
         existing = stored(db, attempt_id) if has_ownership_tables(db) else None
         if attempt_origin.stored(db, attempt_id) is not None or (

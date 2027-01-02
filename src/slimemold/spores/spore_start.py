@@ -348,7 +348,15 @@ def _verify_launcher_attempt(directory: Path, attempt: str) -> bool:
         return False
     dispatch_records.ensure_backfilled(directory)
     with transaction(directory, initialize=False, read_only=True) as db:
-        is_job = job_links.link_for_attempt(db, attempt) is not None
+        job_link = job_links.link_for_attempt(db, attempt)
+        is_job = job_link is not None
+        job_fields = (
+            dispatch_records.JobFields(
+                job_link.job, job_link.run_id, job_link.last_result_path, job_link.input_path
+            )
+            if job_link is not None
+            else None
+        )
         row = db.execute(
             "SELECT a.receipt, r.project, r.task, r.lead, r.profile, r.brief "
             "FROM attempts a JOIN requests r USING(receipt) WHERE a.attempt_id=?",
@@ -366,6 +374,7 @@ def _verify_launcher_attempt(directory: Path, attempt: str) -> bool:
             profile=req_profile,
             brief=brief,
             is_job=is_job,
+            job_fields=job_fields,
         )
     return is_job
 

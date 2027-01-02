@@ -375,10 +375,14 @@ from the dispatcher even if named in `pass`. Missing tool folders are created at
   `clock/checkouts/`, `clock/spore-diagnostics/`, and `clock/attempt-checkout-locks/` — stays
   read-only, and those folders cannot be renamed or replaced.
 - At dispatch and checkout completion, Slime Mold writes immutable records under `clock/requests/`,
-  `clock/attempts/`, and `clock/checkouts/` outside the sandbox (never overwritten). Every start,
-  retry, and checkout cleanup — sandboxed or not, including custom sandbox commands — checks
+  `clock/attempts/`, and `clock/checkouts/` outside the sandbox (never overwritten). Request records
+  compare `receipt`, `project`, `task`, `lead`, `profile`, `brief`, and `is_job` (plus `job`,
+  `run_id`, `last_result_path`, and `input_path` for jobs); attempt records compare `attempt` and
+  `receipt`; checkout records compare `attempt`, `receipt`, `root`, `repository`, `launcher_digest`,
+  `root_identity`, and `identity`. Every start, retry, checkout cleanup (sandboxed or not, including
+  custom sandbox commands), and OpenCode `spore answer` (`ready_brief`, read-only) checks
   `dispatch.sqlite3` against those records and refuses any difference (naming the differing field)
-  or any missing record (asking to drop and re-dispatch it).
+  or any missing record.
 - `write`, `tools`, `TMPDIR` and Bellhop's runtime folder are refused if a non-system symlink leads
   to them, or if they contain or lie inside the checkout root, agent program homes, Slime
   Mold/Bellhop/nono settings or state, agent definitions, wrapper folder, or Slime Mold's

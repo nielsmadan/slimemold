@@ -825,13 +825,7 @@ def _verified_cleanup_record(
                 if attempt_row is not None
                 else None
             )
-            is_job = (
-                table_exists(db, "job_run_attempts")
-                and db.execute(
-                    "SELECT 1 FROM job_run_attempts WHERE attempt_id=?", (attempt,)
-                ).fetchone()
-                is not None
-            )
+            job_fields = dispatch_records.job_fields_for_attempt(db, attempt)
             codex = recorded_codex_directories(db, attempt)
     except sqlite3.Error:
         if deadline is not None and deadline.expired():
@@ -854,7 +848,8 @@ def _verified_cleanup_record(
         lead=lead,
         profile=profile,
         brief=brief,
-        is_job=is_job,
+        is_job=job_fields is not None,
+        job_fields=job_fields,
     )
     if (
         checkout.state != "preparing"
