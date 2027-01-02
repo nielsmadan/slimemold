@@ -1,5 +1,6 @@
 import json
 import os
+import sys
 from datetime import UTC, datetime, time
 from pathlib import Path
 
@@ -901,7 +902,7 @@ def test_send_passes_markdown_flag_only_when_enabled(tmp_path: Path) -> None:
     log = tmp_path / "argv.jsonl"
     sender = tmp_path / "sender"
     sender.write_text(
-        "#!/usr/bin/env python3\n"
+        f"#!{sys.executable}\n"
         "import json, sys\n"
         f"open({str(log)!r}, 'a').write(json.dumps(sys.argv[1:]) + '\\n')\n"
         "print(json.dumps({'ok': True}))\n"
