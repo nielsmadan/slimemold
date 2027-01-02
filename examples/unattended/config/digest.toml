@@ -1,2 +1,15 @@
 room = "digest"
 at = "08:00"
+
+# Break down the finished tasks nobody asked for. Needs task counts and a job that sorts them.
+# text_job = "summary"
+#
+# [tasks]
+# finished_command = ["/usr/local/bin/team-list", "completed"]
+# asked_field = "requested_by"
+# asked_value = "operator"
+#
+# [kinds]
+# feature = "New features"
+# repair = "Repairs"
+# upkeep = "Upkeep"

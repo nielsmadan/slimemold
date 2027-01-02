@@ -9,6 +9,7 @@ from datetime import datetime, time
 from pathlib import Path
 from typing import cast
 
+from slimemold.diagnostics.digest_kinds import Kinds, parse_kinds, split_result
 from slimemold.diagnostics.usage_aggregate import TOKEN_KEYS, closed_day
 from slimemold.reviews import pull_list, releases, task_list
 from slimemold.runtime.layout import required_string, valid_name, validate_job_name
@@ -20,7 +21,7 @@ MAX_UNREAD_NAMES = 3
 MAX_USAGE_GROUPS = 10
 MAX_GROUP_NAME_LEN = 64
 DAY_SECONDS = 86400
-TOP_LEVEL_KEYS = frozenset({"room", "at", "markdown", "text_job", "tasks"})
+TOP_LEVEL_KEYS = frozenset({"room", "at", "markdown", "text_job", "tasks", "kinds"})
 TOP_LEVEL_OLD_KEYS = ("backlog", "watch", "next", "rate_limit_sessions")
 TASK_OLD_KEYS = ("plan_command", "surplus_command", "owner_field", "order_field")
 TASK_ALLOWED_KEYS = frozenset({"finished_command", "asked_field", "asked_value"})
@@ -86,6 +87,8 @@ class DigestSettings:
     text_job: str | None = None
     tasks: TaskSettings | None = None
     ignored_keys: tuple[str, ...] = ()
+    kinds: Kinds = ()
+    kinds_problem: str | None = None
 
 
 @dataclass(frozen=True)
@@ -94,6 +97,7 @@ class TaskCounts:
     asked: int | None = None
     batch: str | None = None
     readable: bool = True
+    not_asked: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -117,6 +121,7 @@ class ReleasedRepos:
 class JobText:
     text: str | None = None
     problem: str | None = None
+    kinds: Mapping[str, str | None] | None = None
 
 
 @dataclass(frozen=True)
@@ -143,6 +148,7 @@ class Sources:
     job_text: JobText | None = None
     usage: UsageSummary | None = None
     released: ReleasedRepos | None = None
+    kinds: tuple[tuple[str, int], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -201,7 +207,7 @@ def load_settings(path: Path) -> DigestSettings | None:
     ):
         raise ValueError(
             f"{path}: expected room, at as HH:MM, optional markdown as true/false, "
-            "optional text_job as a job name, and optional tasks as a table"
+            "optional text_job as a job name, and optional tasks and kinds as tables"
         )
     if text_job is not None:
         if not isinstance(text_job, str):
@@ -214,6 +220,12 @@ def load_settings(path: Path) -> DigestSettings | None:
         tasks = None if lists is None else task_settings(lists)
     except (ValueError, TypeError) as exc:
         raise ValueError(f"{path}: tasks: {exc}") from exc
+    kinds: Kinds = ()
+    kinds_problem: str | None = None
+    try:
+        kinds = parse_kinds(data.get("kinds", {}))
+    except (ValueError, TypeError) as exc:
+        kinds_problem = f"kinds: {exc}"
     all_ignored = (*ignored, *(tasks.ignored_keys if tasks is not None else ()))
     return DigestSettings(
         room=room,
@@ -222,7 +234,16 @@ def load_settings(path: Path) -> DigestSettings | None:
         text_job=text_job,
         tasks=tasks,
         ignored_keys=all_ignored,
+        kinds=kinds,
+        kinds_problem=kinds_problem,
     )
+
+
+def load_settings_for_install(path: Path) -> DigestSettings | None:
+    settings = load_settings(path)
+    if settings is not None and settings.kinds_problem is not None:
+        raise ValueError(f"{path}: {settings.kinds_problem}")
+    return settings
 
 
 def names_by_directory(value: object) -> bool:
@@ -512,7 +533,8 @@ def job_text_from_row(row: tuple[object, object, object] | None) -> JobText:
     stripped = result_text.replace("\r\n", "\n").replace("\r", "\n").strip()
     if not stripped:
         return JobText(problem=MISSING_REASON_EMPTY)
-    return JobText(text=stripped)
+    text, kinds = split_result(stripped)
+    return JobText(text=text, kinds=kinds)
 
 
 def summarize_usage(
@@ -612,6 +634,13 @@ def _clip_group_name(name: str) -> str:
     return cleaned[: MAX_GROUP_NAME_LEN - 1].rstrip() + "…"
 
 
+def kinds_heading(tasks: TaskCounts) -> str:
+    if not tasks.asked:
+        return "What they were for:"
+    others = tasks.done - tasks.asked
+    return "What the other one was for:" if others == 1 else f"What the other {others} were for:"
+
+
 def numbers_section(sources: Sources, *, markdown: bool) -> list[str]:
     heading = "## Numbers" if markdown else "Numbers"
     lines = [heading]
@@ -623,6 +652,14 @@ def numbers_section(sources: Sources, *, markdown: bool) -> list[str]:
         else:
             value = str(tasks.done)
         lines.append(f"- **Tasks done:** {value}" if markdown else f"Tasks done: {value}")
+        if sources.kinds:
+            heading = kinds_heading(tasks)
+            lines.append(f"- **{heading}**" if markdown else heading)
+        prefix = "  - " if markdown else "- "
+        lines.extend(
+            f"{prefix}{escape_field(label, markdown=markdown)}: {count}"
+            for label, count in sources.kinds
+        )
     if merges := sources.merges:
         if not merges.readable:
             lines.append(

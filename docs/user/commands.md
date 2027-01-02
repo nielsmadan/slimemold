@@ -209,16 +209,22 @@ Show pause state, bound/ended/unmanaged sessions, leftovers and unsaved worktree
 Print the next daily digest without sending or storing anything.
 
 - **Who runs it:** you, or an agent (read-only).
-- **Call:** `slimemold digest [--as-clock] [--config FILE] [--state-dir DIR]`
-- **Options:** `--as-clock` (reads the clock's config, policy and state; cannot be combined with
+- **Call:** `slimemold digest [--tasks] [--as-clock] [--config FILE] [--state-dir DIR]`
+- **Options:** `--tasks` (prints only the finished tasks that no delivered digest has reported and
+  that nobody asked for), `--as-clock` (reads the clock's config, policy and state; cannot be combined with
   `--config` or `--state-dir`), `--config` (default `$XDG_CONFIG_HOME/slimemold/digest.toml`, or
   `~/.config/slimemold/digest.toml`; reads sibling `poll.toml`, `usage.toml`, and
   `digest-tasks.toml` beside it; interactive only), `--state-dir` (interactive only).
 - **Output:** prints the digest text to stdout (the saved undelivered message if one is pending,
   otherwise a fresh preview without updating `digest.json` or `digest-tasks.json`). `old-key-ignored`
-  warnings go to stderr as JSONL. No `--json`.
-- **Exit codes:** `0` printed, `1` invalid flag combination, missing/unreadable `digest.toml`, or
-  state error.
+  and `kinds-ignored` warnings go to stderr as JSONL. No `--json`.
+  With `--tasks`: one line for each task, its key, a tab and its title on one line without control
+  characters; nothing when there is no such task. It reads only `digest.toml`, `digest-tasks.toml`
+  and the task memory, and runs `finished_command`. While an undelivered digest is saved, its tasks
+  are still listed, together with those finished since.
+- **Exit codes:** `0` printed (with `--tasks`, also when there is nothing to list), `1` invalid flag
+  combination, missing/unreadable `digest.toml`, or state error; with `--tasks`, also when the task
+  list is not configured or cannot be read.
 - **Guide:** [Alerts and the daily digest](alerts-and-the-daily-digest.md#3-get-one-summary-a-day).
 
 ## `dispatch`

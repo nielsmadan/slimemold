@@ -89,7 +89,7 @@ KINDS = {
     cleanup_config.CONFIG: route_reader(
         lambda path: cleanup_config.load_settings(path, home=service_policy.account_home())
     ),
-    "digest.toml": route_reader(digest.load_settings),
+    "digest.toml": route_reader(digest.load_settings_for_install),
     leftover_alerts.CONFIG: route_reader(leftover_alerts.enabled),
     leftover_coverage.CONFIG: route_reader(leftover_alerts.enabled),
     pace_config.CONFIG: route_reader(pace_config.load_settings),

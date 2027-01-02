@@ -547,10 +547,11 @@ Keys: `mode`, `at`, `zone`, `work_roots`, `clone_roots`, `scratch_roots`, `workt
 - **Without it:** no daily digest is sent.
 - **Unknown key:** refused, except old keys `backlog`, `watch`, `next`, `rate_limit_sessions` (and
   inside `[tasks]`: `plan_command`, `surplus_command`, `owner_field`, `order_field`), which are
-  ignored with an `old-key-ignored` log event.
+  ignored with an `old-key-ignored` log event. A faulty `[kinds]` is refused in `rules/`; in a
+  hand-written file it is ignored with a `kinds-ignored` log event.
 
 Keys: `room`, `at`, `markdown`, `text_job`, `[tasks]` (`finished_command`, optional `asked_field`,
-`asked_value`). See
+`asked_value`), `[kinds]` (up to 10 of `name = "Label"`). See
 [Alerts and the daily digest](alerts-and-the-daily-digest.md#daily-digest-in-full).
 
 ### `digest-tasks.toml`

@@ -535,6 +535,9 @@ past the version that added them:
   state files remain readable. Note that new drafts clear `digest.json["seen"]` to `{}` while
   leaving any old `reviewed-merges.json` on disk, so rolling back after a digest runs on this
   build can cause an older build to re-report queued merges and recent events once.
+- **`digest.toml` (`[kinds]`):** older builds refuse the whole file, so no digest goes out. Remove
+  `[kinds]` before rolling back, and have `text_job` stop writing its `kinds` block, which older
+  builds print as text. `digest.json` and `digest-tasks.json` keep their format.
 - **Saved digest in two messages:** let it go out before rolling back so the older build does not
   drop the report.
 
