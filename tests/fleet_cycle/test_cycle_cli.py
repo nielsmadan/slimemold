@@ -19,6 +19,7 @@ from fixtures.rules_fixture import install_list
 from sessions.test_terminal import BEGAN, STARTED, Bound, store
 from slimemold.cli import main
 from slimemold.commands import clock as _cmd_clock
+from slimemold.commands import clock_jobs as _cmd_clock_jobs
 from slimemold.commands import clock_service as _cmd_clock_service
 from slimemold.commands import common as _cmd_common
 from slimemold.commands import cycle as _cmd_cycle
@@ -28,14 +29,16 @@ from slimemold.config import clock_install, clock_service, service_policy
 from slimemold.diagnostics import health
 from slimemold.diagnostics.alerts import forced_alerts, lock
 from slimemold.diagnostics.queries import action, outcome_class
-from slimemold.fleet_cycle import cycle_request_start, cycle_shutdown
+from slimemold.fleet_cycle import cycle_request_start, cycle_shutdown, restart_record
 from slimemold.fleet_cycle.cycle_record import LOCK, NAME, Asked, Cycle, load, save
 from slimemold.fleet_cycle.cycle_shutdown import Console
-from slimemold.fleet_cycle.cycle_start import ALONE, DONE
+from slimemold.fleet_cycle.cycle_start import ALONE, DONE, WAITING
 from slimemold.runtime.self_exit import Process
 from slimemold.runtime.store import NAME as HISTORY
 from slimemold.runtime.store import Record, events_after, read, record_observation
 from slimemold.scheduler import supervisor
+from slimemold.scheduler.clock_io import Snapshot
+from slimemold.scheduler.journal import Intent, Journal
 from slimemold.sessions import terminal
 
 ALDER: Bound = ("alder", "claude", "0a0a0a0a-aaaa", "live", None, 100, None, STARTED)
@@ -776,6 +779,13 @@ def test_bellhop_is_asked_once_and_an_agent_it_does_not_know_keeps_nobody_else_f
 
     def then_count(*args: object, **kwargs: object) -> None:
         report(*args, **kwargs)  # type: ignore[arg-type]
+        existing = load(stopped.state / NAME)
+        assert existing is not None
+        ghost = Asked("ghost", "0c0c0c0c-cccc", "claude", 300, STARTED, "rung", "cb_00000000000c")
+        save(
+            stopped.state / NAME,
+            Cycle(existing.id, existing.started_at, (*existing.sessions, ghost)),
+        )
         looks.append(len(stopped.wire.calls))
 
     monkeypatch.setattr(_cmd_cycle, "report_start", then_count)
@@ -796,6 +806,135 @@ def test_without_a_room_a_start_report_is_not_copied(stopped: Installed) -> None
     (stopped.home / ".config/slimemold/alerts.toml").unlink()
     assert main(["cycle", "start", "--wait", "5"]) == 3
     assert (stopped.reports, stored(stopped)) == ([], [])
+
+
+class _FakeBellhop:
+    def __init__(self, live: set[str], *, fail: bool = False) -> None:
+        self.live = live
+        self.fail = fail
+        self.calls: list[str] = []
+
+    def call(self, *args: str, timeout: float | None = None) -> dict[str, object]:
+        del timeout
+        self.calls.append(args[1])
+        if self.fail:
+            raise subprocess.TimeoutExpired(list(args), 4)
+        return {}
+
+    def inspect(
+        self, agent: str, observe: Callable[[str], dict[str, object]] | None = None
+    ) -> Snapshot:
+        if observe is not None:
+            observe("agents")
+            observe("sessions")
+        return Snapshot(
+            live="live-session" if agent in self.live else None,
+            seen=frozenset(),
+        )
+
+
+def _clock_paths(tmp_path: Path) -> _cmd_common.ClockPaths:
+    home = tmp_path / "home"
+    state = home / ".local/state/slimemold/clock"
+    state.mkdir(parents=True)
+    return _cmd_common.ClockPaths(home, home / ".config", state, {"HOME": str(home)})
+
+
+def _save_cycle(state: Path, filename: str, *names: str) -> None:
+    sessions = tuple(
+        Asked(name, f"{idx:08x}-aaaa", "claude", 100 + idx, STARTED, "rung", f"cb_{idx:012x}")
+        for idx, name in enumerate(names, start=1)
+    )
+    save(state / filename, Cycle(ID, 1_797_494_400, sessions))
+
+
+def test_unrung_rings_stopped_agent_outside_cycle_without_asking_bellhop(tmp_path: Path) -> None:
+    paths = _clock_paths(tmp_path)
+    _save_cycle(paths.state_dir, NAME, "alder")
+    services = _FakeBellhop(set())
+    reports: list[dict[str, object]] = []
+    assert _cmd_clock_jobs.unrung(paths, services, ["cedar"], reports.append) == frozenset()  # type: ignore[arg-type]
+    assert services.calls == []
+    assert reports == []
+
+
+def test_unrung_silences_stopped_member_and_rings_running_member_and_outsider(
+    tmp_path: Path,
+) -> None:
+    paths = _clock_paths(tmp_path)
+    _save_cycle(paths.state_dir, NAME, "alder", "birch")
+    services = _FakeBellhop({"birch"})
+    quiet = _cmd_clock_jobs.unrung(
+        paths,
+        services,  # type: ignore[arg-type]
+        ["alder", "birch", "cedar"],
+        lambda row: None,
+    )
+    assert quiet == frozenset({"alder"})
+
+
+def test_unrung_includes_cycle_waiting_members(tmp_path: Path) -> None:
+    paths = _clock_paths(tmp_path)
+    _save_cycle(paths.state_dir, NAME, "alder")
+    _save_cycle(paths.state_dir, WAITING, "birch")
+    services = _FakeBellhop(set())
+    quiet = _cmd_clock_jobs.unrung(
+        paths,
+        services,  # type: ignore[arg-type]
+        ["birch", "cedar"],
+        lambda row: None,
+    )
+    assert quiet == frozenset({"birch"})
+
+
+@pytest.mark.parametrize("damaged", [NAME, WAITING])
+def test_unrung_silences_all_stopped_agents_when_cycle_record_is_unreadable(
+    tmp_path: Path, damaged: str
+) -> None:
+    paths = _clock_paths(tmp_path)
+    _save_cycle(paths.state_dir, NAME, "alder")
+    (paths.state_dir / damaged).write_text("{not json\n")
+    services = _FakeBellhop({"birch"})
+    quiet = _cmd_clock_jobs.unrung(
+        paths,
+        services,  # type: ignore[arg-type]
+        ["alder", "birch", "cedar"],
+        lambda row: None,
+    )
+    assert quiet == frozenset({"alder", "cedar"})
+
+
+def test_unrung_silences_pending_restart_outside_cycle(tmp_path: Path) -> None:
+    paths = _clock_paths(tmp_path)
+    _save_cycle(paths.state_dir, NAME, "alder")
+    asked = Intent("restart", "old-session", True, "cb_0123456789ab")
+    Journal(paths.state_dir).save(restart_record.slot_at("cedar", 1_797_494_400 // 60), asked)
+    services = _FakeBellhop(set())
+    quiet = _cmd_clock_jobs.unrung(
+        paths,
+        services,  # type: ignore[arg-type]
+        ["cedar"],
+        lambda row: None,
+    )
+    assert quiet == frozenset({"cedar"})
+    assert services.calls == []
+
+
+def test_unrung_when_bellhop_unavailable_silences_only_members_and_restarting(
+    tmp_path: Path,
+) -> None:
+    paths = _clock_paths(tmp_path)
+    _save_cycle(paths.state_dir, NAME, "alder")
+    services = _FakeBellhop(set(), fail=True)
+    reports: list[dict[str, object]] = []
+    quiet = _cmd_clock_jobs.unrung(
+        paths,
+        services,  # type: ignore[arg-type]
+        ["alder", "cedar"],
+        reports.append,
+    )
+    assert quiet == frozenset({"alder"})
+    assert [row["status"] for row in reports] == ["bellhop-unavailable"]
 
 
 def test_interrupting_the_copies_of_a_start_by_hand_keeps_its_result(

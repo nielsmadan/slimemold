@@ -71,6 +71,7 @@ from slimemold.diagnostics.health import (
 )
 from slimemold.fleet_cycle import (
     cycle_record,
+    cycle_start,
 )
 from slimemold.jobs import alerts as jobs_alerts
 from slimemold.jobs import store as job_store
@@ -738,6 +739,16 @@ def restart_pending(journal: Journal, agent: str) -> bool:
         return True
 
 
+def _cycle_members(directory: Path) -> frozenset[str] | None:
+    try:
+        recorded = cycle_start.recorded(directory)
+    except (OSError, ValueError):
+        return None
+    if recorded.problem is not None:
+        return None
+    return frozenset(cycle_start.agents(recorded.cycle))
+
+
 def unrung(
     paths: _common.ClockPaths,
     services: Services,
@@ -750,6 +761,11 @@ def unrung(
     if not (paths.state_dir / cycle_record.NAME).exists():
         return restarting
 
+    members = _cycle_members(paths.state_dir)
+    checked = [agent for agent in agents if members is None or agent in members]
+    if not checked:
+        return restarting
+
     try:
         seen = {
             kind: services.call("bellhop", kind, timeout=_common.LOOK_SECONDS)
@@ -757,7 +773,7 @@ def unrung(
         }
     except _poll_rounds.SEND_ERRORS as exc:
         report({"event": alert_copies.EVENT, "status": "bellhop-unavailable", "error": str(exc)})
-        return frozenset(agents)
+        return restarting | frozenset(checked)
 
     def running(agent: str) -> bool:
         try:
@@ -765,7 +781,7 @@ def unrung(
         except (*_poll_rounds.SEND_ERRORS, KeyError, TypeError):
             return False
 
-    return restarting | {agent for agent in agents if not running(agent)}
+    return restarting | {agent for agent in checked if not running(agent)}
 
 
 def copy_faults(
