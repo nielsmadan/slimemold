@@ -28,6 +28,7 @@ def build_parser() -> argparse.ArgumentParser:
         clock_service,
         common,
         diagnostics,
+        init_cli,
         jobs,
         launch,
         models_cli,
@@ -52,6 +53,7 @@ def build_parser() -> argparse.ArgumentParser:
     commands = parser.add_subparsers(dest="command")
     commands.add_parser("exit", help="request graceful shutdown of the calling bound session")
     config_home = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
+    init_cli.add_init(commands, config_home)
     sync.add_sync(commands, config_home)
     self_install.add_self(commands)
     launch.add_launch(commands)
@@ -204,6 +206,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         common,
         cycle,
         diagnostics,
+        init_cli,
         jobs,
         launch,
         models_cli,
@@ -227,6 +230,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         return clock.clock_command(args)
     queries: dict[str, Callable[[], int]] = {
         "clock": lambda: clock_service.run_clock_cli(args),
+        "init": partial(init_cli.run_init, args),
         "sync": partial(sync.run_sync, args),
         "integration": launch.run_integration,
         "start": partial(start.run_start, args),

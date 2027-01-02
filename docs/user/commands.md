@@ -19,6 +19,7 @@ the shell reports the exit code of the last program, not `slimemold`.
 | --- | --- | --- |
 | Start, stop, or inspect the clock service or its plist | `slimemold clock run`, `plist`, `status` | you, or launchd |
 | Write Bellhop entries, prompts, schedule and clock rules | `slimemold sync` | you |
+| Guide setup or safe undo of the first small fleet | `slimemold init` | you |
 | Install, switch, restore or roll back Slime Mold | `slimemold self` | you, or a deploy wrapper |
 | Check whether new agent starts are allowed | `slimemold policy start-check` | you, or a program |
 | Check whether the clock and install are healthy | `slimemold health`, `selfcheck` | you, or a view |
@@ -284,6 +285,24 @@ Report whether each clock job ran and succeeded within its expected interval.
   `supervisor`, `leftover_sessions` when applicable), or `error` when unreadable.
 - **Exit codes:** `0` all jobs healthy, `1` any job unhealthy, `2` history store unreadable.
 - **Guide:** [Health, history and the watchdog](health-history-and-the-watchdog.md#check-the-clock-jobs-with-health).
+
+## `init`
+
+Guide setup or safe undo of the first small fleet from packaged `first-fleet` resources.
+
+- **Who runs it:** you.
+- **Call:** `slimemold init [--preset empty|minimal|larger] [--dir DIR] [--config-dir DIR] [--bellhop-config FILE] [--no-launch] [--undo]`
+- **Options:** `--preset` (prompts interactively when omitted; currently only `minimal` is available;
+  `empty` and `larger` report not yet available and change nothing), `--dir` (default
+  `~/first-fleet`), `--config-dir` (default `~/.config/slimemold`), `--bellhop-config` (default
+  `~/.config/bellhop/config.toml`), `--no-launch` (stop after `sync`), `--undo` (remove only
+  unmodified init-managed files and empty directories, preserving edits, unrelated files and
+  credentials).
+- **Output:** progress messages and next-step instructions on stdout/stderr. No `--json`.
+- **Exit codes:** `0` setup or undo completed, `1` unavailable preset, missing prerequisite,
+  file collision, pending manual step (policy or Claude first start), active sessions on undo, or
+  tool failure.
+- **Guide:** [Getting started](getting-started.md#guided-setup-with-slimemold-init).
 
 ## `integration`
 

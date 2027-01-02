@@ -264,6 +264,23 @@ def test_every_kept_name_and_stage_works_on_installed_build(
     )
 
 
+def test_installed_wheel_includes_first_fleet_template(
+    installed_build: tuple[Path, Path, dict[str, str]], tmp_path: Path
+) -> None:
+    venv, _home, env = installed_build
+    python = str(venv / "bin" / "python")
+    init_snippet = (
+        "from slimemold.config.init_fleet import template_root; "
+        "root = template_root(); "
+        "assert (root / 'definitions' / 'gardener' / 'agent.toml').is_file(); "
+        "assert (root / 'work' / 'plants.csv').is_file(); "
+        "print(root)"
+    )
+    init_res = _run_installed([python, "-I", "-c", init_snippet], cwd=tmp_path, env=env)
+    assert init_res.returncode == 0, init_res.stderr
+    assert Path(init_res.stdout.strip()).resolve().is_relative_to(venv.resolve())
+
+
 def test_git_archive_installed_build_reports_commit_in_version(tmp_path: Path) -> None:
     repo = tmp_path / "repo"
     shutil.copytree(
@@ -271,6 +288,7 @@ def test_git_archive_installed_build_reports_commit_in_version(tmp_path: Path) -
         repo / "src" / "slimemold",
         ignore=shutil.ignore_patterns("__pycache__"),
     )
+    shutil.copytree(ROOT / "examples" / "first-fleet", repo / "examples" / "first-fleet")
     for filename in ("pyproject.toml", "README.md", ".gitattributes"):
         shutil.copy(ROOT / filename, repo / filename)
 

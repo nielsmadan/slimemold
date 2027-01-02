@@ -77,6 +77,9 @@ strict = true
 [tool.hatch.build.targets.wheel]
 packages = ["src/slimemold"]
 
+[tool.hatch.build.targets.wheel.force-include]
+"examples/first-fleet" = "slimemold/config/first_fleet"
+
 [tool.hatch.build.targets.sdist]
 exclude = ["/assets"]
 
