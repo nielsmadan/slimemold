@@ -21,6 +21,7 @@ STORE_LOCK_WAIT_SECONDS = 5.0
 MAX_STORE_BYTES = 16 * 1024 * 1024
 SCHEMA_VERSION = 1
 STORE_VERSION = 1
+DAY_SECONDS = 86400
 RECORD_STATUSES = ("follows", "differs")
 
 
@@ -275,7 +276,83 @@ def apply_record(
     return replace(state, projects=updated_projects)
 
 
-def _project_result(std: StandardDef, proj: StoredProject) -> dict[str, object]:
+def is_stale_result(
+    status: str,
+    checked_at: int | None,
+    stale_after_days: int,
+    now: int,
+) -> bool:
+    if status == "not_applicable" or checked_at is None:
+        return False
+    return now - checked_at > stale_after_days * DAY_SECONDS
+
+
+def project_totals(results: Sequence[Mapping[str, object]]) -> dict[str, int]:
+    differs = 0
+    follows = 0
+    exception = 0
+    not_applicable = 0
+    unchecked = 0
+    old = 0
+    for result in results:
+        status = result.get("status")
+        if status is None or status == "unchecked":
+            unchecked += 1
+            continue
+        if status == "differs":
+            differs += 1
+        elif status == "follows":
+            follows += 1
+        elif status == "exception":
+            exception += 1
+        elif status == "not_applicable":
+            not_applicable += 1
+        if result.get("stale") is True:
+            old += 1
+    return {
+        "differs": differs,
+        "follows": follows,
+        "exception": exception,
+        "not_applicable": not_applicable,
+        "unchecked": unchecked,
+        "old": old,
+        "problems": differs + unchecked + old,
+    }
+
+
+def standards_totals(
+    summaries: Sequence[Mapping[str, int]],
+    *,
+    complete: bool,
+) -> dict[str, object]:
+    differs = sum(s["differs"] for s in summaries)
+    follows = sum(s["follows"] for s in summaries)
+    exception = sum(s["exception"] for s in summaries)
+    not_applicable = sum(s["not_applicable"] for s in summaries)
+    unchecked = sum(s["unchecked"] for s in summaries)
+    old = sum(s["old"] for s in summaries)
+    affected_projects = sum(1 for s in summaries if s["differs"] > 0)
+    return {
+        "complete": complete,
+        "differs": differs,
+        "follows": follows,
+        "exception": exception,
+        "not_applicable": not_applicable,
+        "unchecked": unchecked,
+        "old": old,
+        "problems": differs + unchecked + old,
+        "affected_projects": affected_projects,
+        "total_projects": len(summaries),
+    }
+
+
+def _project_result(
+    std: StandardDef,
+    proj: StoredProject,
+    *,
+    now: int,
+    stale_after_days: int,
+) -> dict[str, object]:
     if not applies(std, proj.kinds):
         return {
             "standard": std.id,
@@ -283,6 +360,7 @@ def _project_result(std: StandardDef, proj: StoredProject) -> dict[str, object]:
             "checked_at": None,
             "detail": None,
             "reason": None,
+            "stale": False,
         }
     stored = proj.judgements.get(std.id) if std.judged else proj.results.get(std.id)
     if stored is None:
@@ -292,29 +370,27 @@ def _project_result(std: StandardDef, proj: StoredProject) -> dict[str, object]:
             "checked_at": None,
             "detail": None,
             "reason": None,
+            "stale": False,
         }
     if stored.follows:
-        return {
-            "standard": std.id,
-            "status": "follows",
-            "checked_at": stored.checked_at,
-            "detail": None,
-            "reason": None,
-        }
-    if std.id in proj.exceptions:
-        return {
-            "standard": std.id,
-            "status": "exception",
-            "checked_at": stored.checked_at,
-            "detail": stored.detail,
-            "reason": proj.exceptions[std.id],
-        }
+        status = "follows"
+        detail: str | None = None
+        reason: str | None = None
+    elif std.id in proj.exceptions:
+        status = "exception"
+        detail = stored.detail
+        reason = proj.exceptions[std.id]
+    else:
+        status = "differs"
+        detail = stored.detail
+        reason = None
     return {
         "standard": std.id,
-        "status": "differs",
+        "status": status,
         "checked_at": stored.checked_at,
-        "detail": stored.detail,
-        "reason": None,
+        "detail": detail,
+        "reason": reason,
+        "stale": is_stale_result(status, stored.checked_at, stale_after_days, now),
     }
 
 
@@ -335,16 +411,36 @@ def project_document(
         for item in state.command_problems:
             if item not in problems:
                 problems.append(item)
-    if state is None:
+    if state is None or (not state.standards and not state.projects):
         return {
             "schema_version": SCHEMA_VERSION,
             "generated_at": now,
             "stale_after_days": stale_after_days,
-            "checked_at": None,
+            "checked_at": None if state is None else state.checked_at,
             "standards": [],
             "projects": [],
             "problems": problems,
+            "totals": None,
         }
+    project_docs: list[dict[str, object]] = []
+    summaries: list[dict[str, int]] = []
+    for p in state.projects:
+        results = [
+            _project_result(s, p, now=now, stale_after_days=stale_after_days)
+            for s in state.standards
+        ]
+        summary = project_totals(results)
+        summaries.append(summary)
+        project_docs.append(
+            {
+                "name": p.name,
+                "repo": p.repo,
+                "owner": p.owner,
+                "kinds": list(p.kinds),
+                "results": results,
+                "totals": summary,
+            }
+        )
     return {
         "schema_version": SCHEMA_VERSION,
         "generated_at": now,
@@ -360,17 +456,9 @@ def project_document(
             }
             for s in state.standards
         ],
-        "projects": [
-            {
-                "name": p.name,
-                "repo": p.repo,
-                "owner": p.owner,
-                "kinds": list(p.kinds),
-                "results": [_project_result(s, p) for s in state.standards],
-            }
-            for p in state.projects
-        ],
+        "projects": project_docs,
         "problems": problems,
+        "totals": standards_totals(summaries, complete=not problems),
     }
 
 

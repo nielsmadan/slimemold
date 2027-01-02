@@ -937,7 +937,7 @@ Show repository standards compliance, run the check command, or record manual ju
 - **Call:** `slimemold standards [--json] [--config FILE] [--state-dir DIR]`
 - **Options:** `--json`, `--config`, `--state-dir`.
 - **Output:** `--json` top-level fields: `schema_version`, `generated_at`, `stale_after_days`,
-  `checked_at`, `standards`, `projects`, `problems`. Text prints the matrix and problems.
+  `checked_at`, `standards`, `projects`, `problems`, `totals`. Text prints the matrix and problems.
 - **Exit codes:** `0` always (config/store issues appear in `problems`).
 - **Guide:** [Housekeeping](housekeeping.md#4-one-check-for-all-repositories).
 

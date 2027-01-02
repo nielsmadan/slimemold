@@ -23,6 +23,7 @@ from slimemold.diagnostics.standards_store import (
     apply_failure,
     apply_record,
     check_lock,
+    is_stale_result,
     load_state,
     project_document,
     save_state,
@@ -30,7 +31,6 @@ from slimemold.diagnostics.standards_store import (
 )
 from slimemold.runtime.events import printable
 
-DAY_SECONDS = 86400
 UNCONFIGURED_PROBLEM = "standards check is not configured"
 
 
@@ -74,11 +74,12 @@ def _format_utc(timestamp: int | None) -> str:
     return datetime.fromtimestamp(timestamp, tz=UTC).strftime("%Y-%m-%d %H:%M UTC")
 
 
-def _cell_label(result: Mapping[str, object], *, generated_at: int, stale_seconds: int) -> str:
+def _cell_label(result: Mapping[str, object], *, generated_at: int, stale_days: int) -> str:
     status = str(result["status"])
     label = "n/a" if status == "not_applicable" else status
     checked_at = result.get("checked_at")
-    if type(checked_at) is int and generated_at - checked_at > stale_seconds:
+    checked = checked_at if type(checked_at) is int else None
+    if is_stale_result(status, checked, stale_days, generated_at):
         return f"{label}*"
     return label
 
@@ -108,7 +109,7 @@ def _render_matrix(
     projects: list[Mapping[str, object]],
     *,
     generated_at: int,
-    stale_seconds: int,
+    stale_days: int,
 ) -> list[str]:
     headers = ["PROJECT", *[str(std["id"]) for std in standards]]
     rows: list[list[str]] = []
@@ -120,7 +121,7 @@ def _render_matrix(
         results = proj["results"]
         if isinstance(results, list):
             for res in results:
-                cell = _cell_label(res, generated_at=generated_at, stale_seconds=stale_seconds)
+                cell = _cell_label(res, generated_at=generated_at, stale_days=stale_days)
                 any_stale = any_stale or cell.endswith("*")
                 cells.append(cell)
                 if note := _result_note(name, res):
@@ -159,7 +160,7 @@ def format_table(doc: Mapping[str, object]) -> str:
                 standards,
                 projects,
                 generated_at=generated_at,
-                stale_seconds=stale_days * DAY_SECONDS,
+                stale_days=stale_days,
             )
         )
     elif standards and not projects:

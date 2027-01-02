@@ -655,7 +655,12 @@ check runs; it accepts only `follows` or `differs` for existing judged standards
 project.
 
 **Result statuses:** `follows`, `differs`, `exception`, `not_applicable` (`n/a` in the table),
-`unchecked`. Results older than `stale_after_days` show `*`.
+`unchecked`. Results older than `stale_after_days` show `*` and carry `stale: true` in JSON.
+Each project and the top-level document also include `totals` (`differs`, `follows`, `exception`,
+`not_applicable`, `unchecked`, `old`, `problems`, plus `complete`, `affected_projects`, and
+`total_projects` at top level; top-level `totals` is `null` when unconfigured, unreadable, or when
+no standards or projects are stored yet). Totals
+cover everything without filtering by kind; a client that filters by kind counts for itself.
 
 **Rollback note:** older builds ignore `standards.json` and the two lock files, but refuse a
 definitions commit or manifest containing `rules/standards.toml`. See

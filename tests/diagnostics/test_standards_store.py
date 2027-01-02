@@ -9,14 +9,18 @@ from slimemold.diagnostics.standards_runner import (
     StandardDef,
 )
 from slimemold.diagnostics.standards_store import (
+    DAY_SECONDS,
     JudgementRecord,
     StoreError,
     apply_check,
     apply_failure,
     apply_record,
+    is_stale_result,
     load_state,
     project_document,
+    project_totals,
     save_state,
+    standards_totals,
 )
 
 
@@ -82,6 +86,7 @@ def test_complete_check_projection_and_judgements() -> None:
         "checked_at": 1000,
         "detail": "lint config missing",
         "reason": None,
+        "stale": False,
     }
 
     judged = apply_record(
@@ -97,6 +102,7 @@ def test_complete_check_projection_and_judgements() -> None:
         "checked_at": 1200,
         "detail": "missing quickstart",
         "reason": None,
+        "stale": False,
     }
 
     # Judged result survives a subsequent check run while standard stays judged.
@@ -166,6 +172,7 @@ def test_exceptions_precedence_rules() -> None:
         "checked_at": 1000,
         "detail": "lint config missing",
         "reason": "legacy build",
+        "stale": False,
     }
 
     # Exception also wins over judged differs.
@@ -182,6 +189,7 @@ def test_exceptions_precedence_rules() -> None:
         "checked_at": 1100,
         "detail": "no examples",
         "reason": "approved temporary waiver",
+        "stale": False,
     }
 
 
@@ -271,6 +279,7 @@ def test_apply_record_refusals_and_follows_clears_detail() -> None:
         "checked_at": 1100,
         "detail": None,
         "reason": None,
+        "stale": False,
     }
 
 
@@ -321,6 +330,7 @@ def test_partial_answer_preserves_omitted_standard_and_exception() -> None:
         "checked_at": 1050,
         "detail": "old note",
         "reason": "approved temporary waiver",
+        "stale": False,
     }
 
 
@@ -348,3 +358,107 @@ def test_save_and_load_state_roundtrip_and_corruption(tmp_path: Path) -> None:
     store.write_text('{"store_version": 99}', encoding="utf-8")
     with pytest.raises(StoreError):
         load_state(store)
+
+
+@pytest.mark.parametrize(
+    ("status", "age", "expected"),
+    [
+        ("follows", 8 * DAY_SECONDS - 1, False),
+        ("follows", 8 * DAY_SECONDS, False),
+        ("follows", 8 * DAY_SECONDS + 1, True),
+        ("differs", 8 * DAY_SECONDS + 1, True),
+        ("exception", 8 * DAY_SECONDS + 1, True),
+        ("not_applicable", 8 * DAY_SECONDS + 100, False),
+    ],
+)
+def test_is_stale_result_strict_boundary(status: str, age: int, expected: bool) -> None:
+    now = 1_000_000
+    assert is_stale_result(status, now - age, stale_after_days=8, now=now) is expected
+
+
+def test_is_stale_result_without_timestamp_is_false() -> None:
+    assert is_stale_result("unchecked", None, stale_after_days=8, now=1_000_000) is False
+
+
+def test_project_and_standards_totals_and_incomplete_state() -> None:
+    assert project_totals(
+        [
+            {"status": "differs", "stale": True},
+            {"status": "follows", "stale": False},
+            {"status": "exception", "stale": True},
+            {"status": "not_applicable", "stale": False},
+            {"status": "unchecked", "stale": False},
+        ]
+    ) == {
+        "differs": 1,
+        "follows": 1,
+        "exception": 1,
+        "not_applicable": 1,
+        "unchecked": 1,
+        "old": 2,
+        "problems": 4,
+    }
+    assert standards_totals([], complete=True) == {
+        "complete": True,
+        "differs": 0,
+        "follows": 0,
+        "exception": 0,
+        "not_applicable": 0,
+        "unchecked": 0,
+        "old": 0,
+        "problems": 0,
+        "affected_projects": 0,
+        "total_projects": 0,
+    }
+
+    none_doc = project_document(
+        None, now=1000, stale_after_days=8, extra_problems=("unconfigured",)
+    )
+    assert none_doc["totals"] is None
+
+    empty_failed = apply_failure(None, "check failed")
+    empty_failed_doc = project_document(empty_failed, now=1000, stale_after_days=8)
+    assert empty_failed_doc["problems"] == ["check failed"]
+    assert empty_failed_doc["totals"] is None
+
+    state = apply_check(None, _first_output(), now=1000)
+    stale_now = 1000 + 8 * DAY_SECONDS + 1
+    doc = project_document(state, now=stale_now, stale_after_days=8)
+    assert isinstance(doc["projects"], list)
+    assert doc["projects"][0]["totals"] == {
+        "differs": 0,
+        "follows": 1,
+        "exception": 0,
+        "not_applicable": 1,
+        "unchecked": 1,
+        "old": 1,
+        "problems": 2,
+    }
+    assert doc["projects"][1]["totals"] == {
+        "differs": 1,
+        "follows": 1,
+        "exception": 0,
+        "not_applicable": 1,
+        "unchecked": 0,
+        "old": 2,
+        "problems": 3,
+    }
+    assert doc["totals"] == {
+        "complete": True,
+        "differs": 1,
+        "follows": 2,
+        "exception": 0,
+        "not_applicable": 2,
+        "unchecked": 1,
+        "old": 3,
+        "problems": 5,
+        "affected_projects": 1,
+        "total_projects": 2,
+    }
+
+    failed = apply_failure(state, "check failed")
+    failed_doc = project_document(failed, now=1000, stale_after_days=8)
+    assert isinstance(failed_doc["totals"], dict)
+    assert failed_doc["totals"]["complete"] is False
+    assert failed_doc["totals"]["differs"] == 1
+    assert failed_doc["totals"]["old"] == 0
