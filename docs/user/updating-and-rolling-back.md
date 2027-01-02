@@ -150,6 +150,53 @@ If you run a fleet with a clock service, also run `slimemold selfcheck --json` a
 Deploy a build that supports a new rule file **before** committing that rule file to your
 definitions repository.
 
+### Updating from `0.6.2`
+
+Your `0.6.2` configuration files still load. These things work differently afterwards, and some need
+a change from you:
+
+- **The daily digest is a short summary.** It counts finished tasks and no longer names them. Most
+  of what else it listed is now here:
+  - What waits for you, and your plan: `slimemold work`. It reads tasks only from `work.toml`. If you
+    have none, create it with your old `plan_command` as `list_command`; see
+    [Connect your own task list](tasks-and-open-work.md#2-connect-your-own-task-list). Set
+    `stale_after_days` there to mark tasks that nobody has updated for that many days.
+  - Open pull requests, and those merged in the last 14 days: `slimemold pulls --json`.
+  - Dependency updates that need you: `slimemold poll`, without `--apply`.
+  - Providers that are out: `slimemold provider status`.
+
+  The digest can now also say in words which features were delivered, what is likely next and which
+  decisions are open. Set up a job for that and name it in `text_job`; see
+  [Daily digest in full](alerts-and-the-daily-digest.md#daily-digest-in-full).
+
+  Once you have updated and do not plan to go back, you can delete these keys, which no longer do
+  anything: `next` and `rate_limit_sessions` in
+  `digest.toml`, and `plan_command`, `surplus_command`, `owner_field` and `order_field` in its
+  `[tasks]` table or in `digest-tasks.toml`.
+- **Permanent Antigravity agents start without Antigravity's own terminal sandbox** if
+  `launcher.toml` has no `permanent_settings`. To keep the sandbox setting of your Antigravity
+  profile, set `permanent_settings = {}` under `[antigravity]`. With the sandbox on, these agents
+  cannot end their own session with `slimemold exit`. See
+  [Antigravity](agent-programs.md#antigravity).
+- **With `[move]` in `pace.toml`, a subscription counts as used up at 99%,** not at 100%. Set
+  `out_at = 100` under `[move]` to keep the earlier behaviour.
+- **The usage report includes every agent program under `[homes]`,** also one that `[roots]` in
+  `usage.toml` leaves out. To keep one out, give it an empty list under `[roots]`, such as `pi = []`.
+- **`slimemold nudge` without `--as-clock` respects the recipient list.** If you have a list and a
+  `[nudge]` member is missing from it, nobody is nudged. Add the member to `rules/recipients.toml`
+  and install it with `slimemold sync --rules-commit`, or to `clock_recipients` in `config.toml` if
+  you have no `recipients.toml`.
+- **Options that had no effect, or only part of one, are refused with exit code `2`.** Change scripts
+  that call:
+  - `pace --json pin` or `pace --json unpin`;
+  - `standards --json check` or `standards --json record`;
+  - `restart` with `--force` or `--force-unseen` but without `--apply`;
+  - `provider out` or `provider back` with `--no-session` but without `--force`;
+  - `pr claim` with `--config` or `--state-dir`, for a repository with a `lead` in `poll.toml`;
+  - `self status` with `--keep`.
+- **Messages and help call a dispatched agent a "spore", not a "worker".** Change scripts that match
+  that text. JSON keys such as `workers` and file names such as `worker-idle.toml` stay.
+
 ## 3. Go back
 
 To switch offline back to `previous`:
@@ -460,10 +507,18 @@ current build before switching versions.
 In addition to the rule files above, check these config keys and state files before rolling back
 past the version that added them:
 
-- **`slimemold launch`, `launcher_file`, `[fork]`, and `program` (after `0.6.2`):** older builds
-  need `wrapper_dir` and `fleet-<harness>` wrappers and refuse `launcher_file`, `[fork]`, and
-  `program` — remove them, restore wrappers, and run `slimemold sync` first. Keep a runtime on disk
-  while a session started from it still runs.
+- **`slimemold launch` and `program` (after `0.6.2`), `launcher_file` and `[fork]` (`0.6.2`):**
+  `0.6.2` and older need `wrapper_dir` and `fleet-<harness>` wrappers and refuse `program`.
+  `0.5.0` and older also refuse `launcher_file` and `[fork]`. First turn off
+  [managed starts](agents.md#managed-start) and remove every `managed_start` key from `agent.toml`.
+  Then remove what the older build refuses, set `wrapper_dir`, restore the wrappers, and run
+  `slimemold sync`. Keep a runtime on disk while a session started from it still runs.
+- **Shorter `[antigravity_spore]` (after `0.6.2`):** older builds refuse the table without `home`,
+  `bootstrap_python` and `native_entry`. Add all three before rolling back.
+- **Subscriptions without windows in `pace.toml` (after `0.6.2`):** older builds refuse one with
+  neither `weekly` nor `monthly`. Before rolling back, write out all its windows, `short` included,
+  because the defaults apply only while none is set; see
+  [Usage and limits](usage-and-limits.md).
 - **`[nudge].message` (after `0.6.2`):** older builds refuse this key; remove it from
   `config.toml` before rolling back.
 - **Antigravity (`0.6.2`):** older builds refuse `harness = "antigravity"` and `homes.antigravity`.

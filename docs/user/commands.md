@@ -13,6 +13,10 @@ Some commands always print JSON (marked "always on" or "no `--json` flag"); on `
 selects compact rather than indented JSON. In a shell pipeline (`slimemold ... | python3 -m json.tool`),
 the shell reports the exit code of the last program, not `slimemold`.
 
+Some commands check who calls them, such as `cycle start`, `cycle shutdown` and `restart --apply`.
+These checks catch mistakes. They are no barrier against a program that runs under the same account.
+Where a command has no such check, "Who runs it" only says whom it is meant for.
+
 ## Task lookup
 
 | What I want to do | Command | Who runs it |
@@ -1122,7 +1126,7 @@ combining `--as-clock` with `--config` or `--state-dir` (exit `1`).
 
 Record the maintainer's `--confirm` or `--error` answer to a trial task (`needs: "confirm"`).
 
-- **Who runs it:** you (at a terminal). Reads up to 4,096 UTF-8 bytes from stdin when non-TTY.
+- **Who runs it:** you. Reads up to 4,096 UTF-8 bytes from stdin when non-TTY.
 - **Call:** `slimemold waiting answer KEY (--confirm | --error) [--as-clock] [--config FILE] [--state-dir DIR]`
 - **Options:** `--confirm` or `--error` (required), `--as-clock`, `--config`, `--state-dir`.
 - **Output:** always JSONL: `event` (`"waiting-answer"`), `status` (`"answered"`, `"refused"`,

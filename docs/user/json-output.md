@@ -274,6 +274,12 @@ Top-level: `schema_version` (`1`), `sessions` (array), `problems` (array). Each 
 | `ended_at` | string | `null` unless ended and `running == false` | UTC RFC 3339 recorded exit time (or observation time for permanent Antigravity, side, or fork sessions) |
 | `resume` | boolean | never | Always `false` (starts open a new session) |
 
+> [!WARNING]
+> `running: false` and `ended_at` do not prove that nobody has the session open. They say that no
+> recorded process is alive and that Hooklinesinker does not report the session as running, and it
+> can miss an open one. Before you delete a session, run the command again and check the session itself
+> for recent activity.
+
 See [Day-to-day operation](day-to-day-operation.md).
 
 ## `spore list --json`
