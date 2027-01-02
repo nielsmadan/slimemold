@@ -207,8 +207,8 @@ class Fleet:
                 parts.append(f"signal={sig!r}")
             if err is not None:
                 parts.append(f"error={err!r}")
-            detail = ", ".join(parts)
-            raise AssertionError(self.explained(f"{detail}: {stderr}" if stderr else detail))
+            detail = ": ".join(part for part in (", ".join(parts), stdout, stderr) if part)
+            raise AssertionError(self.explained(detail))
         assert isinstance(stdout, str) and isinstance(stderr, str)
         return document(stdout) if ok else {"error": stderr}
 

@@ -1,5 +1,7 @@
 import json
 import os
+import shlex
+import sys
 from datetime import UTC, datetime, time
 from pathlib import Path
 
@@ -899,12 +901,15 @@ def test_draft_clears_old_seen_keys_and_records_merges_at() -> None:
 
 def test_send_passes_markdown_flag_only_when_enabled(tmp_path: Path) -> None:
     log = tmp_path / "argv.jsonl"
-    sender = tmp_path / "sender"
-    sender.write_text(
-        "#!/usr/bin/env python3\n"
+    script = tmp_path / "sender.py"
+    script.write_text(
         "import json, sys\n"
         f"open({str(log)!r}, 'a').write(json.dumps(sys.argv[1:]) + '\\n')\n"
         "print(json.dumps({'ok': True}))\n"
+    )
+    sender = tmp_path / "sender"
+    sender.write_text(
+        f'#!/bin/sh\nexec {shlex.quote(sys.executable)} {shlex.quote(str(script))} "$@"\n'
     )
     sender.chmod(0o700)
     send("daily", Alert("k1", "plain", 0), {}, command=str(sender), markdown=False)
