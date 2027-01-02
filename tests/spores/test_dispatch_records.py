@@ -1,4 +1,5 @@
 import json
+import os
 import sqlite3
 import subprocess
 import sys
@@ -534,11 +535,62 @@ def test_concurrent_backfill_completes_across_processes(tmp_path: Path) -> None:
         )
         for _ in range(4)
     ]
-    for proc in procs:
-        _out, err = proc.communicate(timeout=30)
-        assert proc.returncode == 0, err
+    results: list[tuple[int, str]] = []
+    try:
+        for proc in procs:
+            _out, err = proc.communicate(timeout=30)
+            results.append((proc.returncode, err))
+    finally:
+        for proc in procs:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=5)
+    for code, err in results:
+        assert code == 0, err
     assert (tmp_path / "requests" / ".backfilled").is_file()
     for receipt in receipts:
         path = tmp_path / "requests" / f"{receipt}.json"
         assert path.lstat().st_nlink == 1
         assert dispatch_records.read_request(tmp_path, receipt).receipt == receipt
+
+
+@pytest.mark.parametrize("stop_at", ["before_stat", "before_rename", "before_fsync"])
+def test_interrupted_write_leaves_record_readable_on_retry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stop_at: str
+) -> None:
+    receipt = "9" * 32
+    record = dispatch_records.RequestRecord(
+        receipt, "widgets", "retry-write", "lead", "small", "brief", False
+    )
+    real_stat = os.stat
+    real_rename = os.rename
+    real_fsync = os.fsync
+    fsync_calls = 0
+
+    def interrupted_stat(path: object, *args: object, **kwargs: object) -> os.stat_result:
+        if stop_at == "before_stat" and path == f"{receipt}.json":
+            raise RuntimeError("stopped before stat")
+        return real_stat(path, *args, **kwargs)  # type: ignore[arg-type]
+
+    def interrupted_rename(src: object, dst: object, *args: object, **kwargs: object) -> None:
+        if stop_at == "before_rename" and dst == f"{receipt}.json":
+            raise RuntimeError("stopped before rename")
+        real_rename(src, dst, *args, **kwargs)  # type: ignore[arg-type]
+
+    def interrupted_fsync(fd: int) -> None:
+        nonlocal fsync_calls
+        fsync_calls += 1
+        if stop_at == "before_fsync" and fsync_calls == 2:
+            raise RuntimeError("stopped before dir fsync")
+        real_fsync(fd)
+
+    monkeypatch.setattr(os, "stat", interrupted_stat)
+    monkeypatch.setattr(os, "rename", interrupted_rename)
+    monkeypatch.setattr(os, "fsync", interrupted_fsync)
+    with pytest.raises(RuntimeError, match="stopped"):
+        dispatch_records.write_request(tmp_path, record)
+    monkeypatch.undo()
+    dispatch_records.write_request(tmp_path, record)
+    path = tmp_path / "requests" / f"{receipt}.json"
+    assert path.lstat().st_nlink == 1
+    assert dispatch_records.read_request(tmp_path, receipt) == record

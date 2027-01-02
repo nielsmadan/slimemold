@@ -125,16 +125,21 @@ def _record_lock(
         yield
         return
     flags = (os.O_CREAT | os.O_RDWR) if exclusive else os.O_RDONLY
+    deadline = time.monotonic() + timeout
     try:
-        try:
-            lock_fd = os.open(
-                LOCK_FILE, flags | os.O_NOFOLLOW | os.O_NONBLOCK, FILE_MODE, dir_fd=fd
-            )
-        except FileNotFoundError:
-            if not exclusive:
-                yield
-                return
-            raise
+        while True:
+            try:
+                lock_fd = os.open(
+                    LOCK_FILE, flags | os.O_NOFOLLOW | os.O_NONBLOCK, FILE_MODE, dir_fd=fd
+                )
+                break
+            except FileNotFoundError:
+                if not exclusive:
+                    yield
+                    return
+                if time.monotonic() >= deadline:
+                    raise
+                time.sleep(LOCK_POLL_SECONDS)
     finally:
         os.close(fd)
     try:
@@ -147,7 +152,6 @@ def _record_lock(
         ):
             raise ValueError("dispatch record lock is not a private regular file")
         mode = (fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH) | fcntl.LOCK_NB
-        deadline = time.monotonic() + timeout
         while True:
             try:
                 fcntl.flock(lock_fd, mode)
@@ -230,8 +234,10 @@ def _write_exclusive(
                 stream.flush()
                 os.fsync(stream.fileno())
             try:
-                os.link(temp_name, name, src_dir_fd=fd, dst_dir_fd=fd, follow_symlinks=False)
-            except FileExistsError:
+                os.stat(name, dir_fd=fd, follow_symlinks=False)
+            except FileNotFoundError:
+                os.rename(temp_name, name, src_dir_fd=fd, dst_dir_fd=fd)
+            else:
                 if payload is None:
                     return
                 existing = _read_json(directory, folder, name, _locked=True)
