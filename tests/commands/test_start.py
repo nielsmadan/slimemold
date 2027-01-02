@@ -1900,6 +1900,7 @@ def test_only_known_sites_call_bellhop_launch() -> None:
             if any(a == "bellhop" and b == "launch" for a, b in pairwise(values)):
                 found.add(path.relative_to(root).as_posix())
     assert found == {
+        "commands/init_cli.py",
         "diagnostics/resource_delivery.py",
         "providers/bellhop_reason.py",
         "providers/bellhop_wake.py",
