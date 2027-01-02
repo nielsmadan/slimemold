@@ -439,9 +439,11 @@ text and key.
   policy, sync config, or recipient list cannot be read. An interactive `poll --apply` sends copies
   as you (not as the clock) using the recipient list alone.
 - **Sent without a ring (`--no-ping`):** for an agent waiting for its provider, near its scheduled
-  restart, with an unfinished earlier restart, or not running during an unfinished fleet start, and
-  for everyone when the schedule cannot be read (`schedule-unreadable`) or Bellhop cannot be asked
-  (`bellhop-unavailable`).
+  restart, with an unfinished earlier restart, or not running while recorded in an unfinished fleet
+  start (or for any agent not running when `cycle.json` or `cycle.waiting.json` cannot be read).
+  If the schedule cannot be read (`schedule-unreadable`), everyone is sent without a ring. If
+  Bellhop cannot be asked (`bellhop-unavailable`), only the recipients that had to be checked and
+  those with a pending restart are sent without a ring.
 - **Callboard or Bellhop down:** Callboard down logs an error event while the room still receives
   the alert. Bellhop down stores the copy without ringing (`not-woken`); recovery of direct messages
   can wake the agent later.
