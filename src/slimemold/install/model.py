@@ -55,7 +55,7 @@ class InterruptedAfterSwitch(KeyboardInterrupt):
 def validate_release_version(version: str) -> str:
     if RELEASE_VERSION_RE.fullmatch(version) is None:
         raise UsageError(
-            f"'{version}' is not an exact release version like 0.6.1; pass --main for a commit on main"
+            f"'{version}' is not an exact release version like X.Y.Z; pass --main for a commit on main"
         )
     return version
 
@@ -90,7 +90,7 @@ def hook_runtime(runtime: Path) -> Path:
 def validate_installed_version(version: str) -> str:
     if not is_version_dir_name(version):
         raise UsageError(
-            f"'{version}' is not an installed version name like 0.6.1 or main-<12-char sha>"
+            f"'{version}' is not an installed version name like X.Y.Z or main-<12-char sha>"
         )
     return version
 
