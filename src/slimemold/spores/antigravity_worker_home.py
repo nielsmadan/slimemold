@@ -48,6 +48,7 @@ PRIVATE_DIR_MODE = 0o700
 PRIVATE_FILE_MODE = 0o600
 PRIVATE_EXEC_MODE = 0o700
 PENDING_LINK_COUNT = 2
+RECOVERY_SUFFIXES = ("-journal", "-wal", "-shm")
 
 
 @dataclass(frozen=True)
@@ -437,7 +438,7 @@ def _validate_tree(parent: int, name: str) -> None:
             _validate_tree(fd, entry)
 
 
-def _check_regular_or_same_link(src_dir: int, dst_dir: int | None, name: str, label: str) -> None:
+def _check_regular_or_same_link(src_dir: int, dst_dir: int | None, name: str, label: str) -> bool:
     src_info = os.stat(name, dir_fd=src_dir, follow_symlinks=False)
     if not stat.S_ISREG(src_info.st_mode):
         raise ValueError(f"expected a regular file for {label}")
@@ -455,10 +456,11 @@ def _check_regular_or_same_link(src_dir: int, dst_dir: int | None, name: str, la
                 and dst_info.st_nlink == PENDING_LINK_COUNT
                 and identity(src_info) == identity(dst_info)
             ):
-                return
+                return True
             raise ValueError(f"destination Antigravity conversation file already exists: {name}")
     if src_info.st_nlink != 1:
         raise ValueError(f"expected a regular file with no links for {label}")
+    return False
 
 
 def _link_and_unlink(src_dir: int, dst_dir: int, name: str) -> None:
@@ -539,12 +541,21 @@ def _verify_conversations(
                 f"{conversation}.pbtxt",
                 f"annotations/{conversation}.pbtxt",
             )
-        _check_regular_or_same_link(
+        dst_conv = dst_dirs.get("conversations")
+        same_db = _check_regular_or_same_link(
             src_dirs["conversations"],
-            dst_dirs.get("conversations"),
+            dst_conv,
             f"{conversation}.db",
             f"conversations/{conversation}.db",
         )
+        if dst_conv is not None and not same_db:
+            for suffix in RECOVERY_SUFFIXES:
+                side = f"{conversation}.db{suffix}"
+                with suppress(FileNotFoundError):
+                    os.stat(side, dir_fd=dst_conv, follow_symlinks=False)
+                    raise ValueError(
+                        f"destination Antigravity recovery file already exists: {side}"
+                    )
 
 
 def _promote_conversations(home_fd: int, shared_home: Path) -> None:

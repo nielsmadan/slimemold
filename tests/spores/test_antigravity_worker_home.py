@@ -455,3 +455,59 @@ def test_private_home_strips_exit_hooks_without_changing_shared_file(start: Star
         ]
     }
     assert json.loads(hooks_path.read_text()) == hooks
+
+
+@pytest.mark.parametrize("suffix", ["-journal", "-wal", "-shm"])
+def test_cleanup_refuses_destination_recovery_files_before_any_move(
+    start: Start, sandbox_env: SandboxEnv, suffix: str
+) -> None:
+    state, attempt, checkout, shared = start
+    home = prepare_antigravity_home(state, attempt, checkout, shared, auth_dir=None)
+    target = str(uuid4())
+    other = str(uuid4())
+    _record_origin(state, attempt, home.home, target)
+    cli = home.home / ".gemini/antigravity-cli"
+    shared_cli = shared / ".gemini/antigravity-cli"
+    (cli / "conversations").mkdir()
+    (cli / "conversations" / f"{target}.db").write_text("target-db")
+    (cli / "brain" / target).mkdir(parents=True)
+    (cli / "brain" / target / "note.txt").write_text("target")
+    (cli / "conversations" / f"{other}.db").write_text("other-db")
+    (cli / "brain" / other).mkdir(parents=True)
+    (cli / "brain" / other / "note.txt").write_text("other")
+    (shared_cli / "conversations").mkdir(parents=True)
+    (shared_cli / "conversations" / f"{target}.db{suffix}").write_text("recovery")
+
+    result = spore_checkout.cleanup(state, attempt, sandbox_env.env, exited=lambda _: True)
+    assert result is not None and result["state"] == "retained"
+    assert home.home.is_dir()
+    assert checkout.is_dir()
+    assert not (shared_cli / "conversations" / f"{target}.db").exists()
+    assert not (shared_cli / "conversations" / f"{other}.db").exists()
+    assert not (shared_cli / "brain" / target).exists()
+    assert not (shared_cli / "brain" / other).exists()
+    assert [p.name for p in (shared_cli / "conversations").iterdir()] == [f"{target}.db{suffix}"]
+
+
+def test_cleanup_allows_destination_recovery_files_when_db_is_same_link(
+    start: Start, sandbox_env: SandboxEnv
+) -> None:
+    state, attempt, checkout, shared = start
+    home = prepare_antigravity_home(state, attempt, checkout, shared, auth_dir=None)
+    session = str(uuid4())
+    _record_origin(state, attempt, home.home, session)
+    cli = home.home / ".gemini/antigravity-cli"
+    shared_cli = shared / ".gemini/antigravity-cli"
+    (cli / "conversations").mkdir()
+    src_db = cli / "conversations" / f"{session}.db"
+    src_db.write_text("db-bytes")
+    (shared_cli / "conversations").mkdir(parents=True)
+    dst_db = shared_cli / "conversations" / f"{session}.db"
+    os.link(src_db, dst_db)
+    (shared_cli / "conversations" / f"{session}.db-wal").write_text("wal")
+
+    result = spore_checkout.cleanup(state, attempt, sandbox_env.env, exited=lambda _: True)
+    assert result is not None and result["state"] == "removed"
+    assert not home.home.exists()
+    assert dst_db.read_text() == "db-bytes"
+    assert (shared_cli / "conversations" / f"{session}.db-wal").read_text() == "wal"
