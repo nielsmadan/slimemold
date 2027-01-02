@@ -594,3 +594,43 @@ def retire(  # noqa: PLR0913
     if retirement.exited_at is not None:
         return retirement
     return check_exit(directory, retirement, target, lead, caller)
+
+
+def not_exited_error(attempt: str) -> ValueError:
+    return ValueError(
+        "saved commit requires a retirement with a verified exit; "
+        f"run slimemold spore retire {attempt} first and wait until state is exited"
+    )
+
+
+def verified_exit(
+    directory: Path, attempt: str, lead: str
+) -> tuple[Retirement, Callable[[Path], bool]]:
+    checked_id(attempt, "attempt ID")
+    with transaction(directory, initialize=False, read_only=True) as db:
+        if attempt_opencode.stored(db, attempt) is not None:
+            oc_target = _opencode_target(db, attempt, lead)
+            loaded = _load_opencode(db, oc_target)
+            if loaded is None or loaded[0].exited_at is None:
+                raise not_exited_error(attempt)
+            return loaded[0], lambda _p: not opencode_control.live_generations(oc_target.start)
+        target = retirement_target(db, attempt, lead)
+        retirement = load(db, attempt, target)
+        if retirement is None or retirement.exited_at is None:
+            raise not_exited_error(attempt)
+        records = (
+            failed_start.recorded_processes(db, attempt, target.launch)
+            if target.failed and target.session is None
+            else ()
+        )
+
+    def exited(_path: Path) -> bool:
+        if target.launch is not None and target.session is not None:
+            return not remaining_processes(target.launch)
+        if target.failed and target.session is None:
+            return not failed_start.remaining_recorded(
+                records, read_processes=attempt_exit.snapshot_processes
+            )
+        return True
+
+    return retirement, exited

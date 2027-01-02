@@ -582,7 +582,52 @@ def unsupported(metadata: int, names: set[str]) -> set[str]:
     return found
 
 
-def refs(metadata: int, *, strict: bool = False) -> tuple[bytes, dict[bytes, set[bytes]]]:
+RETRY_SAVED_COMMIT = (
+    "Fix that condition or save the work, then repeat this command with --saved-commit."
+)
+
+
+def validate_saved_commit(value: str) -> str:
+    raw = value.encode("ascii", errors="ignore")
+    if not value.isascii() or OID.fullmatch(raw) is None or not raw.strip(b"0"):
+        raise ValueError(
+            "saved commit must be a full lower-case Git commit ID (40 or 64 hex characters)"
+        )
+    return value
+
+
+def _has_stash_log(metadata: int) -> bool:
+    try:
+        with (
+            opened_directory("logs", parent=metadata) as saved,
+            opened_directory("refs", parent=saved) as refs_dir,
+        ):
+            return bool(log_objects(read_metadata(refs_dir, "stash"), include_old=False))
+    except FileNotFoundError:
+        return False
+
+
+def _verify_saved_commit(  # noqa: PLR0913
+    base: Path,
+    env: Mapping[str, str],
+    mirror: Path,
+    reachable: set[bytes],
+    saved_commit: str,
+    *,
+    deadline: Deadline | None = None,
+) -> None:
+    if saved_commit.encode("ascii") not in reachable:
+        raise ValueError(f"saved commit {saved_commit} is not reachable on the checkout's origin")
+    obj_type = git(
+        base, env, "--git-dir", str(mirror), "cat-file", "-t", saved_commit, deadline=deadline
+    ).strip()
+    if obj_type != b"commit":
+        raise ValueError(f"saved commit {saved_commit} is not a commit on the checkout's origin")
+
+
+def refs(
+    metadata: int, *, strict: bool = False, forbid_stash: bool = False
+) -> tuple[bytes, dict[bytes, set[bytes]]]:
     names = set(os.listdir(metadata))
     if active := names & OPERATION_IN_PROGRESS:
         raise ValueError(f"checkout has a Git operation in progress ({', '.join(sorted(active))})")
@@ -601,22 +646,27 @@ def refs(metadata: int, *, strict: bool = False) -> tuple[bytes, dict[bytes, set
         if not name.startswith(REMOTE_REFS)
     }
     required[b"HEAD"] = {head}
+    if forbid_stash and (STASH in required or _has_stash_log(metadata)):
+        raise ValueError("checkout has a Git stash (refs/stash)")
     if strict or STASH in required:
         required.update(reflogs(metadata, strict=strict, has_stash=STASH in required))
     return head, required
 
 
-def check_work(
+def check_work(  # noqa: PLR0913
     checkout: Checkout,
     fd: int,
     env: Mapping[str, str],
     *,
     accepted: bool,
+    saved_commit: str | None = None,
     deadline: Deadline | None = None,
 ) -> None:
+    strict = not accepted and saved_commit is None
+    forbid_stash = saved_commit is not None
     remaining(deadline, 1.0)
     with opened_directory(".git", parent=fd) as metadata:
-        head, required = refs(metadata, strict=not accepted)
+        head, required = refs(metadata, strict=strict, forbid_stash=forbid_stash)
         index = read_metadata(metadata, "index")
     with tempfile.TemporaryDirectory(prefix="slimemold-git-") as temporary:
         base = Path(temporary)
@@ -642,6 +692,8 @@ def check_work(
                 deadline=deadline,
             ).splitlines()
         )
+        if saved_commit is not None:
+            _verify_saved_commit(base, env, mirror, reachable, saved_commit, deadline=deadline)
         if missing := sorted(name for name, values in required.items() if values - reachable):
             names = ", ".join(repr(os.fsdecode(name)) for name in missing)
             raise ValueError(
@@ -691,7 +743,7 @@ def check_work(
     remaining(deadline, 1.0)
     with opened_directory(".git", parent=fd) as metadata:
         if (
-            refs(metadata, strict=not accepted) != (head, required)
+            refs(metadata, strict=strict, forbid_stash=forbid_stash) != (head, required)
             or read_metadata(metadata, "index") != index
         ):
             raise ValueError("spore Git metadata changed during verification")
@@ -747,10 +799,13 @@ def cleanup(  # noqa: PLR0913
     env: Mapping[str, str],
     *,
     accepted: bool = False,
+    saved_commit: str | None = None,
     exited: Callable[[Path], bool] | None = None,
     deadline: Deadline | None = None,
 ) -> dict[str, str] | None:
     checked_id(attempt, "attempt ID")
+    if saved_commit is not None:
+        saved_commit = validate_saved_commit(saved_commit)
     try:
         tx_timeout = remaining(deadline, 5.0)
         with transaction(directory, initialize=False, read_only=True, timeout=tx_timeout) as db:
@@ -780,7 +835,14 @@ def cleanup(  # noqa: PLR0913
             if exited is not None and not exited(checkout.path):
                 raise ValueError("checkout is retained until all startup processes exit")
             with owned(checkout) as (parent, fd):
-                check_work(checkout, fd, env, accepted=accepted, deadline=deadline)
+                check_work(
+                    checkout,
+                    fd,
+                    env,
+                    accepted=accepted,
+                    saved_commit=saved_commit,
+                    deadline=deadline,
+                )
                 verify(checkout)
                 remaining(deadline, 1.0)
                 if codex is not None and not codex.removed:
@@ -794,7 +856,8 @@ def cleanup(  # noqa: PLR0913
                         )
                 remove(checkout, parent)
         except ValueError as exc:
-            return {**result, "state": "retained", "detail": str(exc)}
+            detail = f"{exc}. {RETRY_SAVED_COMMIT}" if saved_commit is not None else str(exc)
+            return {**result, "state": "retained", "detail": detail}
         except OSError:
             return {
                 **result,

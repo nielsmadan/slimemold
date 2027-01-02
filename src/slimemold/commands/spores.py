@@ -159,7 +159,11 @@ def add_dispatch(commands: "argparse._SubParsersAction[argparse.ArgumentParser]"
             "(or a failed Codex start) has a joined session, retire refuses to end running "
             "processes and records the exit only once they are gone. For a "
             "configured Antigravity or OpenCode attempt the command itself sends quit input into "
-            "the spore's private terminal. Retry with the same attempt ID to check progress."
+            "the spore's private terminal. Retry with the same attempt ID to check progress. "
+            "After a verified exit, pass --saved-commit COMMIT to skip older reflog entries once "
+            "the named origin commit is verified, while still keeping the checkout for unpushed "
+            "HEAD or local refs, stashes, Git operations, dirty or untracked files, submodules, "
+            "or running processes."
         ),
     )
     retire.add_argument(
@@ -168,6 +172,15 @@ def add_dispatch(commands: "argparse._SubParsersAction[argparse.ArgumentParser]"
         help=(
             "pinned Codex, Pi or Claude, unpinned failed Codex, Pi or Claude, or configured "
             "Antigravity or OpenCode, dispatch attempt ID"
+        ),
+    )
+    retire.add_argument(
+        "--saved-commit",
+        metavar="COMMIT",
+        help=(
+            "full lower-case commit ID on the origin holding the saved work; after a verified "
+            "retirement exit, skips older reflog entries while still checking HEAD, local refs, "
+            "stashes, Git operations, files and running processes"
         ),
     )
     listed = actions.add_parser("list", help="list recorded dispatches and their outcomes")
@@ -508,10 +521,22 @@ def run_spore_close(args: argparse.Namespace) -> int:
 
 
 def checkout_report(
-    directory: Path, attempt: str, *, accepted: bool = False
+    directory: Path,
+    attempt: str,
+    *,
+    accepted: bool = False,
+    saved_commit: str | None = None,
+    exited: Callable[[Path], bool] | None = None,
 ) -> dict[str, dict[str, str]]:
     try:
-        checkout = spore_checkout.cleanup(directory, attempt, os.environ, accepted=accepted)
+        checkout = spore_checkout.cleanup(
+            directory,
+            attempt,
+            os.environ,
+            accepted=accepted,
+            saved_commit=saved_commit,
+            exited=exited,
+        )
     except (*STORE_ERRORS, subprocess.SubprocessError) as exc:
         checkout = {
             "state": "retained",
@@ -594,13 +619,54 @@ def run_managed_shutdown(
     return status
 
 
+def _retire_with_saved_commit(
+    directory: Path, attempt: str, raw_commit: str, *, is_origin: bool
+) -> int:
+    try:
+        saved_commit = spore_checkout.validate_saved_commit(raw_commit)
+        lead = managed_lead(directory)()
+        if is_origin:
+            origin, exited = attempt_origin_shutdown.verified_retire_exit(directory, attempt, lead)
+            payload: dict[str, object] = {
+                "attempt": origin.attempt_id,
+                "receipt": origin.receipt,
+                "state": "exited",
+                "queued": origin.submission == "submitted",
+                "submission": origin.submission,
+                "processes": asdict(origin.processes),
+                "detail": origin.detail,
+            }
+        else:
+            retirement, exited = attempt_retire.verified_exit(directory, attempt, lead)
+            payload = {
+                "attempt": retirement.attempt,
+                "receipt": retirement.receipt,
+                "state": retirement.state,
+                "queued": retirement.queued_at is not None,
+            }
+        with transaction(directory, initialize=False, read_only=True) as db:
+            if spore_checkout.recorded(db, attempt) is None:
+                raise ValueError(f"attempt {attempt} has no recorded checkout")
+    except (*STORE_ERRORS, subprocess.SubprocessError) as exc:
+        print(f"slimemold spore retire: {exc}", file=sys.stderr)
+        return 1
+    payload.update(checkout_report(directory, attempt, saved_commit=saved_commit, exited=exited))
+    print(json.dumps(payload))
+    return 0
+
+
 def run_spore_retire(args: argparse.Namespace) -> int:
     status = 0
     refusals: list[str] = []
     try:
         root = _common.clock_state_dir(None).parent.parent.resolve()
         directory = root / "slimemold/clock"
-        if (home := managed_origin_home(directory, args.attempt)) is not None:
+        home = managed_origin_home(directory, args.attempt)
+        if args.saved_commit is not None:
+            return _retire_with_saved_commit(
+                directory, args.attempt, args.saved_commit, is_origin=home is not None
+            )
+        if home is not None:
             return run_managed_shutdown(
                 directory, home, attempt_origin_shutdown.Action(args.attempt, "retire")
             )
