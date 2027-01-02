@@ -38,6 +38,7 @@ class Subscription:
     monthly: str | None = None
     surplus: float | None = None
     surplus_end: float | None = None
+    reserve: float | None = None
 
 
 @dataclass(frozen=True)
@@ -82,6 +83,7 @@ def subscription(name: str, data: object) -> Subscription:
             "short_limit",
             "surplus",
             "surplus_end",
+            "reserve",
         }
     ):
         raise ValueError("invalid subscription settings")
@@ -110,6 +112,9 @@ def subscription(name: str, data: object) -> Subscription:
     )
     if surplus is not None and surplus_end is not None and surplus_end > surplus:
         raise ValueError(f"{name}: surplus_end must be at or below surplus")
+    reserve = number(data, "reserve", 0) if "reserve" in data else None
+    if reserve is not None and not 0 <= reserve < PERCENT:
+        raise ValueError(f"{name}: reserve must be from 0 to below 100")
     keys = [key for key in (weekly, monthly, short) if key is not None]
     if any(
         left == right and not left.endswith("*")
@@ -130,6 +135,7 @@ def subscription(name: str, data: object) -> Subscription:
         monthly,
         surplus,
         surplus_end,
+        reserve,
     )
 
 

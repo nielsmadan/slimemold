@@ -1550,7 +1550,17 @@ def test_dual_window_surplus_requires_both_windows_to_be_current(tmp_path: Path)
 
 
 USE_UP = "\n[use_up]\nhours = 6\nleave = 1\n"
+RESERVE = "reserve = 5\n"
 WEEK_END = int(datetime(2027, 1, 2, 8, tzinfo=UTC).timestamp())
+
+
+def near_settings(rule: str, *, monthly: bool = False) -> pace_config.Settings:
+    return pace_config.parse_settings(
+        '[subscriptions.blue]\nprovider = "claude"\naccount = "one"\nweekly = "week"\n'
+        + ('monthly = "month"\n' if monthly else "")
+        + "slow = 10\nstop = 2\n"
+        + rule
+    )
 
 
 def near_reset(  # noqa: PLR0913
@@ -1563,12 +1573,7 @@ def near_reset(  # noqa: PLR0913
     pins: dict[str, pace.Pin] | None = None,
     rule: str = USE_UP,
 ) -> pace.Standing:
-    settings = pace_config.parse_settings(
-        '[subscriptions.blue]\nprovider = "claude"\naccount = "one"\nweekly = "week"\n'
-        + ('monthly = "month"\n' if monthly else "")
-        + "slow = 10\nstop = 2\n"
-        + rule
-    )
+    settings = near_settings(rule, monthly=bool(monthly))
     now = WEEK_END - before
     fetched = int(now) - age
     entry = pace.Entry(
@@ -1745,3 +1750,158 @@ def test_pace_shows_a_subscription_being_used_up(
     )
     assert main([*args, "--json"]) == 0
     assert json.loads(capsys.readouterr().out)["subscriptions"][0]["use_up"] is True
+
+
+@pytest.mark.parametrize(
+    ("used", "monthly", "until"),
+    [
+        pytest.param(94.9, None, None, id="week-just-below"),
+        pytest.param(95, None, WEEK_END, id="week-at-the-limit"),
+        pytest.param(40, (94.9, MONTH_END), None, id="month-just-below"),
+        pytest.param(40, (95, MONTH_END), MONTH_END, id="month-at-the-limit"),
+    ],
+)
+def test_a_window_at_its_reserve_is_kept_until_its_reset(
+    used: float, monthly: tuple[float, int] | None, until: int | None
+) -> None:
+    item = near_reset(used, before=7 * 3600, monthly=monthly, rule=RESERVE)
+    assert (item.known, item.kept_until, item.reserve_until) == (True, until, until)
+
+
+@pytest.mark.parametrize("used", [94.9, 95, 99])
+def test_the_reserve_changes_no_level(used: float) -> None:
+    plain = near_reset(used, before=7 * 3600, rule="")
+    assert near_reset(used, before=7 * 3600, rule=RESERVE).level == plain.level
+
+
+@pytest.mark.parametrize(
+    ("monthly", "level", "use_up", "until"),
+    [
+        pytest.param(None, "ok", True, None, id="week-gives-way-to-leave"),
+        pytest.param((30, MONTH_END), "ok", True, None, id="month-free"),
+        pytest.param((96, MONTH_END), "stop", False, MONTH_END, id="month-reached"),
+    ],
+)
+def test_in_the_last_hours_the_weeks_reserve_gives_way_and_the_months_holds(
+    monthly: tuple[float, int] | None, level: str, use_up: bool, until: int | None
+) -> None:
+    item = near_reset(97, monthly=monthly, rule=RESERVE + USE_UP)
+    assert (item.level, item.use_up, item.kept_until, item.reserve_until) == (
+        level,
+        use_up,
+        until,
+        until,
+    )
+
+
+def test_the_week_at_its_rest_still_counts_over_the_reserve() -> None:
+    item = near_reset(99, rule=RESERVE + USE_UP)
+    assert (item.level, item.kept_until, item.reserve_until) == ("stop", WEEK_END, None)
+
+
+def test_the_months_reserve_gives_way_in_its_own_last_hours() -> None:
+    item = near_reset(40, monthly=(97, WEEK_END - 3600), before=7 * 3600, rule=RESERVE + USE_UP)
+    assert (item.level, item.use_up, item.kept_until) == ("ok", True, None)
+
+
+@pytest.mark.parametrize(
+    ("used", "before", "until"),
+    [
+        pytest.param(96, 7 * 3600, None, id="at-the-reserve"),
+        pytest.param(99, 3 * 3600, WEEK_END, id="at-the-rest"),
+    ],
+)
+def test_an_old_figure_never_holds_through_the_reserve_but_keeps_the_rest(
+    used: float, before: float, until: int | None
+) -> None:
+    item = near_reset(used, before=before, age=80 * 60, rule=RESERVE + USE_UP)
+    assert (item.known, item.kept_until, item.reserve_until) == (False, until, None)
+
+
+def test_a_pin_wins_over_the_reserve() -> None:
+    item = near_reset(96, before=7 * 3600, pins={"blue": pace.Pin("ok", WEEK_END)}, rule=RESERVE)
+    assert (item.level, item.kept_until, item.reserve_until) == ("ok", None, None)
+
+
+@pytest.mark.parametrize("value", ["-1", "100", "true", '"5"'])
+def test_a_bad_reserve_is_refused(value: str) -> None:
+    with pytest.raises(ValueError, match="reserve"):
+        pace_config.parse_settings(f"{CONFIG}reserve = {value}\n")
+
+
+def test_high_priority_is_refused_at_the_reserve() -> None:
+    now = WEEK_END - 7 * 3600
+    with pytest.raises(spore_levels.Deferred, match="blue: 5% reserve kept until the reset in 7 h"):
+        spore_levels.choose(
+            {"blue": "oak"},
+            {"blue": near_reset(95, before=7 * 3600, rule=RESERVE)},
+            {},
+            previous=None,
+            priority="high",
+            now=now,
+            settings=near_settings(RESERVE),
+        )
+
+
+def test_pace_shows_a_subscription_at_its_reserve(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    config = tmp_path / "pace.toml"
+    config.write_text(
+        CONFIG.replace('weekly = "seven_day"\n', 'weekly = "seven_day"\nreserve = 5\n')
+    )
+    settings = pace_config.parse_settings(config.read_text())
+    doc = report()
+    now = WEEK_END - 7 * 3600
+    doc["results"][0]["fetched_at"] = datetime.fromtimestamp(now, UTC).isoformat()
+    doc["results"][0]["data"]["windows"][0]["used_percent"] = 96
+    read(tmp_path, settings, now, doc)
+    monkeypatch.setattr(time, "time", lambda: now)
+    args = ["pace", "--config", str(config), "--state-dir", str(tmp_path)]
+    assert main(args) == 0
+    assert capsys.readouterr().out.splitlines()[0] == (
+        "blue  ok  reserve until 2027-01-02 09:00  96% used  +4.0 points  "
+        "resets 2027-01-02 09:00  0m 0s old"
+    )
+    assert main([*args, "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["subscriptions"][0]["reserve_until"] == WEEK_END
+
+
+LATE_MONTH = WEEK_END + 27 * 3600
+LATE = (
+    '[subscriptions.blue]\nprovider = "claude"\naccount = "one"\nweekly = "week"\nmonthly = "month"\n'
+    "slow = 7\nstop = 2\nreserve = 15\n[use_up]\nhours = 6\nleave = 1\n"
+)
+
+
+def late_month(before: float, *, week: float = 90, settings_text: str = LATE) -> pace.Standing:
+    settings = pace_config.parse_settings(settings_text)
+    now = WEEK_END - before
+    fetched = int(now)
+    entry = pace.Entry(
+        pace.source(settings.subscriptions["blue"]),
+        (pace.Figure(week, WEEK_END, fetched, None),),
+        monthly_figures=(pace.Figure(86, LATE_MONTH, fetched, None),),
+    )
+    return pace.standings_for(pace.State({"blue": entry}, {}), settings, now)["blue"]
+
+
+def test_use_up_is_off_while_the_months_reserve_holds() -> None:
+    item = late_month(3 * 3600)
+    assert (item.level, item.use_up, item.kept_until, item.reserve_until) == (
+        "ok",
+        False,
+        LATE_MONTH,
+        LATE_MONTH,
+    )
+
+
+def test_the_start_of_using_up_skips_a_time_at_which_a_hold_applies() -> None:
+    assert late_month(8 * 3600).opens_at == LATE_MONTH - 6 * 3600
+
+
+def test_no_surplus_while_a_hold_applies() -> None:
+    settings = LATE.replace("reserve = 15\n", "reserve = 15\nsurplus = 10\nsurplus_end = 5\n")
+    item = late_month(8 * 3600, week=70, settings_text=settings)
+    assert item.room == pytest.approx(30 * 100 / 31 - 86)
+    assert (item.kept_until, item.surplus) == (LATE_MONTH, False)

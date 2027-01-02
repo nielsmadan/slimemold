@@ -42,6 +42,7 @@ class Standing:
     window: str | None = None
     surplus: bool = False
     use_up: bool = False
+    reserve_until: int | None = None
     complete: bool = field(default=True, compare=False, repr=False)
     current: bool = field(default=True, compare=False, repr=False)
     tomorrow_room: object = field(default=_UNSET, compare=False, repr=False)
@@ -62,6 +63,7 @@ PUBLIC_FIELDS = (
     "window",
     "surplus",
     "use_up",
+    "reserve_until",
 )
 
 
@@ -96,6 +98,7 @@ class WindowStanding:
     current: bool = False
     use_up: bool = False
     kept_until: int | None = None
+    reserve: bool = False
 
 
 @dataclass(frozen=True)
@@ -389,8 +392,10 @@ def window_standing(
     start = sample.started_at if kind == "monthly" else None
     share = window_share(kind, settings, now, reset, start=start)
     tomorrow = next_day_share(kind, settings, now, reset, start=start) - used
-    usual = level(share, used, settings.subscriptions[name])
+    sub = settings.subscriptions[name]
+    usual = level(share, used, sub)
     level_, last_hours = window_level(usual, used, settings.use_up, reset - now)
+    reserve = sub.reserve is not None and not last_hours and used >= PERCENT - sub.reserve
     return WindowStanding(
         kind,
         level_,
@@ -404,7 +409,8 @@ def window_standing(
         tomorrow_room=tomorrow,
         current=True,
         use_up=last_hours and level_ == "ok",
-        kept_until=reset if last_hours and level_ == "stop" else None,
+        kept_until=reset if (last_hours and level_ == "stop") or reserve else None,
+        reserve=reserve,
     )
 
 
@@ -758,6 +764,7 @@ def has_surplus(
         or not current.current
         or current.room is None
         or current.full_until is not None
+        or current.kept_until is not None
     ):
         return False
     if current.room >= sub.surplus:
@@ -766,15 +773,31 @@ def has_surplus(
     return was_surplus and current.room >= end
 
 
-def rest_until(name: str, entry: Entry, settings: Settings, now: float) -> int | None:
+@dataclass(frozen=True)
+class Rest:
+    kept_until: int | None
+    reserve_until: int | None
+
+
+def old_rest(last: WindowStanding) -> tuple[int | None, bool]:
+    return (None, False) if last.reserve else (last.kept_until, False)
+
+
+def rest_until(name: str, entry: Entry, settings: Settings, now: float) -> Rest:
     any_age = replace(settings, max_age_minutes=MAX_MONTH_MINUTES)
     pairs = zip(
         window_standings(name, entry, settings, now),
         window_standings(name, entry, any_age, now),
         strict=True,
     )
-    windows_ = [fresh if fresh is not None and fresh.known else last for fresh, last in pairs]
-    return max((w.kept_until for w in windows_ if w is not None and w.kept_until), default=None)
+    rests = [
+        (fresh.kept_until, fresh.reserve) if fresh.known else old_rest(last)
+        for fresh, last in pairs
+        if fresh is not None and last is not None
+    ]
+    kept = [until for until, _ in rests if until is not None]
+    reserve = [until for until, at_reserve in rests if at_reserve and until is not None]
+    return Rest(max(kept, default=None), max(reserve, default=None))
 
 
 def use_up_start(name: str, entry: Entry, settings: Settings, now: float) -> int | None:
@@ -787,7 +810,13 @@ def use_up_start(name: str, entry: Entry, settings: Settings, now: float) -> int
         if w is not None and w.resets_at is not None
     ]
     return min(
-        (at for at in starts if at > now and standing(name, entry, any_age, at).level == "ok"),
+        (
+            at
+            for at in starts
+            if at > now
+            and standing(name, entry, any_age, at).level == "ok"
+            and rest_until(name, entry, any_age, at).kept_until is None
+        ),
         default=None,
     )
 
@@ -808,13 +837,14 @@ def with_old_figure(current: Standing, entry: Entry, settings: Settings, now: fl
 
 
 def with_use_up(current: Standing, entry: Entry, settings: Settings, now: float) -> Standing:
-    if settings.use_up is None:
-        return current
     name = current.subscription
     found = current if current.known else with_old_figure(current, entry, settings, now)
+    rest = rest_until(name, entry, settings, now)
     return replace(
         found,
-        kept_until=rest_until(name, entry, settings, now),
+        use_up=found.use_up and rest.kept_until is None,
+        kept_until=rest.kept_until,
+        reserve_until=rest.reserve_until,
         opens_at=use_up_start(name, entry, settings, now),
     )
 
@@ -833,6 +863,7 @@ def standings_for(state: State, settings: Settings, now: float) -> dict[str, Sta
                 pinned_until=pin.until,
                 use_up=False,
                 kept_until=None,
+                reserve_until=None,
                 opens_at=None,
             )
         was_surplus = entry is not None and name in state.surplus

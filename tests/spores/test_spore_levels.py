@@ -765,3 +765,93 @@ def test_the_earlier_reset_goes_first_when_two_are_being_used_up() -> None:
 def test_a_full_short_window_holds_a_subscription_being_used_up() -> None:
     full = replace(using_up("openai", 95, NOW + 3 * 3600), full_until=NOW + 60)
     assert pick(figure("google", 1), full).profile == "maple"
+
+
+TWO = (
+    PACE
+    + "reserve = 5\n"
+    + '[subscriptions.google]\nprovider = "antigravity"\naccount = "red"\nweekly = "week"\n'
+    "reserve = 5\n"
+)
+
+
+def at_reserve(name: str, until: int, *, level: str = "ok") -> Standing:
+    return replace(
+        figure(name, 30, level=level, reset=until), used=95, kept_until=until, reserve_until=until
+    )
+
+
+def choose_reserve(
+    standings: dict[str, Standing], settings: pace_config.Settings, priority: str
+) -> Choice:
+    return spore_levels.choose(
+        {"openai": "oak", "google": "maple"},
+        standings,
+        {},
+        previous=None,
+        priority=priority,
+        now=NOW,
+        settings=settings,
+    )
+
+
+def test_high_priority_skips_a_subscription_at_its_reserve() -> None:
+    standings = {
+        "openai": at_reserve("openai", NOW + 7200),
+        "google": figure("google", -20, level="stop"),
+    }
+    assert choose_reserve(standings, pace_config.parse_settings(TWO), "high") == Choice(
+        "maple", "google", "high priority, most room (-20.0 points)"
+    )
+
+
+@pytest.mark.parametrize("priority", ["normal", "high"])
+def test_all_at_their_reserve_refuse_and_name_the_reserve_and_the_time(priority: str) -> None:
+    standings = {
+        "openai": at_reserve("openai", NOW + 7200),
+        "google": at_reserve("google", NOW + 30 * 3600),
+    }
+    with pytest.raises(
+        spore_levels.Deferred,
+        match=r"until at least 2026-08-01 06:00 UTC\. openai: 5% reserve kept until the reset"
+        " in 2 h\\. google: 5% reserve kept until the reset in 30 h",
+    ):
+        choose_reserve(standings, pace_config.parse_settings(TWO), priority)
+
+
+@pytest.mark.parametrize(
+    ("reserve_until", "note"),
+    [
+        pytest.param(NOW + 30 * 3600, "5% reserve kept until the reset in 30 h", id="reserve"),
+        pytest.param(NOW + 7200, "1% kept until the reset in 30 h", id="rest"),
+    ],
+)
+def test_a_refusal_names_the_hold_that_lasts_longest(reserve_until: int, note: str) -> None:
+    settings = pace_config.parse_settings(TWO + "[use_up]\nhours = 6\nleave = 1\n")
+    standings = {
+        "openai": replace(at_reserve("openai", NOW + 30 * 3600), reserve_until=reserve_until),
+        "google": at_reserve("google", NOW + 30 * 3600),
+    }
+    with pytest.raises(spore_levels.Deferred, match=f"openai: {note}"):
+        choose_reserve(standings, settings, "high")
+
+
+def test_a_refusal_names_the_reset_that_frees_the_reserve() -> None:
+    standings = {
+        "openai": at_reserve("openai", NOW + 1800, level="stop"),
+        "google": figure("google", -20, level="stop"),
+    }
+    with pytest.raises(spore_levels.Deferred, match="Try again at 2026-08-01 04:30 UTC"):
+        choose_reserve(standings, pace_config.parse_settings(TWO), "normal")
+
+
+def test_dispatch_skips_a_subscription_at_its_reserve(
+    fleet: Path, figures: dict[str, Standing], capsys: pytest.CaptureFixture[str]
+) -> None:
+    (fleet / "config/slimemold/pace.toml").write_text(PACE + "reserve = 5\n")
+    figures["openai"] = at_reserve("openai", NOW + 7200)
+    figures["google"] = figure("google", -20, level="stop")
+    figures["anthropic"] = figure("anthropic", -30, level="stop")
+    assert dispatch(fleet, "one", "--level", "mid", "--priority", "high") == 0
+    receipt = json.loads(capsys.readouterr().out)
+    assert (receipt["profile"], receipt["subscription"]) == ("maple", "google")

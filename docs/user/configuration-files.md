@@ -586,7 +586,7 @@ See [Alerts and the daily digest](alerts-and-the-daily-digest.md#leftover-sessio
 
 Keys: `command`, `zone`, `day_start`, `max_age_minutes`, `alert_after_minutes`,
 `[subscriptions.NAME]` (`provider`, `account`, `weekly`, `monthly`, `slow`, `stop`, `short`,
-`short_limit`, `surplus`, `surplus_end`), `[notices]` (`slow`, `stop`, `ok`, `exempt`,
+`short_limit`, `surplus`, `surplus_end`, `reserve`), `[notices]` (`slow`, `stop`, `ok`, `exempt`,
 `skip_at_stop`), `[move]` (`at`, `latest`, `leave`, `back`, `stay`), `[use_up]` (`hours`, `leave`). See
 [Usage and limits](usage-and-limits.md#pacetoml).
 

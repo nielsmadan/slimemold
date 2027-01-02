@@ -503,7 +503,7 @@ past the version that added them:
 - **`usage.toml` `[agent_groups]`:** older builds with `usage.toml` refuse the unknown table
   (`usage report` reads `unreadable` while present); remove it (and from `rules/usage.toml` if
   rule-managed) and re-sync before rolling back past it.
-- **`pace.toml` (`[notices]`, `[move]`, `[use_up]`, `monthly`, `surplus`, `surplus_end`):** older builds reject
+- **`pace.toml` (`[notices]`, `[move]`, `[use_up]`, `monthly`, `surplus`, `surplus_end`, `reserve`):** older builds reject
   unknown keys/tables; remove them (and let one applied tick run after removing `monthly` so
   `pace.json` drops `monthly_figures`; run `slimemold sync` after removing `[move]`).
 - **`poll.toml` (`commit_emails`, `ignored_status`, `ignored_workflows`):** older builds refuse the
