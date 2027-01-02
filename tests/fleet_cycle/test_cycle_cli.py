@@ -1,3 +1,4 @@
+import argparse
 import json
 import os
 import sqlite3
@@ -5,7 +6,8 @@ import subprocess
 import sys
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -17,10 +19,12 @@ from fixtures.rules_fixture import install_list
 from sessions.test_terminal import BEGAN, STARTED, Bound, store
 from slimemold.cli import main
 from slimemold.commands import clock as _cmd_clock
+from slimemold.commands import clock_service as _cmd_clock_service
 from slimemold.commands import common as _cmd_common
 from slimemold.commands import cycle as _cmd_cycle
 from slimemold.commands import poll as _cmd_poll
-from slimemold.config import clock_install, service_policy
+from slimemold.commands import restart as _cmd_restart
+from slimemold.config import clock_install, clock_service, service_policy
 from slimemold.diagnostics import health
 from slimemold.diagnostics.alerts import forced_alerts, lock
 from slimemold.diagnostics.queries import action, outcome_class
@@ -31,6 +35,7 @@ from slimemold.fleet_cycle.cycle_start import ALONE, DONE
 from slimemold.runtime.self_exit import Process
 from slimemold.runtime.store import NAME as HISTORY
 from slimemold.runtime.store import Record, events_after, read, record_observation
+from slimemold.scheduler import supervisor
 from slimemold.sessions import terminal
 
 ALDER: Bound = ("alder", "claude", "0a0a0a0a-aaaa", "live", None, 100, None, STARTED)
@@ -1945,3 +1950,474 @@ def test_cycle_start_leaves_out_an_unlisted_configured_agent_asked_by_shutdown(
     out = capsys.readouterr().out
     assert installed.wire.launched() == ["birch"]
     assert "Left out, not in clock_recipients: alder." in out
+
+
+def test_a_requested_start_with_verified_return_and_exit_sends_no_fault_copy(
+    requested: Installed, capsys: pytest.CaptureFixture[str]
+) -> None:
+    name_for_copies(requested, "alder")
+    ticked(capsys)
+    requested.wire.settle()
+    requested.wire.stopped("alder", "new-alder")
+    save_seen_at = cycle_request_start.load(requested.state / NOTE)
+    assert save_seen_at is not None and save_seen_at.asked_at is not None
+    cycle_request_start.save_seen(
+        requested.state, ID, save_seen_at.asked_at, {"alder": "new-alder"}
+    )
+    events, err = ticked(capsys)
+    (event,) = start_events(events)
+    assert event["status"] == "back" and event["exited"] == ["alder"]
+    ((key, text),) = [report for report in requested.reports if report[0] != "tick"]
+    assert key.startswith("slimemold-cycle-start-")
+    assert "exit reason unknown" in text
+    assert "Do not assume those exits were clean" in text
+    assert "Run `slimemold cycle start`" not in text
+    assert (err, stored(requested)) == ("", [])
+
+
+def test_confirm_after_request_skips_unasked_and_paused_and_records_completion_once(
+    requested: Installed,
+) -> None:
+    assert _cmd_cycle.confirm_after_request() == 0
+    assert requested.wire.calls == []
+    assert not (requested.state / HISTORY).exists()
+
+    now = int(time.time()) - 10
+    cycle_request_start.save(requested.state / NOTE, cycle_request_start.Note(ID, now))
+    requested.wire.running("alder", "new-alder", f"cycle {ID[:8]}")
+    requested.wire.running("birch", "new-birch", f"cycle {ID[:8]}")
+    requested.marker.write_text("paused")
+    assert _cmd_cycle.confirm_after_request() == 0
+    assert requested.wire.calls == []
+    assert (requested.state / NOTE).exists()
+
+    requested.marker.unlink()
+    assert _cmd_cycle.confirm_after_request() == 0
+    assert not (requested.state / NOTE).exists()
+    assert (requested.state / DONE).exists()
+    assert _cmd_cycle.confirm_after_request() == 0
+
+    rows = [
+        r.entry
+        for r in read(requested.state / HISTORY).records
+        if r.entry.body.get("event") == "cycle-start"
+    ]
+    assert len(rows) == 1 and rows[0].body["status"] == "back"
+    starts = [
+        r.entry for r in read(requested.state / HISTORY).records if r.entry.kind == "run-start"
+    ]
+    assert [e.body["job"] for e in starts] == ["clock-cycle-start"]
+    assert len([r for r in requested.reports if r[0] != "tick"]) == 1
+
+
+def test_delayed_recheck_failure_never_drops_unasked_replacement_request(
+    requested: Installed, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def broken_services(*args: object) -> None:
+        raise _cmd_common.Refused("config changed")
+
+    monkeypatch.setattr(_cmd_common, "cycle_services", broken_services)
+    policy = service_policy.installed_policy()
+    paths = _cmd_common.service_clock_paths()
+    assert _cmd_cycle.request_start_step(policy, paths, only_recheck=True) is None
+    assert cycle_request_start.load(requested.state / NOTE) == cycle_request_start.Note(ID, None)
+
+
+def test_delayed_recheck_lock_error_never_drops_note_outside_lock(
+    requested: Installed, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cycle_request_start.save(requested.state / NOTE, cycle_request_start.Note(ID, int(time.time())))
+
+    @contextmanager
+    def failing_lock(_paths: object) -> Iterator[None]:
+        raise OSError("cannot open lock")
+        yield
+
+    monkeypatch.setattr(_cmd_common, "cycle_lock", failing_lock)
+    policy = service_policy.installed_policy()
+    paths = _cmd_common.service_clock_paths()
+    found = _cmd_cycle.request_start_step(policy, paths, only_recheck=True)
+    assert found is not None and found.event["status"] == "failed"
+    assert (requested.state / NOTE).exists()
+
+
+def test_delayed_recheck_retries_transient_oserror_until_back_within(
+    requested: Installed, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    real_services = _cmd_common.cycle_services
+    monkeypatch.setattr(
+        _cmd_common,
+        "cycle_console",
+        lambda wait: Console(print, lambda: 1010, lambda: 0.0, lambda _s: None, wait),
+    )
+    cycle_request_start.save(requested.state / NOTE, cycle_request_start.Note(ID, 1000))
+
+    def flaky_services(*args: object) -> object:
+        raise OSError("config swapped mid-read")
+
+    monkeypatch.setattr(_cmd_common, "cycle_services", flaky_services)
+    assert _cmd_cycle.confirm_after_request() == 0
+    assert (requested.state / NOTE).exists()
+    assert not (requested.state / HISTORY).exists()
+    assert [r for r in requested.reports if r[0] != "tick"] == []
+
+    monkeypatch.setattr(_cmd_common, "cycle_services", real_services)
+    requested.wire.running("alder", "new-alder", f"cycle {ID[:8]}")
+    requested.wire.running("birch", "new-birch", f"cycle {ID[:8]}")
+    assert _cmd_cycle.confirm_after_request() == 0
+    assert not (requested.state / NOTE).exists()
+    assert (requested.state / DONE).exists()
+    rows = [
+        r.entry.body
+        for r in read(requested.state / HISTORY).records
+        if r.entry.body.get("event") == "cycle-start"
+    ]
+    assert len(rows) == 1 and rows[0]["status"] == "back"
+
+
+def test_delayed_recheck_fails_transient_oserror_once_past_back_within(
+    requested: Installed, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    now = 1000 + cycle_request_start.BACK_WITHIN
+    monkeypatch.setattr(
+        _cmd_common,
+        "cycle_console",
+        lambda wait: Console(print, lambda: now, lambda: 0.0, lambda _s: None, wait),
+    )
+    cycle_request_start.save(requested.state / NOTE, cycle_request_start.Note(ID, 1000))
+
+    def broken_services(*args: object) -> object:
+        raise OSError("config unreadable")
+
+    monkeypatch.setattr(_cmd_common, "cycle_services", broken_services)
+    assert _cmd_cycle.confirm_after_request() == 0
+    assert not (requested.state / NOTE).exists()
+    rows = [
+        r.entry.body
+        for r in read(requested.state / HISTORY).records
+        if r.entry.body.get("event") == "cycle-start"
+    ]
+    assert len(rows) == 1 and rows[0]["status"] == "failed"
+    assert len([r for r in requested.reports if r[0] != "tick"]) == 1
+
+
+def test_delayed_recheck_is_silent_on_busy_lock(requested: Installed) -> None:
+    cycle_request_start.save(
+        requested.state / NOTE, cycle_request_start.Note(ID, int(time.time()) - 10)
+    )
+    policy = service_policy.installed_policy()
+    paths = _cmd_common.service_clock_paths()
+    with lock(requested.state / LOCK):
+        assert _cmd_cycle.confirm_after_request() == 0
+        assert (requested.state / NOTE).exists()
+        assert not (requested.state / HISTORY).exists()
+        assert _cmd_cycle.request_start_step(policy, paths, only_recheck=False) == (
+            cycle_request_start.Step({"status": "busy-lock"})
+        )
+
+
+def test_cycle_lock_waits_for_release_and_times_out(requested: Installed) -> None:
+    paths = _cmd_common.service_clock_paths()
+    held = threading.Event()
+    released = threading.Event()
+
+    def hold() -> None:
+        with lock(requested.state / LOCK):
+            held.set()
+            time.sleep(0.2)
+        released.set()
+
+    thread = threading.Thread(target=hold)
+    thread.start()
+    assert held.wait(timeout=2.0)
+    try:
+        started = time.monotonic()
+        with _cmd_common.cycle_lock(paths, wait=1.0):
+            assert released.is_set()
+        assert time.monotonic() - started >= 0.15
+    finally:
+        thread.join(timeout=2.0)
+
+    with lock(requested.state / LOCK):
+        started = time.monotonic()
+        with pytest.raises(_cmd_common.CycleBusy), _cmd_common.cycle_lock(paths, wait=0.15):
+            pytest.fail("lock should not have been acquired")
+        assert 0.1 <= time.monotonic() - started < 1.0
+
+
+def test_manual_cycle_start_waits_for_release_and_respects_wait_deadline(
+    stopped: Installed, capsys: pytest.CaptureFixture[str]
+) -> None:
+    stopped.wire.running("alder", "new-alder", f"cycle {ID[:8]}")
+    stopped.wire.running("birch", "new-birch", f"cycle {ID[:8]}")
+    with lock(stopped.state / LOCK):
+        started = time.monotonic()
+        assert main(["cycle", "start", "--wait", "0"]) == 2
+        assert time.monotonic() - started < 1.0
+        assert "another cycle command" in capsys.readouterr().err
+
+    held = threading.Event()
+    released = threading.Event()
+
+    def hold() -> None:
+        with lock(stopped.state / LOCK):
+            held.set()
+            time.sleep(0.2)
+        released.set()
+
+    thread = threading.Thread(target=hold)
+    thread.start()
+    assert held.wait(timeout=2.0)
+    try:
+        assert main(["cycle", "start", "--wait", "5"]) == 0
+        assert released.is_set()
+    finally:
+        thread.join(timeout=2.0)
+
+
+def test_restart_uses_bounded_cycle_lock_wait(
+    stopped: Installed, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    seen: list[float] = []
+
+    @contextmanager
+    def record_turn(_paths: object, *, wait: float = 0.0) -> Iterator[None]:
+        seen.append(wait)
+        raise _cmd_common.CycleBusy("busy")
+        yield
+
+    monkeypatch.setattr(_cmd_restart, "restart_turn", record_turn)
+    args = argparse.Namespace(force=False, force_unseen=False, json=False)
+    with pytest.raises(_cmd_common.CycleBusy):
+        _cmd_restart.apply_restart(args)
+    assert seen == [_cmd_common.CYCLE_LOCK_WAIT]
+
+
+def _lane_parts(
+    tmp_path: Path, cfg: clock_service.ClockServiceConfig, *, as_clock: bool = True
+) -> tuple[_cmd_clock_service._StepBuildContext, _cmd_clock_service._RuntimeCommands]:
+    runtime = _cmd_clock_service._RuntimeCommands(
+        python=Path(sys.executable),
+        monitored_entrypoint=None,
+        pinned_cmd=(sys.executable,),
+        waiting_serve_cmd=(sys.executable,),
+    )
+    ctx = _cmd_clock_service._StepBuildContext(
+        config=cfg,
+        config_path=tmp_path / "clock-service.toml",
+        home=tmp_path,
+        as_clock=as_clock,
+        base_env={"HOME": str(tmp_path), "PATH": os.environ["PATH"]},
+        caller_env={},
+        python=Path(sys.executable),
+        active_digest=_cmd_clock_service._ActiveConfigDigest(cfg.digest),
+    )
+    return ctx, runtime
+
+
+def test_cycle_start_lane_due_in_handles_idle_paused_future_and_huge_asked_at(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    state = tmp_path / "state"
+    state.mkdir()
+    cfg = clock_service.parse_clock_service_config({}, tmp_path, "d" * 64)
+    ctx, runtime = _lane_parts(tmp_path, cfg)
+    paused = [False]
+    monkeypatch.setattr(
+        service_policy,
+        "installed_start_decision",
+        lambda: service_policy.StartDecision("paused" if paused[0] else "allowed", ""),
+    )
+    real_lane = _cmd_clock_service._cycle_start_lane(ctx, runtime, state)
+    assert real_lane.due_in is not None
+    note = state / NOTE
+    assert real_lane.due_in() == _cmd_clock_service.CYCLE_START_POLL_SECS
+    cycle_request_start.arm(note, ID)
+    assert real_lane.due_in() == _cmd_clock_service.CYCLE_START_POLL_SECS
+    cycle_request_start.save(note, cycle_request_start.Note(ID, int(time.time()) + 3600))
+    assert real_lane.due_in() == 0.0
+    cycle_request_start.save(note, cycle_request_start.Note(ID, 10**400))
+    assert real_lane.due_in() == 0.0
+    cycle_request_start.save(note, cycle_request_start.Note(ID, int(time.time())))
+    assert 0.0 < real_lane.due_in() <= _cmd_clock_service.CYCLE_START_POLL_SECS
+    cycle_request_start.save(note, cycle_request_start.Note(ID, int(time.time()) - 10))
+    paused[0] = True
+    assert real_lane.due_in() == _cmd_clock_service.CYCLE_START_POLL_SECS
+    paused[0] = False
+    assert real_lane.due_in() == 0.0
+
+
+def test_cycle_start_lane_confirms_promptly_with_300s_tick_interval(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    state = tmp_path / "state"
+    state.mkdir()
+    logs = tmp_path / "logs"
+    logs.mkdir()
+    entry = tmp_path / "entry"
+    entry.write_text("#!/bin/sh\nexit 0\n")
+    entry.chmod(0o755)
+    tick_runs = tmp_path / "ticks"
+    confirm_runs = tmp_path / "confirms"
+    script = tmp_path / "step.py"
+    script.write_text(
+        "import json, os, sys, time\n"
+        "from pathlib import Path\n"
+        "mode, marker, note = sys.argv[1], Path(sys.argv[2]), Path(sys.argv[3])\n"
+        "with marker.open('a') as f: f.write('1\\n')\n"
+        "if mode == 'tick':\n"
+        "    tmp = note.with_suffix('.tmp')\n"
+        f"    tmp.write_text(json.dumps({{'version': 1, 'cycle': '{ID}', 'asked_at': int(time.time()) - 10}}))\n"
+        "    os.chmod(tmp, 0o600)\n"
+        "    os.replace(tmp, note)\n"
+        "elif mode == 'confirm' and note.exists():\n"
+        "    note.unlink()\n"
+    )
+    note = state / NOTE
+    cfg = clock_service.parse_clock_service_config({}, tmp_path, "d" * 64)
+    ctx, runtime = _lane_parts(tmp_path, cfg)
+    monkeypatch.setattr(
+        service_policy,
+        "installed_start_decision",
+        lambda: service_policy.StartDecision("allowed", ""),
+    )
+    monkeypatch.setattr(_cmd_clock_service, "CYCLE_START_POLL_SECS", 0.1)
+    fast_lane = _cmd_clock_service._cycle_start_lane(ctx, runtime, state)
+    assert fast_lane.due_in is not None
+    spec = supervisor.SupervisorSpec(
+        state_dir=state,
+        log_dir=logs,
+        entrypoint=entry,
+        timing=supervisor.SupervisorTiming(
+            poll_secs=0.05, term_grace_secs=1.0, shutdown_grace_secs=1.0, drain_limit_secs=2.0
+        ),
+        timed_lanes=(
+            supervisor.TimedLaneSpec(
+                name="tick",
+                interval_secs=300.0,
+                steps=(
+                    supervisor.StepSpec(
+                        name="tick",
+                        argv=(sys.executable, str(script), "tick", str(tick_runs), str(note)),
+                        env={"PATH": os.environ["PATH"]},
+                        timeout_secs=5.0,
+                        log_name="tick.log",
+                    ),
+                ),
+                primary_step="tick",
+            ),
+            supervisor.TimedLaneSpec(
+                name=fast_lane.name,
+                interval_secs=fast_lane.interval_secs,
+                steps=(
+                    supervisor.StepSpec(
+                        name=fast_lane.steps[0].name,
+                        argv=(sys.executable, str(script), "confirm", str(confirm_runs), str(note)),
+                        env={"PATH": os.environ["PATH"]},
+                        timeout_secs=5.0,
+                        log_name=fast_lane.steps[0].log_name,
+                    ),
+                ),
+                primary_step=fast_lane.primary_step,
+                due_in=fast_lane.due_in,
+            ),
+        ),
+        always_on_lanes=(),
+    )
+    results: list[int] = []
+    thread = threading.Thread(target=lambda: results.append(supervisor.run_supervisor(spec)))
+    thread.start()
+    try:
+        deadline = time.monotonic() + 5.0
+        while (not confirm_runs.exists() or note.exists()) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert not note.exists()
+        assert len(tick_runs.read_text().splitlines()) == 1
+        assert len(confirm_runs.read_text().splitlines()) == 1
+    finally:
+        entry.write_text("#!/bin/sh\nexit 1\n")
+        entry.chmod(0o755)
+        thread.join(timeout=5.0)
+    assert results == [0]
+
+
+def test_build_lanes_avoids_colliding_with_extra_job_named_cycle_start(tmp_path: Path) -> None:
+    injector = tmp_path / "injector"
+    injector.write_text("#!/bin/sh\nexit 0\n")
+    injector.chmod(0o755)
+    job = tmp_path / "job"
+    job.write_text("#!/bin/sh\nexit 0\n")
+    job.chmod(0o755)
+    cfg = clock_service.parse_clock_service_config(
+        {
+            "injector": {"command": [str(injector)]},
+            "timed_jobs": [
+                {
+                    "name": "cycle-start",
+                    "argv": [str(job)],
+                    "interval_secs": 60,
+                    "timeout_secs": 30,
+                    "required_secrets": ["CUSTOM_TOKEN"],
+                },
+                {
+                    "name": "cycle-start-2",
+                    "argv": [str(job)],
+                    "interval_secs": 60,
+                    "timeout_secs": 30,
+                },
+            ],
+        },
+        tmp_path,
+        "d" * 64,
+    )
+    ctx, runtime = _lane_parts(tmp_path, cfg)
+    timed, always_on = _cmd_clock_service._build_lanes(
+        ctx, runtime, tmp_path / ".config", tmp_path / "s"
+    )
+    spec = supervisor.SupervisorSpec(
+        state_dir=tmp_path / "s",
+        log_dir=tmp_path / "logs",
+        entrypoint=None,
+        timing=supervisor.SupervisorTiming(
+            poll_secs=0.05, term_grace_secs=1.0, shutdown_grace_secs=1.0, drain_limit_secs=2.0
+        ),
+        timed_lanes=timed,
+        always_on_lanes=always_on,
+    )
+    supervisor._validate_spec(spec)
+    by_name = {lane.name: lane for lane in timed}
+    assert by_name["cycle-start"].steps[0].secret_env_builder is not None
+    assert by_name["cycle-start"].steps[0].use_injector_fds is True
+    assert by_name["cycle-start-3"].steps[0].secret_env_builder is None
+    assert by_name["cycle-start-3"].steps[0].argv == (
+        sys.executable,
+        "-I",
+        "-B",
+        "-m",
+        "slimemold.commands.cycle",
+    )
+
+
+def test_build_lanes_adds_cycle_start_lane_only_for_as_clock(tmp_path: Path) -> None:
+    cfg = clock_service.parse_clock_service_config({}, tmp_path, "d" * 64)
+    for as_clock in (True, False):
+        ctx, runtime = _lane_parts(tmp_path, cfg, as_clock=as_clock)
+        timed, _ = _cmd_clock_service._build_lanes(
+            ctx, runtime, tmp_path / ".config", tmp_path / "s"
+        )
+        found = [lane for lane in timed if lane.name == _cmd_clock_service.CYCLE_START_LANE]
+        if as_clock:
+            (lane,) = found
+            assert lane.skip_while_paused is True
+            assert lane.interval_secs == _cmd_clock_service.CYCLE_START_POLL_SECS
+            assert lane.steps[0].argv == (
+                sys.executable,
+                "-I",
+                "-B",
+                "-m",
+                "slimemold.commands.cycle",
+            )
+            assert lane.steps[0].log_name == "tick.log"
+            assert lane.steps[0].preserve_on_drain is True
+        else:
+            assert found == []

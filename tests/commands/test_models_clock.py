@@ -224,16 +224,16 @@ def _service_lanes(root: Path, jobs: dict[str, object]) -> dict[str, TimedLaneSp
 @pytest.mark.parametrize(
     ("jobs", "expected"),
     [
-        pytest.param({}, ["tick", "poll", "resources"], id="no-table"),
-        pytest.param({"models": {}}, ["tick", "poll", "resources"], id="no-key"),
+        pytest.param({}, ["tick", "poll", "resources", "cycle-start"], id="no-table"),
+        pytest.param({"models": {}}, ["tick", "poll", "resources", "cycle-start"], id="no-key"),
         pytest.param(
             {"models": {"optional_secrets": ["EXAMPLE_KEY"]}},
-            ["tick", "poll", "resources"],
+            ["tick", "poll", "resources", "cycle-start"],
             id="another-key",
         ),
         pytest.param(
             {"models": {"optional_secrets": [models.API_KEY_ENV]}},
-            ["tick", "poll", "resources", "models"],
+            ["tick", "poll", "resources", "cycle-start", "models"],
             id="key-named",
         ),
     ],

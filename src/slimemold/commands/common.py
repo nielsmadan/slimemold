@@ -409,11 +409,14 @@ def clock_for(
     )
 
 
+CYCLE_LOCK_WAIT = 2.5
+
+
 @contextmanager
-def cycle_lock(paths: ClockPaths) -> Iterator[None]:
+def cycle_lock(paths: ClockPaths, *, wait: float = 0.0) -> Iterator[None]:
     paths.state_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     try:
-        held = alerts_lock(paths.state_dir / cycle_record.LOCK)
+        held = alerts_lock(paths.state_dir / cycle_record.LOCK, wait=max(0.0, wait))
     except BlockingIOError:
         raise CycleBusy("another cycle command, an attach start or a restart is running") from None
     with held:

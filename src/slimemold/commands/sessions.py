@@ -13,7 +13,9 @@ from slimemold.commands import cycle as _cycle
 from slimemold.config import recipient_list, service_policy
 from slimemold.config.sync import Settings, load_settings
 from slimemold.fleet_cycle import (
+    cycle_record,
     cycle_request_start,
+    cycle_start,
     restart_record,
 )
 from slimemold.runtime.events import printable
@@ -56,13 +58,38 @@ def attach_edges(store: Path) -> attach_start.Edges:
     )
 
 
+def _pending_request_targets(directory: Path) -> tuple[bool, frozenset[str]]:
+    if not cycle_request_start.pending(directory):
+        return False, frozenset()
+    try:
+        note = cycle_request_start.load(directory / cycle_request_start.NAME)
+    except (OSError, ValueError):
+        return True, frozenset()
+    if note is None:
+        return False, frozenset()
+    try:
+        active = cycle_record.load(directory / cycle_record.NAME, cycle_start.NO_RECORD_REMEDY)
+        recorded = cycle_start.recorded(directory)
+    except (OSError, ValueError):
+        return True, frozenset()
+    if active is None or active.id != note.cycle or recorded.problem is not None:
+        return True, frozenset()
+    return False, frozenset(cycle_start.agents(recorded.cycle))
+
+
 def attach_jobs(
-    paths: _common.ClockPaths, policy: service_policy.ClockPolicy, agent: str
+    paths: _common.ClockPaths,
+    policy: service_policy.ClockPolicy,
+    agent: str,
+    *,
+    requested_agents: frozenset[str] = frozenset(),
 ) -> list[Job]:
     config = paths.config_home / "slimemold/config.toml"
     settings = load_settings(config, account_home=paths.home)
-    clock_starts = agent in recipient_list.permitted(config, settings, policy)
-    if settings.schedule_file is None or not clock_starts:
+    allowed = recipient_list.permitted(config, settings, policy)
+    if agent in requested_agents and agent in allowed:
+        raise _common.Refused("the clock is starting the fleet after a shutdown on request")
+    if settings.schedule_file is None or agent not in allowed:
         return []
     return parse_schedule(settings.schedule_file.read_text(encoding="utf-8"))[0]
 
@@ -81,11 +108,12 @@ def attach_started(agent: str, ready: terminal.Ready) -> terminal.Place:
     if reason := _common.state_store_mismatch(os.environ, paths.env, command="attach"):
         raise _common.Refused(reason)
     clock = _common.attach_services(paths, policy, agent)
-    with _common.cycle_lock(paths):
-        if cycle_request_start.pending(paths.state_dir):
+    with _common.cycle_lock(paths, wait=_common.CYCLE_LOCK_WAIT):
+        blocked, requested_agents = _pending_request_targets(paths.state_dir)
+        if blocked:
             raise _common.Refused("the clock is starting the fleet after a shutdown on request")
         try:
-            jobs = attach_jobs(paths, policy, agent)
+            jobs = attach_jobs(paths, policy, agent, requested_agents=requested_agents)
         except recipient_list.Damaged as exc:
             raise _common.Refused(printable(exc)) from None
         except (OSError, ValueError) as exc:

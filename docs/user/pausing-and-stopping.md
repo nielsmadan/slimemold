@@ -289,10 +289,38 @@ logged a `cycle-request` event (`ended`, `unfinished`, `busy-lock`, `refused`, `
 applied service tick starts the recorded agents that are plainly not running, without waiting for
 them, and logs `cycle-start` (`requested`, `back`, `overdue`, `refused`, `failed`, `ignored`, or
 `busy-lock` (a manual `cycle` command running concurrently is refused with `another cycle command
-is running`); if a failed/refused note cannot be deleted, `reason` begins with `its note stays`). A
-room alert that cannot be sent logs `cycle-start-report` on stderr. Running `slimemold cycle start`
-by hand removes `cycle.requested.json` and takes over; deleting that file calls off the automatic
-start.
+is running`); if a failed/refused note cannot be deleted, `reason` begins with `its note stays`).
+
+On the supervised clock (`slimemold clock run --as-clock`), a lightweight `cycle-start` lane
+(renamed `cycle-start-2` and so on if an existing `[[timed_jobs]]` entry already uses that name)
+rechecks `cycle.requested.json` every 5 seconds once the initial tick has stamped `asked_at`,
+without blocking ordinary clock work or running a second full tick. It records `clock-cycle-start`
+in run history only when an event is emitted. Non-supervised installations running `slimemold tick
+--as-clock --apply` on a fixed timer still recheck only on their next timer run.
+
+To keep old records and rollbacks compatible, `cycle.requested.json` keeps its version 1 schema.
+Observed live bindings from the current round are recorded in the private sidecar
+`cycle.requested.seen.json` (keyed by cycle ID and `asked_at`) and removed with the note. If an
+eligible agent reached a verified live binding in this round (from direct live observation, a
+matching `starts/<agent>.json` record with `state: "live"`, or an unmanaged Codex confirmed exit
+with a matching closed launch record) and its end is confirmed (by Bellhop's exit state or, when
+Bellhop has no binding, a closed launch record with no open record for that agent), the automatic
+start treats it as returned and since exited instead of not back or overdue, never retries it,
+clears `cycle.requested.json`, moves `cycle.json` to `cycle.done.json` when no agent stays
+unreturned or unclear (keeping `cycle.waiting.json` for held agents), and names it in the
+completion report with `exited` and an unknown exit reason. Launch records alone, bare non-Codex
+`process exited` bindings without verified live evidence, or `requested`/`announced`/`opening`/
+`failed` start records do not count as returned. Verified returns followed by exit do not trigger
+fault copies or retry advice; genuine failures and overdue starts still do.
+
+While `cycle.requested.json` is pending, `slimemold attach` refuses only agents recorded in
+`cycle.json` or `cycle.waiting.json` that are also allowed by `clock_recipients` (and fails closed
+when the note or cycle records cannot be verified). Agents outside the pending cycle or excluded
+from `clock_recipients` can still attach immediately.
+
+A room alert that cannot be sent logs `cycle-start-report` on stderr. Running `slimemold cycle start`
+by hand removes `cycle.requested.json` (and `cycle.requested.seen.json`) and takes over; deleting
+`cycle.requested.json` calls off the automatic start.
 
 ## Where to go next
 

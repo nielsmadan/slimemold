@@ -1,6 +1,7 @@
 import argparse
 import contextlib
 import json
+import math
 import os
 import sys
 import time
@@ -15,6 +16,7 @@ from slimemold.config import clock_install, service_policy
 from slimemold.config import clock_service as clock_service_cfg
 from slimemold.config.clock_service import ClockServiceConfig, ExtraTimedJob, JobSecrets
 from slimemold.config.launcher_file import Injector, store_environment
+from slimemold.fleet_cycle import cycle_request_start
 from slimemold.providers import models
 from slimemold.runtime import events, process_group
 from slimemold.runtime.log_rotate import RotatingLog
@@ -280,6 +282,73 @@ def _extra_lane(ctx: _StepBuildContext, extra: ExtraTimedJob) -> TimedLaneSpec:
     )
 
 
+CYCLE_START_LANE = "cycle-start"
+CYCLE_START_POLL_SECS = 5.0
+CYCLE_START_TIMEOUT_SECS = 60.0
+_BUILTIN_LANE_NAMES = frozenset(
+    {"tick", "nudge", "poll", "resources", "waiting", clock_service_cfg.MODELS_JOB}
+)
+
+
+def _cycle_start_name(extra_jobs: tuple[ExtraTimedJob, ...]) -> str:
+    taken = _BUILTIN_LANE_NAMES | {extra.name for extra in extra_jobs}
+    if CYCLE_START_LANE not in taken:
+        return CYCLE_START_LANE
+    return next(
+        candidate
+        for index in range(2, len(taken) + 2)
+        if (candidate := f"{CYCLE_START_LANE}-{index}") not in taken
+    )
+
+
+def _cycle_start_due_in(state_dir: Path, paused_check: Callable[[], bool]) -> float:
+    if not cycle_request_start.pending(state_dir) or paused_check():
+        return CYCLE_START_POLL_SECS
+    try:
+        note = cycle_request_start.load(state_dir / cycle_request_start.NAME)
+    except (OSError, ValueError):
+        return 0.0
+    if note is None or note.asked_at is None:
+        return CYCLE_START_POLL_SECS
+    now = time.time()
+    now_sec = math.floor(now)
+    elapsed = now_sec - note.asked_at
+    if elapsed < 0 or elapsed >= CYCLE_START_POLL_SECS:
+        return 0.0
+    return max(0.0, CYCLE_START_POLL_SECS - (elapsed + (now - now_sec)))
+
+
+def _cycle_start_lane(
+    ctx: _StepBuildContext,
+    runtime: _RuntimeCommands,
+    state_dir: Path,
+) -> TimedLaneSpec:
+    name = _cycle_start_name(ctx.config.extra_jobs)
+    step = _build_step(
+        ctx,
+        _StepDraft(
+            name=name,
+            target_argv=(str(runtime.python), "-I", "-B", "-m", "slimemold.commands.cycle"),
+            timeout_secs=CYCLE_START_TIMEOUT_SECS,
+            log_name="tick.log",
+            secrets=JobSecrets(),
+            preserve_on_drain=True,
+        ),
+    )
+
+    def _paused() -> bool:
+        return service_policy.installed_start_decision().decision != "allowed"
+
+    return TimedLaneSpec(
+        name=name,
+        interval_secs=CYCLE_START_POLL_SECS,
+        steps=(step,),
+        primary_step=name,
+        skip_while_paused=True,
+        due_in=lambda: _cycle_start_due_in(state_dir, _paused),
+    )
+
+
 def _models_lane(
     ctx: _StepBuildContext, runtime: _RuntimeCommands, state_dir: Path
 ) -> TimedLaneSpec | None:
@@ -451,10 +520,12 @@ def _build_lanes(
     )
 
     models_lane = _models_lane(ctx, runtime, state_dir)
+    cycle_start_lane = _cycle_start_lane(ctx, runtime, state_dir) if ctx.as_clock else None
     timed_lanes: tuple[TimedLaneSpec, ...] = (
         tick_lane,
         poll_lane,
         resources_lane,
+        *((cycle_start_lane,) if cycle_start_lane is not None else ()),
         *((models_lane,) if models_lane is not None else ()),
         *(_extra_lane(ctx, extra) for extra in ctx.config.extra_jobs),
     )

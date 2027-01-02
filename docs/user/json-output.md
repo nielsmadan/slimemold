@@ -75,10 +75,16 @@ See [Housekeeping](housekeeping.md#cleanup-in-full) for cleanup policy rules.
   - `ignored`: invalid, expired, future, unreadable or unsafe marker (`reason`).
   - `error`: failure asking (`error`, printed on stderr).
   - Optional `start`: `"not noted: <reason>"` when `cycle.requested.json` could not be written.
-- **`cycle-start`** (logged while serving an automatic start after a requested shutdown): `status`
-  (`"requested"`, `"back"`, `"overdue"`, `"refused"`, `"failed"`, `"ignored"`, `"busy-lock"`),
-  `cycle` (shutdown ID when available), and `reason` (begins with `"its note stays"` if the note
-  could not be removed). Failed room-alert delivery emits `cycle-start-report` on stderr.
+- **`cycle-start`** (logged while serving an automatic start after a requested shutdown, under
+  `clock-tick` for the initial pass and `clock-cycle-start` when the supervised `cycle-start` lane
+  emits a follow-up event): `status` (`"requested"`, `"back"`, `"overdue"`, `"refused"`, `"failed"`,
+  `"ignored"`, `"busy-lock"`), `cycle` (shutdown ID when available), `reason` (begins with
+  `"its note stays"` if the note could not be removed), and optional `exited` (sorted list of agent
+  names that reached a verified live binding in this round and have since exited with an unknown
+  exit reason; omitted when empty). Failed room-alert delivery emits `cycle-start-report` on
+  stderr. Observed live bindings during the round are kept in the private sidecar
+  `cycle.requested.seen.json` (`version`, `cycle`, `asked_at`, `returned`), leaving
+  `cycle.requested.json` at version 1 with unchanged keys.
 - **`cycle-forced`** (one history row per forced pane close): `cycle`, `agent`, `session`,
   `harness`, `rung` (`"confirmed"` or `"unseen"`), `shown_for` (seconds the notice was seen or
   `null`), `began`, `status` (`"ended"`, `"still running"`, `"not observed"`), `closed` (boolean),

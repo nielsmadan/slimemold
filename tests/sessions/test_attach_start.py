@@ -5,6 +5,7 @@ import shutil
 import sqlite3
 import subprocess
 import sys
+import threading
 import time
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import closing
@@ -26,8 +27,9 @@ from slimemold.cli import main
 from slimemold.commands import sessions as _cmd_sessions
 from slimemold.config import service_policy
 from slimemold.diagnostics.alerts import lock
-from slimemold.fleet_cycle import restart_record
-from slimemold.fleet_cycle.cycle_record import LOCK
+from slimemold.fleet_cycle import cycle_record, cycle_request_start, restart_record
+from slimemold.fleet_cycle.cycle_record import LOCK, Cycle
+from slimemold.fleet_cycle.cycle_record import Asked as CycleAsked
 from slimemold.fleet_cycle.cycle_request_start import NAME as REQUESTED
 from slimemold.runtime.layout import Engine
 from slimemold.runtime.self_exit import Process
@@ -1209,3 +1211,108 @@ def test_attach_start_waits_only_on_running_or_unclear_deferred_starts(
         )
         assert place == ("/s", "%1")
         assert any(f"start deferred ({reason}:" in line for line in said)
+
+
+def _arm_cycle(desk: Desk, *agents: str, cycle_id: str = "a" * 32) -> None:
+    sessions = tuple(
+        CycleAsked(
+            name, f"{idx:08x}-old", "claude", 100 + idx, STARTED, "rung", f"cb_{idx:012x}", 0, 950
+        )
+        for idx, name in enumerate(agents, start=1)
+    )
+    cycle_record.save(desk.installed.state / cycle_record.NAME, Cycle(cycle_id, 950, sessions))
+    cycle_request_start.arm(desk.installed.state / REQUESTED, cycle_id)
+    cycle_request_start.save(
+        desk.installed.state / REQUESTED, cycle_request_start.Note(cycle_id, int(time.time()))
+    )
+
+
+def test_attach_to_agent_outside_pending_cycle_proceeds_immediately(desk: Desk) -> None:
+    _arm_cycle(desk, "birch")
+    attach(desk, "alder")
+    assert desk.execs == opened(desk, "$1")
+    assert desk.installed.wire.launched() == ["alder"]
+
+
+def test_attach_to_excluded_agent_in_pending_cycle_proceeds_immediately(desk: Desk) -> None:
+    allow(desk, '["birch"]', '["birch"]')
+    _arm_cycle(desk, "alder", "birch")
+    attach(desk, "alder")
+    assert desk.execs == opened(desk, "$1")
+    assert desk.installed.wire.launched() == ["alder"]
+
+
+def test_attach_to_eligible_agent_stays_blocked_until_note_clears_then_attaches_without_duplicate(
+    desk: Desk, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _arm_cycle(desk, "alder", "birch")
+    assert attach(desk, "alder") == attach_start.REFUSED
+    assert "the clock is starting the fleet after a shutdown on request" in capsys.readouterr().err
+    assert desk.installed.wire.calls == []
+
+    cycle_request_start.drop(desk.installed.state / REQUESTED)
+    desk.installed.wire.running("alder", "new-alder")
+    desk.launched(["bellhop", "launch"])
+    attach(desk, "alder")
+    assert desk.execs == opened(desk, "$1")
+    assert desk.installed.wire.launches == []
+
+
+@pytest.mark.parametrize("problem", ["mismatched_cycle", "unreadable_cycle", "unreadable_waiting"])
+def test_attach_fails_closed_when_pending_cycle_records_cannot_be_verified(
+    desk: Desk, capsys: pytest.CaptureFixture[str], problem: str
+) -> None:
+    _arm_cycle(desk, "birch")
+    if problem == "mismatched_cycle":
+        cycle_record.save(desk.installed.state / cycle_record.NAME, Cycle("b" * 32, 950, ()))
+    elif problem == "unreadable_cycle":
+        (desk.installed.state / cycle_record.NAME).write_text("{")
+    else:
+        (desk.installed.state / "cycle.waiting.json").write_text("{")
+    assert attach(desk, "alder") == attach_start.REFUSED
+    assert "the clock is starting the fleet after a shutdown on request" in capsys.readouterr().err
+    assert desk.installed.wire.calls == []
+
+
+def test_attach_to_eligible_agent_in_cycle_waiting_stays_blocked(
+    desk: Desk, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _arm_cycle(desk, "birch")
+    waiting = Cycle(
+        "c" * 32,
+        900,
+        (
+            CycleAsked(
+                "alder", "0a0a-wait", "claude", 10, STARTED, "rung", "cb_00000000000a", 0, 900
+            ),
+        ),
+    )
+    cycle_record.save(desk.installed.state / "cycle.waiting.json", waiting)
+    assert attach(desk, "alder") == attach_start.REFUSED
+    assert "the clock is starting the fleet after a shutdown on request" in capsys.readouterr().err
+    assert desk.installed.wire.calls == []
+
+
+def test_attach_waits_briefly_for_cycle_lock_release(desk: Desk) -> None:
+    held = threading.Event()
+    released = threading.Event()
+
+    def hold() -> None:
+        with lock(desk.installed.state / LOCK):
+            held.set()
+            time.sleep(0.2)
+        released.set()
+
+    thread = threading.Thread(target=hold)
+    thread.start()
+    assert held.wait(timeout=2.0)
+    try:
+        started = time.monotonic()
+        attach(desk, "alder")
+        elapsed = time.monotonic() - started
+        assert released.is_set()
+        assert elapsed >= 0.15
+        assert desk.execs == opened(desk, "$1")
+        assert noted(desk) == [("alder", "requested"), ("alder", "running")]
+    finally:
+        thread.join(timeout=2.0)
