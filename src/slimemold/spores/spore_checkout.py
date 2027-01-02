@@ -415,11 +415,9 @@ def _check_previous_checkout(  # noqa: PLR0913, PLR0917
     root: Path,
     repository: str,
     launcher_digest: str,
-) -> None:
-    if (
-        previous.state != "preparing"
-        or dispatch_records.read_checkout(directory, attempt) is not None
-    ):
+) -> bool:
+    has_record = dispatch_records.read_checkout(directory, attempt) is not None
+    if previous.state != "preparing" or has_record:
         dispatch_records.verify_checkout(
             directory,
             attempt,
@@ -436,6 +434,16 @@ def _check_previous_checkout(  # noqa: PLR0913, PLR0917
         launcher_digest,
     ):
         raise ValueError("spore checkout settings changed for this attempt")
+    return has_record
+
+
+def _promote_checkout(db: sqlite3.Connection, attempt: str, previous: Checkout) -> Checkout:
+    promoted = replace(previous, state="ready")
+    verify(promoted)
+    with owned(promoted) as (_, fd), opened_directory(".git", parent=fd) as metadata:
+        refs(metadata)
+    db.execute("UPDATE attempt_checkouts SET state='ready' WHERE attempt_id=?", (attempt,))
+    return promoted
 
 
 def prepare(  # noqa: PLR0913, PLR0917
@@ -477,10 +485,12 @@ def prepare(  # noqa: PLR0913, PLR0917
             db.execute(SCHEMA)
             previous = recorded(db, attempt)
             if previous is not None:
-                _check_previous_checkout(
+                has_record = _check_previous_checkout(
                     directory, attempt, receipt, previous, root, repository, launcher_digest
                 )
                 if previous.state == "preparing":
+                    if has_record:
+                        return _promote_checkout(db, attempt, previous)
                     try:
                         with owned(previous) as (parent, _):
                             remove(previous, parent)
@@ -807,6 +817,21 @@ def _verified_cleanup_record(
             attempt_row = db.execute(
                 "SELECT receipt FROM attempts WHERE attempt_id=?", (attempt,)
             ).fetchone()
+            request_row = (
+                db.execute(
+                    "SELECT project, task, lead, profile, brief FROM requests WHERE receipt=?",
+                    (attempt_row[0],),
+                ).fetchone()
+                if attempt_row is not None
+                else None
+            )
+            is_job = (
+                table_exists(db, "job_run_attempts")
+                and db.execute(
+                    "SELECT 1 FROM job_run_attempts WHERE attempt_id=?", (attempt,)
+                ).fetchone()
+                is not None
+            )
             codex = recorded_codex_directories(db, attempt)
     except sqlite3.Error:
         if deadline is not None and deadline.expired():
@@ -816,8 +841,21 @@ def _verified_cleanup_record(
         return None
     if attempt_row is None:
         raise ValueError("unknown dispatch attempt")
+    if request_row is None:
+        raise ValueError("unknown dispatch request")
     receipt = checked_id(attempt_row[0], "receipt")
+    project, task, lead, profile, brief = request_row
     dispatch_records.verify_attempt(directory, attempt, receipt)
+    dispatch_records.verify_request(
+        directory,
+        receipt,
+        project=project,
+        task=task,
+        lead=lead,
+        profile=profile,
+        brief=brief,
+        is_job=is_job,
+    )
     if (
         checkout.state != "preparing"
         or dispatch_records.read_checkout(directory, attempt) is not None

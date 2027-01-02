@@ -15,6 +15,7 @@ from slimemold.spores import (
     attempt_start,
     dispatch,
     dispatch_records,
+    nono_sandbox,
     spore_checkout,
     spore_sandbox,
     spore_start,
@@ -594,3 +595,155 @@ def test_interrupted_write_leaves_record_readable_on_retry(
     path = tmp_path / "requests" / f"{receipt}.json"
     assert path.lstat().st_nlink == 1
     assert dispatch_records.read_request(tmp_path, receipt) == record
+
+
+def test_prepare_promotes_preparing_checkout_with_matching_record_in_place(
+    tmp_path: Path,
+) -> None:
+    git_env = {
+        "PATH": os.defpath,
+        "HOME": str(tmp_path),
+        "GIT_CONFIG_GLOBAL": os.devnull,
+        "GIT_CONFIG_NOSYSTEM": "1",
+    }
+    with non_temp_dir("dispatch-promote-") as base:
+        origin = base / "origin"
+        origin.mkdir(mode=0o700)
+        for args in (
+            ("init", "-q", "-b", "trunk"),
+            ("commit", "-q", "--allow-empty", "-m", "initial"),
+        ):
+            subprocess.run(
+                ["git", "-c", "user.name=Fixture", "-c", "user.email=fixture@example.test", *args],
+                cwd=origin,
+                env=git_env,
+                stdin=subprocess.DEVNULL,
+                check=True,
+                timeout=10,
+            )
+        root = base / "checkouts"
+        root.mkdir(mode=0o700)
+        receipt = record_request(tmp_path, Request("widgets", "promote", "lead", "small", "brief"))
+        attempt = begin_attempt(tmp_path, receipt).id
+        first = spore_checkout.prepare(
+            tmp_path, attempt, root, origin.as_uri(), "d" * 64, {"TMPDIR": str(tmp_path)}
+        )
+        assert first.state == "ready"
+        with transaction(tmp_path, initialize=False) as db:
+            db.execute(
+                "UPDATE attempt_checkouts SET state='preparing' WHERE attempt_id=?", (attempt,)
+            )
+        retried = spore_checkout.prepare(
+            tmp_path, attempt, root, origin.as_uri(), "d" * 64, {"TMPDIR": str(tmp_path)}
+        )
+        assert retried == first
+        with transaction(tmp_path, initialize=False, read_only=True) as db:
+            assert spore_checkout.recorded(db, attempt) == first
+
+
+def test_prepare_refuses_and_keeps_preparing_checkout_with_record_and_broken_clone(
+    tmp_path: Path,
+) -> None:
+    with non_temp_dir("dispatch-broken-") as base:
+        root = base / "checkouts"
+        root.mkdir(mode=0o700)
+        receipt = record_request(tmp_path, Request("widgets", "broken", "lead", "small", "brief"))
+        attempt = begin_attempt(tmp_path, receipt).id
+        checkout_dir = root / f"spore-{attempt}"
+        checkout_dir.mkdir(mode=0o700)
+        root_info, dir_info = root.lstat(), checkout_dir.lstat()
+        dispatch_records.write_checkout(
+            tmp_path,
+            dispatch_records.CheckoutRecord(
+                attempt,
+                receipt,
+                str(root.resolve()),
+                "file:///origin",
+                "d" * 64,
+                (root_info.st_dev, root_info.st_ino),
+                (dir_info.st_dev, dir_info.st_ino),
+            ),
+        )
+        with transaction(tmp_path, initialize=False) as db:
+            db.execute(spore_checkout.SCHEMA)
+            db.execute(
+                "INSERT INTO attempt_checkouts VALUES (?,?,?,?,?,?,?,?,'preparing')",
+                (
+                    attempt,
+                    str(root.resolve()),
+                    "file:///origin",
+                    "d" * 64,
+                    root_info.st_dev,
+                    root_info.st_ino,
+                    dir_info.st_dev,
+                    dir_info.st_ino,
+                ),
+            )
+        with pytest.raises((OSError, ValueError)):
+            spore_checkout.prepare(
+                tmp_path, attempt, root, "file:///origin", "d" * 64, {"TMPDIR": str(tmp_path)}
+            )
+        assert checkout_dir.is_dir()
+        with transaction(tmp_path, initialize=False, read_only=True) as db:
+            saved = spore_checkout.recorded(db, attempt)
+            assert saved is not None and saved.state == "preparing"
+
+
+def test_cleanup_refuses_when_request_record_is_missing(tmp_path: Path) -> None:
+    receipt = record_request(tmp_path, Request("widgets", "missing-req", "lead", "small", "brief"))
+    attempt = begin_attempt(tmp_path, receipt).id
+    root = tmp_path / "root"
+    checkout_dir = root / f"spore-{attempt}"
+    checkout_dir.mkdir(parents=True, mode=0o700)
+    root_info, dir_info = root.lstat(), checkout_dir.lstat()
+    dispatch_records.write_checkout(
+        tmp_path,
+        dispatch_records.CheckoutRecord(
+            attempt,
+            receipt,
+            str(root.resolve()),
+            "file:///origin",
+            "d" * 64,
+            (root_info.st_dev, root_info.st_ino),
+            (dir_info.st_dev, dir_info.st_ino),
+        ),
+    )
+    with transaction(tmp_path, initialize=False) as db:
+        db.execute(spore_checkout.SCHEMA)
+        db.execute(
+            "INSERT INTO attempt_checkouts VALUES (?,?,?,?,?,?,?,?,'ready')",
+            (
+                attempt,
+                str(root.resolve()),
+                "file:///origin",
+                "d" * 64,
+                root_info.st_dev,
+                root_info.st_ino,
+                dir_info.st_dev,
+                dir_info.st_ino,
+            ),
+        )
+    (tmp_path / "requests" / f"{receipt}.json").unlink()
+    with pytest.raises(ValueError, match=rf"dispatch request {receipt} has no immutable record"):
+        spore_checkout.cleanup(tmp_path, attempt, {}, accepted=True)
+    assert checkout_dir.is_dir()
+
+
+def test_prepare_state_handles_concurrent_lock_and_folder_creation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    clock = tmp_path / "slimemold" / "clock"
+    real_lexists = os.path.lexists
+
+    def stale_lexists(path: str | os.PathLike[str]) -> bool:
+        text = os.fspath(path)
+        if text == str(clock) or text.endswith(("launch.lock", "claims.lock")):
+            return False
+        return real_lexists(path)
+
+    nono_sandbox.prepare_state(clock, "codex")
+    monkeypatch.setattr(os.path, "lexists", stale_lexists)
+    nono_sandbox.prepare_state(clock, "codex")
+    for name in ("launch.lock", "claims.lock"):
+        info = (clock / name).lstat()
+        assert info.st_mode & 0o077 == 0 and info.st_nlink == 1

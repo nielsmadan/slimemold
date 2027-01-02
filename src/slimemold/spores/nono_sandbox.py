@@ -518,7 +518,8 @@ def prepare_registry(home: Path, harness: str, *, create: bool) -> None:
 def prepare_state(clock: Path, harness: str) -> None:
     parent = clock.parent
     if not os.path.lexists(parent):
-        parent.mkdir(mode=PRIVATE_DIRECTORY_MODE, parents=True, exist_ok=True)
+        with suppress(FileExistsError):
+            parent.mkdir(mode=PRIVATE_DIRECTORY_MODE, parents=True, exist_ok=True)
     parent_info = parent.lstat()
     if (
         not stat.S_ISDIR(parent_info.st_mode)
@@ -535,14 +536,16 @@ def prepare_state(clock: Path, harness: str) -> None:
     )
     for folder in dirs:
         if not os.path.lexists(folder):
-            folder.mkdir(mode=PRIVATE_DIRECTORY_MODE, parents=True, exist_ok=True)
+            with suppress(FileExistsError):
+                folder.mkdir(mode=PRIVATE_DIRECTORY_MODE, parents=True, exist_ok=True)
         info = folder.lstat()
         if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
             raise ValueError(f"the nono sandbox needs a private folder and no link at {folder}")
     for name in ("launch.lock", "claims.lock"):
         lock = clock / name
         if not os.path.lexists(lock):
-            os.close(os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600))
+            with suppress(FileExistsError):
+                os.close(os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600))
         info = lock.lstat()
         if (
             not stat.S_ISREG(info.st_mode)
