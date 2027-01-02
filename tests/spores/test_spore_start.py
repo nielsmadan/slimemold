@@ -34,6 +34,7 @@ from slimemold.spores import (
     attempt_start,
     spore_checkout,
     spore_levels,
+    spore_sandbox,
     spore_start,
 )
 from slimemold.spores.attempt_readiness import Readiness
@@ -880,6 +881,79 @@ def test_opencode_uses_managed_private_terminal(
                 f"spore-{attempt}",
             ),
         )
+
+
+def test_opencode_role_includes_working_directory_note(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    opencode_config(tmp_path, f'[opencode]\nhome="{tmp_path}"\n')
+    install_wrapper(tmp_path, monkeypatch)
+    with tempfile.TemporaryDirectory(dir="/tmp") as runtime:
+        env = {
+            "XDG_CONFIG_HOME": str(tmp_path),
+            "XDG_STATE_HOME": str(tmp_path),
+            "BELLHOP_RUNTIME_DIR": runtime,
+            "PATH": str(tmp_path / "bin"),
+        }
+        selected = launcher_for(tmp_path / "slimemold/clock", env, REQUEST, "a" * 32)
+        role_text = selected.role.read_text()
+        assert "# OpenCode working directory" in role_text
+        assert str(tmp_path.resolve()) in role_text
+        assert "session_move" in role_text
+        assert "git -C" in role_text
+        assert "slimemold spore claim" in role_text
+        assert "slimemold spore finish" in role_text
+        assert "shutdown checks" in role_text
+
+
+def test_opencode_role_preserves_existing_worker_notes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    opencode_config(tmp_path, f'[opencode]\nhome="{tmp_path}"\n')
+    install_wrapper(tmp_path, monkeypatch)
+    checkout = tmp_path / "clone"
+    checkout.mkdir()
+    worker = Mock(
+        checkout=Mock(path=checkout),
+        notes=("Existing sandbox note.",),
+    )
+    worker.launcher.return_value = (sys.executable, "-m", "slimemold.launch")
+    monkeypatch.setattr(spore_sandbox, "prepare_worker", lambda *_a, **_kw: worker)
+    with tempfile.TemporaryDirectory(dir="/tmp") as runtime:
+        env = {
+            "XDG_CONFIG_HOME": str(tmp_path),
+            "XDG_STATE_HOME": str(tmp_path),
+            "BELLHOP_RUNTIME_DIR": runtime,
+            "PATH": str(tmp_path / "bin"),
+        }
+        selected = launcher_for(tmp_path / "slimemold/clock", env, REQUEST, "a" * 32)
+        role_text = selected.role.read_text()
+        assert "Existing sandbox note." in role_text
+        assert "# OpenCode working directory" in role_text
+        assert str(checkout.resolve()) in role_text
+        assert "session_move" in role_text
+
+
+def test_non_opencode_role_omits_opencode_working_directory_note(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    opencode_config(tmp_path, "")
+    profiles = tmp_path / "slimemold/agents/spores/profiles.toml"
+    profiles.write_text('[normal]\nharness = "codex"\nmodel = "gpt-5"\neffort = "low"\n')
+    config = tmp_path / "slimemold/config.toml"
+    config.write_text(config.read_text() + f'codex = "{tmp_path}"\n')
+    install_wrapper(tmp_path, monkeypatch)
+    with tempfile.TemporaryDirectory(dir="/tmp") as runtime:
+        env = {
+            "XDG_CONFIG_HOME": str(tmp_path),
+            "XDG_STATE_HOME": str(tmp_path),
+            "BELLHOP_RUNTIME_DIR": runtime,
+            "PATH": str(tmp_path / "bin"),
+        }
+        selected = launcher_for(tmp_path / "slimemold/clock", env, REQUEST, "a" * 32)
+        role_text = selected.role.read_text()
+        assert "# OpenCode working directory" not in role_text
+        assert "session_move" not in role_text
 
 
 def test_startup_has_exited_retries_slow_ps_and_recover_reports_errors(
