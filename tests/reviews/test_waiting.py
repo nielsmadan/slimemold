@@ -109,6 +109,20 @@ def waits(fleet: Fleet, monkeypatch: pytest.MonkeyPatch) -> Waits:
     return Waits(fleet, monkeypatch)
 
 
+EMPTY_COUNTS = {"pull": 0, "decision": 0, "action": 0, "confirm": 0, "on_hold": 0}
+
+
+def empty_waiting(*problems: str, complete: bool = False) -> dict[str, object]:
+    return {
+        "complete": complete,
+        "problems": list(problems),
+        "items": [],
+        "snoozed": [],
+        "counts": dict(EMPTY_COUNTS),
+        "waiting_count": 0,
+    }
+
+
 def keys(found: dict[str, Any]) -> list[str]:
     return [item["key"] for item in found["items"]]
 
@@ -139,6 +153,7 @@ def test_each_kind_of_item_is_listed_oldest_first(
                 "since": utc(NOW - 2 * DAY),
                 "reason": None,
                 "needs": None,
+                "group": "pull",
             },
             {
                 "kind": "task",
@@ -150,6 +165,7 @@ def test_each_kind_of_item_is_listed_oldest_first(
                 "reason": None,
                 "needs": None,
                 "pull_state": None,
+                "group": "action",
             },
             {
                 "kind": "wait",
@@ -160,6 +176,7 @@ def test_each_kind_of_item_is_listed_oldest_first(
                 "since": utc(NOW),
                 "reason": "waits for ada's answer",
                 "needs": None,
+                "group": "action",
             },
             {
                 "kind": "pull",
@@ -170,9 +187,18 @@ def test_each_kind_of_item_is_listed_oldest_first(
                 "since": None,
                 "reason": None,
                 "needs": None,
+                "group": "pull",
             },
         ],
         "snoozed": [],
+        "counts": {
+            "pull": 2,
+            "decision": 0,
+            "action": 2,
+            "confirm": 0,
+            "on_hold": 0,
+        },
+        "waiting_count": 4,
     }
     assert waits.asked == [("keeper", "secret")]
 
@@ -295,7 +321,7 @@ def test_without_names_nothing_waits_on_a_hold_reason(
 
     waits.poll()
 
-    assert waits.shown(capsys) == {"complete": True, "problems": [], "items": [], "snoozed": []}
+    assert waits.shown(capsys) == empty_waiting(complete=True)
 
 
 def test_a_name_past_the_shown_part_of_a_hold_reason_counts(
@@ -318,12 +344,7 @@ def test_a_failed_search_is_not_an_empty_list(
 
     waits.poll(code=code)
 
-    assert waits.shown(capsys) == {
-        "complete": False,
-        "problems": [waiting.SEARCH_FAILED],
-        "items": [],
-        "snoozed": [],
-    }
+    assert waits.shown(capsys) == empty_waiting(waiting.SEARCH_FAILED)
 
 
 def test_a_failed_search_keeps_what_the_last_one_found(
@@ -429,7 +450,7 @@ def test_without_a_poll_the_waiting_list_is_not_configured(
 ) -> None:
     (waits.fleet.root / "poll.toml").unlink()
 
-    assert waits.shown(capsys) == waiting.incomplete(waiting.NOT_CONFIGURED)
+    assert waits.shown(capsys) == empty_waiting(waiting.NOT_CONFIGURED)
 
 
 BAD_SINCE = json.dumps(
@@ -501,7 +522,7 @@ def test_a_damaged_store_is_said_and_then_replaced(
 ) -> None:
     waits.poll()
     (waits.fleet.state / waiting.NAME).write_text(text)
-    assert waits.shown(capsys) == waiting.incomplete(waiting.UNREADABLE)
+    assert waits.shown(capsys) == empty_waiting(waiting.UNREADABLE)
 
     waits.poll(NOW + 300)
 

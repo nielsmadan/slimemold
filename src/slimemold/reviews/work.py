@@ -73,6 +73,8 @@ WARNINGS = {
 }
 NO_CLOCK = "The clock's LaunchAgent could not be found or read."
 BAD_CONFIG = "The task source's config could not be read."
+WAITING_GROUPS = ("pull", "decision", "action", "confirm", "on_hold")
+TASKS_UNVERIFIED = "The task list is unavailable, so blocked tasks could not be classified."
 PARTIAL_PULLS = "Some repositories of the pull request list have not been read in full."
 
 
@@ -618,6 +620,182 @@ def waiting_states(found: Mapping[str, object], states: Mapping[str, str]) -> di
     return marked
 
 
+def blocked_task_keys(listed: Tasks | None) -> frozenset[str]:
+    if listed is None:
+        return frozenset()
+    phases: dict[str, list[str]] = {}
+    for _, task in listed.owned:
+        phases.setdefault(task.key, []).append(task.phase)
+    return frozenset(
+        key for key, found in phases.items() if found and all(p == BLOCKED for p in found)
+    )
+
+
+def classify_waiting_item(item: Mapping[str, object], blocked: Callable[[str], bool]) -> str:
+    if item.get("kind") == "pull":
+        return "pull"
+    needs = item.get("needs")
+    if needs == "parked":
+        return "on_hold"
+    if needs == "confirm":
+        return "confirm"
+    if needs == "decision":
+        return "decision"
+    if needs is None and item.get("kind") == "task":
+        key = item.get("key")
+        if isinstance(key, str) and blocked(key):
+            return "on_hold"
+    return "action"
+
+
+def waiting_group_counts(items: Sequence[Mapping[str, object]]) -> dict[str, int]:
+    counts = dict.fromkeys(WAITING_GROUPS, 0)
+    for item in items:
+        group = item.get("group")
+        if isinstance(group, str) and group in counts:
+            counts[group] += 1
+    return counts
+
+
+def enrich_waiting(
+    found: Mapping[str, object],
+    tasks_source: Source[Tasks],
+    states: Mapping[str, str],
+) -> dict[str, object]:
+    marked = waiting_states(found, states)
+    blocked_keys = blocked_task_keys(tasks_source.value)
+    raw_items = marked.get("items")
+    items_list = raw_items if isinstance(raw_items, list) else []
+    classified = [
+        {**row, "group": classify_waiting_item(row, blocked_keys.__contains__)}
+        if isinstance(row, dict)
+        else row
+        for row in items_list
+    ]
+    dict_items = [row for row in classified if isinstance(row, dict)]
+    group_counts = waiting_group_counts(dict_items)
+    needs_fallback = any(
+        row.get("kind") == "task" and row.get("needs") is None for row in dict_items
+    )
+    unverified = tasks_source.status != OK and needs_fallback
+    complete = bool(marked.get("complete")) and not unverified
+    raw_problems = marked.get("problems")
+    problems = list(raw_problems) if isinstance(raw_problems, list) else []
+    if (
+        unverified
+        and TASKS_UNVERIFIED not in problems
+        and "The task list could not be read." not in problems
+    ):
+        problems.append(TASKS_UNVERIFIED)
+    return {
+        **marked,
+        "complete": complete,
+        "problems": problems,
+        "items": classified,
+        "counts": group_counts,
+        "waiting_count": len(dict_items) - group_counts["on_hold"],
+    }
+
+
+def pull_repo_of_key(key: str) -> str | None:
+    hash_pos = key.find("#")
+    return key[:hash_pos] if hash_pos > 0 else None
+
+
+def project_task_counts(project_tasks: Sequence[Task]) -> dict[str, object]:
+    in_progress = sum(1 for t in project_tasks if t.phase == IN_PROGRESS)
+    blocked = sum(1 for t in project_tasks if t.phase == BLOCKED)
+    not_started_tasks = [t for t in project_tasks if t.phase not in (IN_PROGRESS, BLOCKED)]
+    state_totals: dict[str | None, int] = {}
+    for t in not_started_tasks:
+        state_totals[t.state] = state_totals.get(t.state, 0) + 1
+    by_state = [
+        {"state": state, "count": count}
+        for state, count in sorted(
+            state_totals.items(),
+            key=lambda pair: (
+                -pair[1],
+                pair[0] is None,
+                (pair[0] or "").lower(),
+                pair[0] or "",
+            ),
+        )
+    ]
+    return {
+        "in_progress": in_progress,
+        "blocked": blocked,
+        "not_started": len(not_started_tasks),
+        "by_state": by_state,
+    }
+
+
+def empty_project_counts() -> dict[str, object]:
+    return {
+        "in_progress": None,
+        "blocked": None,
+        "not_started": None,
+        "by_state": None,
+    }
+
+
+def project_waiting_count(
+    items: Sequence[Mapping[str, object]],
+    repos: Sequence[str] | None,
+    task_keys: frozenset[str],
+) -> int:
+    repo_set = frozenset(r.lower() for r in repos) if repos is not None else frozenset()
+    count = 0
+    for item in items:
+        if item.get("group") == "on_hold":
+            continue
+        key = item.get("key")
+        if not isinstance(key, str):
+            continue
+        if item.get("kind") == "pull":
+            repo = pull_repo_of_key(key)
+            if repo is not None and repo.lower() in repo_set:
+                count += 1
+        elif key in task_keys:
+            count += 1
+    return count
+
+
+def summarize_projects(
+    projects: Sequence[Mapping[str, object]],
+    tasks_source: Source[Tasks],
+    waiting_doc: Mapping[str, object],
+) -> list[dict[str, object]]:
+    listed = tasks_source.value
+    all_tasks = [task for _, task in listed.owned] if listed is not None else []
+    raw_items = waiting_doc.get("items")
+    waiting_items = (
+        [row for row in raw_items if isinstance(row, dict)] if isinstance(raw_items, list) else []
+    )
+    list_complete = bool(waiting_doc.get("complete"))
+    tasks_ok = tasks_source.status == OK
+    summaries: list[dict[str, object]] = []
+    for project in projects:
+        name = project["name"]
+        repos = project["repos"]
+        repo_list = repos if isinstance(repos, list) else None
+        if listed is not None:
+            proj_tasks = [t for t in all_tasks if t.project == name]
+            proj_counts = project_task_counts(proj_tasks)
+            task_keys = frozenset(t.key for t in proj_tasks)
+        else:
+            proj_counts = empty_project_counts()
+            task_keys = frozenset()
+        summaries.append(
+            {
+                **project,
+                "waiting_count": project_waiting_count(waiting_items, repo_list, task_keys),
+                "waiting_complete": list_complete and tasks_ok and repo_list is not None,
+                "counts": proj_counts,
+            }
+        )
+    return summaries
+
+
 def counts(
     found: Sequence[Task] | None,
     days: int | None,
@@ -811,10 +989,15 @@ def report(  # noqa: PLR0913
             *warnings(sources, skipped, clock_unseen=clock_unseen),
             "The subscription settings could not be read.",
         ]
+    waiting_doc = enrich_waiting(waiting(), sources.tasks, pull_states(sources.pulls))
     return {
         **result,
-        "projects": read_projects(config, config_dir / "poll.toml"),
-        "waiting_for_maintainer": waiting_states(waiting(), pull_states(sources.pulls)),
+        "projects": summarize_projects(
+            read_projects(config, config_dir / "poll.toml"),
+            sources.tasks,
+            waiting_doc,
+        ),
+        "waiting_for_maintainer": waiting_doc,
         "providers": outage_object(config_dir, now),
         "subscriptions": subscriptions,
     }

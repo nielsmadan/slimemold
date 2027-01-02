@@ -79,6 +79,7 @@ def test_unconfigured_exits_zero_with_empty_lists_and_problem(
     assert doc["standards"] == []
     assert doc["projects"] == []
     assert doc["problems"] == [UNCONFIGURED_PROBLEM]
+    assert doc["totals"] is None
 
     assert cli.main(["standards", "--config", str(config), "--state-dir", str(state_dir)]) == 0
     assert UNCONFIGURED_PROBLEM in capsys.readouterr().out
@@ -133,6 +134,19 @@ def test_check_record_show_and_table_formatting(
     doc = json.loads(capsys.readouterr().out)
     assert doc["projects"][0]["results"][0]["status"] == "differs"
     assert doc["projects"][0]["results"][1]["status"] == "follows"
+    assert doc["projects"][0]["results"][0]["stale"] is False
+    assert doc["totals"] == {
+        "complete": True,
+        "differs": 1,
+        "follows": 1,
+        "exception": 0,
+        "not_applicable": 0,
+        "unchecked": 0,
+        "old": 0,
+        "problems": 1,
+        "affected_projects": 1,
+        "total_projects": 1,
+    }
 
     assert cli.main(["standards", "--config", str(config), "--state-dir", str(state_dir)]) == 0
     table = capsys.readouterr().out

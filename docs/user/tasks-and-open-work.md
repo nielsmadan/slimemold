@@ -382,7 +382,10 @@ place if you re-enable these rules later.
   to 1,000. `link` is never cut or cleaned (`null` if empty, non-text, > 500 chars, or containing
   whitespace/unprintable/control/direction/invisible chars). Check a `link` before opening it.
 - Top-level `projects`: entries of `[projects]` in `work.toml` in order (`repos` comes from
-  `poll.toml`: `[]` when absent or no repo matches, `null` when `poll.toml` cannot be read).
+  `poll.toml`: `[]` when absent or no repo matches, `null` when `poll.toml` cannot be read), each
+  with `waiting_count`, `waiting_complete` (`false` when `waiting_for_maintainer.complete` is
+  `false`, `sources.tasks` is not `ok`, or `repos` is `null`), and `counts` (`in_progress`,
+  `blocked`, `not_started`, `by_state`; all `null` when `sources.tasks` is not `ok`).
 - Top-level `providers`: `{ status, out, moved, waiting }`, plus `nightly` when nightly places are
   present (`unreadable` with `null` fields on error).
 - Top-level `subscriptions`: same payload as `slimemold pace --json` (`null` without `pace.toml`).
@@ -466,11 +469,16 @@ maintainer_names = ["Pat", "the maintainer"]
 
 - `needs`: `null` for pulls (and everywhere if none of `decision_tag`, `parked_tag`, `confirm_tag`
   is configured), else `parked` > `decision` > `confirm` > `action`.
+- `group`: on each entry in `items[]`, one of `pull`, `decision`, `action`, `confirm`, or
+  `on_hold` (`needs: "parked"`, or `kind: "task"` with `needs: null` whose matching tasks are all
+  `blocked`). Top-level `counts` gives the count per group, and `waiting_count` gives the count
+  excluding `on_hold`.
 - `bot`: login on pull items opened by a GitHub `Bot` (remembered in `waiting.json`).
 - `pull_state`: on `task` items matching a PR in `pulls.json`. Tasks whose `url` is a PR already in
   the list are hidden.
 - `complete: false` (with `problems`) whenever a search, task list, names file, `pulls.json`, or
-  snoozes file failed/truncated/exceeded 20 minutes or is missing. An empty incomplete list never
+  snoozes file failed/truncated/exceeded 20 minutes or is missing, or when live `sources.tasks` is
+  unavailable and any `kind: "task"` item has `needs: null`. An empty incomplete list never
   means nothing waits.
 
 #### Rebuilding and snoozing the waiting list

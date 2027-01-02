@@ -392,6 +392,14 @@ def test_the_whole_document_with_all_four_sources(
             "problems": ["Nothing has been collected yet."],
             "items": [],
             "snoozed": [],
+            "counts": {
+                "pull": 0,
+                "decision": 0,
+                "action": 0,
+                "confirm": 0,
+                "on_hold": 0,
+            },
+            "waiting_count": 0,
         },
         "providers": {"status": "ok", "out": [], "moved": {}, "waiting": []},
         "subscriptions": None,
@@ -1756,9 +1764,41 @@ def test_top_level_projects_repos_order_and_unknown_owner(
             "name": "widgets",
             "owner": "lead",
             "repos": ["acme/widgets", "acme/shared", "acme/widgets-site"],
+            "waiting_count": 0,
+            "waiting_complete": False,
+            "counts": {
+                "in_progress": 0,
+                "blocked": 0,
+                "not_started": 0,
+                "by_state": [],
+            },
         },
-        {"name": "empty", "owner": "cedar", "repos": []},
-        {"name": "mystery", "owner": "nobody-known", "repos": []},
+        {
+            "name": "empty",
+            "owner": "cedar",
+            "repos": [],
+            "waiting_count": 0,
+            "waiting_complete": False,
+            "counts": {
+                "in_progress": 0,
+                "blocked": 0,
+                "not_started": 0,
+                "by_state": [],
+            },
+        },
+        {
+            "name": "mystery",
+            "owner": "nobody-known",
+            "repos": [],
+            "waiting_count": 0,
+            "waiting_complete": False,
+            "counts": {
+                "in_progress": 0,
+                "blocked": 0,
+                "not_started": 0,
+                "by_state": [],
+            },
+        },
     ]
 
 
@@ -1770,7 +1810,21 @@ def test_top_level_projects_without_table_or_poll_file(
 
     (fleet.root / "poll.toml").unlink()
     fleet.tasks(projects={"widgets": "lead"})
-    assert fleet.run(capsys)["projects"] == [{"name": "widgets", "owner": "lead", "repos": []}]
+    assert fleet.run(capsys)["projects"] == [
+        {
+            "name": "widgets",
+            "owner": "lead",
+            "repos": [],
+            "waiting_count": 0,
+            "waiting_complete": False,
+            "counts": {
+                "in_progress": 0,
+                "blocked": 0,
+                "not_started": 0,
+                "by_state": [],
+            },
+        }
+    ]
 
 
 @pytest.mark.parametrize("damage", ["corrupt", "dangling"])
@@ -1787,7 +1841,21 @@ def test_top_level_projects_repos_null_when_poll_unreadable(
 
     document = fleet.run(capsys)
     assert document["sources"]["tasks"]["status"] == "ok"
-    assert document["projects"] == [{"name": "widgets", "owner": "lead", "repos": None}]
+    assert document["projects"] == [
+        {
+            "name": "widgets",
+            "owner": "lead",
+            "repos": None,
+            "waiting_count": 0,
+            "waiting_complete": False,
+            "counts": {
+                "in_progress": 0,
+                "blocked": 0,
+                "not_started": 0,
+                "by_state": [],
+            },
+        }
+    ]
 
 
 @pytest.mark.parametrize(
@@ -1810,3 +1878,218 @@ def test_invalid_projects_table_makes_work_config_unreadable(
     document = fleet.run(capsys)
     assert document["sources"]["tasks"]["status"] == "unreadable"
     assert document["projects"] == []
+
+
+def _make_task(
+    key: str,
+    *,
+    state: str | None = "ready",
+    phase: str = work.OTHER,
+    project: str | None = "widgets",
+) -> work.Task:
+    return work.Task(
+        key=key,
+        title=f"Title {key}",
+        state=state,
+        phase=phase,
+        hold_reason=None,
+        link=None,
+        updated_at=NOW,
+        for_maintainer=False,
+        stale=False,
+        project=project,
+    )
+
+
+@pytest.mark.parametrize(
+    ("item", "blocked", "expected"),
+    [
+        ({"kind": "pull", "key": "o/repo#1", "needs": None}, frozenset(), "pull"),
+        ({"kind": "pull", "key": "o/repo#2", "needs": "parked"}, frozenset(), "pull"),
+        ({"kind": "task", "key": "P-1", "needs": "parked"}, frozenset(), "on_hold"),
+        ({"kind": "wait", "key": "P-2", "needs": "parked"}, frozenset(), "on_hold"),
+        ({"kind": "task", "key": "P-3", "needs": "confirm"}, frozenset({"P-3"}), "confirm"),
+        ({"kind": "task", "key": "P-4", "needs": "decision"}, frozenset({"P-4"}), "decision"),
+        ({"kind": "task", "key": "P-5", "needs": "action"}, frozenset({"P-5"}), "action"),
+        ({"kind": "task", "key": "P-6", "needs": None}, frozenset({"P-6"}), "on_hold"),
+        ({"kind": "task", "key": "P-7", "needs": None}, frozenset(), "action"),
+        ({"kind": "wait", "key": "P-8", "needs": None}, frozenset({"P-8"}), "action"),
+    ],
+)
+def test_classify_waiting_item_groups_and_blocked_fallback(
+    item: dict[str, object], blocked: frozenset[str], expected: str
+) -> None:
+    assert work.classify_waiting_item(item, blocked.__contains__) == expected
+
+
+def test_blocked_task_keys_requires_every_matching_task_to_be_blocked() -> None:
+    listed = work.Tasks(
+        owned=(
+            ("lead", _make_task("P-1", state="blocked", phase=work.BLOCKED)),
+            ("lead", _make_task("P-2", state="blocked", phase=work.BLOCKED)),
+            ("birch", _make_task("P-2", state="doing", phase=work.IN_PROGRESS)),
+        ),
+        bad_updates=0,
+        identified={},
+    )
+    assert work.blocked_task_keys(listed) == frozenset({"P-1"})
+    assert work.blocked_task_keys(None) == frozenset()
+
+
+def test_enrich_waiting_counts_and_unreadable_tasks_fallback() -> None:
+    listed = work.Tasks(
+        owned=(("lead", _make_task("P-3", state="blocked", phase=work.BLOCKED)),),
+        bad_updates=0,
+        identified={},
+    )
+    items: list[dict[str, object]] = [
+        {"kind": "pull", "key": "o/repo#1", "title": "PR", "needs": None},
+        {"kind": "task", "key": "P-1", "title": "Decide", "needs": "decision"},
+        {"kind": "task", "key": "P-2", "title": "Check", "needs": "confirm"},
+        {"kind": "task", "key": "P-3", "title": "Legacy blocked", "needs": None},
+        {"kind": "task", "key": "P-4", "title": "Parked", "needs": "parked"},
+        {"kind": "task", "key": "P-5", "title": "Act", "needs": "action"},
+    ]
+    raw: dict[str, object] = {
+        "complete": True,
+        "problems": [],
+        "items": items,
+        "snoozed": [],
+    }
+    enriched = work.enrich_waiting(raw, work.Source(work.OK, listed, NOW), {})
+    assert enriched["complete"] is True
+    assert enriched["problems"] == []
+    assert isinstance(enriched["items"], list)
+    assert [item["group"] for item in enriched["items"]] == [
+        "pull",
+        "decision",
+        "confirm",
+        "on_hold",
+        "on_hold",
+        "action",
+    ]
+    assert enriched["counts"] == {
+        "pull": 1,
+        "decision": 1,
+        "action": 1,
+        "confirm": 1,
+        "on_hold": 2,
+    }
+    assert enriched["waiting_count"] == 4
+
+    unreadable = work.enrich_waiting(raw, work.Source(work.UNREADABLE), {})
+    assert unreadable["complete"] is False
+    assert unreadable["problems"] == [work.TASKS_UNVERIFIED]
+    assert unreadable["counts"] == {
+        "pull": 1,
+        "decision": 1,
+        "action": 2,
+        "confirm": 1,
+        "on_hold": 1,
+    }
+    assert unreadable["waiting_count"] == 5
+
+    already_noted = work.enrich_waiting(
+        {**raw, "problems": ["The task list could not be read."]},
+        work.Source(work.UNREADABLE),
+        {},
+    )
+    assert already_noted["complete"] is False
+    assert already_noted["problems"] == ["The task list could not be read."]
+
+    no_fallback_needed = work.enrich_waiting(
+        {**raw, "items": [row for row in items if row["key"] != "P-3"]},
+        work.Source(work.UNREADABLE),
+        {},
+    )
+    assert no_fallback_needed["complete"] is True
+    assert no_fallback_needed["problems"] == []
+
+
+def test_project_task_counts_and_by_state_sorting() -> None:
+    tasks_list = (
+        _make_task("P-1", state="doing", phase=work.IN_PROGRESS),
+        _make_task("P-2", state="blocked", phase=work.BLOCKED),
+        _make_task("P-3", state="inbox", phase=work.OTHER),
+        _make_task("P-4", state="ready", phase=work.OTHER),
+        _make_task("P-5", state="ready", phase=work.OTHER),
+        _make_task("P-6", state="backlog", phase=work.OTHER),
+        _make_task("P-7", state=None, phase="unknown"),
+    )
+    assert work.project_task_counts(tasks_list) == {
+        "in_progress": 1,
+        "blocked": 1,
+        "not_started": 5,
+        "by_state": [
+            {"state": "ready", "count": 2},
+            {"state": "backlog", "count": 1},
+            {"state": "inbox", "count": 1},
+            {"state": None, "count": 1},
+        ],
+    }
+
+
+def test_summarize_projects_waiting_counts_on_hold_and_incomplete_sources() -> None:
+    extra_unowned = tuple(
+        (None, _make_task(f"W-{i}", state="ready", phase=work.OTHER, project="widgets"))
+        for i in range(work.UNOWNED_SHOWN + 5)
+    )
+    listed = work.Tasks(
+        owned=(
+            ("lead", _make_task("W-DOING", state="doing", phase=work.IN_PROGRESS)),
+            ("lead", _make_task("W-HOLD", state="blocked", phase=work.BLOCKED)),
+            *extra_unowned,
+        ),
+        bad_updates=0,
+        identified={},
+    )
+    waiting_doc = work.enrich_waiting(
+        {
+            "complete": True,
+            "problems": [],
+            "items": [
+                {"kind": "pull", "key": "acme/Widgets#9", "title": "PR", "needs": None},
+                {"kind": "pull", "key": "#12", "title": "Malformed", "needs": None},
+                {"kind": "task", "key": "W-DOING", "title": "Action", "needs": "action"},
+                {"kind": "task", "key": "W-HOLD", "title": "On hold", "needs": None},
+                {
+                    "kind": "task",
+                    "key": f"W-{work.UNOWNED_SHOWN + 4}",
+                    "title": "Past unowned cap",
+                    "needs": "decision",
+                },
+            ],
+            "snoozed": [],
+        },
+        work.Source(work.OK, listed, NOW),
+        {},
+    )
+    projects = (
+        {"name": "widgets", "owner": "lead", "repos": ["acme/widgets"]},
+        {"name": "nopoll", "owner": "lead", "repos": None},
+    )
+    [widgets, nopoll] = work.summarize_projects(
+        projects, work.Source(work.OK, listed, NOW), waiting_doc
+    )
+    assert widgets["waiting_count"] == 3
+    assert widgets["waiting_complete"] is True
+    assert widgets["counts"] == {
+        "in_progress": 1,
+        "blocked": 1,
+        "not_started": work.UNOWNED_SHOWN + 5,
+        "by_state": [{"state": "ready", "count": work.UNOWNED_SHOWN + 5}],
+    }
+    assert nopoll["waiting_count"] == 0
+    assert nopoll["waiting_complete"] is False
+
+    [unreadable_widgets, _] = work.summarize_projects(
+        projects, work.Source(work.UNREADABLE), waiting_doc
+    )
+    assert unreadable_widgets["waiting_count"] == 1
+    assert unreadable_widgets["waiting_complete"] is False
+    assert unreadable_widgets["counts"] == {
+        "in_progress": None,
+        "blocked": None,
+        "not_started": None,
+        "by_state": None,
+    }

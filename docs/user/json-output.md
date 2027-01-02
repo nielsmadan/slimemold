@@ -298,14 +298,23 @@ See [Spores and levels](spores-and-levels.md#listing-dispatches-spore-list---jso
 ## `standards --json`
 
 Returns `schema_version` (`1`), `generated_at`, `stale_after_days`, `checked_at` (`null` before
-first check), `standards`, `projects`, and `problems`.
+first check), `standards`, `projects`, `problems`, and `totals`.
 
 - **`standards[]`**: `id`, `title`, `kinds` (list of strings), `description`, `judged` (boolean).
-- **`projects[]`**: `name`, `repo`, `owner`, `kinds` (list of strings), and `results` (one entry
-  per standard in `standards` order).
+- **`projects[]`**: `name`, `repo`, `owner`, `kinds` (list of strings), `results` (one entry per
+  standard in `standards` order), and `totals` (`differs`, `follows`, `exception`, `not_applicable`,
+  `unchecked`, `old`, `problems`, where `problems = differs + unchecked + old`).
 - **`projects[].results[]`**: `standard` (standard ID), `status` (`"follows"`, `"differs"`,
   `"exception"`, `"not_applicable"`, or `"unchecked"`), `checked_at` (Unix seconds or `null`),
-  `detail` (string or `null`), and `reason` (exception reason string or `null`).
+  `detail` (string or `null`), `reason` (exception reason string or `null`), and `stale` (boolean;
+  `true` when `status != "not_applicable"`, `checked_at` is set, and
+  `generated_at - checked_at > stale_after_days * 86400`).
+- **`totals`**: `null` when unconfigured, when the config or store cannot be read, or when no
+  standards or projects are stored yet; otherwise
+  `complete` (`true` when `problems` is empty), `differs`, `follows`, `exception`, `not_applicable`,
+  `unchecked`, `old`, `problems`, `affected_projects` (projects with `differs > 0`), and
+  `total_projects`. Totals cover every standard and project without filtering by kind; a client that
+  filters by kind counts the filtered subset itself.
 
 See [Housekeeping](housekeeping.md#project-standards-in-full).
 
@@ -367,13 +376,26 @@ Read-only snapshot for views (`schema_version`: `1`, `generated_at`, `stale_afte
     `"starting"` / `"running"` / `"closing"`, `since`).
 - **`unowned`**: `{"count", "counts", "tasks"}` (at most 50 tasks; maintainer first, then blocked;
   `counts.pulls` and `counts.workers` are `null`).
-- **`projects[]`**: `[projects]` entries from `work.toml` as `{"name", "owner", "repos"}` (`repos`
-  is `null` if `poll.toml` cannot be read).
+- **`projects[]`**: `[projects]` entries from `work.toml` as `{"name", "owner", "repos", "waiting_count", "waiting_complete", "counts"}`
+  (`repos` is `null` if `poll.toml` cannot be read). `waiting_count` counts entries in
+  `waiting_for_maintainer.items` whose `group` is not `"on_hold"` and that match `repos` (for
+  `kind: "pull"`) or the project's task keys (for `"task"` / `"wait"`). `waiting_complete` is
+  `true` only when `waiting_for_maintainer.complete` is `true`, `sources.tasks.status == "ok"`, and
+  `repos` is not `null`. `counts` holds `{"in_progress", "blocked", "not_started", "by_state"}`
+  (`by_state` is `[{"state", "count"}]` sorted by count descending, state ascending, `null` last);
+  all four fields are `null` when `sources.tasks.status != "ok"`.
 - **`providers`**: `{"status", "out", "moved", "waiting", "nightly"}` (`out[]` has `provider`,
   `until`, `since`, `by`; `status` is `"ok"` or `"unreadable"` with `null` outage fields). When
   present, `nightly` holds `night` (date string), `decided` (boolean), `unfinished` (boolean), and
   `places.<agent>` (`home`, `provider`, `since`, `room_after_next_day`, `back`).
-- **`waiting_for_maintainer`**: `{"complete", "problems", "items", "snoozed"}`. On
+- **`waiting_for_maintainer`**: `{"complete", "problems", "items", "snoozed", "counts", "waiting_count"}`.
+  Each entry in `items[]` carries `group` (`"pull"`, `"decision"`, `"action"`, `"confirm"`, or
+  `"on_hold"`). `kind: "pull"` is always `"pull"`; otherwise `needs: "parked"` is `"on_hold"`,
+  `"confirm"` is `"confirm"`, `"decision"` is `"decision"`, `kind: "task"` with `needs: null` whose
+  matching tasks are all `blocked` is `"on_hold"`, and the rest are `"action"`. `counts` has one
+  integer per group and `waiting_count` is `len(items) - counts.on_hold`. If `sources.tasks` is not
+  `"ok"` and any `kind: "task"` item has `needs: null`, `complete` is `false` (and `problems` notes
+  it) because the blocked-task fallback could not be verified. On
   `needs: "confirm"` items, optional `asked_by` names the requesting agent and `detail` gives trial
   instructions (collapsed plain text, max 1,000 chars). Optional `pushes[]` appears on individual
   `kind: "task"` entries inside `items` and `snoozed` (`repository`, `branch`, `commit`, `command`,
