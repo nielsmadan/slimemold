@@ -166,9 +166,10 @@ not just `"healthy"`.
 What to do about each finding:
 
 - `no run recorded` or `no successful run for ... seconds`: check `slimemold clock status`,
-  `launchctl print gui/$(id -u)/<label>` (your plist label ending in `.slimemold-clock` or
-  `.slimemold-tick`), and whether the fleet is paused (`latest_pause` shows the most recent hold in
-  the last 24 hours).
+  `launchctl print user/$(id -u)/<label>` (for the default `session_type = "Background"`, or
+  `gui/$(id -u)/<label>` if you set `session_type = "Aqua"`; your plist label ending in
+  `.slimemold-clock` or `.slimemold-tick`), and whether the fleet is paused (`latest_pause` shows
+  the most recent hold in the last 24 hours).
 - `failed_runs` non-empty or `last_error` set: run `slimemold log --json` (section 2) to read the
   error event.
 - `unobserved_slots` non-empty: a gap where neither a run nor a pause was recorded. Treat it as
@@ -354,9 +355,12 @@ version = ["/usr/bin/sudo", "-n", "-H", "-u", "example", "/opt/example/bin/slime
 health = ["/usr/bin/sudo", "-n", "-H", "-u", "example", "/opt/example/bin/slimemold", "health", "--json"]
 selfcheck = ["/usr/bin/sudo", "-n", "-H", "-u", "example", "/opt/example/bin/slimemold", "selfcheck", "--json"]
 alert = ["/usr/local/libexec/watchdog/alert"]
-pause = [["/usr/bin/sudo", "-n", "/bin/launchctl", "bootout", "gui/501/org.example.slimemold-clock"]]
-resume = [["/usr/bin/sudo", "-n", "/bin/launchctl", "bootstrap", "gui/501", "/Library/LaunchAgents/org.example.slimemold-clock.plist"]]
+pause = [["/usr/bin/sudo", "-n", "/bin/launchctl", "bootout", "user/501/org.example.slimemold-clock"]]
+resume = [["/usr/bin/sudo", "-n", "/bin/launchctl", "bootstrap", "user/501", "/Library/LaunchAgents/org.example.slimemold-clock.plist"]]
 ```
+
+The `pause` and `resume` examples above match the default `session_type = "Background"`. Use
+`gui/501` instead of `user/501` if you set `session_type = "Aqua"`.
 
 **What the watchdog can stop — and how to undo it** (run by an administrator):
 

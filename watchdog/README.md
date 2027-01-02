@@ -137,7 +137,7 @@ On the Studio, `bin/studio-watchdog` in the `rc` repository does these steps. Ev
    _watchdog ALL=(nielsmadan) NOPASSWD: /opt/bin/slimemold --version, /opt/bin/slimemold health --json, /opt/bin/slimemold selfcheck --json
    ```
 
-   Add what the alert command needs. Only a watchdog that pauses by itself needs root, for its `commands.pause` and `commands.resume`: `/bin/launchctl bootout gui/<uid>/<clock label>` and `/bin/launchctl bootstrap gui/<uid> <clock plist>`.
+   Add what the alert command needs. Only a watchdog that pauses by itself needs root, for its `commands.pause` and `commands.resume`, targeting the domain where the clock is actually loaded (`user/<uid>` for the default `session_type = "Background"`, or `gui/<uid>` for `session_type = "Aqua"`, for example `/bin/launchctl bootout gui/<uid>/<clock label>` and `/bin/launchctl bootstrap gui/<uid> <clock plist>` on legacy Aqua installs).
 
    Remove any existing watchdog sudoers grant for installing or activating Slime Mold before starting this version. That grant is not needed for a manual rollback.
 

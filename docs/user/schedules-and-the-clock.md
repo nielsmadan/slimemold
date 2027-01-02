@@ -444,13 +444,25 @@ The commands below require administrator rights for `/etc/slimemold` and `/Libra
    in `path` (including any per-job `[timed_jobs.env]` `PATH`) by hand. Prepare the plist
    **outside** `~/Library/LaunchAgents` and `/Library/LaunchAgents` (or omit `--out`) to check
    stderr warnings about writable literal paths for secret-bearing jobs; no warning is not a pass.
-4. If replacing older LaunchAgents, unload them **first** (old `.slimemold-tick` wrapper, standalone
-   `resources` sampler, standalone `waiting serve`), then remove their plist files so only one
-   `*.slimemold-tick.plist` or `*.slimemold-clock.plist` remains across both `LaunchAgents` folders:
+4. If replacing older LaunchAgents, check both `user/$(id -u)` and `gui/$(id -u)` first (an older
+   agent — even a Background job — may have been loaded in `gui/$(id -u)`), discarding output so
+   nothing is disclosed. Unload the old service (`*.slimemold-tick`, standalone `resources` sampler,
+   standalone `waiting serve`) in every domain that reports it loaded (both if duplicated), re-run
+   both checks to verify neither domain still has it, and only then remove the old plist files so a
+   single `*.slimemold-tick.plist` or `*.slimemold-clock.plist` remains across both
+   `LaunchAgents` folders:
 
 ```sh
+launchctl print user/$(id -u)/<old-label> >/dev/null 2>&1; echo "user=$?"
+launchctl print gui/$(id -u)/<old-label> >/dev/null 2>&1; echo "gui=$?"
+# Unload each domain that printed 0 (run both if duplicated), then verify again:
+launchctl bootout user/$(id -u)/<old-label>
 launchctl bootout gui/$(id -u)/<old-label>
 ```
+
+   Exit `0` means loaded and `113` means not found in that domain. On macOS without a desktop login,
+   `gui/$(id -u)` can exit `112` because no GUI domain exists; any other non-zero exit is a query
+   error to resolve before replacing the plist.
 
 5. Write the plist as `root` (passing `--home` so `~/` resolves to your service user's home, not
    root's):
@@ -463,10 +475,11 @@ sudo slimemold clock plist \
   --out /Library/LaunchAgents/org.example.slimemold-clock.plist
 ```
 
-6. Load it as your service user:
+6. Load it as your service user (use `user/$(id -u)` for the default `session_type = "Background"`, or
+   `gui/$(id -u)` if you set `session_type = "Aqua"`):
 
 ```sh
-launchctl bootstrap gui/$(id -u) /Library/LaunchAgents/org.example.slimemold-clock.plist
+launchctl bootstrap user/$(id -u) /Library/LaunchAgents/org.example.slimemold-clock.plist
 ```
 
 If you install under a separate protected installation owner instead of `root`, write the plist to a
@@ -501,8 +514,9 @@ When no supervisor is running (as in this trial), it prints:
 
 With the service loaded (not run here), also check:
 
-- `launchctl print gui/$(id -u)/org.example.slimemold-clock` for `launchd` state, PID, and
-  the effective timeout in seconds (look for `exit timeout`);
+- `launchctl print user/$(id -u)/org.example.slimemold-clock` for `launchd` state, PID, and
+  the effective timeout in seconds (look for `exit timeout`; use `gui/$(id -u)` if you set
+  `session_type = "Aqua"`);
 - `slimemold health --json` (adds the `supervisor` object and reports `startup_error`,
   `config_error`, `conflict_error`, and `held_lanes`) and `slimemold selfcheck --json`;
 - logs in `log_dir` (default `~/Library/Logs/slimemold`, directory mode `0700`, files mode `0600`,
@@ -518,9 +532,11 @@ timed step is running, let it finish first. This check is a snapshot. Another st
 before you stop the clock.
 
 ```sh
-launchctl bootout gui/$(id -u)/org.example.slimemold-clock
+launchctl bootout user/$(id -u)/org.example.slimemold-clock
 sudo rm /Library/LaunchAgents/org.example.slimemold-clock.plist
 ```
+
+(Use `gui/$(id -u)` instead of `user/$(id -u)` if you set `session_type = "Aqua"`.)
 
 On `SIGTERM` the supervisor stops `waiting`, starts nothing new and gives running timed steps
 up to `drain_limit_secs` to finish, subject to each step’s own timeout. When `launchd` stops the

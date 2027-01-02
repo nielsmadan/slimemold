@@ -6,6 +6,7 @@ from itertools import pairwise
 from pathlib import Path
 from typing import Literal
 
+from slimemold.config import clock_service
 from slimemold.config.service_policy import StartDecision
 from slimemold.fleet_cycle.restart_health import RestartEvidence, diagnose
 from slimemold.runtime import start_record
@@ -26,7 +27,6 @@ SCHEMA = 1
 DAY = 24 * 60 * 60
 INTERVAL = 300
 MAX_RUN = 30 * 60
-NOT_FOUND = 113
 JOBS = ("clock-tick", "clock-nudge")
 SUPERVISOR_JOBS = {"clock-tick": "tick", "clock-nudge": "nudge"}
 SUPERVISOR_MATCH_WINDOW = 5
@@ -352,18 +352,10 @@ class Launchd:
     warning: str | None = None
     supervised: bool = False
     unloaded: bool = False
+    conflict: bool = False
 
 
 def _supervised_launchd_state(label: str, result: subprocess.CompletedProcess[str]) -> Launchd:
-    if result.returncode == NOT_FOUND:
-        return Launchd(None, state=None, supervised=True, unloaded=True)
-    if result.returncode != 0:
-        return Launchd(
-            None,
-            state=None,
-            warning=f"launchd evidence unavailable: launchctl exited {result.returncode} for {label}",
-            supervised=True,
-        )
     found = LAST_EXIT.search(result.stdout)
     state = STATE.search(result.stdout)
     state_str = state.group(1) if state else None
@@ -378,29 +370,53 @@ def _supervised_launchd_state(label: str, result: subprocess.CompletedProcess[st
     return Launchd(exit_code, state_str, supervised=True)
 
 
-def launchd_state(label: str, uid: int, *, supervised: bool = False) -> Launchd:
-    try:
-        result = subprocess.run(
-            ["/bin/launchctl", "print", f"gui/{uid}/{label}"],
-            capture_output=True,
-            text=True,
-            timeout=5,
-            check=False,
-        )
-    except (OSError, subprocess.SubprocessError) as exc:
-        return Launchd(
-            None,
-            state=None if supervised else IDLE,
-            warning=f"launchd evidence unavailable: {exc}",
-            supervised=supervised,
-        )
-    if supervised:
-        return _supervised_launchd_state(label, result)
+def _legacy_launchd_state(label: str, result: subprocess.CompletedProcess[str]) -> Launchd:
     found = LAST_EXIT.search(result.stdout)
     state = STATE.search(result.stdout)
-    if result.returncode != 0 or found is None:
+    if found is None:
         return Launchd(None, warning=f"launchd evidence unavailable: no last exit code for {label}")
     return Launchd(int(found.group(1)), state.group(1) if state else None)
+
+
+def launchd_state(label: str, uid: int, *, supervised: bool = False) -> Launchd:
+    lookup = clock_service.query_launchd_label(label, uid)
+    fallback_state = None if supervised else IDLE
+    if lookup.conflict:
+        return Launchd(
+            None,
+            state=fallback_state,
+            warning=f"launchd conflict: {label} is loaded in both {lookup.conflict_domains()}",
+            supervised=supervised,
+            conflict=True,
+        )
+    if lookup.errors:
+        return Launchd(
+            None,
+            state=fallback_state,
+            warning=f"launchd evidence unavailable: {lookup.error_summary()} for {label}",
+            supervised=supervised,
+        )
+    if not lookup.found:
+        return (
+            Launchd(None, state=None, supervised=True, unloaded=True)
+            if supervised
+            else Launchd(
+                None, warning=f"launchd evidence unavailable: no last exit code for {label}"
+            )
+        )
+    result = lookup.found[0].result
+    if result is None:
+        return Launchd(
+            None,
+            state=fallback_state,
+            warning=f"launchd evidence unavailable: no state for {label}",
+            supervised=supervised,
+        )
+    return (
+        _supervised_launchd_state(label, result)
+        if supervised
+        else _legacy_launchd_state(label, result)
+    )
 
 
 def _supervised_launchd_warning(
@@ -534,7 +550,9 @@ def document(observed: Observations, now: int, build: Build) -> dict[str, object
             observed.launchd, runs, last_pause.at if last_pause else None
         )
     warnings = [*observed.warnings, *([launchd_warning] if launchd_warning else [])]
-    tick_startup_reason: str | None = observed.discovery_failure
+    tick_startup_reason: str | None = observed.discovery_failure or (
+        launchd_warning if observed.launchd.conflict else None
+    )
     if supervised:
         if observed.supervisor_warning is not None:
             warnings.append(observed.supervisor_warning)

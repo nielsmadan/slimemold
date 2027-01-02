@@ -541,10 +541,16 @@ past the version that added them:
     `clock-service.toml` if the older build predates them (older builds reject unknown keys and
     tables; `models.json` stays readable). Then switch `current` back; the running supervisor drains
     and `launchd` starts the older build.
-  - *To a pre-supervisor build:* run `launchctl bootout gui/$(id -u)/<label>`, remove the supervised
-    plist (so only one clock plist remains), restore the legacy `.slimemold-tick` plist (and any
-    standalone `resources` / `waiting serve` plists), switch `current` back, and run
-    `launchctl bootstrap` on the restored plists **before** expecting `KeepAlive` to run cleanly.
+  - *To a pre-supervisor build:* check both `user/$(id -u)/<label>` and `gui/$(id -u)/<label>`
+    with `launchctl print ... >/dev/null 2>&1` (discarding output so nothing is disclosed; an older
+    Background job may still be loaded in `gui/$(id -u)`). Run `launchctl bootout` in every domain
+    that returned `0` (both if duplicated), verify with the same `launchctl print` checks that
+    neither domain still has it (`113` not found, or `112` for an absent `gui` domain without a
+    desktop login), then remove the supervised plist (so only one clock plist remains), restore the
+    legacy `.slimemold-tick` plist (and any standalone `resources` / `waiting serve` plists), switch
+    `current` back, and run `launchctl bootstrap` in the target domain (`user/$(id -u)` for
+    `Background`, `gui/$(id -u)` for `Aqua`) on the restored plists **before** expecting `KeepAlive`
+    to run cleanly.
 - **`strengths.toml` and `strength` (`0.6.2`):** run `slimemold provider back` for every out
   provider, remove `strength`, run `slimemold sync`, remove `provider-out.json` if present, and
   remove `provider-out.engines.json` before rolling back past it. Run `slimemold cycle start` if

@@ -13,7 +13,6 @@ from slimemold.runtime._build import Build
 from slimemold.runtime.store import SCHEMA, SELECT, decode
 
 DOCUMENT_SCHEMA = 1
-NOT_FOUND = 113
 MAGIC = b"SQLite format 3\x00"
 WAL = b"\x02"
 PROBE_ERRORS = (OSError, ValueError, KeyError, sqlite3.Error, subprocess.SubprocessError)
@@ -146,21 +145,24 @@ def store_opens(path: Path) -> str:
 
 
 def jobs_loaded(label: str, uid: int) -> str:
-    result = subprocess.run(
-        ["/bin/launchctl", "print", f"gui/{uid}/{label}"],
-        capture_output=True,
-        text=True,
-        timeout=5,
-        check=False,
-    )
-    if result.returncode == NOT_FOUND:
+    lookup = clock_service.query_launchd_label(label, uid)
+    if lookup.conflict:
+        raise ValueError(
+            f"launchd has loaded 2 of 1 jobs: {label} is loaded in both {lookup.conflict_domains()}"
+        )
+    if lookup.errors:
+        first_error = lookup.errors[0].error
+        if (
+            not lookup.found
+            and first_error is not None
+            and all(probe.error is not None for probe in lookup.errors)
+        ):
+            raise first_error
+        raise ValueError(f"could not ask launchd about {label}: {lookup.error_summary()}")
+    if not lookup.found:
         if service_policy.installed_start_decision().decision == "paused":
             return f"{label} is not loaded while the pause marker is present"
         raise ValueError(f"launchd has loaded 0 of 1 jobs: {label} is not loaded")
-    if result.returncode != 0:
-        raise ValueError(
-            f"could not ask launchd about {label}: launchctl exited {result.returncode}"
-        )
     return "launchd has loaded 1 of 1 jobs"
 
 

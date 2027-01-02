@@ -17,5 +17,7 @@ selfcheck = ["/usr/bin/sudo", "-n", "-H", "-u", "nielsmadan", "/opt/bin/slimemol
 # Receives one JSON object on stdin; see "Alerts" in README.md.
 alert = ["/usr/local/libexec/watchdog/alert"]
 # Only where the watchdog's user can write the pause marker; see "Kill switch" in README.md.
+# Match the domain where the clock is loaded: user/<uid> for default session_type = "Background",
+# or gui/<uid> for session_type = "Aqua" (legacy example commands below use gui/501).
 # pause = [["/usr/bin/sudo", "-n", "/bin/launchctl", "bootout", "gui/501/com.example.slimemold-tick"]]
 # resume = [["/usr/bin/sudo", "-n", "/bin/launchctl", "bootstrap", "gui/501", "/path/to/com.example.slimemold-tick.plist"]]
