@@ -248,6 +248,7 @@ class OriginProgram:
     python: Path
     native: Path
     app_home: Path
+    launch_home: Path | None = None
 
 
 class OriginObserver(PrivateTerminalSpawner):
@@ -258,6 +259,7 @@ class OriginObserver(PrivateTerminalSpawner):
     python: str
     native: str
     app_home: Path
+    launch_home: Path
 
     def __init__(
         self,
@@ -272,6 +274,8 @@ class OriginObserver(PrivateTerminalSpawner):
         for path in (socket, program.launcher, program.python, program.native, program.app_home):
             if not path.is_absolute():
                 raise ValueError("origin observer paths must be absolute")
+        if program.launch_home is not None and not program.launch_home.is_absolute():
+            raise ValueError("origin observer paths must be absolute")
         if not program.bootstrap or not Path(program.bootstrap[0]).is_absolute():
             raise ValueError("expected an explicit origin launcher command")
         super().__init__(directory, cwd, env, "antigravity", executable=program.bootstrap[0])
@@ -282,6 +286,9 @@ class OriginObserver(PrivateTerminalSpawner):
         self.python = str(program.python.resolve(strict=True))
         self.native = str(program.native.resolve(strict=True))
         self.app_home = program.app_home
+        self.launch_home = (
+            program.launch_home if program.launch_home is not None else program.app_home
+        )
 
     def __call__(
         self, argv: tuple[str, ...], environment: Mapping[str, str], deadline: int
@@ -305,7 +312,7 @@ class OriginObserver(PrivateTerminalSpawner):
                     "/usr/bin/env",
                     *assignments,
                     f"{ORIGIN_DEADLINE}={deadline}",
-                    f"ANTIGRAVITY_HOME={self.app_home}",
+                    f"ANTIGRAVITY_HOME={self.launch_home}",
                     *self.bootstrap,
                     *argv[1:4],
                     ACK_FLAG,

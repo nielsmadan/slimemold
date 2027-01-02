@@ -120,8 +120,37 @@ class CodexDirectories:
     removed: bool
 
 
+@dataclass(frozen=True)
+class AntigravityDirectories:
+    shared_home: Path
+    home_identity: tuple[int, int]
+    auth_dir: Path | None
+    removed: bool
+
+
 def codex_home_path(checkout: Path) -> Path:
     return checkout.with_name(f".{checkout.name}.codex")
+
+
+def antigravity_home_path(checkout: Path) -> Path:
+    return checkout.with_name(f".{checkout.name}.antigravity")
+
+
+def recorded_antigravity_directories(
+    db: sqlite3.Connection, attempt: str
+) -> AntigravityDirectories | None:
+    if not table_exists(db, "attempt_antigravity_homes"):
+        return None
+    row = db.execute(
+        "SELECT shared_home, home_device, home_inode, auth_dir, removed "
+        "FROM attempt_antigravity_homes WHERE attempt_id=?",
+        (attempt,),
+    ).fetchone()
+    if row is None:
+        return None
+    return AntigravityDirectories(
+        Path(row[0]), (row[1], row[2]), Path(row[3]) if row[3] is not None else None, bool(row[4])
+    )
 
 
 def recorded_codex_directories(db: sqlite3.Connection, attempt: str) -> CodexDirectories | None:
@@ -766,6 +795,7 @@ def cleanup(  # noqa: PLR0913
             with transaction(directory, initialize=False, read_only=True, timeout=tx_timeout) as db:
                 checkout = recorded(db, attempt)
                 codex = recorded_codex_directories(db, attempt)
+                antigravity = recorded_antigravity_directories(db, attempt)
         except sqlite3.Error:
             if deadline is not None and deadline.expired():
                 raise BudgetExpired("checkout cleanup time budget expired") from None
@@ -790,6 +820,23 @@ def cleanup(  # noqa: PLR0913
                     with transaction(directory, initialize=False) as db:
                         db.execute(
                             "UPDATE attempt_codex_homes SET removed=1 WHERE attempt_id=?",
+                            (attempt,),
+                        )
+                if antigravity is not None and not antigravity.removed:
+                    from slimemold.spores.antigravity_worker_home import (  # noqa: PLC0415
+                        cleanup_antigravity_home,
+                    )
+
+                    cleanup_antigravity_home(
+                        directory,
+                        attempt,
+                        parent,
+                        antigravity_home_path(checkout.path).name,
+                        antigravity,
+                    )
+                    with transaction(directory, initialize=False) as db:
+                        db.execute(
+                            "UPDATE attempt_antigravity_homes SET removed=1 WHERE attempt_id=?",
                             (attempt,),
                         )
                 remove(checkout, parent)

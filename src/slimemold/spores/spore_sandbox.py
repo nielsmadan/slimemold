@@ -27,6 +27,10 @@ from slimemold.runtime.leftover_sessions import Generation
 from slimemold.runtime.self_exit import processes
 from slimemold.runtime.session_dirs import claude_project_folder, pi_project_folder
 from slimemold.spores import attempt_origin, nono_sandbox, spore_checkout, spore_diagnostics
+from slimemold.spores.antigravity_worker_home import (
+    prepare_antigravity_home,
+    verified_antigravity_home,
+)
 from slimemold.spores.attempt_readiness import saved_exchange
 from slimemold.spores.codex_worker_home import prepare_codex_home, verified_codex_home
 from slimemold.spores.dispatch import NAME, Request, checked_id, table_exists, transaction
@@ -68,10 +72,18 @@ class CodexConfinement:
 
 
 @dataclass(frozen=True)
+class AntigravityConfinement:
+    home: Path
+    checkout: Path
+    use_gateway: bool
+
+
+@dataclass(frozen=True)
 class Confinement:
     prefix: tuple[str, ...] = ()
     withheld: frozenset[str] = frozenset()
     codex: CodexConfinement | None = None
+    antigravity: AntigravityConfinement | None = None
 
     def visible(self, env: Mapping[str, str]) -> dict[str, str]:
         return {name: value for name, value in env.items() if name not in self.withheld}
@@ -82,6 +94,7 @@ class NonoSelection:
     folders: Folders
     withheld: frozenset[str]
     codex_key: str | None
+    antigravity_gateway: bool = False
 
 
 @dataclass(frozen=True)
@@ -90,6 +103,7 @@ class Worker:
     attempt: str
     checkout: spore_checkout.Checkout
     notes: tuple[str, ...] = ()
+    antigravity_home: Path | None = None
 
     def launcher(self, python: str, harness: str) -> tuple[str, ...]:
         return (
@@ -140,7 +154,7 @@ def require_supported_worker(
             )
         if selected.save_login and needs.login is None:
             raise ValueError(f"{where}: save_login is not supported for {harness}")
-        if harness == "codex":
+        if harness in ("codex", "antigravity"):
             return
     elif SESSION_DIR not in selected:
         return
@@ -268,6 +282,7 @@ def prepare_worker(  # noqa: PLR0913, PLR0917
         env,
         checked_origin=checked_origin,
     )
+    antigravity_home: Path | None = None
     if nono is not None and harness == "codex":
         auth = nono.folders.codex_auth
         if auth is not None:
@@ -275,7 +290,14 @@ def prepare_worker(  # noqa: PLR0913, PLR0917
         prepare_codex_home(
             directory, attempt, checkout.path, _harness_home(file, harness), auth_dir=auth
         )
-    return Worker(path, attempt, checkout, notes)
+    elif nono is not None and harness == "antigravity":
+        ag_auth = nono.folders.antigravity_auth
+        if ag_auth is not None:
+            nono_sandbox.prepare_antigravity_login(ag_auth)
+        antigravity_home = prepare_antigravity_home(
+            directory, attempt, checkout.path, _harness_home(file, harness), auth_dir=ag_auth
+        ).home
+    return Worker(path, attempt, checkout, notes, antigravity_home=antigravity_home)
 
 
 def _nono_folders(
@@ -290,22 +312,30 @@ def _nono_folders(
     entry = _harness_entry(file, harness)
     home = entry.home
     withheld = withheld_secrets(file, profile, selected, harness)
-    key = (
-        nono_sandbox.codex_provider_key(home, frozenset(entry.secrets) - withheld)
-        if harness == "codex"
-        else None
+    allowed_secrets = frozenset(entry.secrets) - withheld
+    key = nono_sandbox.codex_provider_key(home, allowed_secrets) if harness == "codex" else None
+    ag_gateway = (
+        nono_sandbox.antigravity_uses_gateway(file, caller.env, allowed_secrets)
+        if harness == "antigravity"
+        else False
     )
     if selected.save_login:
         nono_sandbox.require_plain_login(home, harness)
     nono_sandbox.prepare_registry(home, harness, create=False)
     folders = nono_sandbox.checked_folders(
-        file, caller, harness, saved_codex_login=harness == "codex" and key is None
+        file,
+        caller,
+        harness,
+        saved_codex_login=harness == "codex" and key is None,
+        saved_antigravity_login=harness == "antigravity" and not ag_gateway,
     )
     if folders.codex_auth is not None:
         nono_sandbox.prepare_codex_login(folders.codex_auth, create=False)
+    if folders.antigravity_auth is not None:
+        nono_sandbox.prepare_antigravity_login(folders.antigravity_auth)
     if selected.save_login:
         nono_sandbox.require_open_login(home, harness, folders.denied)
-    return NonoSelection(folders, withheld, key)
+    return NonoSelection(folders, withheld, key, ag_gateway)
 
 
 def check_launch(  # noqa: PLR0913
@@ -332,11 +362,11 @@ def prefix(  # noqa: PLR0913
 ) -> Confinement:
     if attempt is None:
         return Confinement()
-    launch, withheld, codex = _launch(
+    launch, withheld, codex, antigravity = _launch(
         file, state, args, attempt, harness=harness, caller=caller, create=True
     )
     command = launch if isinstance(launch, tuple) else nono_sandbox.open_command(launch)
-    return Confinement(command, withheld, codex)
+    return Confinement(command, withheld, codex, antigravity)
 
 
 def _launch(  # noqa: PLR0913
@@ -348,7 +378,12 @@ def _launch(  # noqa: PLR0913
     harness: str,
     caller: Caller,
     create: bool,
-) -> tuple[tuple[str, ...] | nono_sandbox.Start, frozenset[str], CodexConfinement | None]:
+) -> tuple[
+    tuple[str, ...] | nono_sandbox.Start,
+    frozenset[str],
+    CodexConfinement | None,
+    AntigravityConfinement | None,
+]:
     profile, checkout = _assigned(file, state, args, attempt)
     if (sandbox := file.spore_sandbox) is None or (
         selected := sandbox.profiles.get(profile)
@@ -366,8 +401,23 @@ def _launch(  # noqa: PLR0913
             if harness == "codex"
             else None
         )
+        antigravity = (
+            verified_antigravity_home(
+                clock_directory(state),
+                attempt,
+                checkout,
+                home,
+                auth_dir=nono.folders.antigravity_auth,
+            )
+            if harness == "antigravity"
+            else None
+        )
         session = (
-            codex.sessions if codex else prepare_session_dir(home, harness, checkout, create=create)
+            codex.sessions
+            if codex
+            else antigravity.home
+            if antigravity
+            else prepare_session_dir(home, harness, checkout, create=create)
         )
         if create:
             nono_sandbox.prepare_registry(home, harness, create=True)
@@ -382,18 +432,24 @@ def _launch(  # noqa: PLR0913
             session=session,
             caller=caller,
             codex=codex,
+            antigravity=antigravity,
         )
         return (
             start,
             nono.withheld,
             CodexConfinement(codex.home, checkout, nono.codex_key) if codex else None,
+            (
+                AntigravityConfinement(antigravity.home, checkout, nono.antigravity_gateway)
+                if antigravity
+                else None
+            ),
         )
     executable(Path(selected[0]))
     replaced = {WORKDIR: str(checkout)}
     if SESSION_DIR in selected:
         home = _harness_home(file, harness)
         replaced[SESSION_DIR] = str(prepare_session_dir(home, harness, checkout, create=create))
-    return tuple(replaced.get(word, word) for word in selected), frozenset(), None
+    return tuple(replaced.get(word, word) for word in selected), frozenset(), None, None
 
 
 def _assigned(

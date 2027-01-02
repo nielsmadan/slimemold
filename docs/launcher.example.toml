@@ -53,10 +53,11 @@ EXAMPLE_REQUIRE_SECRETS = "1"
 # [spore_sandbox]
 # root = "~/example/spore-checkouts"
 #
-# The sandbox that comes with Slime Mold, for Claude Code, Codex and Pi. It needs nono.
-# Builds before Codex nono support refuse codex_auth_dir and Codex "nono" profiles. Stop dispatching
-# to affected profiles and finish cleanup before removing their entries. A profile without an entry
-# starts unsandboxed. See docs/user/updating-and-rolling-back.md for rollback steps.
+# The sandbox that comes with Slime Mold, for Claude Code, Codex, Pi and Antigravity. It needs nono.
+# Builds before Codex or Antigravity nono support refuse codex_auth_dir, antigravity_auth_dir and
+# those "nono" profiles. Stop dispatching to affected profiles and finish cleanup before removing
+# their entries. A profile without an entry starts unsandboxed. See
+# docs/user/updating-and-rolling-back.md for rollback steps.
 # [spore_sandbox.nono]
 # program = "/opt/example/bin/nono"
 # The tools these spores use: cargo, npm, pnpm, swift, mise, gh, uv, browser, caches.
@@ -69,6 +70,10 @@ EXAMPLE_REQUIRE_SECRETS = "1"
 # Optional Codex spore sign-in. Use an existing mode 0700 directory with its own file-store auth.json.
 # Keep it separate from the shared Codex home, checkout root and other write grants.
 # codex_auth_dir = "~/example/codex-worker-auth"
+# Optional Antigravity spore sign-in. Use an existing mode 0700 directory with its own
+# antigravity-oauth-token when not using AGY_LLM_GATEWAY_URL and AGY_LLM_GATEWAY_API_KEY.
+# Keep it separate from the shared Antigravity home, checkout root and other write grants.
+# antigravity_auth_dir = "~/example/antigravity-worker-auth"
 #
 # Fixed values for these spores, never a secret.
 # [spore_sandbox.nono.env]
@@ -77,6 +82,7 @@ EXAMPLE_REQUIRE_SECRETS = "1"
 # [spore_sandbox.profiles]
 # claude-small = "nono"
 # codex-small = "nono"
+# antigravity-small = "nono"
 # secrets names those of the harness's secrets that these spores get. Without it they get all.
 # save_login lets the spore write Pi's own sign-in file, which can hold commands (docs/user/sandboxes-and-private-projects.md).
 # pi-small = { sandbox = "nono", secrets = ["EXAMPLE_GIT_TOKEN"], save_login = true }
@@ -116,6 +122,9 @@ required_secrets = ["EXAMPLE_GIT_TOKEN"]
 [pi.env]
 EXAMPLE_PI_MODE = "worker"
 
+# Match [homes].antigravity and [antigravity_spore].home in config.toml. For a "nono" profile,
+# configure AGY_LLM_GATEWAY_URL with AGY_LLM_GATEWAY_API_KEY (in required_secrets or
+# optional_secrets, and in the profile's secrets list if set), or set antigravity_auth_dir above.
 [antigravity]
 home = "~/example/homes/antigravity"
 required_secrets = ["EXAMPLE_GIT_TOKEN"]

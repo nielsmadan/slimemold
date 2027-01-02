@@ -22,6 +22,11 @@ from fixtures.launch_fixture import (
     Result,
     build_runtime,
 )
+from slimemold.adapters.antigravity.antigravity_launch import (
+    _antigravity_argv,
+    _select_app_home,
+    invocation,
+)
 from slimemold.config import launcher_file
 from slimemold.config.launcher_file import (
     CALLER_VARIABLES,
@@ -38,7 +43,7 @@ from slimemold.runtime.self_exit import Process
 from slimemold.sessions import launch as launcher
 from slimemold.sessions.launcher import fork_arguments, plan_launch
 from slimemold.sessions.private_terminal import OwnedTerminal
-from slimemold.spores import origin_observer
+from slimemold.spores import origin_observer, spore_checkout
 from slimemold.spores.attempt_origin import OriginStart
 from slimemold.spores.origin_observer import (
     Budget,
@@ -1070,9 +1075,14 @@ def test_the_example_file_is_valid(tmp_path: Path) -> None:
     assert with_sandbox.spore_sandbox is not None
     assert with_sandbox.spore_sandbox.nono is not None
     assert with_sandbox.spore_sandbox.nono.codex_auth_dir == tmp_path / "example/codex-worker-auth"
+    assert (
+        with_sandbox.spore_sandbox.nono.antigravity_auth_dir
+        == tmp_path / "example/antigravity-worker-auth"
+    )
     assert with_sandbox.spore_sandbox.profiles == {
         "claude-small": NonoWorker(),
         "codex-small": NonoWorker(),
+        "antigravity-small": NonoWorker(),
         "pi-small": NonoWorker(save_login=True, secrets=("EXAMPLE_GIT_TOKEN",)),
         "pi-other": (
             "/opt/example/bin/confine",
@@ -1770,6 +1780,28 @@ def test_launch_dispatched_antigravity_omits_permanent_settings(site: Installati
     seen = site.launch("antigravity")
     assert "--settings" not in seen.argv
     assert "--agent" not in seen.argv
+
+
+def test_antigravity_sandboxed_argv_and_app_home(site: Installation) -> None:
+    private_home = site.home / "private-agy"
+    private_home.mkdir(mode=0o700)
+    checkout = site.home / "work/checkout"
+    checkout.mkdir(parents=True, mode=0o700)
+    dispatched = invocation(("model", "high", str(site.role), "--", MESSAGE))
+    assert _select_app_home(site.home, site.app, private_home, dispatched=True) == private_home
+    with pytest.raises(ValueError, match="only valid for a dispatched spore"):
+        _select_app_home(site.home, site.app, private_home, dispatched=False)
+    plain = _antigravity_argv(dispatched, "hello", None, sandboxed=False)
+    assert "--no-server" not in plain and "--settings" not in plain
+    boxed = _antigravity_argv(dispatched, "hello", None, sandboxed=True, sandbox_checkout=checkout)
+    assert "--no-server" in boxed
+    assert json.loads(boxed[boxed.index("--settings") + 1]) == {
+        "enableTerminalSandbox": False,
+        "trustedWorkspaces": [str(checkout)],
+    }
+    assert spore_checkout.antigravity_home_path(checkout) == checkout.with_name(
+        f".{checkout.name}.antigravity"
+    )
 
 
 @pytest.mark.parametrize("missing", ["PreInvocation", "PreToolUse", "Stop"])

@@ -1,0 +1,357 @@
+import errno
+import json
+import os
+import stat
+from pathlib import Path
+from uuid import uuid4
+
+import pytest
+
+from slimemold.adapters.antigravity import agy_transcript
+from slimemold.spores import antigravity_worker_home, attempt_origin, spore_checkout
+from slimemold.spores.antigravity_worker_home import (
+    AUTH_FILE,
+    prepare_antigravity_home,
+    verified_antigravity_home,
+)
+from slimemold.spores.dispatch import Request, begin_attempt, record_request, transaction
+from spores.test_attempt_checkout_cleanup import SandboxEnv, _prepare_checkout
+from spores.test_attempt_checkout_cleanup import sandbox_env as sandbox_env  # noqa: PLC0414
+
+type Start = tuple[Path, str, Path, Path]
+
+
+def _seed_shared(shared: Path) -> None:
+    cfg = shared / ".gemini/config"
+    cli = shared / ".gemini/antigravity-cli"
+    (cfg / "skills/example").mkdir(parents=True)
+    (cfg / "agents").mkdir(parents=True)
+    (cfg / "projects").mkdir(parents=True)
+    (cli / "cache").mkdir(parents=True)
+    (shared / ".gemini/AGENTS.md").write_text("root agents")
+    (shared / ".gemini/GEMINI.md").write_text("root gemini")
+    (cfg / "hooks.json").write_text("{}")
+    (cfg / "AGENTS.md").write_text("cfg agents")
+    (cfg / "GEMINI.md").write_text("cfg gemini")
+    (cfg / "config.json").write_text("{}")
+    (cfg / "mcp_config.json").write_text("{}")
+    (cfg / ".migrated").write_text("")
+    (cfg / "skills/example/run.sh").write_text("#!/bin/sh\n")
+    (cfg / "skills/example/run.sh").chmod(0o755)
+    (cfg / "agents/perm.md").write_text("excluded")
+    (cfg / "projects/default.json").write_text("excluded")
+    (cli / "settings.json").write_text('{"enableTerminalSandbox": true}')
+    (cli / "cache/onboarding.json").write_text('{"enterpriseOnboardingComplete": true}')
+
+
+@pytest.fixture
+def start(sandbox_env: SandboxEnv) -> Start:
+    state = sandbox_env.state
+    receipt = record_request(state, Request("project", "task", "lead", "profile", "Brief"))
+    attempt = begin_attempt(state, receipt).id
+    shared = state.parent.resolve() / "shared"
+    shared.mkdir(mode=0o700)
+    _seed_shared(shared)
+    return state, attempt, _prepare_checkout(sandbox_env, attempt), shared
+
+
+def _record_origin(state: Path, attempt: str, app_home: Path, session: str) -> None:
+    with transaction(state, initialize=False) as db:
+        start = attempt_origin.OriginStart(
+            attempt, (f"spore-{attempt}", "antigravity", attempt), 9999999999
+        )
+        attempt_origin.reserve(db, state, start, app_home=app_home)
+        db.execute(
+            "UPDATE attempt_origin_starts SET pid=1, started_at=1, native_session_id=? WHERE attempt_id=?",
+            (session, attempt),
+        )
+
+
+def test_private_home_seeds_expected_files_and_rechecks(start: Start) -> None:
+    _, attempt, checkout, shared = start
+    auth = shared.parent / "auth"
+    auth.mkdir(mode=0o700)
+    (auth / AUTH_FILE).write_text("{}")
+    (auth / AUTH_FILE).chmod(0o600)
+
+    home = prepare_antigravity_home(*start, auth_dir=auth)
+    assert home.home == checkout.with_name(f".{checkout.name}.antigravity")
+    assert stat.S_IMODE(home.home.stat().st_mode) == 0o700
+    assert (home.home / ".gemini/AGENTS.md").read_text() == "root agents"
+    assert (home.home / ".gemini/GEMINI.md").read_text() == "root gemini"
+    assert (home.home / ".gemini/config/hooks.json").read_text() == "{}"
+    assert (home.home / ".gemini/config/AGENTS.md").read_text() == "cfg agents"
+    assert (home.home / ".gemini/config/GEMINI.md").read_text() == "cfg gemini"
+    assert (home.home / ".gemini/config/config.json").read_text() == "{}"
+    assert (home.home / ".gemini/config/mcp_config.json").read_text() == "{}"
+    assert (home.home / ".gemini/config/.migrated").exists()
+    assert (home.home / ".gemini/config/skills/example/run.sh").stat().st_mode & 0o100
+    assert not (home.home / ".gemini/config/agents").exists()
+    assert not (home.home / ".gemini/config/projects").exists()
+    assert (home.home / ".gemini/antigravity-cli/settings.json").exists()
+    assert (home.home / ".gemini/antigravity-cli/cache/onboarding.json").exists()
+    assert (home.home / ".gemini/antigravity-cli" / AUTH_FILE).readlink() == auth / AUTH_FILE
+    assert home.home / ".gemini/config/hooks.json" in home.readonly_files
+    assert home.home / ".gemini/config/skills" in home.readonly_files
+    assert home.home / ".gemini/antigravity-cli/settings.json" in home.readonly_files
+    assert not (home.home / ".gemini/antigravity-cli/brain").exists()
+    assert prepare_antigravity_home(*start, auth_dir=auth) == home
+    assert verified_antigravity_home(*start, auth_dir=auth) == home
+    assert attempt
+
+
+@pytest.mark.parametrize("kind", ["existing", "link", "writable", "config-link"])
+def test_prepare_refuses_unsafe_homes_and_links(start: Start, kind: str) -> None:
+    state, attempt, checkout, shared = start
+    other = shared.parent / "other"
+    other.mkdir(mode=0o700)
+    if kind == "existing":
+        checkout.with_name(f".{checkout.name}.antigravity").mkdir(mode=0o700)
+    elif kind == "link":
+        alias = shared.parent / "alias"
+        alias.symlink_to(other)
+        shared = alias
+    elif kind == "writable":
+        shared.chmod(0o777)
+    else:
+        (shared / ".gemini/config/extra").symlink_to(other)
+        (shared / ".gemini/config/skills/bad-link").symlink_to(other)
+    with pytest.raises(ValueError):
+        prepare_antigravity_home(state, attempt, checkout, shared, auth_dir=None)
+
+
+def test_prepare_refuses_foreign_owner(start: Start, monkeypatch: pytest.MonkeyPatch) -> None:
+    state, attempt, checkout, shared = start
+    real_fstat = os.fstat
+    target_id = spore_checkout.identity(shared.stat())
+
+    def fake_fstat(fd: int) -> os.stat_result:
+        info = real_fstat(fd)
+        if spore_checkout.identity(info) == target_id:
+            return os.stat_result((*info[:4], os.getuid() + 1000, *info[5:10]))
+        return info
+
+    monkeypatch.setattr(os, "fstat", fake_fstat)
+    with pytest.raises(ValueError, match="unsafe shared Antigravity home"):
+        prepare_antigravity_home(state, attempt, checkout, shared, auth_dir=None)
+
+
+@pytest.mark.parametrize("kind", ["home", "auth-link", "auth-unexpected", "auth-mismatch"])
+def test_recheck_refuses_changed_home(start: Start, kind: str) -> None:
+    state, attempt, checkout, shared = start
+    auth = shared.parent / "auth"
+    auth.mkdir(mode=0o700)
+    (auth / AUTH_FILE).write_text("{}")
+    chosen_auth = auth if kind in {"auth-link", "auth-mismatch"} else None
+    home = prepare_antigravity_home(state, attempt, checkout, shared, auth_dir=chosen_auth)
+    if kind == "home":
+        home.home.rename(home.home.with_suffix(".old"))
+        home.home.mkdir(mode=0o700)
+    elif kind == "auth-link":
+        token = home.home / ".gemini/antigravity-cli" / AUTH_FILE
+        token.unlink()
+        token.write_text("{}")
+    elif kind == "auth-unexpected":
+        (home.home / ".gemini/antigravity-cli" / AUTH_FILE).write_text("{}")
+    else:
+        other = shared.parent / "other-auth"
+        other.mkdir(mode=0o700)
+        with pytest.raises(ValueError, match="no matching recorded Antigravity home"):
+            verified_antigravity_home(state, attempt, checkout, shared, auth_dir=other)
+        return
+    with pytest.raises((OSError, ValueError)):
+        verified_antigravity_home(state, attempt, checkout, shared, auth_dir=chosen_auth)
+
+
+def test_cleanup_promotes_uuid_records_and_updates_managed_home(
+    start: Start, sandbox_env: SandboxEnv
+) -> None:
+    state, attempt, _checkout, shared = start
+    home = prepare_antigravity_home(*start, auth_dir=None)
+    session = str(uuid4())
+    _record_origin(state, attempt, home.home, session)
+    cli = home.home / ".gemini/antigravity-cli"
+    logs = cli / "brain" / session / ".system_generated/logs"
+    logs.mkdir(parents=True)
+    transcript = logs / "transcript_full.jsonl"
+    transcript.write_text('{"ok": true}\n')
+    (cli / "conversations").mkdir()
+    (cli / "conversations" / f"{session}.db").write_text("db")
+    (cli / "conversations" / f"{session}.db-wal").write_text("wal")
+    (cli / "annotations").mkdir()
+    (cli / "annotations" / f"{session}.pbtxt").write_text("title")
+    (cli / "ephemeral").mkdir()
+    (cli / "ephemeral/state.json").write_text("{}")
+
+    held = spore_checkout.cleanup(state, attempt, sandbox_env.env, exited=lambda _: False)
+    assert held is not None and held["state"] == "retained"
+    assert home.home.is_dir()
+
+    result = spore_checkout.cleanup(state, attempt, sandbox_env.env, exited=lambda _: True)
+    assert result is not None and result["state"] == "removed"
+    assert not home.home.exists()
+    shared_cli = shared / ".gemini/antigravity-cli"
+    assert (
+        shared_cli / "brain" / session / ".system_generated/logs/transcript_full.jsonl"
+    ).read_text() == '{"ok": true}\n'
+    assert (shared_cli / "conversations" / f"{session}.db").read_text() == "db"
+    assert (shared_cli / "conversations" / f"{session}.db-wal").read_text() == "wal"
+    assert (shared_cli / "annotations" / f"{session}.pbtxt").read_text() == "title"
+    assert not (shared_cli / "ephemeral").exists()
+    with transaction(state, initialize=False, read_only=True) as db:
+        recorded_home = attempt_origin.managed_home(db, attempt)
+    assert recorded_home == shared
+    assert (
+        agy_transcript.snapshot(agy_transcript.transcript_path(recorded_home, session)) is not None
+    )
+
+
+def test_promotion_is_repeatable_and_supports_exdev(
+    start: Start, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    state, attempt, _checkout, shared = start
+    home = prepare_antigravity_home(*start, auth_dir=None)
+    session = str(uuid4())
+    _record_origin(state, attempt, home.home, session)
+    cli = home.home / ".gemini/antigravity-cli"
+    logs = cli / "brain" / session / ".system_generated/logs"
+    logs.mkdir(parents=True)
+    (logs / "transcript_full.jsonl").write_text('{"n": 1}\n')
+    (cli / "conversations").mkdir()
+    (cli / "conversations" / f"{session}.db").write_text("db-bytes")
+    with transaction(state, initialize=False, read_only=True) as db:
+        record = spore_checkout.recorded_antigravity_directories(db, attempt)
+    assert record is not None
+
+    real_link = os.link
+    real_rename = os.rename
+
+    def fake_link(*args: object, **kwargs: object) -> None:
+        if kwargs.get("src_dir_fd") != kwargs.get("dst_dir_fd"):
+            raise OSError(errno.EXDEV, "cross-device")
+        real_link(*args, **kwargs)  # type: ignore[arg-type]
+
+    def fake_rename(*args: object, **kwargs: object) -> None:
+        if kwargs.get("src_dir_fd") != kwargs.get("dst_dir_fd"):
+            raise OSError(errno.EXDEV, "cross-device")
+        real_rename(*args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(os, "link", fake_link)
+    monkeypatch.setattr(os, "rename", fake_rename)
+    with spore_checkout.opened_directory(home.home) as home_fd:
+        # First pass copies both brain and conversations; run twice to verify idempotence.
+        antigravity_worker_home._promote_conversations(home_fd, shared, attempt)
+        # Re-create an identical copy to simulate a crash between copy/link and unlink.
+        logs.mkdir(parents=True, exist_ok=True)
+        (logs / "transcript_full.jsonl").write_text('{"n": 1}\n')
+        (cli / "conversations" / f"{session}.db").write_text("db-bytes")
+        antigravity_worker_home._promote_conversations(home_fd, shared, attempt)
+    assert (
+        shared
+        / ".gemini/antigravity-cli/brain"
+        / session
+        / ".system_generated/logs/transcript_full.jsonl"
+    ).read_text() == '{"n": 1}\n'
+    assert (
+        shared / ".gemini/antigravity-cli/conversations" / f"{session}.db"
+    ).read_text() == "db-bytes"
+
+
+@pytest.mark.parametrize(
+    "case", ["non-uuid", "symlink", "hardlink", "collision-file", "collision-dir", "auth-replaced"]
+)
+def test_cleanup_retains_private_home_on_unsafe_or_conflicting_state(
+    start: Start, sandbox_env: SandboxEnv, case: str
+) -> None:
+    state, attempt, checkout, shared = start
+    auth = shared.parent / "auth"
+    if case == "auth-replaced":
+        auth.mkdir(mode=0o700)
+        (auth / AUTH_FILE).write_text("orig")
+    home = prepare_antigravity_home(
+        state, attempt, checkout, shared, auth_dir=auth if case == "auth-replaced" else None
+    )
+    session = str(uuid4())
+    _record_origin(state, attempt, home.home, session)
+    cli = home.home / ".gemini/antigravity-cli"
+    shared_cli = shared / ".gemini/antigravity-cli"
+    if case == "non-uuid":
+        (cli / "brain/not-a-uuid").mkdir(parents=True)
+    elif case == "symlink":
+        target = shared.parent / "outside"
+        target.write_text("secret")
+        (cli / "brain" / session).mkdir(parents=True)
+        (cli / "brain" / session / "leak").symlink_to(target)
+    elif case == "hardlink":
+        extra = home.home / "extra"
+        extra.write_text("dup")
+        (cli / "conversations").mkdir()
+        os.link(extra, cli / "conversations" / f"{session}.db")
+    elif case == "collision-file":
+        (cli / "conversations").mkdir()
+        (cli / "conversations" / f"{session}.db").write_text("new")
+        (shared_cli / "conversations").mkdir(parents=True)
+        (shared_cli / "conversations" / f"{session}.db").write_text("existing")
+    elif case == "collision-dir":
+        (cli / "brain" / session).mkdir(parents=True)
+        (cli / "brain" / session / "a.txt").write_text("new")
+        (shared_cli / "brain" / session).mkdir(parents=True)
+        (shared_cli / "brain" / session / "a.txt").write_text("existing")
+    else:
+        token = cli / AUTH_FILE
+        token.unlink()
+        token.write_text("renewed-local")
+
+    result = spore_checkout.cleanup(state, attempt, sandbox_env.env, exited=lambda _: True)
+    assert result is not None and result["state"] == "retained"
+    assert home.home.is_dir()
+    if case == "collision-file":
+        assert (shared_cli / "conversations" / f"{session}.db").read_text() == "existing"
+    if case == "collision-dir":
+        assert (shared_cli / "brain" / session / "a.txt").read_text() == "existing"
+    if case == "auth-replaced":
+        assert (cli / AUTH_FILE).read_text() == "renewed-local"
+    with transaction(state, initialize=False, read_only=True) as db:
+        assert attempt_origin.managed_home(db, attempt) == home.home
+
+
+def test_private_home_strips_exit_hooks_without_changing_shared_file(start: Start) -> None:
+    _state, _attempt, _checkout, shared = start
+    hooks_path = shared / ".gemini/config/hooks.json"
+    exit_handler = {
+        "type": "command",
+        "command": "/opt/bin/python -I -m slimemold.antigravity_exit_hook",
+        "timeout": 5,
+    }
+    hooks = {
+        "hooklinesinker": {"SessionStart": [{"type": "command", "command": "/opt/bin/hls ingest"}]},
+        "zz-callboard-autojoin": {
+            "SessionStart": [
+                {"type": "command", "command": "/opt/bin/python -I -m slimemold.antigravity_hook"}
+            ]
+        },
+        "slimemold-exit": {
+            "PreInvocation": [exit_handler],
+            "PreToolUse": [{"matcher": ".*", "hooks": [exit_handler]}],
+            "Stop": [exit_handler],
+        },
+        "mixed": {
+            "PreToolUse": [
+                {
+                    "matcher": ".*",
+                    "hooks": [exit_handler, {"type": "command", "command": "/opt/bin/keep"}],
+                }
+            ]
+        },
+    }
+    hooks_path.write_text(json.dumps(hooks))
+
+    home = prepare_antigravity_home(*start, auth_dir=None)
+    seeded = json.loads((home.home / ".gemini/config/hooks.json").read_text())
+    assert set(seeded) == {"hooklinesinker", "zz-callboard-autojoin", "mixed"}
+    assert seeded["mixed"] == {
+        "PreToolUse": [
+            {"matcher": ".*", "hooks": [{"type": "command", "command": "/opt/bin/keep"}]}
+        ]
+    }
+    assert json.loads(hooks_path.read_text()) == hooks

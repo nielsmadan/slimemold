@@ -257,7 +257,17 @@ def finish(harness: str, params: Sequence[str], env: Mapping[str, str]) -> Never
     )
     names = launch.profile.secrets
     if handoff.origin is not None:
-        child = child_environment(launch, stage, handoff, env, "antigravity")
+        child = confined.visible(child_environment(launch, stage, handoff, env, "antigravity"))
+        antigravity = confined.antigravity
+        if (
+            antigravity is not None
+            and antigravity.use_gateway
+            and not child.get(nono_sandbox.ANTIGRAVITY_GATEWAY_KEY, "").strip()
+        ):
+            raise ValueError(
+                f"the Antigravity spore needs {nono_sandbox.ANTIGRAVITY_GATEWAY_KEY} "
+                f"when {nono_sandbox.ANTIGRAVITY_GATEWAY_URL} is set"
+            )
         sandbox_exec = (
             partial(
                 spore_sandbox.exec_program,
@@ -275,6 +285,8 @@ def finish(harness: str, params: Sequence[str], env: Mapping[str, str]) -> Never
             env={**child, HOOK_PYTHON: str(launch.python)},
             sandbox=confined.prefix,
             sandbox_exec=sandbox_exec,
+            sandbox_app_home=antigravity.home if antigravity is not None else None,
+            sandbox_checkout=antigravity.checkout if antigravity is not None else None,
         )
     codex = confined.codex
     plan = harness_plan(

@@ -103,6 +103,7 @@ class NonoSandbox:
     deny_read: tuple[Path, ...]
     env: Mapping[str, str]
     codex_auth_dir: Path | None = None
+    antigravity_auth_dir: Path | None = None
 
 
 @dataclass(frozen=True)
@@ -351,7 +352,16 @@ def _nono(table: Table, home: Path) -> NonoSandbox:
     where = "spore_sandbox.nono"
     _known(
         table,
-        {"program", "tools", "write", "read_protected", "deny_read", "env", "codex_auth_dir"},
+        {
+            "program",
+            "tools",
+            "write",
+            "read_protected",
+            "deny_read",
+            "env",
+            "codex_auth_dir",
+            "antigravity_auth_dir",
+        },
         where,
     )
     tools = _strings(table, "tools", where=f"{where}.")
@@ -377,6 +387,11 @@ def _nono(table: Table, home: Path) -> NonoSandbox:
         codex_auth_dir=(
             _path(table["codex_auth_dir"], f"{where}.codex_auth_dir", home)
             if "codex_auth_dir" in table
+            else None
+        ),
+        antigravity_auth_dir=(
+            _path(table["antigravity_auth_dir"], f"{where}.antigravity_auth_dir", home)
+            if "antigravity_auth_dir" in table
             else None
         ),
     )

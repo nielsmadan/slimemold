@@ -33,7 +33,7 @@ when Slime Mold launches them. It runs no commands and changes no files.
 | Standing agents (`agent.toml` / `sync`) | yes | yes | yes | yes | no |
 | Dispatched spores | yes | yes | yes | yes | yes |
 | Fork and side sessions (`slimemold attach`) | yes | yes | yes | no | no |
-| Built-in `nono` sandbox | yes | yes | yes | no | no |
+| Built-in `nono` sandbox | yes | yes | yes | yes | no |
 | Custom sandbox `{session_dir}` | yes | no | yes | no | no |
 | Self-exit on macOS | `slimemold exit` via `slimemold.claude_host` | `slimemold.exit` tool via `slimemold.codex_host` | `slimemold exit` via `adapters/pi.ts` | `slimemold exit` via `antigravity_exit_hook` | none |
 | Login & home sharing | separate `home`; keychain blocked inside `nono` | `~/.codex` for Hooklinesinker hooks | `auth.json` inside `home` | private `0700` `home` | `OPENCODE_CONFIG_DIR` from `home` |
@@ -148,7 +148,15 @@ a leading `-`; the lists in the table are enforced by Slime Mold on forks and si
   passed to other programs). The launcher adds a symlink named after `fleet_root`'s last folder so
   `~/<name>/...` paths in role text keep working inside `HOME`, and passes `XDG_CONFIG_HOME`,
   `XDG_DATA_HOME` and `XDG_STATE_HOME` resolved from your account's home.
-- **Login:** kept inside `[antigravity].home`.
+- **Login:** kept inside `[antigravity].home` for ordinary sessions. Sandboxed spores use either
+  `AGY_LLM_GATEWAY_URL` with `AGY_LLM_GATEWAY_API_KEY` or a separate `antigravity_auth_dir` (real
+  OAuth token renewal was not seen in trials). See
+  [sign-in for sandboxed Antigravity spores](secrets.md#sign-in-for-sandboxed-antigravity-spores).
+- **Spore sandbox.** Choose `"nono"` for the spore profile under `[spore_sandbox.profiles]`. Each
+  spore gets a private mode `0700` home beside its checkout with read-only copies of shared config
+  (omitting `agents/`, `projects/` and `slimemold.antigravity_exit_hook` handlers). Conversations
+  move into the shared home after verified exit. See
+  [Add an Antigravity spore](sandboxes-and-private-projects.md#add-an-antigravity-spore).
 - **Permissions and settings:** set `fleet_root` and `hooklinesinker` under `[antigravity]` in
   `launcher.toml`. By default, `.gemini/antigravity-cli/settings.json` must contain
   `"enableTerminalSandbox": true`. Launch fails if a required setting differs or if
@@ -223,11 +231,12 @@ a leading `-`; the lists in the table are enforced by Slime Mold on forks and si
   ```
 
   See [Commands](commands.md#exit) and [the origin handoff protocol](../origin-handoff.md).
-- **What does not work:** forks and side sessions are not supported. `nono` sandboxes and
-  `{session_dir}` are refused because Antigravity stores sessions by conversation ID. Because
-  `HOME` moves to `[antigravity].home`, any tool configuration it expects in your real home must be
-  named under `[antigravity.env]` (or read via absolute paths). Launching two `agy` processes in the
-  same second can overwrite lines in one shared log file.
+- **What does not work:** forks and side sessions are not supported. Custom sandbox `{session_dir}`
+  is refused because Antigravity stores sessions by conversation ID. Because
+  `HOME` moves to `[antigravity].home` (or the spore's private home in `nono`), any tool
+  configuration it expects in your real home must be named under `[antigravity.env]` (or read via
+  absolute paths). Launching two `agy` processes in the same second can overwrite lines in one
+  shared log file.
 
 ## OpenCode
 
