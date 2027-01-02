@@ -681,6 +681,8 @@ def _codex_sandbox_options(sandbox: tuple[Path, Path] | None) -> tuple[str, ...]
         "-c",
         trusted,
         *(arg for key, value in settings for arg in ("-c", f"{key}={_toml_string(value)}")),
+        "-c",
+        "allow_login_shell=false",
     )
 
 
