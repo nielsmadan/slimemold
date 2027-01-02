@@ -23,6 +23,8 @@ class Known:
 
 @dataclass(frozen=True)
 class Entry:
+    """`read_at` is the last save that had an answer, so it compares with `Store.saved_at`."""
+
     read_at: int
     releases: tuple[Known, ...] = ()
 
@@ -46,7 +48,7 @@ def epoch(value: str) -> int:
     return int(datetime.fromisoformat(value).timestamp())
 
 
-def entry(before: Entry | None, found: Sequence[Release], read_at: int, saved_at: int) -> Entry:
+def entry(before: Entry | None, found: Sequence[Release], saved_at: int) -> Entry:
     earlier = {known.tag: known for known in before.releases} if before else {}
     counted = {known.tag for known in before.counted} if before else set()
     oldest = min((known.published_at for known in earlier.values()), default=None)
@@ -65,15 +67,11 @@ def entry(before: Entry | None, found: Sequence[Release], read_at: int, saved_at
         seen = seen_at(release, published)
         return Known(release.tag, release.commit, published, seen, release.prerelease)
 
-    return Entry(read_at, tuple(known(release) for release in found))
+    return Entry(saved_at, tuple(known(release) for release in found))
 
 
 def refreshed(
-    before: Store,
-    slugs: Sequence[str],
-    snapshots: Mapping[str, Snapshot],
-    read_at: Mapping[str, int],
-    now: int,
+    before: Store, slugs: Sequence[str], snapshots: Mapping[str, Snapshot], now: int
 ) -> Store:
     # Always later than the last save, so that a digest can tell which saves it has reported.
     saved_at = max(now, before.saved_at + 1)
@@ -81,8 +79,8 @@ def refreshed(
     for name in slugs:
         earlier = before.repos.get(name)
         snapshot = snapshots.get(name)
-        if snapshot is not None and snapshot.releases is not None and name in read_at:
-            repos[name] = entry(earlier, snapshot.releases, read_at[name], saved_at)
+        if snapshot is not None and snapshot.releases is not None:
+            repos[name] = entry(earlier, snapshot.releases, saved_at)
         elif earlier is not None:
             repos[name] = earlier
     return Store(saved_at, repos)
@@ -109,7 +107,7 @@ def _known(data: object) -> Known:
 
 
 def decode(data: object) -> Store:
-    if not isinstance(data, dict) or data["version"] != VERSION:
+    if not isinstance(data, dict) or type(data["version"]) is not int or data["version"] != VERSION:
         raise ValueError("invalid release store")
     repos = {
         slug(name): Entry(_epoch(row["read_at"]), tuple(_known(r) for r in row["releases"]))

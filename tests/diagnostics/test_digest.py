@@ -47,6 +47,7 @@ from slimemold.diagnostics.digest import (
 )
 from slimemold.jobs import store as job_store
 from slimemold.reviews import pull_list, releases
+from slimemold.reviews.poll import Snapshot
 from slimemold.spores import dispatch
 
 NOW = datetime(2027, 1, 15, 8, 5, tzinfo=UTC)
@@ -1146,7 +1147,7 @@ def test_released_repos_names_those_without_a_read_since_the_last_digest() -> No
     stored = releases.Store(
         NOW_TS,
         {
-            "org/stale": releases.Entry(SINCE_TS - 1),
+            "org/stale": releases.Entry(SINCE_TS),
             "org/once": releases.Entry(SINCE_TS + 1),
         },
     )
@@ -1157,6 +1158,20 @@ def test_released_repos_names_those_without_a_read_since_the_last_digest() -> No
 def test_released_repos_just_after_a_digest_miss_nobody() -> None:
     stored = releases.Store(NOW_TS, {"org/one": releases.Entry(NOW_TS - 40)})
     assert released_repos(stored, NOW_TS, NOW_TS, ["org/one"]) == ReleasedRepos(through=NOW_TS)
+
+
+@pytest.mark.parametrize("later", [NOW_TS, NOW_TS - 1000], ids=["same second", "clock set back"])
+def test_released_repos_tell_a_read_from_a_failed_one_whatever_the_clock_says(later: int) -> None:
+    def saved(before: releases.Store, now: int, *, read: bool) -> releases.Store:
+        found = Snapshot("m", None, None, (), (), releases=() if read else None)
+        return releases.refreshed(before, ["org/one"], {"org/one": found}, now)
+
+    told = saved(releases.Store(), NOW_TS, read=True)
+    unread = [
+        released_repos(saved(told, later, read=read), told.saved_at, NOW_TS, ["org/one"]).unread
+        for read in (True, False)
+    ]
+    assert unread == [(), ("one",)]
 
 
 def test_released_repos_count_prereleases_only_where_there_is_nothing_else() -> None:

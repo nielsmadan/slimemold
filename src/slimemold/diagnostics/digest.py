@@ -488,7 +488,7 @@ def released_repos(
     unread = [
         names[slug]
         for slug in configured
-        if slug not in read or read[slug].read_at < since < stored.saved_at
+        if slug not in read or read[slug].read_at <= since < stored.saved_at
     ]
     return ReleasedRepos(
         repos=tuple(

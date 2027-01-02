@@ -1949,7 +1949,7 @@ def store_releases(path: Path, reading: pull_list.Reading, sink: Sink) -> None:
             before = None
         slugs = [repo.slug for repo in reading.settings.repos]
         stored = releases.refreshed(
-            before or releases.Store(), slugs, reading.snapshots, reading.read_at, reading.now
+            before or releases.Store(), slugs, reading.snapshots, reading.now
         )
         releases.save(path, stored)
     except (OSError, ValueError) as exc:

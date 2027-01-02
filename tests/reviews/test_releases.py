@@ -21,7 +21,7 @@ def found(*tags: tuple[str, int]) -> Snapshot:
 
 
 def read(before: Store, snapshot: Snapshot, now: int = NOW) -> Store:
-    return refreshed(before, ["o/n"], {"o/n": snapshot}, {"o/n": now - 5}, now)
+    return refreshed(before, ["o/n"], {"o/n": snapshot}, now)
 
 
 def seen(store: Store) -> dict[str, int]:
@@ -59,9 +59,17 @@ def test_each_save_is_later_than_the_last_even_if_the_clock_was_set_back() -> No
     assert read(Store(NOW), found(), NOW - 1000).saved_at == NOW + 1
 
 
+@pytest.mark.parametrize("now", [NOW, NOW - 1000], ids=["same second", "clock set back"])
+def test_a_read_is_dated_by_its_save(now: int) -> None:
+    first = read(Store(), found(("v1", OLD)))
+    unread = Snapshot("m", None, None, (), ())
+    assert read(first, unread, now).repos["o/n"].read_at == NOW
+    assert read(first, found(("v1", OLD)), now).repos["o/n"].read_at == NOW + 1
+
+
 def test_a_repository_no_longer_watched_is_dropped() -> None:
     before = read(Store(), found(("v1", OLD)))
-    assert refreshed(before, [], {}, {}, NOW).repos == {}
+    assert refreshed(before, [], {}, NOW).repos == {}
 
 
 def test_the_newest_release_is_the_last_published_of_any_part() -> None:
@@ -101,6 +109,7 @@ def test_the_record_reads_back_as_saved(tmp_path: Path) -> None:
     [
         pytest.param("{", id="not JSON"),
         pytest.param('{"version": 2, "saved_at": 1, "repos": {}}', id="other version"),
+        pytest.param('{"version": true, "saved_at": 1, "repos": {}}', id="version no number"),
         pytest.param('{"version": 1, "saved_at": -1, "repos": {}}', id="odd time"),
         pytest.param(
             '{"version": 1, "saved_at": 1, "repos": {"o/n": {"read_at": 1, "releases": [{}]}}}',
