@@ -392,12 +392,9 @@ def _launch(  # noqa: PLR0913
         claude_tmp: Path | None = None
         if create and harness == "claude":
             claude_tmp = Path(tempfile.mkdtemp(prefix=CLAUDE_TEMP_PREFIX, dir="/tmp")).resolve()
-            try:
-                (claude_tmp / "cc-socks").mkdir(mode=SESSION_DIR_MODE)
-            except BaseException:
-                remove_claude_tmp(claude_tmp)
-                raise
         try:
+            if claude_tmp is not None:
+                (claude_tmp / "cc-socks").mkdir(mode=SESSION_DIR_MODE)
             start = nono_sandbox.start(
                 file,
                 selected,
@@ -512,12 +509,8 @@ def exec_program(  # noqa: PLR0913
     secret_names: Sequence[str] = (),
     claude_tmp: Path | None = None,
 ) -> Never:
-    try:
-        register_wrapper(directory, attempt, role)
-        tmux_dir = Path(tempfile.mkdtemp(prefix="slimemold-tmux-", dir="/tmp")).resolve()
-    except BaseException:
-        remove_claude_tmp(claude_tmp)
-        raise
+    register_wrapper(directory, attempt, role)
+    tmux_dir = Path(tempfile.mkdtemp(prefix="slimemold-tmux-", dir="/tmp")).resolve()
     child = {key: value for key, value in env.items() if key not in {"TMUX", "TMUX_PANE"}}
     if claude_tmp is not None:
         child.pop("XDG_RUNTIME_DIR", None)
@@ -535,10 +528,8 @@ def exec_program(  # noqa: PLR0913
     except BaseException:
         with suppress(OSError):
             tmux_dir.rmdir()
-        remove_claude_tmp(claude_tmp)
         raise
     if relay.stdin is None:
-        remove_claude_tmp(claude_tmp)
         raise OSError("the sandbox diagnostics pipe is unavailable")
     with relay.stdin:
         os.dup2(relay.stdin.fileno(), 2)

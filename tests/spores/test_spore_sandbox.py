@@ -22,7 +22,7 @@ from fixtures.dispatch_cli_fixture import Fleet, dispatch, prepare_fleet, shim, 
 from fixtures.launch_fixture import Installation, build_runtime
 from fixtures.non_temp import non_temp_dir
 from slimemold.runtime.bindings import binding_store
-from slimemold.spores import spore_checkout, spore_diagnostics, spore_sandbox
+from slimemold.spores import nono_sandbox, spore_checkout, spore_diagnostics, spore_sandbox
 from slimemold.spores.dispatch import Request, begin_attempt, record_request, transaction
 
 
@@ -838,16 +838,31 @@ def test_diagnostics_relay_cleans_claude_tmp_only_when_identity_matches(
     assert not claude_tmp.exists()
 
 
-def test_exec_program_removes_claude_tmp_on_failure_and_strips_xdg_runtime_dir(
+def test_prefix_cleans_claude_tmp_on_open_command_error_and_exec_drops_xdg(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    claude_tmp = tmp_path / "slimemold-cc-fail"
-    claude_tmp.mkdir(mode=0o700)
-    with pytest.raises(FileNotFoundError):
-        spore_sandbox.exec_program(
-            tmp_path, "not-an-id", "claude", ("/bin/true",), {}, claude_tmp=claude_tmp
+    created = tmp_path / "slimemold-cc-prefix"
+    created.mkdir(mode=0o700)
+    monkeypatch.setattr(
+        spore_sandbox,
+        "_launch",
+        lambda *_a, **_kw: (object(), frozenset(), None, created),
+    )
+
+    def fail_open(_start: object) -> tuple[str, ...]:
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(nono_sandbox, "open_command", fail_open)
+    with pytest.raises(RuntimeError, match="boom"):
+        spore_sandbox.prefix(
+            object(),  # type: ignore[arg-type]
+            tmp_path,
+            (),
+            "a" * 32,
+            harness="claude",
+            caller=object(),  # type: ignore[arg-type]
         )
-    assert not claude_tmp.exists()
+    assert not created.exists()
 
     kept = tmp_path / "slimemold-cc-exec"
     kept.mkdir(mode=0o700)

@@ -255,86 +255,92 @@ def finish(harness: str, params: Sequence[str], env: Mapping[str, str]) -> Never
         harness=launch.harness,
         caller=sandbox_caller(launch, handoff.process, env),
     )
-    names = launch.profile.secrets
     try:
-        if handoff.origin is not None:
-            child = child_environment(launch, stage, handoff, env, "antigravity")
-            sandbox_exec = (
-                partial(
-                    spore_sandbox.exec_program,
-                    clock_directory(state),
-                    handoff.sandbox_attempt,
-                    "antigravity",
-                    secret_names=names,
-                )
-                if handoff.sandbox_attempt is not None
-                else None
-            )
-            exec_antigravity(
-                handoff.origin,
-                args,
-                env={**child, HOOK_PYTHON: str(launch.python)},
-                sandbox=confined.prefix,
-                sandbox_exec=sandbox_exec,
-            )
-        codex = confined.codex
-        plan = harness_plan(
-            launch,
-            args,
-            handoff.process,
-            codex=codex,
-            sandboxed=handoff.sandbox_attempt is not None,
-        )
-        if (
-            codex is None
-            and plan.role in ("codex", "codex-server", "codex-ui")
-            and launch.profile.trusted_clone_roots
-        ):
-            ensure_codex_trusted_clone_roots(
-                launch.profile.home, launch.profile.trusted_clone_roots
-            )
-        child = confined.visible(
-            {
-                **child_environment(launch, stage, handoff, env, plan.role),
-                **plan.identity_env,
-                **join_hints(plan),
-                **run_log(plan, clock_directory(state)),
-            }
-        )
-        if codex is not None:
-            if codex.key and plan.role == "codex-server" and not child.get(codex.key, "").strip():
-                raise ValueError(
-                    f"the Codex spore needs the configured provider secret {codex.key}"
-                )
-            sandbox_env = nono_sandbox.settings(launch.file).env
-            child.update(
-                nono_sandbox.codex_ca_default({**child, **sandbox_env}, platform=sys.platform)
-            )
-            child.update(CODEX_HOME=str(codex.home), CODEX_SQLITE_HOME=str(codex.home))
-        child.pop(CODEX_PERMANENT, None)
-        if (
-            plan.role == "codex-server"
-            and plan.identity_env
-            and plan.dispatch_handle is None
-            and handoff.sandbox_attempt is None
-            and plan.prompt_file.parent.parent.name != "spores"
-            and not plan.prompt_file.stem.startswith("spore-")
-        ):
-            child[CODEX_PERMANENT] = "1"
-        command = (*confined.prefix, *plan.argv)
-        if handoff.sandbox_attempt is not None:
-            spore_sandbox.exec_program(
-                clock_directory(state),
-                handoff.sandbox_attempt,
-                plan.role,
-                command,
-                child,
-                secret_names=names,
-                claude_tmp=confined.claude_tmp,
-            )
+        _exec_confined(launch, stage, handoff, args, state, confined, env)
     except BaseException:
         spore_sandbox.remove_claude_tmp(confined.claude_tmp)
         raise
+
+
+def _exec_confined(  # noqa: PLR0913, PLR0917
+    launch: Launch,
+    stage: InjectedStage,
+    handoff: Handoff,
+    args: Sequence[str],
+    state: Path,
+    confined: spore_sandbox.Confinement,
+    env: Mapping[str, str],
+) -> Never:
+    names = launch.profile.secrets
+    if handoff.origin is not None:
+        child = child_environment(launch, stage, handoff, env, "antigravity")
+        sandbox_exec = (
+            partial(
+                spore_sandbox.exec_program,
+                clock_directory(state),
+                handoff.sandbox_attempt,
+                "antigravity",
+                secret_names=names,
+            )
+            if handoff.sandbox_attempt is not None
+            else None
+        )
+        exec_antigravity(
+            handoff.origin,
+            args,
+            env={**child, HOOK_PYTHON: str(launch.python)},
+            sandbox=confined.prefix,
+            sandbox_exec=sandbox_exec,
+        )
+    codex = confined.codex
+    plan = harness_plan(
+        launch,
+        args,
+        handoff.process,
+        codex=codex,
+        sandboxed=handoff.sandbox_attempt is not None,
+    )
+    if (
+        codex is None
+        and plan.role in ("codex", "codex-server", "codex-ui")
+        and launch.profile.trusted_clone_roots
+    ):
+        ensure_codex_trusted_clone_roots(launch.profile.home, launch.profile.trusted_clone_roots)
+    child = confined.visible(
+        {
+            **child_environment(launch, stage, handoff, env, plan.role),
+            **plan.identity_env,
+            **join_hints(plan),
+            **run_log(plan, clock_directory(state)),
+        }
+    )
+    if codex is not None:
+        if codex.key and plan.role == "codex-server" and not child.get(codex.key, "").strip():
+            raise ValueError(f"the Codex spore needs the configured provider secret {codex.key}")
+        sandbox_env = nono_sandbox.settings(launch.file).env
+        child.update(nono_sandbox.codex_ca_default({**child, **sandbox_env}, platform=sys.platform))
+        child.update(CODEX_HOME=str(codex.home), CODEX_SQLITE_HOME=str(codex.home))
+    child.pop(CODEX_PERMANENT, None)
+    if (
+        plan.role == "codex-server"
+        and plan.identity_env
+        and plan.dispatch_handle is None
+        and handoff.sandbox_attempt is None
+        and plan.prompt_file.parent.parent.name != "spores"
+        and not plan.prompt_file.stem.startswith("spore-")
+    ):
+        child[CODEX_PERMANENT] = "1"
+    command = (*confined.prefix, *plan.argv)
+    if handoff.sandbox_attempt is not None:
+        spore_sandbox.exec_program(
+            clock_directory(state),
+            handoff.sandbox_attempt,
+            plan.role,
+            command,
+            child,
+            secret_names=names,
+            claude_tmp=confined.claude_tmp,
+        )
     os.execvpe(command[0], command, child)  # noqa: S606
 
 
