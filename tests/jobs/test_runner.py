@@ -1,6 +1,7 @@
 import os
 import sqlite3
 import subprocess
+import sys
 from collections.abc import Callable, Mapping, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
@@ -2743,6 +2744,7 @@ def _install_fake_ps(
         def wait(self) -> int:
             return 0
 
+    monkeypatch.setattr(sys, "platform", "linux")
     monkeypatch.setattr(subprocess, "Popen", FakePs)
     return calls
 

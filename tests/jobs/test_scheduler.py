@@ -3055,6 +3055,7 @@ def test_recover_orphaned_watchers_retries_ps_and_reports_incomplete_snapshot(
         def wait(self) -> int:
             return 0
 
+    monkeypatch.setattr(sys, "platform", "linux")
     monkeypatch.setattr(subprocess, "Popen", FakePs)
     table = scheduler._checked_proc_table(startup_process_table, lambda: OWN_PID)
     assert OWN_PID in table and ps_calls[0] == 2
