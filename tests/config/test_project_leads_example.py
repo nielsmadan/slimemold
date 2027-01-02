@@ -7,6 +7,7 @@ import pytest
 
 from slimemold.config.launcher_file import parse_launcher_file
 from slimemold.config.sync import load_settings, render_agent
+from slimemold.reviews import poll_releases
 from slimemold.reviews.poll import load_settings as load_poll
 from slimemold.runtime.layout import load_agents
 from slimemold.spores.spore_levels import load_levels
@@ -48,3 +49,6 @@ def test_slimemold_accepts_the_example(tmp_path: Path) -> None:
         "owner/compost": "compost-lead",
     }
     assert all(repo.review == "author" for repo in poll.repos)
+    releases = poll_releases.load_settings(EXAMPLE / "config/releases.toml")
+    assert releases is not None
+    assert set(releases.repos) == {repo.slug for repo in poll.repos}

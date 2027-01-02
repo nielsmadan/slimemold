@@ -1,0 +1,6 @@
+# Tells a repository's lead when a release is due. Slime Mold never releases anything itself.
+commits = 10
+days = 14
+min_days_between = 1
+remind_days = 7
+repos = ["owner/sprout", "owner/compost"]

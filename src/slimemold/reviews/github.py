@@ -947,6 +947,41 @@ def claim_state_evidence(slug: str, number: int, token: str) -> tuple[str, str, 
     return _ask_pull(slug, number, token, query, read)
 
 
+RELEASES_QUERY = f"""
+query($owner: String!, $name: String!) {{
+  repository(owner: $owner, name: $name) {{
+{RELEASES}  }}
+}}
+"""
+SINCE_QUERY = """
+query($owner: String!, $name: String!, $release: String!) {
+  repository(owner: $owner, name: $name) {
+    defaultBranchRef { target { oid } compare(headRef: $release) { behindBy } }
+  }
+}
+"""
+
+
+def fetch_releases(slug: str, token: str, send: Post = post) -> tuple[Release, ...]:
+    found = repository(asking(slug, token, send)(RELEASES_QUERY, {}), releases)
+    if found is None:
+        raise ValueError("unexpected answer from GitHub about the releases")
+    return found
+
+
+def commits_since(slug: str, commit: str, token: str, send: Post = post) -> tuple[str, int]:
+    """The default branch's head, and how many of its commits `commit` does not contain."""
+
+    def read(found: Mapping[str, object]) -> tuple[str, int]:
+        branch: Mapping[str, Mapping[str, object]] = found["defaultBranchRef"]  # type: ignore[assignment]
+        head, behind = branch["target"]["oid"], branch["compare"]["behindBy"]
+        if not commit_id(head) or type(behind) is not int or behind < 0:
+            raise Unexpected("invalid comparison")
+        return str(head), behind
+
+    return repository(asking(slug, token, send)(SINCE_QUERY, {"release": commit}), read)
+
+
 SEARCH_FIRST = 100
 SEARCH_QUERY = f"""
 query($q: String!) {{

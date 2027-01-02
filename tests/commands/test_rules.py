@@ -30,6 +30,7 @@ from slimemold.reviews import (
     poll_idle,
     poll_ready,
     poll_red_reminders,
+    poll_releases,
     poll_stalled,
     reviewed_merges,
     stale_pulls,
@@ -577,6 +578,7 @@ review = "author"
 """
 READY = b'list_command = ["/opt/example/list-ready"]\nowner_field = "who"\nabsent_minutes = 5\n'
 CLEANUP = b'mode = "dry_run"\nwork_roots = ["/srv/work"]\nclone_roots = ["/srv/clones"]\n'
+RELEASES = b'commits = 10\ndays = 14\nmin_days_between = 1\nremind_days = 7\nrepos = ["o/r"]\n'
 SET = {
     COPIES: b'agents = ["example"]\n',
     ALERT: FIRST,
@@ -590,6 +592,7 @@ SET = {
     "ready-tasks.toml": READY,
     LIST: list_bytes("example", "other"),
     "red-reminders.toml": b"remind_days = 3\n",
+    "releases.toml": RELEASES,
     "resources.toml": b'monitor = "other"\n',
     reviewed_merges.CONFIG: b'maintainer_label = "Pat"\n',
     "stale-pulls.toml": b"quiet_days = 3\n",
@@ -617,6 +620,7 @@ NEXT = {
     "ready-tasks.toml": READY.replace(b"5", b"10"),
     LIST: list_bytes("other", "example"),
     "red-reminders.toml": b"remind_days = 5\n",
+    "releases.toml": RELEASES.replace(b"commits = 10", b"commits = 20"),
     "resources.toml": b'monitor = "example"\n',
     reviewed_merges.CONFIG: b'maintainer_label = "Sam"\n',
     "stale-pulls.toml": b"quiet_days = 5\n",
@@ -663,6 +667,7 @@ INVALID = {
         b"remind_days = 0\n",
         "expected only remind_days, a whole number of at least 1",
     ),
+    "releases.toml": (RELEASES.replace(b"days = 14", b"days = 0"), poll_releases.EXPECTED),
     "resources.toml": (
         b"monitor = 3\n",
         ("must contain only monitor, a configured agent name, and an optional disk table"),
@@ -712,6 +717,7 @@ READERS = {
     LIST: recipient_list.installed,
     "resources.toml": resource_delivery.monitor_name,
     poll_red_reminders.CONFIG: poll_red_reminders.load_remind_days,
+    poll_releases.CONFIG: poll_releases.load_settings,
     reviewed_merges.CONFIG: reviewed_merges.load_label,
     stale_pulls.CONFIG: stale_pulls.load_quiet_days,
     standards_config.CONFIG: standards_config.load_settings,
@@ -1038,6 +1044,7 @@ def test_a_kept_file_is_checked_against_the_recipient_lists_again(
             "poll.toml": "kept (absent from commit)",
             "ready-tasks.toml": "unchanged",
             "red-reminders.toml": "unchanged",
+            "releases.toml": "unchanged",
             "resources.toml": "kept (absent from commit)",
             reviewed_merges.CONFIG: "unchanged",
             "stale-pulls.toml": "unchanged",

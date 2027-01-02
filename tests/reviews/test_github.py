@@ -1290,3 +1290,46 @@ def test_a_repository_is_not_changed_by_marking_its_refused_commits() -> None:
     before = copy.deepcopy(reply)
     github.repository(reply, github.first_page)
     assert reply == before
+
+
+def test_commits_since_a_release_are_those_the_branch_has_beyond_it() -> None:
+    asked: list[dict[str, Any]] = []
+
+    def send(body: bytes, token: str) -> bytes:
+        asked.append(json.loads(body)["variables"])
+        branch = {"target": {"oid": "b" * 40}, "compare": {"behindBy": 12}}
+        return json.dumps({"data": {"repository": {"defaultBranchRef": branch}}}).encode()
+
+    assert github.commits_since("o/n", "a" * 40, "t", send) == ("b" * 40, 12)
+    assert asked == [{"owner": "o", "name": "n", "release": "a" * 40}]
+
+
+@pytest.mark.parametrize(
+    "branch",
+    [
+        pytest.param(None, id="no default branch"),
+        pytest.param({"target": {"oid": "b" * 40}, "compare": None}, id="unknown release"),
+        pytest.param({"target": {"oid": "b" * 40}, "compare": {"behindBy": True}}, id="no count"),
+        pytest.param({"target": {"oid": "main"}, "compare": {"behindBy": 1}}, id="no commit"),
+    ],
+)
+def test_a_count_github_does_not_give_is_an_error(branch: object) -> None:
+    answer = json.dumps({"data": {"repository": {"defaultBranchRef": branch}}}).encode()
+    with pytest.raises(ValueError, match="unexpected answer"):
+        github.commits_since("o/n", "a" * 40, "t", lambda body, token: answer)
+
+
+def test_releases_can_be_read_by_themselves() -> None:
+    nodes = [
+        {
+            "tagName": "v1",
+            "publishedAt": "2026-01-01T00:00:00Z",
+            "isDraft": False,
+            "isPrerelease": False,
+            "tagCommit": {"oid": "a" * 40},
+        }
+    ]
+    answer = json.dumps({"data": {"repository": {"releases": {"nodes": nodes}}}}).encode()
+    assert github.fetch_releases("o/n", "t", lambda body, token: answer) == (
+        Release("v1", "a" * 40, "2026-01-01T00:00:00Z"),
+    )
