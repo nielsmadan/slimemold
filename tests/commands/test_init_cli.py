@@ -123,8 +123,6 @@ def test_init_syncs_launches_skips_second_launch_and_undoes(
         "minimal",
         "--dir",
         str(fleet_dir),
-        "--config-dir",
-        str(config_dir),
     ]
 
     # First run without --prepared stops before launch with manual guidance and --prepared resume cmd.
@@ -163,16 +161,22 @@ def test_init_syncs_launches_skips_second_launch_and_undoes(
     assert "gardener is already running; skipping launch." in capsys.readouterr().out
 
     # Undo while gardener is live -> refused.
-    assert (
-        cli.main(["init", "--undo", "--dir", str(fleet_dir), "--config-dir", str(config_dir)]) == 1
-    )
-    assert "active agent session(s) still running (gardener)" in capsys.readouterr().err
+    assert cli.main(["init", "--undo", "--dir", str(fleet_dir)]) == 1
+    assert "active session(s) still running (gardener)" in capsys.readouterr().err
 
-    # Undo once gardener is no longer live -> succeeds and does not suggest sudo rm.
-    _install_all_stubs(bin_dir, log_file, bellhop_agents_json='{"agents": []}')
-    assert (
-        cli.main(["init", "--undo", "--dir", str(fleet_dir), "--config-dir", str(config_dir)]) == 0
+    # Undo while another agent is live -> names that agent, not gardener.
+    other_live = json.dumps(
+        {"agents": [{"agent": "my-own-agent", "binding": {"state": "live", "session_id": "s2"}}]}
     )
+    _install_all_stubs(bin_dir, log_file, bellhop_agents_json=other_live)
+    assert cli.main(["init", "--undo", "--dir", str(fleet_dir)]) == 1
+    other_err = capsys.readouterr().err
+    assert "my-own-agent" in other_err
+    assert "Stop gardener" not in other_err
+
+    # Undo once no sessions are live -> succeeds and does not suggest sudo rm.
+    _install_all_stubs(bin_dir, log_file, bellhop_agents_json='{"agents": []}')
+    assert cli.main(["init", "--undo", "--dir", str(fleet_dir)]) == 0
     undo_out = capsys.readouterr().out
     assert "sudo rm -r /etc/slimemold" not in undo_out
     assert not (config_dir / "config.toml").exists()

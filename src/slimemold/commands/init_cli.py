@@ -49,12 +49,6 @@ def add_init(
         help="directory for the fleet files (default: ~/first-fleet)",
     )
     parser.add_argument(
-        "--config-dir",
-        type=Path,
-        default=None,
-        help=f"slimemold config directory (default: {config_home / 'slimemold'})",
-    )
-    parser.add_argument(
         "--prepared",
         action="store_true",
         help="confirm that the manual Claude settings, Hooklinesinker hooks, and first-start steps are done",
@@ -119,12 +113,17 @@ def _retry_command(args: argparse.Namespace, *, prepared: bool = False) -> str:
     parts = ["slimemold", "init", "--preset", "minimal"]
     if args.fleet_dir is not None:
         parts.extend(["--dir", shlex.quote(str(args.fleet_dir.absolute()))])
-    if args.config_dir is not None:
-        parts.extend(["--config-dir", shlex.quote(str(args.config_dir.absolute()))])
     if prepared or args.prepared:
         parts.append("--prepared")
     if args.no_launch and not prepared:
         parts.append("--no-launch")
+    return " ".join(parts)
+
+
+def _undo_command(args: argparse.Namespace) -> str:
+    parts = ["slimemold", "init", "--undo"]
+    if args.fleet_dir is not None:
+        parts.extend(["--dir", shlex.quote(str(args.fleet_dir.absolute()))])
     return " ".join(parts)
 
 
@@ -174,7 +173,11 @@ def _active_agents(env: Mapping[str, str] | None = None) -> list[str]:
     return active
 
 
-def _run_undo(paths: init_fleet.InitPaths, env: Mapping[str, str] | None = None) -> int:
+def _run_undo(
+    paths: init_fleet.InitPaths,
+    undo_cmd: str,
+    env: Mapping[str, str] | None = None,
+) -> int:
     try:
         active = _active_agents(env=env)
     except SessionCheckError as exc:
@@ -182,10 +185,14 @@ def _run_undo(paths: init_fleet.InitPaths, env: Mapping[str, str] | None = None)
         return 1
     if active:
         names = ", ".join(active)
+        hint = (
+            "\n  bellhop send gardener 'Run `slimemold exit` as a command of its own, then end your turn.' --from me"
+            if "gardener" in active
+            else ""
+        )
         print(
-            f"slimemold init --undo: active agent session(s) still running ({names}).\n"
-            "Stop gardener first, then re-run `slimemold init --undo`:\n"
-            "  bellhop send gardener 'Run `slimemold exit` as a command of its own, then end your turn.' --from me",
+            f"slimemold init --undo: active session(s) still running ({names}).\n"
+            f"Stop the active session(s) first, then re-run `{undo_cmd}`.{hint}",
             file=sys.stderr,
         )
         return 1
@@ -203,7 +210,8 @@ def _run_undo(paths: init_fleet.InitPaths, env: Mapping[str, str] | None = None)
             print(f"  {shlex.quote(str(item))}")
     print(
         "\nLeft untouched by design: administrator policy (/etc/slimemold), shared Hooklinesinker "
-        "registration, Claude login/settings, and tool state directories."
+        "registration, Claude login/settings, provider-out.* state, any residual empty Bellhop "
+        "config file, and tool state directories."
     )
     return 0
 
@@ -409,17 +417,14 @@ def _finish_minimal(args: argparse.Namespace, paths: init_fleet.InitPaths) -> in
     print("\nNext steps:")
     print("  slimemold sessions")
     print(f'  bellhop send gardener "{MARCH_PLANTS_PROMPT}" --from me')
-    print("  slimemold init --undo")
+    print(f"  {_undo_command(args)}")
     return 0
 
 
 def run_init(args: argparse.Namespace) -> int:
-    paths = init_fleet.default_paths(
-        fleet_dir=args.fleet_dir,
-        config_dir=args.config_dir,
-    )
+    paths = init_fleet.default_paths(fleet_dir=args.fleet_dir)
     if args.undo:
-        return _run_undo(paths)
+        return _run_undo(paths, _undo_command(args))
     preset = _resolve_preset(args.preset)
     if preset is None:
         return 1

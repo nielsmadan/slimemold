@@ -220,6 +220,42 @@ def test_plan_sync_step_rejects_nested_extra_agent(
     with pytest.raises(ValueError, match="unexpected agent definitions"):
         init_fleet.plan_sync_step(paths)
 
+    # Undo must also refuse before deleting anything when extra definitions exist.
+    with pytest.raises(ValueError, match="extra agent definition"):
+        init_fleet.undo_minimal(paths)
+    assert paths.launcher_file.is_file()
+
+
+def test_undo_after_interrupted_sync_cleans_exact_outputs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setattr(sync, "installed_program", lambda _path, **_kw: True)
+    bin_dir = tmp_path / "stubs"
+    bin_dir.mkdir()
+    stub = bin_dir / "slimemold"
+    stub.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    stub.chmod(0o755)
+    monkeypatch.setenv("PATH", str(bin_dir))
+
+    env = {"HOME": str(tmp_path)}
+    paths = _make_paths(tmp_path)
+    init_fleet.prepare_minimal(paths, env=env)
+    assert init_fleet.plan_sync_step(paths) == "run"
+
+    # Simulate interruption right after sync wrote files, before record_sync_outputs.
+    settings, agents = init_fleet._verify_config_and_agents(paths)
+    rendering = sync.render(
+        settings, agents, lambda a: a.engines[0], {}, 0.0, config_path=paths.config_file
+    )
+    rendering.write()
+
+    result = init_fleet.undo_minimal(paths)
+    assert result.bellhop_cleaned is True
+    assert not paths.prompt_file.exists()
+    assert not paths.schedule_file.exists()
+    assert not paths.manifest_path.exists()
+
 
 def test_undo_minimal_rejects_tampered_manifest_paths(tmp_path: Path) -> None:
     paths = _make_paths(tmp_path)

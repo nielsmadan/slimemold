@@ -88,7 +88,6 @@ class UndoResult:
 
 def default_paths(
     fleet_dir: Path | None = None,
-    config_dir: Path | None = None,
     env: Mapping[str, str] | None = None,
 ) -> InitPaths:
     source = os.environ if env is None else env
@@ -101,11 +100,7 @@ def default_paths(
         if fleet_dir is not None
         else (home / "first-fleet").absolute()
     )
-    resolved_config = (
-        service_policy.expand_account_home(str(config_dir), home=home).absolute()
-        if config_dir is not None
-        else (xdg_config / "slimemold").absolute()
-    )
+    resolved_config = (xdg_config / "slimemold").absolute()
     resolved_bellhop = (xdg_config / "bellhop" / "config.toml").absolute()
     return InitPaths(
         fleet_dir=resolved_fleet,
@@ -198,15 +193,16 @@ def _planned_files(
     return planned
 
 
-def _allowed_template_targets(paths: InitPaths) -> frozenset[Path]:
-    template = template_root()
-    targets: set[Path] = {paths.config_file, paths.launcher_file}
-    for sub in ("definitions", "work"):
-        src_root = template / sub
-        for src in src_root.rglob("*"):
-            if src.is_file():
-                targets.add(paths.fleet_dir / src.relative_to(template))
-    return frozenset(targets)
+def _is_allowed_owned_file(candidate: Path, paths: InitPaths) -> bool:
+    if not candidate.is_absolute() or ".." in candidate.parts:
+        return False
+    if candidate in {paths.config_file, paths.launcher_file}:
+        return True
+    work_root = paths.fleet_dir / "work"
+    defs_root = paths.fleet_dir / "definitions"
+    return (candidate.is_relative_to(work_root) and candidate != work_root) or (
+        candidate.is_relative_to(defs_root) and candidate != defs_root
+    )
 
 
 def _allowed_sync_targets(paths: InitPaths) -> frozenset[Path]:
@@ -244,18 +240,22 @@ def _is_under_allowed_root(path: Path, roots: Sequence[Path]) -> bool:
     return any(path.is_relative_to(root) for root in roots)
 
 
-def _validate_manifest_targets(
-    raw: dict[str, object], paths: InitPaths, allowed_files: frozenset[Path]
-) -> None:
+def _validate_manifest_targets(raw: dict[str, object], paths: InitPaths) -> None:
+    files_map = raw.get("files", {})
+    if not isinstance(files_map, dict):
+        raise TypeError("invalid files in init manifest")
+    for key in files_map:
+        candidate = Path(str(key))
+        if not _is_allowed_owned_file(candidate, paths):
+            raise ValueError(f"disallowed path in init manifest files: {candidate}")
     allowed_sync = _allowed_sync_targets(paths)
-    for field, allowed_set in (("files", allowed_files), ("sync_outputs", allowed_sync)):
-        mapping = raw.get(field, {})
-        if not isinstance(mapping, dict):
-            raise TypeError(f"invalid {field} in init manifest")
-        for key in mapping:
-            candidate = Path(str(key))
-            if not candidate.is_absolute() or candidate not in allowed_set:
-                raise ValueError(f"disallowed path in init manifest {field}: {candidate}")
+    sync_map = raw.get("sync_outputs", {})
+    if not isinstance(sync_map, dict):
+        raise TypeError("invalid sync_outputs in init manifest")
+    for key in sync_map:
+        candidate = Path(str(key))
+        if not candidate.is_absolute() or candidate not in allowed_sync:
+            raise ValueError(f"disallowed path in init manifest sync_outputs: {candidate}")
     allowed_roots = (paths.fleet_dir, paths.config_dir)
     created = raw.get("created_dirs", [])
     if not isinstance(created, list):
@@ -282,7 +282,7 @@ def _validate_manifest(raw: object, paths: InitPaths) -> dict[str, object]:
             f"init manifest roots do not match {paths.fleet_dir}, {paths.config_dir}, "
             f"and {paths.bellhop_config}"
         )
-    _validate_manifest_targets(raw, paths, _allowed_template_targets(paths))
+    _validate_manifest_targets(raw, paths)
     return raw
 
 
@@ -447,6 +447,12 @@ def plan_sync_step(paths: InitPaths) -> Literal["run", "skip"]:
             (settings.bellhop_config,),
             f"refusing to overwrite existing slimemold managed block in {settings.bellhop_config}",
         )
+    manifest["pending_sync_hashes"] = {
+        str(paths.prompt_file): prompt_sha,
+        str(paths.schedule_file): schedule_sha,
+        "bellhop_block": block_sha,
+    }
+    _write_manifest(paths.manifest_path, manifest)
     return "run"
 
 
@@ -462,6 +468,7 @@ def record_sync_outputs(paths: InitPaths) -> None:
     block = _extract_bellhop_managed_block(settings.bellhop_config)
     manifest["sync_outputs"] = sync_outputs
     manifest["bellhop_block_sha256"] = _sha256_bytes(block.encode("utf-8")) if block else None
+    manifest.pop("pending_sync_hashes", None)
     _write_manifest(paths.manifest_path, manifest)
 
 
@@ -552,6 +559,7 @@ def prepare_minimal(
         if not target.exists():
             _record_missing_parents(target, created_dirs, home, allowed_roots)
             _write_exclusive(target, content)
+            new_tracked[key] = _sha256_bytes(content)
             written.append(target)
         else:
             current_digest = _sha256_file(target)
@@ -560,6 +568,7 @@ def prepare_minimal(
             else:
                 preserved_edits.append(target)
 
+    manifest_body["files"] = new_tracked
     manifest_body["created_dirs"] = created_dirs
     _write_manifest(paths.manifest_path, manifest_body)
     return PrepareResult(
@@ -595,8 +604,71 @@ def strip_owned_bellhop_block(path: Path, expected_sha256: str | None) -> bool:
     new_text = text.replace(block, "", 1)
     if new_text == text:
         return False
-    path.write_text(new_text, encoding="utf-8")
+    mode = path.stat().st_mode & 0o777
+    fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=".bellhop-undo-", suffix=".tmp")
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(new_text)
+        os.chmod(tmp_path, mode)
+        tmp_path.replace(path)
+    except OSError:
+        tmp_path.unlink(missing_ok=True)
+        raise
     return True
+
+
+def _check_undo_preflight(
+    paths: InitPaths,
+    manifest: dict[str, object],
+    bellhop_path: Path,
+) -> tuple[dict[str, str], str | None]:
+    defs_dir = paths.fleet_dir / "definitions"
+    if defs_dir.is_dir() and not defs_dir.is_symlink():
+        agents = layout.load_agents(defs_dir)
+        extras = [agent.name for agent in agents if agent.name != "gardener"]
+        if extras:
+            raise ValueError(
+                f"refusing undo: extra agent definition(s) found ({', '.join(extras)}); "
+                "remove them or clean up manually"
+            )
+
+    sync_raw = manifest.get("sync_outputs", {})
+    sync_outputs: dict[str, str] = (
+        {str(k): str(v) for k, v in sync_raw.items()} if isinstance(sync_raw, dict) else {}
+    )
+    bellhop_block_sha = manifest.get("bellhop_block_sha256")
+    expected_block_sha = bellhop_block_sha if isinstance(bellhop_block_sha, str) else None
+
+    pending_raw = manifest.get("pending_sync_hashes")
+    if isinstance(pending_raw, dict) and not sync_outputs and expected_block_sha is None:
+        for candidate in (paths.prompt_file, paths.schedule_file):
+            expected = pending_raw.get(str(candidate))
+            if isinstance(expected, str) and candidate.exists():
+                if not candidate.is_file() or _sha256_file(candidate) != expected:
+                    raise ValueError(
+                        f"refusing undo: interrupted sync output {candidate} does not match expected hash"
+                    )
+                sync_outputs[str(candidate)] = expected
+        pending_block = pending_raw.get("bellhop_block")
+        if isinstance(pending_block, str):
+            existing_block = _extract_bellhop_managed_block(bellhop_path)
+            if existing_block is not None:
+                if _sha256_bytes(existing_block.encode("utf-8")) != pending_block:
+                    raise ValueError(
+                        f"refusing undo: managed block in {bellhop_path} does not match expected hash"
+                    )
+                expected_block_sha = pending_block
+
+    if expected_block_sha is not None and bellhop_path.is_file():
+        existing_block = _extract_bellhop_managed_block(bellhop_path)
+        if existing_block is not None and (
+            _sha256_bytes(existing_block.encode("utf-8")) != expected_block_sha
+        ):
+            raise ValueError(
+                f"refusing undo: managed block in {bellhop_path} was modified after init"
+            )
+    return sync_outputs, expected_block_sha
 
 
 def undo_minimal(paths: InitPaths) -> UndoResult:
@@ -611,18 +683,14 @@ def undo_minimal(paths: InitPaths) -> UndoResult:
     tracked: dict[str, str] = (
         {str(k): str(v) for k, v in tracked_raw.items()} if isinstance(tracked_raw, dict) else {}
     )
-    sync_raw = manifest.get("sync_outputs", {})
-    sync_outputs: dict[str, str] = (
-        {str(k): str(v) for k, v in sync_raw.items()} if isinstance(sync_raw, dict) else {}
-    )
     created_raw = manifest.get("created_dirs", [])
     created_dirs: list[Path] = (
         [Path(str(item)) for item in created_raw if isinstance(item, str)]
         if isinstance(created_raw, list)
         else []
     )
-    bellhop_block_sha = manifest.get("bellhop_block_sha256")
     bellhop_path = Path(str(manifest.get("bellhop_config", paths.bellhop_config)))
+    sync_outputs, expected_block_sha = _check_undo_preflight(paths, manifest, bellhop_path)
 
     removed: list[Path] = []
     preserved: list[Path] = []
@@ -638,10 +706,7 @@ def undo_minimal(paths: InitPaths) -> UndoResult:
         else:
             preserved.append(target)
 
-    bellhop_cleaned = strip_owned_bellhop_block(
-        bellhop_path,
-        bellhop_block_sha if isinstance(bellhop_block_sha, str) else None,
-    )
+    bellhop_cleaned = strip_owned_bellhop_block(bellhop_path, expected_block_sha)
 
     if paths.manifest_path.exists():
         paths.manifest_path.unlink()
