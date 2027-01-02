@@ -818,7 +818,10 @@ def _verified_cleanup_record(
         raise ValueError("unknown dispatch attempt")
     receipt = checked_id(attempt_row[0], "receipt")
     dispatch_records.verify_attempt(directory, attempt, receipt)
-    if checkout.state != "preparing":
+    if (
+        checkout.state != "preparing"
+        or dispatch_records.read_checkout(directory, attempt) is not None
+    ):
         dispatch_records.verify_checkout(
             directory,
             attempt,

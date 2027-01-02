@@ -148,7 +148,7 @@ def _last_tried_join(db: sqlite3.Connection) -> tuple[str, str]:
 
 def _standard_candidates(
     db: sqlite3.Connection, filters: str, tried_col: str, tried_join: str
-) -> list[PendingCleanup]:
+) -> tuple[list[PendingCleanup], list[tuple[str, str]]]:
     required = (
         spore_checkout.TABLE,
         "attempt_shutdowns",
@@ -159,7 +159,7 @@ def _standard_candidates(
         "requests",
     )
     if not all(table_exists(db, table) for table in required):
-        return []
+        return [], []
     exited_expr = (
         "EXISTS (SELECT 1 FROM attempt_exits e WHERE e.finish_receipt = f.receipt)"
         if table_exists(db, "attempt_exits")
@@ -184,6 +184,7 @@ def _standard_candidates(
     )
     directory = dispatch_records.directory_for_connection(db)
     found: list[PendingCleanup] = []
+    rejected: list[tuple[str, str]] = []
     for (
         attempt_id,
         req_receipt,
@@ -205,6 +206,9 @@ def _standard_candidates(
         try:
             checked_attempt = checked_id(attempt_id, "attempt ID")
             checked_receipt = checked_id(receipt, "finish receipt")
+        except ValueError:
+            continue
+        try:
             if directory is not None:
                 dispatch_records.verify_attempt(directory, checked_attempt, req_receipt)
                 dispatch_records.verify_request(
@@ -216,17 +220,18 @@ def _standard_candidates(
                     profile=profile,
                     brief=brief,
                 )
-        except ValueError:
+        except ValueError as exc:
+            rejected.append((checked_attempt, str(exc)))
             continue
         found.append(
             PendingCleanup(checked_attempt, checked_receipt, False, bool(exited), int(last_tried))
         )
-    return found
+    return found, rejected
 
 
 def _origin_candidates(
     db: sqlite3.Connection, filters: str, tried_col: str, tried_join: str
-) -> list[PendingCleanup]:
+) -> tuple[list[PendingCleanup], list[tuple[str, str]]]:
     required = (
         spore_checkout.TABLE,
         "attempt_origin_shutdowns",
@@ -236,7 +241,7 @@ def _origin_candidates(
         "requests",
     )
     if not all(table_exists(db, table) for table in required):
-        return []
+        return [], []
     sql = (
         f"SELECT c.attempt_id, a.receipt, s.receipt, e.report, s.exited_at, "  # noqa: S608
         f"r.project, r.task, r.lead, r.profile, r.brief, {tried_col} "
@@ -256,6 +261,7 @@ def _origin_candidates(
     )
     directory = dispatch_records.directory_for_connection(db)
     found: list[PendingCleanup] = []
+    rejected: list[tuple[str, str]] = []
     for (
         attempt_id,
         req_receipt,
@@ -275,6 +281,9 @@ def _origin_candidates(
         try:
             checked_attempt = checked_id(attempt_id, "attempt ID")
             checked_receipt = checked_id(receipt, "finish receipt")
+        except ValueError:
+            continue
+        try:
             if directory is not None:
                 dispatch_records.verify_attempt(directory, checked_attempt, req_receipt)
                 dispatch_records.verify_request(
@@ -286,6 +295,10 @@ def _origin_candidates(
                     profile=profile,
                     brief=brief,
                 )
+        except ValueError as exc:
+            rejected.append((checked_attempt, str(exc)))
+            continue
+        try:
             task = attempt_finish.Task(checked_attempt, project, task_name, lead)
             accepted = attempt_origin_acceptance.prior_acceptance(db, task)
         except ValueError:
@@ -297,21 +310,30 @@ def _origin_candidates(
                 checked_attempt, checked_receipt, True, exited_at is not None, int(last_tried)
             )
         )
-    return found
+    return found, rejected
+
+
+def _collect_candidates(
+    db: sqlite3.Connection,
+) -> tuple[list[PendingCleanup], list[tuple[str, str]]]:
+    if not table_exists(db, spore_checkout.TABLE):
+        return [], []
+    filters = _exclusion_filters(db)
+    tried_col, tried_join = _last_tried_join(db)
+    std_found, std_rejected = _standard_candidates(db, filters, tried_col, tried_join)
+    org_found, org_rejected = _origin_candidates(db, filters, tried_col, tried_join)
+    by_attempt: dict[str, PendingCleanup] = {}
+    for item in (*std_found, *org_found):
+        by_attempt.setdefault(item.attempt_id, item)
+    rejected_by_attempt: dict[str, str] = {}
+    for attempt_id, detail in (*std_rejected, *org_rejected):
+        rejected_by_attempt.setdefault(attempt_id, detail)
+    candidates = sorted(by_attempt.values(), key=lambda item: (item.last_tried_at, item.attempt_id))
+    return candidates, sorted(rejected_by_attempt.items())
 
 
 def _pending_candidates(db: sqlite3.Connection) -> list[PendingCleanup]:
-    if not table_exists(db, spore_checkout.TABLE):
-        return []
-    filters = _exclusion_filters(db)
-    tried_col, tried_join = _last_tried_join(db)
-    by_attempt: dict[str, PendingCleanup] = {}
-    for item in (
-        *_standard_candidates(db, filters, tried_col, tried_join),
-        *_origin_candidates(db, filters, tried_col, tried_join),
-    ):
-        by_attempt.setdefault(item.attempt_id, item)
-    return sorted(by_attempt.values(), key=lambda item: (item.last_tried_at, item.attempt_id))
+    return _collect_candidates(db)[0]
 
 
 def _is_contention(exc: BaseException) -> bool:
@@ -582,7 +604,7 @@ def cleanup_closed_checkouts(  # noqa: PLR0913
             with transaction(
                 directory, initialize=False, read_only=True, timeout=limit.left(5.0)
             ) as db:
-                candidates = _pending_candidates(db)
+                candidates, rejected = _collect_candidates(db)
             ctx = _CleanupContext(
                 directory,
                 env,
@@ -592,7 +614,14 @@ def cleanup_closed_checkouts(  # noqa: PLR0913
                 cleanup or spore_checkout.cleanup,
                 error_log,
             )
-            return _run_sweep(ctx, candidates, timeout)
+            events: list[dict[str, object]] = []
+            for attempt_id, detail in rejected:
+                if limit.expired():
+                    break
+                if (event := _report_refusal(ctx, attempt_id, None, detail)) is not None:
+                    events.append(event)
+            events.extend(_run_sweep(ctx, candidates, timeout))
+            return events
     except (FileNotFoundError, BudgetExpired):
         return []
     except CLEANUP_ERRORS as exc:

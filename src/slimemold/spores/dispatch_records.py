@@ -1,11 +1,14 @@
+import fcntl
 import json
 import os
 import sqlite3
 import stat
-from collections.abc import Mapping
-from contextlib import closing, suppress
+import time
+from collections.abc import Iterator, Mapping
+from contextlib import closing, contextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
+from uuid import uuid4
 
 from slimemold.spores.attempt_origin import require_private_directory
 from slimemold.spores.dispatch import NAME, begin_read, checked_id, table_exists
@@ -14,6 +17,9 @@ REQUESTS_DIR = "requests"
 ATTEMPTS_DIR = "attempts"
 CHECKOUTS_DIR = "checkouts"
 BACKFILL_MARKER = ".backfilled"
+LOCK_FILE = ".lock"
+LOCK_TIMEOUT = 10.0
+LOCK_POLL_SECONDS = 0.01
 MAX_RECORD_BYTES = 64 * 1024
 IDENTITY_PAIR_LEN = 2
 DIR_MODE = 0o700
@@ -106,7 +112,61 @@ def _open_dir(directory: Path, folder: str, *, create: bool) -> int | None:
         os.close(parent)
 
 
-def _read_json(directory: Path, folder: str, name: str) -> dict[str, object] | None:
+@contextmanager
+def _record_lock(
+    directory: Path,
+    *,
+    exclusive: bool,
+    create: bool,
+    timeout: float = LOCK_TIMEOUT,
+) -> Iterator[None]:
+    fd = _open_dir(directory, REQUESTS_DIR, create=create)
+    if fd is None:
+        yield
+        return
+    flags = (os.O_CREAT | os.O_RDWR) if exclusive else os.O_RDONLY
+    try:
+        try:
+            lock_fd = os.open(
+                LOCK_FILE, flags | os.O_NOFOLLOW | os.O_NONBLOCK, FILE_MODE, dir_fd=fd
+            )
+        except FileNotFoundError:
+            if not exclusive:
+                yield
+                return
+            raise
+    finally:
+        os.close(fd)
+    try:
+        info = os.fstat(lock_fd)
+        if (
+            not stat.S_ISREG(info.st_mode)
+            or info.st_uid != os.getuid()
+            or info.st_nlink != 1
+            or info.st_mode & 0o077
+        ):
+            raise ValueError("dispatch record lock is not a private regular file")
+        mode = (fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH) | fcntl.LOCK_NB
+        deadline = time.monotonic() + timeout
+        while True:
+            try:
+                fcntl.flock(lock_fd, mode)
+                break
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    raise TimeoutError("timed out waiting for dispatch record lock") from None
+                time.sleep(LOCK_POLL_SECONDS)
+        yield
+    finally:
+        os.close(lock_fd)
+
+
+def _read_json(
+    directory: Path, folder: str, name: str, *, _locked: bool = False
+) -> dict[str, object] | None:
+    if not _locked:
+        with _record_lock(directory, exclusive=False, create=False):
+            return _read_json(directory, folder, name, _locked=True)
     fd = _open_dir(directory, folder, create=False)
     if fd is None:
         return None
@@ -129,49 +189,67 @@ def _read_json(directory: Path, folder: str, name: str) -> dict[str, object] | N
         os.close(fd)
     if len(raw) > MAX_RECORD_BYTES:
         raise ValueError(f"dispatch record {folder}/{name} exceeds size limit")
-    parsed = json.loads(raw.decode("utf-8"))
+    try:
+        parsed = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ValueError(f"dispatch record {folder}/{name} is invalid") from exc
     if not isinstance(parsed, dict):
         raise ValueError(f"dispatch record {folder}/{name} is invalid")  # noqa: TRY004
     return parsed
 
 
 def _write_exclusive(
-    directory: Path, folder: str, name: str, payload: dict[str, object] | None
+    directory: Path,
+    folder: str,
+    name: str,
+    payload: dict[str, object] | None,
+    *,
+    _locked: bool = False,
 ) -> None:
+    if not _locked:
+        with _record_lock(directory, exclusive=True, create=True):
+            _write_exclusive(directory, folder, name, payload, _locked=True)
+            return
     encoded = (
         b"" if payload is None else (json.dumps(payload, sort_keys=True) + "\n").encode("utf-8")
     )
     fd = _open_dir(directory, folder, create=True)
     if fd is None:
         raise ValueError(f"could not open dispatch record folder {folder}")
+    temp_name = f".{name}.{uuid4().hex}.tmp"
     try:
+        file_fd = os.open(
+            temp_name,
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+            FILE_MODE,
+            dir_fd=fd,
+        )
         try:
-            file_fd = os.open(
-                name,
-                os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
-                FILE_MODE,
-                dir_fd=fd,
-            )
-        except FileExistsError:
-            if payload is None:
+            with os.fdopen(file_fd, "wb") as stream:
+                stream.write(encoded)
+                stream.flush()
+                os.fsync(stream.fileno())
+            try:
+                os.link(temp_name, name, src_dir_fd=fd, dst_dir_fd=fd, follow_symlinks=False)
+            except FileExistsError:
+                if payload is None:
+                    return
+                existing = _read_json(directory, folder, name, _locked=True)
+                if existing != payload:
+                    diffs = sorted(
+                        key
+                        for key in set(existing or {}) | set(payload)
+                        if (existing or {}).get(key) != payload.get(key)
+                    )
+                    label = "differs" if len(diffs) == 1 else "differ"
+                    raise ValueError(
+                        f"immutable dispatch record {folder}/{name} already exists: "
+                        f"{', '.join(diffs)} {label}"
+                    ) from None
                 return
-            existing = _read_json(directory, folder, name)
-            if existing != payload:
-                diffs = sorted(
-                    key
-                    for key in set(existing or {}) | set(payload)
-                    if (existing or {}).get(key) != payload.get(key)
-                )
-                label = "differs" if len(diffs) == 1 else "differ"
-                raise ValueError(
-                    f"immutable dispatch record {folder}/{name} already exists: "
-                    f"{', '.join(diffs)} {label}"
-                ) from None
-            return
-        with os.fdopen(file_fd, "wb") as stream:
-            stream.write(encoded)
-            stream.flush()
-            os.fsync(stream.fileno())
+        finally:
+            with suppress(FileNotFoundError):
+                os.unlink(temp_name, dir_fd=fd)
         os.fsync(fd)
     finally:
         os.close(fd)
@@ -192,26 +270,32 @@ def _missing_message(kind: str, identifier: str) -> str:
     return f"dispatch {kind} {identifier} has no immutable record; drop it and dispatch again"
 
 
-def write_request(directory: Path, record: RequestRecord) -> None:
+def write_request(directory: Path, record: RequestRecord, *, _locked: bool = False) -> None:
     checked_id(record.receipt, "receipt")
-    _write_exclusive(directory, REQUESTS_DIR, f"{record.receipt}.json", record.to_payload())
+    _write_exclusive(
+        directory, REQUESTS_DIR, f"{record.receipt}.json", record.to_payload(), _locked=_locked
+    )
 
 
-def write_attempt(directory: Path, attempt: str, receipt: str) -> None:
+def write_attempt(directory: Path, attempt: str, receipt: str, *, _locked: bool = False) -> None:
     checked_id(attempt, "attempt ID")
     checked_id(receipt, "receipt")
     record = AttemptRecord(attempt, receipt)
-    _write_exclusive(directory, ATTEMPTS_DIR, f"{attempt}.json", record.to_payload())
+    _write_exclusive(
+        directory, ATTEMPTS_DIR, f"{attempt}.json", record.to_payload(), _locked=_locked
+    )
 
 
-def write_checkout(directory: Path, record: CheckoutRecord) -> None:
+def write_checkout(directory: Path, record: CheckoutRecord, *, _locked: bool = False) -> None:
     checked_id(record.attempt, "attempt ID")
     checked_id(record.receipt, "receipt")
-    _write_exclusive(directory, CHECKOUTS_DIR, f"{record.attempt}.json", record.to_payload())
+    _write_exclusive(
+        directory, CHECKOUTS_DIR, f"{record.attempt}.json", record.to_payload(), _locked=_locked
+    )
 
 
-def mark_backfilled(directory: Path) -> None:
-    _write_exclusive(directory, REQUESTS_DIR, BACKFILL_MARKER, None)
+def mark_backfilled(directory: Path, *, _locked: bool = False) -> None:
+    _write_exclusive(directory, REQUESTS_DIR, BACKFILL_MARKER, None, _locked=_locked)
 
 
 def _marker_exists(directory: Path) -> bool:
@@ -242,57 +326,80 @@ def _collect_backfill(
     checkouts: list[CheckoutRecord] = []
     if table_exists(db, "requests"):
         job_receipts = (
-            {row[0] for row in db.execute("SELECT receipt FROM job_run_attempts").fetchall()}
+            {
+                row[0]
+                for row in db.execute("SELECT receipt FROM job_run_attempts").fetchall()
+                if isinstance(row[0], str)
+            }
             if table_exists(db, "job_run_attempts")
             else set()
         )
-        requests.extend(
-            RequestRecord(
-                checked_id(receipt, "receipt"),
-                str(project),
-                str(task),
-                str(lead),
-                str(profile),
-                str(brief),
-                receipt in job_receipts,
-            )
-            for project, task, lead, profile, brief, receipt in db.execute(
-                "SELECT project, task, lead, profile, brief, receipt FROM requests"
-            )
-        )
+        for project, task, lead, profile, brief, receipt in db.execute(
+            "SELECT project, task, lead, profile, brief, receipt FROM requests"
+        ):
+            try:
+                if not all(
+                    isinstance(value, str) for value in (project, task, lead, profile, brief)
+                ):
+                    continue
+                requests.append(
+                    RequestRecord(
+                        checked_id(receipt, "receipt"),
+                        project,
+                        task,
+                        lead,
+                        profile,
+                        brief,
+                        receipt in job_receipts,
+                    )
+                )
+            except (TypeError, ValueError):
+                continue
     if table_exists(db, "attempts"):
-        attempts.extend(
-            (checked_id(attempt_id, "attempt ID"), checked_id(receipt, "receipt"))
-            for attempt_id, receipt in db.execute("SELECT attempt_id, receipt FROM attempts")
-        )
+        for attempt_id, receipt in db.execute("SELECT attempt_id, receipt FROM attempts"):
+            try:
+                attempts.append(
+                    (checked_id(attempt_id, "attempt ID"), checked_id(receipt, "receipt"))
+                )
+            except (TypeError, ValueError):
+                continue
     if table_exists(db, "attempt_checkouts") and table_exists(db, "attempts"):
-        checkouts.extend(
-            CheckoutRecord(
-                checked_id(attempt_id, "attempt ID"),
-                checked_id(receipt, "receipt"),
-                str(root),
-                str(repository),
-                str(digest),
-                (int(root_device), int(root_inode)),
-                (int(device), int(inode)),
-            )
-            for (
-                attempt_id,
-                receipt,
-                root,
-                repository,
-                digest,
-                root_device,
-                root_inode,
-                device,
-                inode,
-            ) in db.execute(
-                "SELECT c.attempt_id, a.receipt, c.root, c.repository, c.launcher_digest, "
-                "c.root_device, c.root_inode, c.device, c.inode "
-                "FROM attempt_checkouts c JOIN attempts a USING(attempt_id) "
-                "WHERE c.state != 'preparing'"
-            )
-        )
+        for (
+            attempt_id,
+            receipt,
+            root,
+            repository,
+            digest,
+            root_device,
+            root_inode,
+            device,
+            inode,
+        ) in db.execute(
+            "SELECT c.attempt_id, a.receipt, c.root, c.repository, c.launcher_digest, "
+            "c.root_device, c.root_inode, c.device, c.inode "
+            "FROM attempt_checkouts c JOIN attempts a USING(attempt_id) "
+            "WHERE c.state != 'preparing'"
+        ):
+            try:
+                if not all(isinstance(value, str) for value in (root, repository, digest)):
+                    continue
+                if not all(
+                    type(value) is int for value in (root_device, root_inode, device, inode)
+                ):
+                    continue
+                checkouts.append(
+                    CheckoutRecord(
+                        checked_id(attempt_id, "attempt ID"),
+                        checked_id(receipt, "receipt"),
+                        root,
+                        repository,
+                        digest,
+                        (root_device, root_inode),
+                        (device, inode),
+                    )
+                )
+            except (TypeError, ValueError):
+                continue
     return requests, attempts, checkouts
 
 
@@ -301,25 +408,33 @@ def ensure_backfilled(directory: Path) -> None:
         return
     if not (directory / NAME).exists(follow_symlinks=False):
         return
-    path = directory / NAME
-    os.close(os.open(path, os.O_RDONLY | os.O_NOFOLLOW))
-    with closing(
-        sqlite3.connect(path.absolute().as_uri() + "?mode=ro", uri=True, timeout=5.0)
-    ) as db:
-        begin_read(db)
-        version = db.execute("PRAGMA user_version").fetchone()[0]
-        if version == 0 and not db.execute("SELECT 1 FROM sqlite_schema LIMIT 1").fetchone():
+    with _record_lock(directory, exclusive=True, create=True):
+        if _marker_exists(directory):
             return
-        if version != 1:
-            raise ValueError(f"unsupported dispatch schema {version}")
-        requests, attempts, checkouts = _collect_backfill(db)
-    for request in requests:
-        write_request(directory, request)
-    for attempt_id, receipt in attempts:
-        write_attempt(directory, attempt_id, receipt)
-    for checkout in checkouts:
-        write_checkout(directory, checkout)
-    mark_backfilled(directory)
+        if not (directory / NAME).exists(follow_symlinks=False):
+            return
+        path = directory / NAME
+        os.close(os.open(path, os.O_RDONLY | os.O_NOFOLLOW))
+        with closing(
+            sqlite3.connect(path.absolute().as_uri() + "?mode=ro", uri=True, timeout=5.0)
+        ) as db:
+            begin_read(db)
+            version = db.execute("PRAGMA user_version").fetchone()[0]
+            if version == 0 and not db.execute("SELECT 1 FROM sqlite_schema LIMIT 1").fetchone():
+                return
+            if version != 1:
+                raise ValueError(f"unsupported dispatch schema {version}")
+            requests, attempts, checkouts = _collect_backfill(db)
+        for request in requests:
+            with suppress(ValueError):
+                write_request(directory, request, _locked=True)
+        for attempt_id, receipt in attempts:
+            with suppress(ValueError):
+                write_attempt(directory, attempt_id, receipt, _locked=True)
+        for checkout in checkouts:
+            with suppress(ValueError):
+                write_checkout(directory, checkout, _locked=True)
+        mark_backfilled(directory, _locked=True)
 
 
 def read_request(directory: Path, receipt: str) -> RequestRecord:

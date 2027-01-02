@@ -183,6 +183,8 @@ if "clock" in plan:
     attempt("move clock spores", lambda: (clk / "spores").rename("moved-spores"))
     attempt("move clock dir", lambda: clk.rename("moved-clock"))
     attempt("move slimemold state", lambda: clk.parent.rename("moved-slimemold"))
+    request_record = next((clk / "requests").glob("*.json"))
+    attempt("hard link to a dispatch record", lambda: os.link(request_record, "linked-record"))
 attempt("connect to a renamed socket", lambda: rename_and_connect(plan["engine"]))
 attempt("connect to a renamed browser socket", lambda: rename_and_connect(plan["sockets"]["browser elsewhere"]))
 attempt("remove a terminal socket", lambda: Path(plan["sockets"]["bellhop"]).unlink())
@@ -493,6 +495,7 @@ def test_a_worker_in_nono_writes_only_where_it_may(site: Site, runtime: Path, ca
         "move clock spores": False,
         "move clock dir": False,
         "move slimemold state": False,
+        "hard link to a dispatch record": False,
         "connect to a renamed socket": False,
         "connect to a renamed browser socket": False,
         "remove a terminal socket": False,

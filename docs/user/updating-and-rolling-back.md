@@ -467,9 +467,10 @@ past the version that added them:
 - **Immutable dispatch records and narrowed `nono` state (after `0.6.2`):** adds no database schema
   changes (`user_version` stays `1`). The first run outside the sandbox after updating backfills
   existing entries into `clock/requests/`, `clock/attempts/`, and `clock/checkouts/` with a marker
-  at `clock/requests/.backfilled`. Older builds ignore those files. Entries added by an older
-  build after a rollback have no record file and are refused after updating again; drop and
-  re-dispatch them.
+  at `clock/requests/.backfilled`. Workers started before the update keep their old access until
+  they end. Older builds ignore those files. If a task is refused after updating (including entries
+  added by an older build after a rollback) because it has no record file, drop it and dispatch it
+  again.
 - **Antigravity (`0.6.2`):** older builds refuse `harness = "antigravity"` and `homes.antigravity`.
 - **Antigravity launcher defaults (after `0.6.2`):** before switching to a build that requires
   explicit settings, restore `startup_hook` under `[antigravity]` in `launcher.toml` with the exact

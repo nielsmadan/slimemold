@@ -1,5 +1,7 @@
 import json
 import sqlite3
+import subprocess
+import sys
 from contextlib import closing
 from pathlib import Path
 
@@ -40,7 +42,7 @@ def _sample_checkout(
         ("task", "other"),
         ("lead", "other"),
         ("profile", "huge"),
-        ("brief", "tampered brief"),
+        ("brief", "changed brief"),
         ("is_job", True),
     ],
 )
@@ -168,7 +170,7 @@ def test_backfill_migrates_existing_store_once_and_refuses_later_unrecorded_rows
         begin_attempt(tmp_path, receipt_new)
 
 
-def test_tampered_request_and_attempt_rows_are_refused(tmp_path: Path) -> None:
+def test_changed_request_and_attempt_rows_are_refused(tmp_path: Path) -> None:
     request = Request("widgets", "task-b", "lead", "small", "safe brief")
     receipt = record_request(tmp_path, request)
     attempt = begin_attempt(tmp_path, receipt).id
@@ -198,20 +200,20 @@ def test_preparing_checkout_with_changed_root_is_refused_before_removal(tmp_path
     receipt = record_request(tmp_path, Request("widgets", "prep", "lead", "small", "brief"))
     attempt = begin_attempt(tmp_path, receipt).id
     with non_temp_dir("dispatch-records-") as base:
-        victim_root = base / "victim"
-        victim = victim_root / f"spore-{attempt}"
-        victim.mkdir(parents=True, mode=0o700)
+        other_root = base / "other"
+        other_dir = other_root / f"spore-{attempt}"
+        other_dir.mkdir(parents=True, mode=0o700)
         real_root = base / "real"
         real_root.mkdir(mode=0o700)
-        root_info = victim_root.lstat()
-        dir_info = victim.lstat()
+        root_info = other_root.lstat()
+        dir_info = other_dir.lstat()
         with transaction(tmp_path, initialize=False) as db:
             db.execute(spore_checkout.SCHEMA)
             db.execute(
                 "INSERT INTO attempt_checkouts VALUES (?,?,?,?,?,?,?,?,'preparing')",
                 (
                     attempt,
-                    str(victim_root.resolve()),
+                    str(other_root.resolve()),
                     "file:///origin",
                     "d" * 64,
                     root_info.st_dev,
@@ -224,22 +226,22 @@ def test_preparing_checkout_with_changed_root_is_refused_before_removal(tmp_path
             spore_checkout.prepare(
                 tmp_path, attempt, real_root, "file:///origin", "d" * 64, {"TMPDIR": str(tmp_path)}
             )
-        assert victim.is_dir()
+        assert other_dir.is_dir()
 
 
-def test_cleanup_refuses_tampered_checkout_record_without_removing_folder(tmp_path: Path) -> None:
+def test_cleanup_refuses_changed_checkout_record_without_removing_folder(tmp_path: Path) -> None:
     receipt = record_request(tmp_path, Request("widgets", "clean", "lead", "small", "brief"))
     attempt = begin_attempt(tmp_path, receipt).id
-    victim_root = tmp_path / "victim"
-    victim = victim_root / f"spore-{attempt}"
-    victim.mkdir(parents=True, mode=0o700)
-    root_info, dir_info = victim_root.lstat(), victim.lstat()
+    other_root = tmp_path / "other"
+    other_dir = other_root / f"spore-{attempt}"
+    other_dir.mkdir(parents=True, mode=0o700)
+    root_info, dir_info = other_root.lstat(), other_dir.lstat()
     dispatch_records.write_checkout(
         tmp_path,
         dispatch_records.CheckoutRecord(
             attempt,
             receipt,
-            str(tmp_path / "other"),
+            str(tmp_path / "different"),
             "file:///origin",
             "d" * 64,
             (root_info.st_dev, root_info.st_ino),
@@ -252,7 +254,7 @@ def test_cleanup_refuses_tampered_checkout_record_without_removing_folder(tmp_pa
             "INSERT INTO attempt_checkouts VALUES (?,?,?,?,?,?,?,?,'ready')",
             (
                 attempt,
-                str(victim_root.resolve()),
+                str(other_root.resolve()),
                 "file:///origin",
                 "d" * 64,
                 root_info.st_dev,
@@ -263,10 +265,10 @@ def test_cleanup_refuses_tampered_checkout_record_without_removing_folder(tmp_pa
         )
     with pytest.raises(ValueError, match=r"root differs"):
         spore_checkout.cleanup(tmp_path, attempt, {})
-    assert victim.is_dir()
+    assert other_dir.is_dir()
 
 
-def test_cleanup_candidates_skip_tampered_request_rows(tmp_path: Path) -> None:
+def test_cleanup_reports_mismatched_request_rows(tmp_path: Path) -> None:
     receipt = record_request(tmp_path, Request("widgets", "cand", "lead", "small", "brief"))
     attempt = begin_attempt(tmp_path, receipt).id
     with transaction(tmp_path, initialize=False) as db:
@@ -286,8 +288,14 @@ def test_cleanup_candidates_skip_tampered_request_rows(tmp_path: Path) -> None:
         db.execute("INSERT INTO attempt_shutdowns VALUES (?)", ("f" * 32,))
         db.execute("INSERT INTO attempt_acceptances VALUES (?,?,?)", (attempt, "lead", "merged"))
         db.execute("INSERT INTO attempt_launches VALUES (?,?)", (attempt, "pi"))
-        db.execute("UPDATE requests SET lead='other' WHERE receipt=?", (receipt,))
+        db.execute("UPDATE requests SET brief='other' WHERE receipt=?", (receipt,))
         assert attempt_checkout_cleanup._pending_candidates(db) == []
+    events = attempt_checkout_cleanup.cleanup_closed_checkouts(tmp_path, {})
+    assert len(events) == 1
+    assert events[0]["status"] == "retained"
+    assert events[0]["attempt"] == attempt
+    assert f"request {receipt}: brief differs" in str(events[0]["reason"])
+    assert attempt_checkout_cleanup.cleanup_closed_checkouts(tmp_path, {}) == []
 
 
 def test_backfill_marks_job_requests_with_is_job_true(tmp_path: Path) -> None:
@@ -321,7 +329,7 @@ def test_backfill_marks_job_requests_with_is_job_true(tmp_path: Path) -> None:
         spore_start._verify_launcher_attempt(tmp_path, attempt)
 
 
-def test_prepare_worker_assigned_and_register_wrapper_refuse_tampered_records(
+def test_prepare_worker_assigned_and_register_wrapper_refuse_changed_records(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     state = tmp_path / "state"
@@ -415,3 +423,122 @@ widgets = "file:///origin"
         spore_sandbox._assigned(file, state, ("pi", "-p", str(role)), attempt)
     with pytest.raises(ValueError, match=r"repository differs"):
         spore_sandbox.register_wrapper(clock, attempt, "pi")
+
+
+def test_cleanup_verifies_preparing_checkout_when_record_exists(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    receipt = record_request(tmp_path, Request("widgets", "prep-clean", "lead", "small", "brief"))
+    attempt = begin_attempt(tmp_path, receipt).id
+    root = tmp_path / "root"
+    checkout_dir = root / f"spore-{attempt}"
+    checkout_dir.mkdir(parents=True, mode=0o700)
+    root_info, dir_info = root.lstat(), checkout_dir.lstat()
+    dispatch_records.write_checkout(
+        tmp_path,
+        dispatch_records.CheckoutRecord(
+            attempt,
+            receipt,
+            str(tmp_path / "different"),
+            "file:///origin",
+            "d" * 64,
+            (root_info.st_dev, root_info.st_ino),
+            (dir_info.st_dev, dir_info.st_ino),
+        ),
+    )
+    with transaction(tmp_path, initialize=False) as db:
+        db.execute(spore_checkout.SCHEMA)
+        db.execute(
+            "INSERT INTO attempt_checkouts VALUES (?,?,?,?,?,?,?,?,'preparing')",
+            (
+                attempt,
+                str(root.resolve()),
+                "file:///origin",
+                "d" * 64,
+                root_info.st_dev,
+                root_info.st_ino,
+                dir_info.st_dev,
+                dir_info.st_ino,
+            ),
+        )
+    called = False
+
+    def fail_if_called(*_args: object, **_kwargs: object) -> None:
+        nonlocal called
+        called = True
+        raise AssertionError("check_work should not run")
+
+    monkeypatch.setattr(spore_checkout, "check_work", fail_if_called)
+    with pytest.raises(ValueError, match=r"root differs"):
+        spore_checkout.cleanup(tmp_path, attempt, {})
+    assert not called
+    assert checkout_dir.is_dir()
+
+
+def test_backfill_skips_empty_existing_file_and_odd_row(tmp_path: Path) -> None:
+    empty_receipt, good_receipt, bad_receipt = "1" * 32, "2" * 32, "not-hex"
+    with closing(sqlite3.connect(tmp_path / dispatch.NAME)) as db, db:
+        db.execute(dispatch.SCHEMA)
+        db.execute(dispatch.ATTEMPTS_SCHEMA)
+        db.execute("PRAGMA user_version = 1")
+        db.executemany(
+            "INSERT INTO requests VALUES (?,?,?,?,?,?)",
+            [
+                ("widgets", "empty", "lead", "small", "brief", empty_receipt),
+                ("widgets", "good", "lead", "small", "brief", good_receipt),
+                ("widgets", "bad", "lead", "small", "brief", bad_receipt),
+            ],
+        )
+    requests_dir = tmp_path / "requests"
+    requests_dir.mkdir(mode=0o700)
+    empty_file = requests_dir / f"{empty_receipt}.json"
+    empty_file.write_bytes(b"")
+    empty_file.chmod(0o600)
+    dispatch_records.ensure_backfilled(tmp_path)
+    assert (requests_dir / ".backfilled").is_file()
+    assert dispatch_records.read_request(tmp_path, good_receipt).task == "good"
+    assert not (requests_dir / f"{bad_receipt}.json").exists()
+    with pytest.raises(
+        ValueError, match=rf"dispatch record requests/{empty_receipt}\.json is invalid"
+    ):
+        begin_attempt(tmp_path, empty_receipt)
+    assert begin_attempt(tmp_path, good_receipt).created is True
+
+
+def test_concurrent_backfill_completes_across_processes(tmp_path: Path) -> None:
+    receipts = [f"{idx:032x}" for idx in range(1, 25)]
+    with closing(sqlite3.connect(tmp_path / dispatch.NAME)) as db, db:
+        db.execute(dispatch.SCHEMA)
+        db.execute(dispatch.ATTEMPTS_SCHEMA)
+        db.execute("PRAGMA user_version = 1")
+        db.executemany(
+            "INSERT INTO requests VALUES (?,?,?,?,?,?)",
+            [
+                ("widgets", f"task-{idx}", "lead", "small", "brief", r)
+                for idx, r in enumerate(receipts)
+            ],
+        )
+    script = (
+        "from pathlib import Path; import sys; "
+        "from slimemold.spores.dispatch_records import ensure_backfilled, read_request; "
+        "d = Path(sys.argv[1]); ensure_backfilled(d); "
+        "[read_request(d, r) for r in sys.argv[2:]]"
+    )
+    procs = [
+        subprocess.Popen(
+            [sys.executable, "-c", script, str(tmp_path), *receipts],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        for _ in range(4)
+    ]
+    for proc in procs:
+        _out, err = proc.communicate(timeout=30)
+        assert proc.returncode == 0, err
+    assert (tmp_path / "requests" / ".backfilled").is_file()
+    for receipt in receipts:
+        path = tmp_path / "requests" / f"{receipt}.json"
+        assert path.lstat().st_nlink == 1
+        assert dispatch_records.read_request(tmp_path, receipt).receipt == receipt
