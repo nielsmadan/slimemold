@@ -14,8 +14,28 @@ page has set up; the tools you install in step 1 stay.
   and ends.
 - **The task** is a question about a small file, `plants.csv`. You need no repository of your own.
 
-All files are in [`examples/first-fleet`](../../examples/first-fleet), ready to copy. Both agents use
+All files are in [`examples/first-fleet`](../../examples/first-fleet) and are also packaged with
+Slime Mold so `slimemold init` can set them up from any installation. Both agents use
 Claude's smallest model, and every message to them uses a little of your Claude subscription.
+
+## Guided setup with `slimemold init`
+
+Once the tools in step 1 and Slime Mold in step 2 are installed, you can run:
+
+```sh
+slimemold init
+```
+
+Choose `minimal` (or pass `--preset minimal`). `init` checks prerequisites, copies the
+`first-fleet` definitions and `work/plants.csv` without overwriting existing user files, checks
+the administrator `/etc/slimemold/clock.toml` start policy, runs `slimemold sync`, and prints the
+manual steps that stay under your control (reviewing `claude/settings.json`, installing
+Hooklinesinker hooks, and Claude's interactive first-start login/trust) before launching `gardener`.
+After completing those steps, confirm at the prompt or re-run `slimemold init --preset minimal --prepared`
+to launch `gardener`. To safely undo only what `init` created—preserving edited or unrelated files,
+credentials, and shared settings—stop `gardener` and run `slimemold init --undo`.
+
+The numbered steps below show every step in detail if you prefer to run them by hand.
 
 **You need:**
 
