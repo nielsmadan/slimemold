@@ -251,3 +251,64 @@ def test_an_empty_policy_is_refused(tmp_path: Path) -> None:
     policy_file(tmp_path, "")
     with pytest.raises(ValueError, match="clock_recipients or pause_marker"):
         read_policy(tmp_path, os.getuid())
+
+
+def test_restart_callers_requires_a_protected_administrator_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(service_policy, "access", lambda *_: False)
+    anchor = tmp_path / "etc"
+    assert service_policy.restart_callers(anchor, os.getuid()) == frozenset()
+    directory = anchor / "slimemold"
+    directory.mkdir(parents=True, mode=0o700)
+    assert service_policy.restart_callers(anchor, os.getuid()) == frozenset()
+    grant = directory / "restart.toml"
+    grant.write_text('callers = ["alder", "cedar"]\n')
+    grant.chmod(0o644)
+    assert service_policy.restart_callers(anchor, os.getuid()) == frozenset({"alder", "cedar"})
+    with monkeypatch.context() as acl:
+        acl.setattr(
+            service_policy, "access", lambda path, mode: path == directory and mode == os.W_OK
+        )
+        with pytest.raises(ValueError, match="protected from the service account"):
+            service_policy.restart_callers(anchor, os.getuid())
+    grant.chmod(0o666)
+    with pytest.raises(ValueError, match="administrator-owned"):
+        service_policy.restart_callers(anchor, os.getuid())
+    grant.chmod(0o644)
+    grant.write_text('callers = ["alder"]\nextra = true\n')
+    with pytest.raises(ValueError, match="unknown restart policy keys: extra"):
+        service_policy.restart_callers(anchor, os.getuid())
+    grant.write_text("not toml = [")
+    with pytest.raises(ValueError):
+        service_policy.restart_callers(anchor, os.getuid())
+    grant.unlink()
+    target = tmp_path / "replacement"
+    target.write_text('callers = ["alder"]\n')
+    grant.symlink_to(target)
+    with pytest.raises(OSError):
+        service_policy.restart_callers(anchor, os.getuid())
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "",
+        "callers = []",
+        'callers = "alder"',
+        'callers = ["invalid name"]',
+        "callers = [1]",
+    ],
+)
+def test_restart_callers_rejects_invalid_callers_lists(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, text: str
+) -> None:
+    monkeypatch.setattr(service_policy, "access", lambda *_: False)
+    anchor = tmp_path / "etc"
+    directory = anchor / "slimemold"
+    directory.mkdir(parents=True, mode=0o700)
+    grant = directory / "restart.toml"
+    grant.write_text(text)
+    grant.chmod(0o644)
+    with pytest.raises(ValueError, match="nonempty callers list"):
+        service_policy.restart_callers(anchor, os.getuid())

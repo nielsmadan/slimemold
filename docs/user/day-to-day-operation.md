@@ -322,7 +322,8 @@ First preview what would happen (writes nothing, asks nobody):
 slimemold restart gardener
 ```
 
-Then run it from your terminal, outside any agent session:
+Then run it from your terminal, outside any agent session (or from an agent listed in
+`/etc/slimemold/restart.toml`, for one other agent on the recipient list):
 
 ```sh
 slimemold restart gardener --apply
@@ -351,12 +352,31 @@ that would end it:
 Add `--json` for one JSON document on standard output (progress goes to standard error). Exit codes:
 0 all done (or preview), 1 failure, 2 refused (nothing done), 3 not finished (some agent is
 `not restarted`, `not back` or `not reached`), 130 interrupted. `restart` refuses while starts are
-paused. Forced ends are recorded in `restart.forced.json`; `slimemold log` logs `restart-request`
-(`ending`, `asked_by`) and `restart-result`. After interruption, `--all` skips agents restarted
-within the last hour; an applied service tick takes over killed runs from `restart.json` within 30
-minutes. One group holds the clock lock for at most 25 minutes; a pause ends waits within seconds.
-An agent that opens a new session inside the same process (such as a clear command) reports
-`not restarted`.
+paused. Forced ends are recorded in `restart.forced.json`; history records `restart-request`
+(`ending`, `asked_by`, and `target` for one agent) and `restart-result`, while `slimemold log`
+shows `by`, `target`, and `ending` on `restart-request`.
+After interruption, `--all` skips agents restarted within the last hour; an applied service tick
+takes over killed runs from `restart.json` within 30 minutes. One group holds the clock lock for at
+most 25 minutes; a pause ends waits within seconds. An agent that opens a new session inside the
+same process (such as a clear command) reports `not restarted`.
+
+When an administrator installs `/etc/slimemold/restart.toml` with `callers = ["name", ...]`, a
+listed agent may run `slimemold restart NAME --apply` (also with `--force` or `--force-unseen`) for
+one other agent on the recipient list while starts are allowed, even without a terminal. It may
+never pass `--all` or restart itself. A missing file keeps the terminal-only rule; a malformed or
+unprotected file refuses agents with the reason and does not stop the clock or a person at a
+terminal. If the caller's process cannot be traced to either a bound session or no session, the
+command refuses.
+
+The command waits up to 270 seconds for the old session to exit. If a caller's time limit kills it
+mid-run, progress lines already printed stay, with no final verdict or `--json` output (`SIGINT`
+prints the interruption message and exits 130). Run `slimemold restart NAME --apply` again to
+continue (it starts an exited agent or rejoins the open notice slot within its 5-minute window; an
+applied clock tick finishes recorded restarts within 30 minutes).
+
+Because `restart` holds the cycle lock, a second caller—or a caller whose own `restart` is already
+running—waits up to 2.5 seconds and exits 2 (`refused: ... another restart is running; try again
+in a moment`). Wait for the running command to finish and run it again.
 
 ### Without the recipient list (two commands)
 

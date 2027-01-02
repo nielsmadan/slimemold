@@ -81,6 +81,7 @@ def no_installed_policy(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None
 
     monkeypatch.setattr(service_policy, "installed_policy", missing_policy)
     monkeypatch.setattr(service_policy, "installed_cleanup_monitor", lambda: None)
+    monkeypatch.setattr(service_policy, "installed_restart_callers", frozenset)
     missing_root = tmp_path / "uninstalled"
     monkeypatch.setattr(clock_service, "SERVICE_CONFIG", missing_root / "clock-service.toml")
     monkeypatch.setattr(clock_install, "SYSTEM_AGENTS", missing_root / "LaunchAgents")

@@ -522,6 +522,9 @@ past the version that added them:
   rolling back. The ledgers stay readable; a task that was waiting for room is announced once more.
 - **In-flight restart:** finish an interrupted `slimemold restart` first; older builds ignore
   `restart.json`. For Codex agents, run `prepare-rollback` (see [`codex-restart.md`](../codex-restart.md)).
+- **`/etc/slimemold/restart.toml`:** lives outside `/etc/slimemold/clock.toml`, so older builds
+  ignore it instead of rejecting an unknown key. After rolling back, listed agents revert to the
+  terminal-only rule; remove the file if you no longer want the grant when upgrading again.
 - **Five-part digest keys (`markdown`, `text_job`, `asked_field`, `asked_value`):** older builds
   reject these keys in `digest.toml` (and `asked_field`/`asked_value` in `digest-tasks.toml`), and
   require `plan_command`, `owner_field`, and `order_field` in `[tasks]` / `digest-tasks.toml`.

@@ -2359,7 +2359,7 @@ def test_restart_uses_bounded_cycle_lock_wait(
         yield
 
     monkeypatch.setattr(_cmd_restart, "restart_turn", record_turn)
-    args = argparse.Namespace(force=False, force_unseen=False, json=False)
+    args = argparse.Namespace(agent="alder", force=False, force_unseen=False, json=False)
     with pytest.raises(_cmd_common.CycleBusy):
         _cmd_restart.apply_restart(args)
     assert seen == [_cmd_common.CYCLE_LOCK_WAIT]

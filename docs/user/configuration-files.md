@@ -14,6 +14,7 @@ the key names and links to that table. For commands, see [Commands](commands.md)
 | --- | --- | --- |
 | [`/etc/slimemold/clock.toml`](#etcslimemoldclocktoml) | `/etc/slimemold/` | Administrator recipient cap and pause marker path |
 | [`/etc/slimemold/resource-cleanup.toml`](#etcslimemoldresource-cleanuptoml) | `/etc/slimemold/` | Administrator grant letting `monitor` stop exclusive workloads |
+| [`/etc/slimemold/restart.toml`](#etcslimemoldrestarttoml) | `/etc/slimemold/` | Administrator grant letting listed agents run `slimemold restart NAME --apply` for one other agent |
 | [`AGENTS.md`](#agentsmd) | definitions repo | Layered instructions compiled into each agent prompt |
 | [`APPROVAL.md`](#approvalmd) | definitions repo | Optional approval rules placed after root `AGENTS.md` |
 | [`agent.toml`](#agenttoml) | definitions repo | One agent's program, model, effort, folder and schedule |
@@ -63,7 +64,7 @@ Slime Mold reads from five places.
 | Rules source | `<repo-root>/rules/` | Up to 23 reviewed rule files installed by `slimemold sync --rules-commit` | Must be `rules/` at the root of the Git repository holding `agents_dir` |
 | Config directory | `~/.config/slimemold/` | `config.toml`, `launcher.toml`, `clock-service.toml` (interactive), `watches.toml`, `digest-tasks.toml`, installed or hand-written rule files, `.slimemold-rules/`, and provider records | `XDG_CONFIG_HOME` (changes the parent of `slimemold/`), or per-command `--config` where supported. `--as-clock` uses the real account home. |
 | Clock state directory | `~/.local/state/slimemold/clock/` | `history.sqlite3`, `dispatch.sqlite3`, `watches.sqlite3`, `launches/`, `cleanup/runs/`, `resources/`, journals, locks and rule ledgers | `XDG_STATE_HOME` (changes the parent of `slimemold/clock/`), or per-command `--state-dir` where supported. `--as-clock` uses the real account home. |
-| Administrator policy | `/etc/slimemold/` | `clock.toml`, `clock-service.toml` (service), `resource-cleanup.toml` | Fixed path. Cannot be overridden for service runs. |
+| Administrator policy | `/etc/slimemold/` | `clock.toml`, `clock-service.toml` (service), `resource-cleanup.toml`, `restart.toml` | Fixed path. Cannot be overridden for service runs. |
 
 Bellhop's configuration defaults to `~/.config/bellhop/config.toml` (under `XDG_CONFIG_HOME`) and
 must match `bellhop_config` in `config.toml` for cycle, restart, attach-start and watch commands.
@@ -290,6 +291,24 @@ See [Pausing and stopping](pausing-and-stopping.md) and
 | `monitor` | yes (only key) | Valid agent name matching `monitor` in `resources.toml` |
 
 See [Housekeeping](housekeeping.md#machine-resources-and-disk-space-in-full).
+
+### `/etc/slimemold/restart.toml`
+
+- **Where:** `/etc/slimemold/restart.toml` (fixed path).
+- **Who may write:** `root` only; every parent folder must be non-writable by the service account
+  (checked with macOS extended write ACLs as well).
+- **Symlink / `rules/`:** regular file only (`O_NOFOLLOW`); never in `rules/`.
+- **Without it:** only a person at a terminal outside any bound agent session may run
+  `slimemold restart --apply`.
+- **When damaged or unprotected:** refuses agents with the reason; does not stop the clock or a
+  person at a terminal.
+- **Unknown key:** refused.
+
+| Key | Needed | Rule |
+| --- | --- | --- |
+| `callers` | yes (only key) | Non-empty list of valid agent names allowed to restart one other agent on the recipient list |
+
+See [Day-to-day operation](day-to-day-operation.md#6-restart-one-agent).
 
 ### Pause marker
 

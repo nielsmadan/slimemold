@@ -591,7 +591,10 @@ def test_it_refuses_inside_an_agents_session(
 ) -> None:
     town.installed.table[os.getpid()] = Process(town.agents["birch"][1], BEGAN, "python")
     assert main(["restart", "alder", "--apply"]) == 2
-    assert "started from inside an agent's session (birch)" in capsys.readouterr().err
+    assert (
+        "agent birch is not listed under callers in /etc/slimemold/restart.toml; "
+        "run it yourself from a terminal" in capsys.readouterr().err
+    )
 
 
 def test_scheduled_work_due_between_groups_is_done(town: Town) -> None:
@@ -1236,3 +1239,222 @@ def test_check_once_records_deferred_not_error_on_deferred_start() -> None:
     assert len(logged) == 1
     assert logged[0][1].status == "deferred"  # type: ignore[attr-defined]
     assert finished == [("alder", "not back", "busy")]
+
+
+def as_agent(town: Town, agent: str, monkeypatch: pytest.MonkeyPatch, *, tty: bool = False) -> None:
+    pid = town.agents[agent][1]
+    town.installed.table[os.getpid()] = Process(pid, BEGAN, "python")
+    monkeypatch.setattr(sys, "stdin", SimpleNamespace(isatty=lambda: tty, fileno=lambda: 0))
+
+
+@pytest.mark.parametrize(
+    ("options", "ending"),
+    [
+        pytest.param([], None, id="gentle"),
+        pytest.param(["--force"], "force", id="force"),
+        pytest.param(["--force-unseen"], "force-unseen", id="force-unseen"),
+    ],
+)
+def test_a_listed_agent_restarts_one_other_agent_and_records_caller_and_option(
+    town: Town,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    options: list[str],
+    ending: str | None,
+) -> None:
+    as_agent(town, "cedar", monkeypatch)
+    monkeypatch.setattr(service_policy, "installed_restart_callers", lambda: frozenset({"cedar"}))
+    if ending is not None:
+        town.stubborn.add("alder")
+        if ending == "force":
+            town.wire.seen.add("old-alder")
+    assert main(["restart", "alder", "--apply", *options]) == 0
+    assert town.agents["alder"][0] == "new-alder"
+    [event] = town.events("restart-request")
+    assert event["asked_by"]["agent"] == "cedar"  # type: ignore[index]
+    assert event["target"] == "alder"
+    assert event["ending"] == ending
+    capsys.readouterr()
+    assert main(["log", "--state-dir", str(town.state), "--json"]) == 0
+    entries = json.loads(capsys.readouterr().out)["entries"]
+    row = next(entry for entry in entries if entry["action"] == "restart-request")
+    assert row["by"] == "cedar" and row["target"] == "alder" and row["ending"] == ending
+
+
+def test_a_listed_agent_cannot_restart_all_itself_unlisted_or_while_paused(
+    town: Town, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    as_agent(town, "cedar", monkeypatch)
+    monkeypatch.setattr(service_policy, "installed_restart_callers", lambda: frozenset({"cedar"}))
+
+    assert main(["restart", "--all", "--apply"]) == 2
+    assert "agent cedar may restart one other agent, not --all" in capsys.readouterr().err
+
+    assert main(["restart", "cedar", "--apply"]) == 2
+    assert "agent cedar may not restart itself; name another agent" in capsys.readouterr().err
+
+    town.up("dusk", "old-dusk")
+    assert main(["restart", "dusk", "--apply"]) == 2
+    assert "dusk is not among the allowed clock_recipients" in capsys.readouterr().err
+
+    town.installed.marker.write_text("paused\n")
+    assert main(["restart", "alder", "--apply"]) == 2
+    assert "starts are still paused" in capsys.readouterr().err
+    assert town.agents["alder"][0] == "old-alder"
+
+
+def test_without_a_grant_an_agent_is_refused_and_cannot_use_a_terminal(
+    town: Town, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    expected = (
+        "agent cedar is not listed under callers in /etc/slimemold/restart.toml; "
+        "run it yourself from a terminal"
+    )
+    as_agent(town, "cedar", monkeypatch, tty=False)
+    assert main(["restart", "alder", "--apply"]) == 2
+    assert expected in capsys.readouterr().err
+
+    as_agent(town, "cedar", monkeypatch, tty=True)
+    assert main(["restart", "alder", "--apply"]) == 2
+    assert expected in capsys.readouterr().err
+
+
+def test_an_unlisted_agent_with_a_grant_present_is_refused_and_can_still_preview(
+    town: Town, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    as_agent(town, "birch", monkeypatch)
+    monkeypatch.setattr(service_policy, "installed_restart_callers", lambda: frozenset({"cedar"}))
+    assert main(["restart", "alder", "--apply"]) == 2
+    assert (
+        "agent birch is not listed under callers in /etc/slimemold/restart.toml"
+        in capsys.readouterr().err
+    )
+    assert main(["restart", "alder"]) == 0
+    assert "This was a preview; nothing was done." in capsys.readouterr().out
+
+
+def test_a_broken_grant_refuses_agents_without_blocking_a_person_or_the_clock(
+    town: Town, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    def broken() -> frozenset[str]:
+        raise ValueError("unknown restart policy keys: extra")
+
+    monkeypatch.setattr(service_policy, "installed_restart_callers", broken)
+    as_agent(town, "cedar", monkeypatch)
+    assert main(["restart", "alder", "--apply"]) == 2
+    err = capsys.readouterr().err
+    assert "the restart grant could not be read (unknown restart policy keys: extra)" in err
+    assert main(["restart", "alder"]) == 0
+    capsys.readouterr()
+
+    town.installed.table[os.getpid()] = Process(1, BEGAN, "python")
+    monkeypatch.setattr(sys, "stdin", SimpleNamespace(isatty=lambda: True, fileno=lambda: 0))
+    assert main(["restart", "alder", "--apply"]) == 0
+    assert town.agents["alder"][0] == "new-alder"
+
+    town.schedule(("birch", "restart", 60))
+    assert main(["tick", "--as-clock", "--apply"]) == 0
+
+
+def test_an_unknown_caller_is_refused_separately_from_no_agent(
+    town: Town, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    town.installed.table[os.getpid()] = Process(99999, BEGAN, "python")
+    monkeypatch.setattr(service_policy, "installed_restart_callers", lambda: frozenset({"cedar"}))
+    assert main(["restart", "alder", "--apply"]) == 2
+    assert "it could not be established who is calling" in capsys.readouterr().err
+
+
+def test_a_grant_revoked_while_waiting_on_the_lock_is_refused(
+    town: Town, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    as_agent(town, "cedar", monkeypatch)
+    answers = iter((frozenset({"cedar"}), frozenset()))
+    monkeypatch.setattr(service_policy, "installed_restart_callers", lambda: next(answers))
+    assert main(["restart", "alder", "--apply"]) == 2
+    assert (
+        "agent cedar is not listed under callers in /etc/slimemold/restart.toml"
+        in capsys.readouterr().err
+    )
+    assert town.agents["alder"][0] == "old-alder"
+
+
+def test_a_second_caller_or_a_caller_under_restart_gets_cycle_busy(
+    town: Town, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    as_agent(town, "cedar", monkeypatch)
+    monkeypatch.setattr(service_policy, "installed_restart_callers", lambda: frozenset({"cedar"}))
+    monkeypatch.setattr(_cmd_common, "CYCLE_LOCK_WAIT", 0.05)
+    town.state.mkdir(parents=True, exist_ok=True)
+    with lock(town.state / LOCK):
+        assert main(["restart", "alder", "--apply"]) == 2
+    assert (
+        "a cycle command, an attach start or another restart is running; try again in a moment"
+        in capsys.readouterr().err
+    )
+
+
+def test_a_side_session_beside_a_listed_agent_is_refused(
+    town: Town, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    town.up("cedar-go-1", "side-cedar")
+    as_agent(town, "cedar-go-1", monkeypatch)
+    monkeypatch.setattr(service_policy, "installed_restart_callers", lambda: frozenset({"cedar"}))
+    assert main(["restart", "alder", "--apply"]) == 2
+    assert (
+        "agent cedar-go-1 is not listed under callers in /etc/slimemold/restart.toml"
+        in capsys.readouterr().err
+    )
+    assert town.agents["alder"][0] == "old-alder"
+
+
+def test_a_dispatched_worker_is_refused_even_with_a_listed_agent(
+    town: Town, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    worker = "spore-0123456789abcdef0123456789abcdef"
+    town.up(worker, "worker-sess")
+    as_agent(town, worker, monkeypatch)
+    monkeypatch.setattr(service_policy, "installed_restart_callers", lambda: frozenset({"cedar"}))
+    assert main(["restart", "alder", "--apply"]) == 2
+    assert (
+        f"agent {worker} is not listed under callers in /etc/slimemold/restart.toml"
+        in capsys.readouterr().err
+    )
+    assert town.agents["alder"][0] == "old-alder"
+
+
+def test_a_nearer_unlisted_session_below_a_listed_ancestor_is_refused(
+    town: Town, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # alder is alphabetically first and listed; worker is nearer in the process chain
+    worker = "spore-abcdef0123456789abcdef0123456789"
+    town.up(worker, "nested-worker")
+    alder_pid = town.agents["alder"][1]
+    worker_pid = town.agents[worker][1]
+    town.installed.table[worker_pid] = Process(alder_pid, BEGAN, "claude")
+    town.installed.table[os.getpid()] = Process(worker_pid, BEGAN, "python")
+    monkeypatch.setattr(sys, "stdin", SimpleNamespace(isatty=lambda: False, fileno=lambda: 0))
+    monkeypatch.setattr(service_policy, "installed_restart_callers", lambda: frozenset({"alder"}))
+    assert main(["restart", "birch", "--apply"]) == 2
+    assert (
+        f"agent {worker} is not listed under callers in /etc/slimemold/restart.toml"
+        in capsys.readouterr().err
+    )
+    assert town.agents["birch"][0] == "old-birch"
+
+
+def test_a_held_single_target_is_still_named_in_restart_request_and_log(
+    town: Town, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    as_agent(town, "cedar", monkeypatch)
+    monkeypatch.setattr(service_policy, "installed_restart_callers", lambda: frozenset({"cedar"}))
+    monkeypatch.setattr(Services, "provider_hold", lambda self, agent: "provider out")
+    assert main(["restart", "alder", "--apply"]) == 3
+    [event] = town.events("restart-request")
+    assert event["agents"] == [] and event["target"] == "alder"
+    assert event["asked_by"]["agent"] == "cedar"  # type: ignore[index]
+    capsys.readouterr()
+    assert main(["log", "--state-dir", str(town.state), "--json"]) == 0
+    entries = json.loads(capsys.readouterr().out)["entries"]
+    row = next(entry for entry in entries if entry["action"] == "restart-request")
+    assert row["by"] == "cedar" and row["target"] == "alder" and row["ending"] is None
