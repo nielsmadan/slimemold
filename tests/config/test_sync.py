@@ -1504,10 +1504,10 @@ def test_sync_holds_lock_across_write_and_is_atomic_across_agents(
         finally:
             events.append(f"unlock:{name}")
 
-    def tracked_sync_replace(path: Path, text: str, **kw: bool) -> None:
+    def tracked_sync_replace(path: Path, text: str, *, durable: bool = False) -> None:
         if path.resolve() == bellhop.resolve():
             events.append("write:bellhop")
-        real_replace_file(path, text, **kw)
+        real_replace_file(path, text, durable=durable)
 
     monkeypatch.setattr(sync_mod, "replace_file", tracked_sync_replace)
 

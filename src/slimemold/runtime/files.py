@@ -53,11 +53,11 @@ def read_once(
     return raw
 
 
-def replace_file(path: Path, contents: str, *, durable: bool = False) -> None:
+def replace_file(path: Path, contents: str, *, durable: bool = False, prefix: str = "tmp") -> None:
     if path.is_symlink():
         raise ValueError(f"refusing to replace symlink: {path}")
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    fd, temp = tempfile.mkstemp(dir=path.parent)
+    fd, temp = tempfile.mkstemp(prefix=prefix, dir=path.parent)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             f.write(contents)

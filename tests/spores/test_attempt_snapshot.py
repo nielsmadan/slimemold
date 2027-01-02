@@ -172,7 +172,11 @@ def test_wal_commit_is_visible_without_recreating_source_sidecars(tmp_path: Path
         attempt = begin_attempt(tmp_path, receipt)
 
         def files() -> dict[str, tuple[int, bytes]]:
-            return {p.name: (p.stat().st_mtime_ns, p.read_bytes()) for p in tmp_path.iterdir()}
+            return {
+                p.name: (p.stat().st_mtime_ns, p.read_bytes())
+                for p in tmp_path.iterdir()
+                if p.is_file()
+            }
 
         assert (tmp_path / (NAME + "-wal")).stat().st_size > 32
         before = files()

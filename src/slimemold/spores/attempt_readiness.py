@@ -24,7 +24,7 @@ from slimemold.scheduler.clock_io import (
     message_object,
     rows,
 )
-from slimemold.spores import attempt_opencode
+from slimemold.spores import attempt_opencode, dispatch_records
 from slimemold.spores.attempt_members import (
     PinnedLaunch,
     ProcessPin,
@@ -741,11 +741,27 @@ def ready_brief(directory: Path, attempt: str, exchange: Exchange) -> str:
             and db.execute("SELECT 1 FROM attempt_drops WHERE attempt_id=?", (attempt,)).fetchone()
         ):
             raise ValueError("the lead dropped this attempt")
-        project, task, lead, brief = db.execute(
-            "SELECT project,task,lead,brief FROM requests JOIN attempts USING(receipt) "
-            "WHERE attempt_id=?",
+        row = db.execute(
+            "SELECT a.receipt, r.project, r.task, r.lead, r.profile, r.brief "
+            "FROM requests r JOIN attempts a USING(receipt) WHERE a.attempt_id=?",
             (attempt,),
         ).fetchone()
+        if row is None:
+            raise ValueError("unknown dispatch attempt")
+        receipt, project, task, lead, profile, brief = row
+        job_fields = dispatch_records.job_fields_for_attempt(db, attempt)
+    dispatch_records.verify_attempt(directory, attempt, receipt)
+    dispatch_records.verify_request(
+        directory,
+        receipt,
+        project=project,
+        task=task,
+        lead=lead,
+        profile=profile,
+        brief=brief,
+        is_job=job_fields is not None,
+        job_fields=job_fields,
+    )
     return f"Task {project}/{task} from {lead}:\n{brief}"
 
 

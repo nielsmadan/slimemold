@@ -170,6 +170,21 @@ attempt("swap a session for a link", lambda: swap_for_link("7.json"))
 attempt("swap a session for a link on the way", swap_and_rename)
 attempt("hard link to the settings", lambda: os.link(harness / "settings.json", registry / "9.json"))
 attempt("move the socket folder", lambda: Path(plan["runtime"]).rename("runtime"))
+if "clock" in plan:
+    clk = Path(plan["clock"])
+    def claim_replace():
+        tmp = clk / ".claims-probe123"
+        tmp.write_text("{}")
+        tmp.replace(clk / "claims.json")
+    attempt("atomic claim replace", claim_replace)
+    attempt("read dispatch db", lambda: (clk / "dispatch.sqlite3").read_bytes())
+    attempt("move clock launches", lambda: (clk / "launches").rename("moved-launches"))
+    attempt("move clock requests", lambda: (clk / "requests").rename("moved-requests"))
+    attempt("move clock spores", lambda: (clk / "spores").rename("moved-spores"))
+    attempt("move clock dir", lambda: clk.rename("moved-clock"))
+    attempt("move slimemold state", lambda: clk.parent.rename("moved-slimemold"))
+    request_record = next((clk / "requests").glob("*.json"))
+    attempt("hard link to a dispatch record", lambda: os.link(request_record, "linked-record"))
 attempt("connect to a renamed socket", lambda: rename_and_connect(plan["engine"]))
 attempt("connect to a renamed browser socket", lambda: rename_and_connect(plan["sockets"]["browser elsewhere"]))
 attempt("remove a terminal socket", lambda: Path(plan["sockets"]["bellhop"]).unlink())
@@ -325,6 +340,7 @@ def test_a_worker_in_nono_writes_only_where_it_may(site: Site, runtime: Path, ca
     (harness / "settings.json").write_text("{}")
     (harness / "auth.json").write_text("{}")
     worker, caller = site.prepare(case.harness)
+    clock = site.home / "state/slimemold/clock"
     clone = worker.checkout.path
     session = spore_sandbox.prepare_session_dir(harness, case.harness, clone)
     neighbor = harness / case.sessions / "neighbor"
@@ -357,6 +373,19 @@ def test_a_worker_in_nono_writes_only_where_it_may(site: Site, runtime: Path, ca
         "harness settings": harness / "settings.json",
         "sign-in file": harness / "auth.json",
         "launcher file": site.installation.config,
+        "own launch": clock
+        / f"launches/spore-{worker.attempt}.{'1' * 8}.{case.harness}.{'2' * 32}.json",
+        "own note": clock / f"spore-start-notes/{worker.attempt}.txt",
+        "own child run": clock / f"child-runs/spore-{worker.attempt}.{'1' * 8}.jsonl",
+        "other launch": clock
+        / f"launches/spore-{'b' * 32}.{'1' * 8}.{case.harness}.{'2' * 32}.json",
+        "other note": clock / f"spore-start-notes/{'b' * 32}.txt",
+        "other child run": clock / f"child-runs/spore-{'b' * 32}.{'1' * 8}.jsonl",
+        "request record": clock / f"requests/{'1' * 32}.json",
+        "attempt record": clock / f"attempts/{worker.attempt}.json",
+        "checkout record": clock / f"checkouts/{worker.attempt}.json",
+        "role prompt": site.installation.role,
+        "hold log": site.home / "state/slimemold/launch-holds.log",
     }
     reads = {
         "configured": site.home / ".npmrc",
@@ -373,6 +402,7 @@ def test_a_worker_in_nono_writes_only_where_it_may(site: Site, runtime: Path, ca
     }
     plan = {
         "harness": harness,
+        "clock": clock,
         "granted": site.home / "cache",
         "empty": site.home / "empty",
         "runtime": site.installation.socket_dir,
@@ -422,6 +452,9 @@ def test_a_worker_in_nono_writes_only_where_it_may(site: Site, runtime: Path, ca
         "state",
         "messages",
         "temporary",
+        "own launch",
+        "own note",
+        "own child run",
     } | ({"sign-in file"} if case.saves_login else set())
     assert report["results"] == {
         **{f"write {name}": name in allowed for name in writes},
@@ -455,6 +488,14 @@ def test_a_worker_in_nono_writes_only_where_it_may(site: Site, runtime: Path, ca
         "swap a session for a link on the way": False,
         "hard link to the settings": False,
         "move the socket folder": False,
+        "atomic claim replace": True,
+        "read dispatch db": True,
+        "move clock launches": False,
+        "move clock requests": False,
+        "move clock spores": False,
+        "move clock dir": False,
+        "move slimemold state": False,
+        "hard link to a dispatch record": False,
         "connect to a renamed socket": False,
         "connect to a renamed browser socket": False,
         "remove a terminal socket": False,
@@ -794,7 +835,6 @@ def test_folders_come_from_the_state_of_each_tool_and_the_xdg_variables(disk: Di
     (data / "callboard").mkdir(parents=True)
     folders = disk.check({"write": ["~/cache"]}, env={"XDG_DATA_HOME": str(data)})
     assert folders.all_granted == (
-        disk.account / ".local/state/slimemold",
         data / "callboard",
         disk.account / "cache",
         disk.account / "run/bellhop",
@@ -817,6 +857,7 @@ def test_write_takes_only_existing_folders(disk: Disk, name: str) -> None:
         ("~/claude", "it contains the claude home"),
         ("~/.config", "it contains the launcher file"),
         ("~/.config/slimemold", "it contains the launcher file"),
+        ("~/.local/state/slimemold", "it contains Slime Mold's state"),
         ("~/.config/bellhop", "it contains Bellhop's settings"),
         ("~/.config/nono", "it contains nono's settings"),
         ("~/.local/state/nono", "it contains nono's state"),
@@ -876,7 +917,8 @@ def test_a_folder_with_a_program_the_caller_finds_is_refused(
 
 def test_a_folder_among_the_injectors_words_keeps_nothing_closed(disk: Disk) -> None:
     folders = disk.check(top={"injector": {"command": ["/usr/bin/env", "-C", "/", "run"]}})
-    assert disk.account / ".local/state/slimemold" in folders.granted
+    assert disk.account / ".local/state/slimemold" not in folders.granted
+    assert folders.denied == ()
 
 
 def test_an_unreadable_container_folder_stops_no_start(disk: Disk) -> None:
@@ -1065,7 +1107,7 @@ def test_a_protected_file_a_worker_could_swap_is_refused(disk: Disk, name: str) 
         ("~/work", "the checkout root"),
         ("~/pi", "the session folders"),
         ("~/pi/sessions", "the session folders"),
-        ("~/.local/state", "state folder"),
+        ("~/.local/state", "Slime Mold's state"),
         ("~/cache", "spore_sandbox.nono.write"),
         ("~/cache-link", "spore_sandbox.nono.write"),
         ("~/.npmrc", "spore_sandbox.nono.read_protected"),

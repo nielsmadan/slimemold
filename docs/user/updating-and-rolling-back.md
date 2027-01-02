@@ -464,6 +464,14 @@ past the version that added them:
   while a session started from it still runs.
 - **`[nudge].message` (after `0.6.2`):** older builds refuse this key; remove it from
   `config.toml` before rolling back.
+- **Immutable dispatch records and narrowed `nono` state (after `0.6.2`):** adds no database schema
+  changes (`user_version` stays `1`). The first run outside the sandbox after updating backfills
+  existing entries into `clock/requests/`, `clock/attempts/`, and `clock/checkouts/` with a marker
+  at `clock/requests/.backfilled`. Workers started before the update keep their old access until
+  they end. Older builds ignore those files. If a task is refused after updating (including entries
+  added by an older build after a rollback) because it has no record file, check whether it has an
+  attempt and handle it first, make sure no worker is running for it, then dispatch under a new task
+  key; for a job, start a new run.
 - **Antigravity (`0.6.2`):** older builds refuse `harness = "antigravity"` and `homes.antigravity`.
 - **Antigravity launcher defaults (after `0.6.2`):** before switching to a build that requires
   explicit settings, restore `startup_hook` under `[antigravity]` in `launcher.toml` with the exact

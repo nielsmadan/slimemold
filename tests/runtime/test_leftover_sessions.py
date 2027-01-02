@@ -1003,7 +1003,12 @@ def test_verified_dispatch_accounts_for_all_harnesses_and_only_their_launches(
         files(fleet.database.parent),
         files(fleet.directory),
     ) == before
-    assert {path.name for path in fleet.clock.iterdir()} == {dispatch.NAME, "launches"}
+    assert {path.name for path in fleet.clock.iterdir()} == {
+        dispatch.NAME,
+        "launches",
+        "requests",
+        "attempts",
+    }
 
 
 def test_a_shared_handle_does_not_make_another_launch_part_of_dispatch(

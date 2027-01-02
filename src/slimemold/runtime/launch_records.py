@@ -212,7 +212,7 @@ def note_process_list_error(
         return
     detail = format_process_list_error(error)
     with suppress(OSError, ValueError), start_notes(clock, create=True) as directory:
-        temporary = f".note-{uuid4().hex}"
+        temporary = f".{match[1]}.note-{uuid4().hex}"
         flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
         fd = os.open(temporary, flags, 0o600, dir_fd=directory)
         try:
@@ -242,7 +242,7 @@ def started(launch: Launch, member: Member, table: Mapping[int, Process]) -> Non
     record = document(launch, member, table)
     launch.directory.mkdir(mode=0o700, parents=True, exist_ok=True)
     check_directory(launch.directory)
-    replace_file(launch.file(member), json.dumps(record) + "\n")
+    replace_file(launch.file(member), json.dumps(record) + "\n", prefix=f".{launch.agent}.")
 
 
 def opened(path: Path) -> bytes | None:
@@ -319,7 +319,11 @@ def record_session(launch: Launch, member: Member) -> None:
                     record.get("session_id") is not None
                 ):
                     return
-                replace_file(path, json.dumps({**record, "session_id": sid}) + "\n")
+                replace_file(
+                    path,
+                    json.dumps({**record, "session_id": sid}) + "\n",
+                    prefix=f".{launch.agent}.",
+                )
                 return
         except FileNotFoundError:
             if time.monotonic() >= deadline:
@@ -335,7 +339,7 @@ def ended(launch: Launch, member: Member, at: int) -> None:
         if owns_open_record(record, launch, member):
             session = record.get("session_id") or session_id(member.session)
             closed = {**record, "session_id": session, "ended_at": at}
-            replace_file(path, json.dumps(closed) + "\n")
+            replace_file(path, json.dumps(closed) + "\n", prefix=f".{launch.agent}.")
 
 
 def reap(worker: subprocess.Popen[bytes]) -> None:
