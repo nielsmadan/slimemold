@@ -3,6 +3,7 @@ import shutil
 import sqlite3
 import subprocess
 import sys
+import time
 from collections.abc import Mapping, Sequence
 from contextlib import closing
 from dataclasses import replace
@@ -14,6 +15,7 @@ import pytest
 from fixtures.cleanup_fixture import NOTHING
 from fixtures.dispatch_fixture import Worker, ready_worker
 from fixtures.origin_seed import PROCESS, SESSION, seed
+from slimemold.config import service_policy
 from slimemold.diagnostics import cleanup_use
 from slimemold.diagnostics.cleanup_use import (
     InUse,
@@ -29,10 +31,12 @@ from slimemold.diagnostics.cleanup_use import (
     reason,
     session_paths,
 )
+from slimemold.runtime.layout import Engine
 from slimemold.runtime.leftover_sessions import Generation
 from slimemold.runtime.self_exit import Process
 from slimemold.sessions.attached_records import AttachedRecord, write_record
 from slimemold.spores import (
+    attempt_opencode,
     attempt_origin,
     attempt_origin_shutdown,
     attempt_retire,
@@ -309,6 +313,435 @@ def test_origin_retirement_requires_verified_exit(tmp_path: Path, damage: str) -
         db.execute(damage)
     with pytest.raises(Unknown, match="open dispatch attempts"):
         open_attempts(tmp_path)
+
+
+def _seed_opencode(  # noqa: PLR0913
+    directory: Path,
+    *,
+    task: str = "oc-task",
+    brief: str = "OpenCode brief",
+    failed: bool = False,
+    with_server: bool = True,
+    with_terminal: bool = True,
+    with_witness: bool = True,
+    with_retirement: bool = True,
+    exited_at: int | None = 1_700_000_010,
+    joined: bool = True,
+    failure: str | None = "timed out",
+    pid_offset: int = 0,
+) -> str:
+    receipt = dispatch.record_request(
+        directory, dispatch.Request("widget", task, "lead", "worker", brief)
+    )
+    attempt_id = dispatch.begin_attempt(directory, receipt).id
+    cwd = directory.resolve()
+    sid = f"ses_{attempt_id}" if (not failed or joined) and with_server else None
+    tmux_started = 1_700_000_000
+    pane_started = 1_700_000_001
+    server_started = 1_700_000_002
+    with dispatch.transaction(directory, initialize=False) as db:
+        db.execute(attempt_opencode.SCHEMA)
+        db.execute(
+            "INSERT INTO attempt_opencode ("
+            "attempt_id,cwd,deadline,challenge,tmux_pid,tmux_started_at,"
+            "pane_pid,pane_started_at,pid,started_at,session,message_id,"
+            "delivered,answered,failure"
+            ") VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (
+                attempt_id,
+                str(cwd),
+                1_700_000_300,
+                f"c{attempt_id[1:]}",
+                100 + pid_offset if with_terminal else None,
+                tmux_started if with_terminal else None,
+                101 + pid_offset if with_terminal else None,
+                pane_started if with_terminal else None,
+                102 + pid_offset if with_server else None,
+                server_started if with_server else None,
+                sid,
+                f"bh_{attempt_id[:12]}" if not failed else None,
+                0 if failed else 1,
+                0 if failed else 1,
+                failure if failed else None,
+            ),
+        )
+        if with_terminal and with_witness:
+            db.execute(attempt_opencode.TERMINALS_SCHEMA)
+            db.execute(
+                "INSERT INTO attempt_opencode_terminals ("
+                "attempt_id,socket,device,inode,tmux_birth_us,pane_birth_us,"
+                "session,pane,name,server_birth_us"
+                ") VALUES (?,?,?,?,?,?,?,?,?,?)",
+                (
+                    attempt_id,
+                    str(cwd / f"opencode-{attempt_id}.tmux"),
+                    1,
+                    2,
+                    tmux_started * 1_000_000 + 123,
+                    pane_started * 1_000_000 + 456,
+                    b"$1",
+                    b"%1",
+                    f"spore-{attempt_id}",
+                    server_started * 1_000_000 + 789 if with_server else None,
+                ),
+            )
+        if with_retirement:
+            start = attempt_opencode.stored(db, attempt_id)
+            assert start is not None
+            db.execute(attempt_opencode.RETIREMENTS_SCHEMA)
+            db.execute(
+                "INSERT INTO attempt_opencode_retirements ("
+                "attempt_id,receipt,session,failed,launch,requested_at,submission,queued_at,exited_at"
+                ") VALUES (?,?,?,?,?,?,?,?,?)",
+                (
+                    attempt_id,
+                    f"b{attempt_id[1:]}",
+                    sid,
+                    int(failed),
+                    attempt_opencode.signature(start),
+                    1_700_000_005,
+                    "submitted" if exited_at is not None else "pending",
+                    1_700_000_006 if exited_at is not None else None,
+                    exited_at,
+                ),
+            )
+    return attempt_id
+
+
+def test_opencode_live_retirement_requires_verified_exit(tmp_path: Path) -> None:
+    attempt_id = _seed_opencode(tmp_path, exited_at=None)
+
+    assert open_attempts(tmp_path) == (OpenAttempt("oc-task", "OpenCode brief", None),)
+    with dispatch.transaction(tmp_path, initialize=False) as db:
+        db.execute(
+            "UPDATE attempt_opencode_retirements SET exited_at=? WHERE attempt_id=?",
+            (1_700_000_010, attempt_id),
+        )
+    assert open_attempts(tmp_path) == ()
+
+
+@pytest.mark.parametrize(
+    ("with_server", "joined"),
+    [
+        pytest.param(True, True, id="with-server-joined"),
+        pytest.param(True, False, id="with-server-unjoined"),
+        pytest.param(False, False, id="before-server"),
+    ],
+)
+def test_opencode_failed_start_retirement_requires_verified_exit(
+    tmp_path: Path, with_server: bool, joined: bool
+) -> None:
+    attempt_id = _seed_opencode(
+        tmp_path, failed=True, with_server=with_server, joined=joined, exited_at=None
+    )
+
+    assert open_attempts(tmp_path) == (OpenAttempt("oc-task", "OpenCode brief", None),)
+    with dispatch.transaction(tmp_path, initialize=False) as db:
+        db.execute(
+            "UPDATE attempt_opencode_retirements SET exited_at=? WHERE attempt_id=?",
+            (1_700_000_010, attempt_id),
+        )
+    assert open_attempts(tmp_path) == ()
+
+
+@pytest.mark.parametrize(
+    "damage",
+    [
+        pytest.param(
+            "UPDATE attempt_opencode_retirements SET launch='[[1,1],[2,2],null]'",
+            id="wrong-launch-signature",
+        ),
+        pytest.param("UPDATE attempt_opencode_retirements SET receipt='bad'", id="invalid-receipt"),
+        pytest.param(
+            "UPDATE attempt_opencode_retirements SET requested_at=0", id="invalid-request-time"
+        ),
+        pytest.param(
+            "UPDATE attempt_opencode_retirements SET queued_at=-1", id="invalid-queue-time"
+        ),
+        pytest.param("UPDATE attempt_opencode_retirements SET exited_at=0", id="invalid-exit-time"),
+        pytest.param(
+            "UPDATE attempt_opencode_retirements SET exited_at=1700000001", id="before-server-start"
+        ),
+        pytest.param("UPDATE attempt_opencode SET answered=0", id="not-ready"),
+        pytest.param("UPDATE attempt_opencode SET failure='timed out'", id="failed-flag-mismatch"),
+        pytest.param("UPDATE attempt_opencode SET delivered=0", id="undelivered"),
+        pytest.param("DELETE FROM attempt_opencode_terminals", id="missing-witness-row"),
+        pytest.param("DROP TABLE attempt_opencode_terminals", id="missing-witness-table"),
+        pytest.param(
+            "UPDATE attempt_opencode_terminals SET name='spore-other'", id="wrong-witness-name"
+        ),
+        pytest.param(
+            "UPDATE attempt_opencode_terminals SET tmux_birth_us=1700000099000000",
+            id="wrong-tmux-birth",
+        ),
+        pytest.param(
+            "UPDATE attempt_opencode_terminals SET pane_birth_us=1700000099000000",
+            id="wrong-pane-birth",
+        ),
+        pytest.param(
+            "UPDATE attempt_opencode_terminals SET server_birth_us=1700000099000000",
+            id="wrong-server-birth",
+        ),
+        pytest.param(
+            "UPDATE attempt_opencode_terminals SET server_birth_us=NULL", id="missing-server-birth"
+        ),
+    ],
+)
+def test_inconsistent_opencode_live_retirement_is_unknown(tmp_path: Path, damage: str) -> None:
+    _seed_opencode(tmp_path)
+    with dispatch.transaction(tmp_path, initialize=False) as db:
+        db.execute(damage)
+
+    with pytest.raises(Unknown, match="open dispatch attempts"):
+        open_attempts(tmp_path)
+
+
+@pytest.mark.parametrize(
+    "damage",
+    [
+        pytest.param("UPDATE attempt_opencode_retirements SET session='other'", id="wrong-session"),
+        pytest.param(
+            "UPDATE attempt_opencode_retirements SET session=NULL", id="missing-joined-session"
+        ),
+        pytest.param(
+            "UPDATE attempt_opencode_retirements SET launch='[[1,1],[2,2],null]'",
+            id="wrong-launch-signature",
+        ),
+        pytest.param(
+            "UPDATE attempt_opencode_retirements SET exited_at=1700000001", id="before-server-start"
+        ),
+        pytest.param("UPDATE attempt_opencode SET failure='   '", id="blank-failure"),
+        pytest.param("DELETE FROM attempt_opencode_terminals", id="missing-witness-row"),
+    ],
+)
+def test_inconsistent_opencode_failed_retirement_is_unknown(tmp_path: Path, damage: str) -> None:
+    _seed_opencode(tmp_path, failed=True, with_server=True, joined=True)
+    with dispatch.transaction(tmp_path, initialize=False) as db:
+        db.execute(damage)
+
+    with pytest.raises(Unknown, match="open dispatch attempts"):
+        open_attempts(tmp_path)
+
+
+def test_opencode_failed_flag_on_live_attempt_is_unknown(tmp_path: Path) -> None:
+    attempt_id = _seed_opencode(tmp_path)
+    with dispatch.transaction(tmp_path, initialize=False) as db:
+        db.execute(
+            "UPDATE attempt_opencode_retirements SET failed=1 WHERE attempt_id=?", (attempt_id,)
+        )
+
+    with pytest.raises(Unknown, match="open dispatch attempts"):
+        open_attempts(tmp_path)
+
+
+def test_opencode_unexpected_server_birth_is_unknown(tmp_path: Path) -> None:
+    _seed_opencode(tmp_path, failed=True, with_server=False, joined=False)
+    with dispatch.transaction(tmp_path, initialize=False) as db:
+        db.execute("UPDATE attempt_opencode_terminals SET server_birth_us=1700000002000000")
+
+    with pytest.raises(Unknown, match="open dispatch attempts"):
+        open_attempts(tmp_path)
+
+
+def test_opencode_pre_tmux_failed_start_retirement_keeps_its_veto(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    receipt = dispatch.record_request(
+        tmp_path, dispatch.Request("widget", "pre-tmux", "lead", "worker", "Pre-tmux brief")
+    )
+    attempt_id = dispatch.begin_attempt(tmp_path, receipt).id
+    role = tmp_path / f"spore-{attempt_id}.md"
+    role.write_text("worker")
+    monkeypatch.setattr(
+        service_policy,
+        "installed_start_decision",
+        lambda: service_policy.StartDecision("allowed", "fixture"),
+    )
+    monkeypatch.setattr(
+        "slimemold.spores.opencode_control.processes",
+        lambda: {os.getpid(): Process(1, datetime(2027, 1, 1, tzinfo=UTC), "python")},
+    )
+    attempt_start.advance_startup(
+        tmp_path,
+        receipt,
+        lambda _req, _att: attempt_start.FleetLauncher(
+            {"worker": Engine("opencode", "provider/model", "none")},
+            role,
+            tmp_path.resolve(),
+            lambda _a: (_ for _ in ()).throw(OSError("tmux failed")),
+            opencode_cwd=tmp_path.resolve(),
+        ),
+        lambda _args: pytest.fail("unexpected service call"),
+        deadline=int(time.time()) + 300,
+        lead="lead",
+        origin_call=lambda *_: pytest.fail("unexpected origin"),
+    )
+    retired = attempt_retire.retire(tmp_path, attempt_id, lambda: "lead", env={})
+    assert retired.state == "exited"
+    _seed_opencode(tmp_path, task="sibling-open", brief="Open brief", with_retirement=False)
+    _seed_opencode(tmp_path, task="sibling-retired", brief="Retired brief", pid_offset=10)
+
+    assert set(open_attempts(tmp_path)) == {
+        OpenAttempt("pre-tmux", "Pre-tmux brief", None),
+        OpenAttempt("sibling-open", "Open brief", None),
+    }
+
+
+def test_opencode_pre_tmux_failed_retirement_with_unexpected_witness_is_unknown(
+    tmp_path: Path,
+) -> None:
+    attempt_id = _seed_opencode(tmp_path, failed=True, with_server=False, with_terminal=False)
+    with dispatch.transaction(tmp_path, initialize=False) as db:
+        db.execute(attempt_opencode.TERMINALS_SCHEMA)
+        db.execute(
+            "INSERT INTO attempt_opencode_terminals ("
+            "attempt_id,socket,device,inode,tmux_birth_us,pane_birth_us,"
+            "session,pane,name,server_birth_us"
+            ") VALUES (?,?,?,?,?,?,?,?,?,?)",
+            (
+                attempt_id,
+                str(tmp_path.resolve() / f"opencode-{attempt_id}.tmux"),
+                1,
+                2,
+                1_700_000_000_123_456,
+                1_700_000_001_123_456,
+                b"$1",
+                b"%1",
+                f"spore-{attempt_id}",
+                None,
+            ),
+        )
+
+    with pytest.raises(Unknown, match="open dispatch attempts"):
+        open_attempts(tmp_path)
+
+
+def test_opencode_pre_tmux_failed_retirement_with_finish_is_unknown(tmp_path: Path) -> None:
+    attempt_id = _seed_opencode(tmp_path, failed=True, with_server=False, with_terminal=False)
+    with dispatch.transaction(tmp_path, initialize=False) as db:
+        db.execute(attempt_opencode.FINISHES_SCHEMA)
+        db.execute(
+            "INSERT INTO attempt_opencode_finishes (attempt_id,receipt,report) VALUES (?,?,?)",
+            (attempt_id, "f" * 32, "{}"),
+        )
+
+    with pytest.raises(Unknown, match="open dispatch attempts"):
+        open_attempts(tmp_path)
+
+
+@pytest.mark.parametrize(
+    "shutdown_exit",
+    [
+        pytest.param("absent", id="no-shutdown"),
+        pytest.param(None, id="pending-shutdown"),
+        pytest.param(1_700_000_011, id="later-shutdown"),
+    ],
+)
+def test_opencode_retirement_with_same_attempt_finish_is_unknown(
+    tmp_path: Path, shutdown_exit: int | str | None
+) -> None:
+    attempt_id = _seed_opencode(tmp_path)
+    finish_receipt = "f" * 32
+    with dispatch.transaction(tmp_path, initialize=False) as db:
+        db.execute(attempt_opencode.FINISHES_SCHEMA)
+        db.execute(
+            "INSERT INTO attempt_opencode_finishes (attempt_id,receipt,report) VALUES (?,?,?)",
+            (attempt_id, finish_receipt, "{}"),
+        )
+        if shutdown_exit != "absent":
+            db.execute(attempt_opencode.SHUTDOWNS_SCHEMA)
+            db.execute(
+                "INSERT INTO attempt_opencode_shutdowns "
+                "(finish_receipt,requested_at,submission,exited_at) VALUES (?,?,?,?)",
+                (finish_receipt, 1_700_000_006, "submitted", shutdown_exit),
+            )
+
+    with pytest.raises(Unknown, match="open dispatch attempts"):
+        open_attempts(tmp_path)
+
+
+def test_opencode_sibling_finish_does_not_block_retired_attempt(tmp_path: Path) -> None:
+    _seed_opencode(tmp_path, task="retired", brief="Retired brief")
+    sibling_id = _seed_opencode(
+        tmp_path, task="finished", brief="Finished brief", with_retirement=False, pid_offset=10
+    )
+    finish_receipt = "f" * 32
+    with dispatch.transaction(tmp_path, initialize=False) as db:
+        db.execute(attempt_opencode.FINISHES_SCHEMA)
+        db.execute(
+            "INSERT INTO attempt_opencode_finishes (attempt_id,receipt,report) VALUES (?,?,?)",
+            (sibling_id, finish_receipt, "{}"),
+        )
+        db.execute(attempt_opencode.SHUTDOWNS_SCHEMA)
+        db.execute(
+            "INSERT INTO attempt_opencode_shutdowns "
+            "(finish_receipt,requested_at,submission,exited_at) VALUES (?,?,?,?)",
+            (finish_receipt, 1_700_000_006, "submitted", 1_700_000_011),
+        )
+
+    assert open_attempts(tmp_path) == (OpenAttempt("finished", "Finished brief", None),)
+
+
+def test_opencode_retirement_conflicting_attempt_starts_is_unknown(tmp_path: Path) -> None:
+    attempt_id = _seed_opencode(tmp_path)
+    with dispatch.transaction(tmp_path, initialize=False) as db:
+        db.execute(attempt_start.STARTS)
+        db.execute(attempt_start.ROOTS)
+        db.execute(
+            "INSERT INTO attempt_starts VALUES (?,?,?,?)",
+            (attempt_id, f"spore-{attempt_id}", "codex", attempt_id[:8]),
+        )
+
+    with pytest.raises(Unknown, match="open dispatch attempts"):
+        open_attempts(tmp_path)
+
+
+@pytest.mark.parametrize(
+    ("other_table", "exited_at"),
+    [
+        pytest.param("attempt_retirements", 1_700_000_010, id="codex-table-with-exit"),
+        pytest.param("attempt_unpinned_retirements", None, id="unpinned-table-with-pending-oc"),
+        pytest.param("attempt_unpinned_retirements", 1_700_000_010, id="unpinned-table-with-exit"),
+    ],
+)
+def test_duplicate_opencode_retirement_across_tables_is_unknown(
+    tmp_path: Path, other_table: str, exited_at: int | None
+) -> None:
+    attempt_id = _seed_opencode(tmp_path, exited_at=exited_at)
+    with dispatch.transaction(tmp_path, initialize=False) as db:
+        db.execute(
+            "CREATE TABLE attempt_readiness ("
+            "attempt_id TEXT PRIMARY KEY REFERENCES attempts(attempt_id)"
+            ") STRICT"
+        )
+        db.execute("INSERT INTO attempt_readiness VALUES (?)", (attempt_id,))
+        if other_table == "attempt_unpinned_retirements":
+            db.execute(failed_start.UNPINNED_SCHEMA)
+            db.execute(
+                "INSERT INTO attempt_unpinned_retirements "
+                "(attempt_id,receipt,harness,processes,requested_at,exited_at) "
+                "VALUES (?,?,?,?,?,?)",
+                (attempt_id, "d" * 32, "codex", "[]", 1_700_000_005, 1_700_000_010),
+            )
+        else:
+            db.execute(retirement_record.SCHEMA.format(table=other_table))
+            db.execute(
+                f"INSERT INTO {other_table} "  # noqa: S608
+                "(attempt_id,receipt,session,requested_at,queued_at,exited_at) "
+                "VALUES (?,?,?,?,?,?)",
+                (attempt_id, "d" * 32, "s", 1_700_000_005, None, None),
+            )
+
+    with pytest.raises(Unknown, match="duplicate retirement"):
+        open_attempts(tmp_path)
+
+
+def test_store_without_opencode_retirement_or_terminal_tables_keeps_attempt_open(
+    tmp_path: Path,
+) -> None:
+    _seed_opencode(tmp_path, with_witness=False, with_retirement=False)
+
+    assert open_attempts(tmp_path) == (OpenAttempt("oc-task", "OpenCode brief", None),)
 
 
 def test_missing_dispatch_store_has_no_open_attempts(tmp_path: Path) -> None:
