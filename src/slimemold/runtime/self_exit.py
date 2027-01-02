@@ -14,6 +14,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from threading import Thread
 
+from slimemold.runtime import darwin_proc
 from slimemold.runtime.bindings import binding_db, binding_store
 
 
@@ -44,7 +45,26 @@ SIDE_SESSION_REFUSED = (
 )
 
 
-def processes(*, timeout: float = PROCESS_TIMEOUT) -> dict[int, Process]:
+def _check_deadline(deadline: float, timeout: float) -> None:
+    if time.monotonic() >= deadline:
+        raise subprocess.TimeoutExpired("process table", timeout)
+
+
+def _darwin_processes(*, timeout: float = PROCESS_TIMEOUT) -> dict[int, Process]:
+    deadline = time.monotonic() + timeout
+    _check_deadline(deadline, timeout)
+    entries = darwin_proc.process_table()
+    _check_deadline(deadline, timeout)
+    table: dict[int, Process] = {}
+    for info in entries:
+        _check_deadline(deadline, timeout)
+        name = darwin_proc.executable_name(info)
+        _check_deadline(deadline, timeout)
+        table[info.pid] = Process(info.parent, datetime.fromtimestamp(info.started_at, UTC), name)
+    return table
+
+
+def _ps_processes(*, timeout: float = PROCESS_TIMEOUT) -> dict[int, Process]:
     child = subprocess.Popen(
         ["/bin/ps", "-axo", "pid=,ppid=,lstart=,comm="],
         env={"LC_ALL": "C", "TZ": "UTC0"},
@@ -78,6 +98,12 @@ def processes(*, timeout: float = PROCESS_TIMEOUT) -> dict[int, Process]:
         stamp = datetime.strptime(" ".join(started), "%a %b %d %H:%M:%S %Y").replace(tzinfo=UTC)
         table[int(pid)] = Process(int(parent), stamp, exe)
     return table
+
+
+def processes(*, timeout: float = PROCESS_TIMEOUT) -> dict[int, Process]:
+    if sys.platform == "darwin":
+        return _darwin_processes(timeout=timeout)
+    return _ps_processes(timeout=timeout)
 
 
 def same_program(first: Process, second: Process) -> bool:

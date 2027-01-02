@@ -9,6 +9,7 @@ import sys
 from collections.abc import Callable
 from pathlib import Path
 
+from slimemold.runtime import darwin_proc
 from slimemold.runtime.self_exit import peer_pid
 
 
@@ -48,6 +49,8 @@ def tool_command() -> list[str]:
 
 
 def parent_pid(pid: int) -> int:
+    if sys.platform == "darwin":
+        return darwin_proc.process_info(pid).parent
     result = subprocess.run(
         ["/bin/ps", "-p", str(pid), "-o", "ppid="],
         capture_output=True,
@@ -116,20 +119,30 @@ def executable_image(pid: int) -> str | None:
 
 
 def native_tool(worker: int, server: int) -> bool:
-    name = subprocess.run(
-        ["/bin/ps", "-ww", "-p", str(worker), "-o", "command="],
-        capture_output=True,
-        text=True,
-        check=True,
-        timeout=2,
-    ).stdout.strip()
     command = tool_command()
-    if name != " ".join(command):
-        image = executable_image(os.getpid())
-        if (
-            image is None
-            or executable_image(worker) != image
-            or name != " ".join([image, *command[1:]])
-        ):
+    if sys.platform == "darwin":
+        try:
+            argv = list(darwin_proc.process_argv(worker))
+        except ValueError:
             return False
+        if argv != command:
+            image = executable_image(os.getpid())
+            if image is None or executable_image(worker) != image or argv != [image, *command[1:]]:
+                return False
+    else:
+        name = subprocess.run(
+            ["/bin/ps", "-ww", "-p", str(worker), "-o", "command="],
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=2,
+        ).stdout.strip()
+        if name != " ".join(command):
+            image = executable_image(os.getpid())
+            if (
+                image is None
+                or executable_image(worker) != image
+                or name != " ".join([image, *command[1:]])
+            ):
+                return False
     return paired_pipes(files(worker, "ftn", "-d", "0,1"), files(server, "ftd"))
