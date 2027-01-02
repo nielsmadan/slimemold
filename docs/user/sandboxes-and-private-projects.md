@@ -212,18 +212,20 @@ Configure either `AGY_LLM_GATEWAY_URL` with `AGY_LLM_GATEWAY_API_KEY` or a separ
 [sign-in for sandboxed Antigravity spores](secrets.md#sign-in-for-sandboxed-antigravity-spores).
 
 Each spore runs in a private mode `0700` home beside its checkout (`.spore-<attempt>.antigravity`)
-with `--no-server`, `"enableTerminalSandbox": false` and `"trustedWorkspaces": ["<checkout>"]`.
+on the same filesystem as the shared Antigravity home, with `--no-server`,
+`"enableTerminalSandbox": false` and `"trustedWorkspaces": ["<checkout>"]`.
 Shared configuration is copied without symlinks (leaving out `agents/`, `projects/` and
 `slimemold.antigravity_exit_hook` handlers) and stays read-only inside `nono`. The spore cannot
 read, write or connect to the shared Antigravity home or another spore's private home.
 
 While a spore runs, its conversation stays in its private home, so other readers (such as
 Hooklinesinker history views, Slimetrail and Slugline) see the conversation only after close. After
-verified exit, cleanup moves the conversation's `brain/`, `conversations/` and `annotations/`
-entries into the shared home without overwriting existing files, updates Slime Mold's recorded home
-so transcripts remain readable, and removes the private home. `conversation_summaries.db` stays
-private, so readers fall back to `conversations/<uuid>.db`. Any unsafe entry, conflict or changed
-sign-in link retains the private home with a reason. For internals, see
+verified exit, cleanup validates each conversation UUID before moving anything and moves `brain/`,
+`annotations/` and `conversations/<uuid>.db` (last, with no SQLite side files) into the shared home
+without overwriting existing files, updates Slime Mold's recorded home so transcripts remain
+readable, and removes the private home. `conversation_summaries.db` stays private, so readers fall
+back to `conversations/<uuid>.db`. Any unsafe entry, conflict or changed sign-in link retains the
+private home with a reason. For internals, see
 [Antigravity spores in nono](../launcher.md#antigravity-spores-in-nono).
 
 ## 3. What it allows and refuses

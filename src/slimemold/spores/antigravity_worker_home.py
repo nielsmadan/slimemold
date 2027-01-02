@@ -1,13 +1,11 @@
-import errno
 import json
 import os
 import re
-import shutil
 import stat
 from contextlib import ExitStack, suppress
 from dataclasses import dataclass
 from pathlib import Path
-from uuid import UUID, uuid4
+from uuid import UUID
 
 from slimemold.spores import spore_checkout as checkouts
 from slimemold.spores.attempt_origin import require_private_directory
@@ -37,10 +35,10 @@ SEEDED_CLI_FILE = "settings.json"
 SEEDED_ONBOARDING = "onboarding.json"
 AUTH_FILE = "antigravity-oauth-token"
 EXIT_HOOK_MODULE = "slimemold.antigravity_exit_hook"
-CONVERSATION_DIRS = ("brain", "conversations", "annotations")
+CONVERSATION_DIRS = ("brain", "annotations", "conversations")
 UUID_PATTERN = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 CONVERSATION_DB_PATTERN = re.compile(
-    r"([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.db(?:-wal|-shm|-journal)?"
+    r"([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.db"
 )
 ANNOTATION_PATTERN = re.compile(
     r"([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.pbtxt"
@@ -49,6 +47,7 @@ COPY_CHUNK = 64 * 1024
 PRIVATE_DIR_MODE = 0o700
 PRIVATE_FILE_MODE = 0o600
 PRIVATE_EXEC_MODE = 0o700
+PENDING_LINK_COUNT = 2
 
 
 @dataclass(frozen=True)
@@ -362,6 +361,10 @@ def _home(  # noqa: PLR0913
                 root, _ = opened.enter_context(checkouts.owned(item))
                 shared_fd = opened.enter_context(opened_directory(shared_home))
                 _check_parent(shared_fd, "shared Antigravity home")
+                if os.fstat(root).st_dev != os.fstat(shared_fd).st_dev:
+                    raise ValueError(
+                        "Antigravity shared home and spore checkout root must be on the same filesystem"
+                    )
                 if creating:
                     db.execute(SCHEMA)
                     home_id = _create_private_dir(rollback, root, home_path.name)
@@ -412,9 +415,9 @@ def _validate_entry_name(folder: str, name: str) -> str:
             return name
     elif folder == "conversations":
         if (match := CONVERSATION_DB_PATTERN.fullmatch(name)) and _is_canonical_uuid(match[1]):
-            return name
+            return match[1]
     elif (match := ANNOTATION_PATTERN.fullmatch(name)) and _is_canonical_uuid(match[1]):
-        return name
+        return match[1]
     raise ValueError(f"unexpected Antigravity {folder} entry name: {name}")
 
 
@@ -434,177 +437,178 @@ def _validate_tree(parent: int, name: str) -> None:
             _validate_tree(fd, entry)
 
 
-def _same_file_contents(src_dir: int, src_name: str, dst_dir: int, dst_name: str) -> bool:
-    src_info = os.stat(src_name, dir_fd=src_dir, follow_symlinks=False)
-    dst_info = os.stat(dst_name, dir_fd=dst_dir, follow_symlinks=False)
-    if (
-        not stat.S_ISREG(src_info.st_mode)
-        or not stat.S_ISREG(dst_info.st_mode)
-        or src_info.st_uid != os.getuid()
-        or dst_info.st_uid != os.getuid()
-        or src_info.st_size != dst_info.st_size
-    ):
-        return False
-    if identity(src_info) == identity(dst_info):
-        return True
-    src_fd = os.open(src_name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=src_dir)
-    with os.fdopen(src_fd, "rb") as src:
-        dst_fd = os.open(dst_name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dst_dir)
-        with os.fdopen(dst_fd, "rb") as dst:
-            while True:
-                left = src.read(COPY_CHUNK)
-                right = dst.read(COPY_CHUNK)
-                if left != right:
-                    return False
-                if not left:
-                    return True
-
-
-def _trees_match(src_dir: int, dst_dir: int, name: str) -> bool:
+def _check_regular_or_same_link(src_dir: int, dst_dir: int | None, name: str, label: str) -> None:
     src_info = os.stat(name, dir_fd=src_dir, follow_symlinks=False)
-    try:
-        dst_info = os.stat(name, dir_fd=dst_dir, follow_symlinks=False)
-    except FileNotFoundError:
-        return False
-    if stat.S_ISREG(src_info.st_mode) and stat.S_ISREG(dst_info.st_mode):
-        return _same_file_contents(src_dir, name, dst_dir, name)
-    if not (
-        stat.S_ISDIR(src_info.st_mode)
-        and stat.S_ISDIR(dst_info.st_mode)
-        and src_info.st_uid == os.getuid()
-        and dst_info.st_uid == os.getuid()
-    ):
-        return False
-    with (
-        opened_directory(name, parent=src_dir) as src_fd,
-        opened_directory(name, parent=dst_dir) as dst_fd,
-    ):
-        src_entries = set(os.listdir(src_fd))
-        dst_entries = set(os.listdir(dst_fd))
-        return src_entries == dst_entries and all(
-            _trees_match(src_fd, dst_fd, entry) for entry in sorted(src_entries)
-        )
+    if not stat.S_ISREG(src_info.st_mode):
+        raise ValueError(f"expected a regular file for {label}")
+    _check_owner(src_info, label)
+    if dst_dir is not None:
+        try:
+            dst_info = os.stat(name, dir_fd=dst_dir, follow_symlinks=False)
+        except FileNotFoundError:
+            dst_info = None
+        if dst_info is not None:
+            if (
+                stat.S_ISREG(dst_info.st_mode)
+                and dst_info.st_uid == os.getuid()
+                and src_info.st_nlink == PENDING_LINK_COUNT
+                and dst_info.st_nlink == PENDING_LINK_COUNT
+                and identity(src_info) == identity(dst_info)
+            ):
+                return
+            raise ValueError(f"destination Antigravity conversation file already exists: {name}")
+    if src_info.st_nlink != 1:
+        raise ValueError(f"expected a regular file with no links for {label}")
 
 
-def _discard_staging(dst_dir: int, prefix: str) -> None:
-    for entry in sorted(os.listdir(dst_dir)):
-        if not entry.startswith(prefix):
-            continue
-        info = os.stat(entry, dir_fd=dst_dir, follow_symlinks=False)
-        _check_owner(info, entry)
-        if stat.S_ISDIR(info.st_mode):
-            shutil.rmtree(entry, dir_fd=dst_dir)
-        elif stat.S_ISREG(info.st_mode):
-            os.unlink(entry, dir_fd=dst_dir)
-
-
-def _promote_file(src_dir: int, dst_dir: int, name: str, attempt: str) -> None:
+def _link_and_unlink(src_dir: int, dst_dir: int, name: str) -> None:
     try:
         os.link(name, name, src_dir_fd=src_dir, dst_dir_fd=dst_dir, follow_symlinks=False)
     except FileExistsError:
-        if not _same_file_contents(src_dir, name, dst_dir, name):
+        src_info = os.stat(name, dir_fd=src_dir, follow_symlinks=False)
+        dst_info = os.stat(name, dir_fd=dst_dir, follow_symlinks=False)
+        if not (
+            stat.S_ISREG(src_info.st_mode)
+            and stat.S_ISREG(dst_info.st_mode)
+            and src_info.st_uid == os.getuid()
+            and dst_info.st_uid == os.getuid()
+            and identity(src_info) == identity(dst_info)
+        ):
             raise ValueError(
                 f"destination Antigravity conversation file already exists: {name}"
             ) from None
-        os.unlink(name, dir_fd=src_dir)
-        return
-    except OSError as exc:
-        if exc.errno != errno.EXDEV:
-            raise
-        temp = f".promoting-{attempt}-{uuid4().hex}.tmp"
-        _copy_regular_file(src_dir, name, dst_dir, temp)
-        try:
-            os.link(temp, name, src_dir_fd=dst_dir, dst_dir_fd=dst_dir, follow_symlinks=False)
-        except FileExistsError:
-            if not _same_file_contents(src_dir, name, dst_dir, name):
-                raise ValueError(
-                    f"destination Antigravity conversation file already exists: {name}"
-                ) from None
-        finally:
-            with suppress(FileNotFoundError):
-                os.unlink(temp, dir_fd=dst_dir)
+    else:
         os.fsync(dst_dir)
-        os.unlink(name, dir_fd=src_dir)
-        return
-    os.fsync(dst_dir)
     os.unlink(name, dir_fd=src_dir)
 
 
-def _promote_dir(src_dir: int, dst_dir: int, name: str, attempt: str) -> None:
+def _rename_dir(src_dir: int, dst_dir: int, name: str) -> None:
     try:
         os.stat(name, dir_fd=dst_dir, follow_symlinks=False)
     except FileNotFoundError:
-        try:
-            os.rename(name, name, src_dir_fd=src_dir, dst_dir_fd=dst_dir)
-        except OSError as exc:
-            if exc.errno != errno.EXDEV:
-                raise
-            staging = f".promoting-{attempt}-{name}"
-            _discard_staging(dst_dir, f".promoting-{attempt}-")
-            os.mkdir(staging, mode=PRIVATE_DIR_MODE, dir_fd=dst_dir)
-            with (
-                opened_directory(name, parent=src_dir) as sfd,
-                opened_directory(staging, parent=dst_dir) as dfd,
-            ):
-                for entry in sorted(os.listdir(sfd)):
-                    _copy_tree(sfd, dfd, entry)
-                os.fsync(dfd)
-            try:
-                os.stat(name, dir_fd=dst_dir, follow_symlinks=False)
-            except FileNotFoundError:
-                os.rename(staging, name, src_dir_fd=dst_dir, dst_dir_fd=dst_dir)
-                os.fsync(dst_dir)
-                shutil.rmtree(name, dir_fd=src_dir)
-                return
-            raise ValueError(
-                f"destination Antigravity conversation directory already exists: {name}"
-            ) from None
+        os.rename(name, name, src_dir_fd=src_dir, dst_dir_fd=dst_dir)
         os.fsync(dst_dir)
         return
-    if not _trees_match(src_dir, dst_dir, name):
-        raise ValueError(f"destination Antigravity conversation directory already exists: {name}")
-    shutil.rmtree(name, dir_fd=src_dir)
+    raise ValueError(f"destination Antigravity conversation directory already exists: {name}")
 
 
-def _promote_conversations(home_fd: int, shared_home: Path, attempt: str) -> None:
+def _optional_dir(stack: ExitStack, parent: int, name: str, label: str) -> int | None:
+    try:
+        fd = stack.enter_context(opened_directory(name, parent=parent))
+    except FileNotFoundError:
+        return None
+    _check_parent(fd, label)
+    return fd
+
+
+def _collect_conversations(
+    src_dirs: dict[str, int],
+) -> dict[str, set[str]]:
+    batches: dict[str, set[str]] = {}
+    for folder in CONVERSATION_DIRS:
+        if (src_folder := src_dirs.get(folder)) is None:
+            continue
+        for name in sorted(os.listdir(src_folder)):
+            conversation = _validate_entry_name(folder, name)
+            if folder == "brain":
+                _validate_tree(src_folder, name)
+            batches.setdefault(conversation, set()).add(folder)
+    return batches
+
+
+def _verify_conversations(
+    batches: dict[str, set[str]],
+    src_dirs: dict[str, int],
+    dst_dirs: dict[str, int],
+) -> None:
+    for conversation, present in sorted(batches.items()):
+        if "conversations" not in present:
+            raise ValueError(f"Antigravity conversation {conversation} is missing its database")
+        if "brain" in present:
+            dst_brain = dst_dirs.get("brain")
+            if dst_brain is not None:
+                with suppress(FileNotFoundError):
+                    os.stat(conversation, dir_fd=dst_brain, follow_symlinks=False)
+                    raise ValueError(
+                        f"destination Antigravity conversation directory already exists: {conversation}"
+                    )
+        if "annotations" in present:
+            _check_regular_or_same_link(
+                src_dirs["annotations"],
+                dst_dirs.get("annotations"),
+                f"{conversation}.pbtxt",
+                f"annotations/{conversation}.pbtxt",
+            )
+        _check_regular_or_same_link(
+            src_dirs["conversations"],
+            dst_dirs.get("conversations"),
+            f"{conversation}.db",
+            f"conversations/{conversation}.db",
+        )
+
+
+def _promote_conversations(home_fd: int, shared_home: Path) -> None:
     with ExitStack() as stack:
-        try:
-            src_gemini = stack.enter_context(opened_directory(".gemini", parent=home_fd))
-            src_cli = stack.enter_context(opened_directory("antigravity-cli", parent=src_gemini))
-        except FileNotFoundError:
+        src_gemini = _optional_dir(stack, home_fd, ".gemini", "private Antigravity .gemini")
+        if src_gemini is None:
             return
-        _check_parent(src_gemini, "private Antigravity .gemini")
-        _check_parent(src_cli, "private Antigravity .gemini/antigravity-cli")
-        pending: list[tuple[str, int, list[str]]] = []
-        for folder in CONVERSATION_DIRS:
-            try:
-                src_folder = stack.enter_context(opened_directory(folder, parent=src_cli))
-            except FileNotFoundError:
-                continue
-            _check_parent(src_folder, f"private Antigravity {folder}")
-            entries = sorted(os.listdir(src_folder))
-            for name in entries:
-                _validate_entry_name(folder, name)
-                if folder == "brain":
-                    _validate_tree(src_folder, name)
-                else:
-                    _read_regular_info(src_folder, name, f"{folder}/{name}")
-            if entries:
-                pending.append((folder, src_folder, entries))
-        if not pending:
+        src_cli = _optional_dir(
+            stack, src_gemini, "antigravity-cli", "private Antigravity .gemini/antigravity-cli"
+        )
+        if src_cli is None:
+            return
+        src_dirs = {
+            folder: fd
+            for folder in CONVERSATION_DIRS
+            if (fd := _optional_dir(stack, src_cli, folder, f"private Antigravity {folder}"))
+            is not None
+        }
+        batches = _collect_conversations(src_dirs)
+        if not batches:
             return
         shared_fd = stack.enter_context(opened_directory(shared_home))
         _check_parent(shared_fd, "shared Antigravity home")
+        if os.fstat(home_fd).st_dev != os.fstat(shared_fd).st_dev:
+            raise ValueError(
+                "Antigravity shared home and private home must be on the same filesystem"
+            )
+        existing_dst: dict[str, int] = {}
+        dst_gemini_ro = _optional_dir(stack, shared_fd, ".gemini", "shared Antigravity .gemini")
+        dst_cli_ro = (
+            _optional_dir(
+                stack,
+                dst_gemini_ro,
+                "antigravity-cli",
+                "shared Antigravity .gemini/antigravity-cli",
+            )
+            if dst_gemini_ro is not None
+            else None
+        )
+        if dst_cli_ro is not None:
+            existing_dst = {
+                folder: fd
+                for folder in CONVERSATION_DIRS
+                if (fd := _optional_dir(stack, dst_cli_ro, folder, f"shared Antigravity {folder}"))
+                is not None
+            }
+        _verify_conversations(batches, src_dirs, existing_dst)
         dst_gemini = _open_or_create_dir(stack, shared_fd, ".gemini", create=True)
         dst_cli = _open_or_create_dir(stack, dst_gemini, "antigravity-cli", create=True)
-        for folder, src_folder, entries in pending:
-            dst_folder = _open_or_create_dir(stack, dst_cli, folder, create=True)
-            _discard_staging(dst_folder, f".promoting-{attempt}-")
-            for name in entries:
-                if folder == "brain":
-                    _promote_dir(src_folder, dst_folder, name, attempt)
-                else:
-                    _promote_file(src_folder, dst_folder, name, attempt)
+        dst_dirs = {
+            folder: _open_or_create_dir(stack, dst_cli, folder, create=True)
+            for folder in CONVERSATION_DIRS
+            if any(folder in present for present in batches.values())
+        }
+        for conversation, present in sorted(batches.items()):
+            if "brain" in present:
+                _rename_dir(src_dirs["brain"], dst_dirs["brain"], conversation)
+            if "annotations" in present:
+                _link_and_unlink(
+                    src_dirs["annotations"], dst_dirs["annotations"], f"{conversation}.pbtxt"
+                )
+            _link_and_unlink(
+                src_dirs["conversations"], dst_dirs["conversations"], f"{conversation}.db"
+            )
 
 
 def _check_auth_before_remove(home_fd: int, auth_dir: Path | None) -> None:
@@ -665,6 +669,6 @@ def cleanup_antigravity_home(
         if identity(info) != record.home_identity:
             raise ValueError("spore Antigravity home changed before removal")
         _check_auth_before_remove(home_fd, record.auth_dir)
-        _promote_conversations(home_fd, record.shared_home, attempt)
+        _promote_conversations(home_fd, record.shared_home)
     _set_managed_home(directory, attempt, record.shared_home)
     checkouts.remove_directory(parent, name, record.home_identity)

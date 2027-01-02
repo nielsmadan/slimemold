@@ -1,8 +1,8 @@
-import errno
 import json
 import os
 import stat
 from pathlib import Path
+from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
@@ -177,7 +177,6 @@ def test_cleanup_promotes_uuid_records_and_updates_managed_home(
     transcript.write_text('{"ok": true}\n')
     (cli / "conversations").mkdir()
     (cli / "conversations" / f"{session}.db").write_text("db")
-    (cli / "conversations" / f"{session}.db-wal").write_text("wal")
     (cli / "annotations").mkdir()
     (cli / "annotations" / f"{session}.pbtxt").write_text("title")
     (cli / "ephemeral").mkdir()
@@ -195,7 +194,6 @@ def test_cleanup_promotes_uuid_records_and_updates_managed_home(
         shared_cli / "brain" / session / ".system_generated/logs/transcript_full.jsonl"
     ).read_text() == '{"ok": true}\n'
     assert (shared_cli / "conversations" / f"{session}.db").read_text() == "db"
-    assert (shared_cli / "conversations" / f"{session}.db-wal").read_text() == "wal"
     assert (shared_cli / "annotations" / f"{session}.pbtxt").read_text() == "title"
     assert not (shared_cli / "ephemeral").exists()
     with transaction(state, initialize=False, read_only=True) as db:
@@ -206,55 +204,157 @@ def test_cleanup_promotes_uuid_records_and_updates_managed_home(
     )
 
 
-def test_promotion_is_repeatable_and_supports_exdev(
+def test_prepare_refuses_different_filesystem(
     start: Start, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    state, attempt, _checkout, shared = start
+    state, attempt, checkout, shared = start
+    real_fstat = os.fstat
+    shared_ino = shared.stat().st_ino
+
+    def fake_fstat(fd: int) -> object:
+        info = real_fstat(fd)
+        if info.st_ino == shared_ino:
+            return SimpleNamespace(
+                st_mode=info.st_mode,
+                st_uid=info.st_uid,
+                st_gid=info.st_gid,
+                st_dev=info.st_dev + 1,
+                st_ino=info.st_ino,
+                st_nlink=info.st_nlink,
+                st_size=info.st_size,
+            )
+        return info
+
+    monkeypatch.setattr(os, "fstat", fake_fstat)
+    with pytest.raises(ValueError, match="same filesystem"):
+        prepare_antigravity_home(state, attempt, checkout, shared, auth_dir=None)
+
+
+@pytest.mark.parametrize(
+    "stop_after",
+    ["brain-rename", "annotation-link", "annotation-unlink", "db-link"],
+)
+def test_promotion_resumes_after_stop_at_each_step(
+    start: Start, monkeypatch: pytest.MonkeyPatch, stop_after: str
+) -> None:
+    _state, _attempt, _checkout, shared = start
     home = prepare_antigravity_home(*start, auth_dir=None)
     session = str(uuid4())
-    _record_origin(state, attempt, home.home, session)
     cli = home.home / ".gemini/antigravity-cli"
     logs = cli / "brain" / session / ".system_generated/logs"
     logs.mkdir(parents=True)
     (logs / "transcript_full.jsonl").write_text('{"n": 1}\n')
+    (cli / "annotations").mkdir()
+    (cli / "annotations" / f"{session}.pbtxt").write_text("title")
     (cli / "conversations").mkdir()
     (cli / "conversations" / f"{session}.db").write_text("db-bytes")
-    with transaction(state, initialize=False, read_only=True) as db:
-        record = spore_checkout.recorded_antigravity_directories(db, attempt)
-    assert record is not None
 
-    real_link = os.link
     real_rename = os.rename
+    real_link = os.link
+    real_unlink = os.unlink
+    order: list[str] = []
 
-    def fake_link(*args: object, **kwargs: object) -> None:
-        if kwargs.get("src_dir_fd") != kwargs.get("dst_dir_fd"):
-            raise OSError(errno.EXDEV, "cross-device")
-        real_link(*args, **kwargs)  # type: ignore[arg-type]
-
-    def fake_rename(*args: object, **kwargs: object) -> None:
-        if kwargs.get("src_dir_fd") != kwargs.get("dst_dir_fd"):
-            raise OSError(errno.EXDEV, "cross-device")
+    def stop_rename(*args: object, **kwargs: object) -> None:
         real_rename(*args, **kwargs)  # type: ignore[arg-type]
+        order.append("brain")
+        if stop_after == "brain-rename":
+            raise RuntimeError("stopped")
 
-    monkeypatch.setattr(os, "link", fake_link)
-    monkeypatch.setattr(os, "rename", fake_rename)
+    def stop_link(*args: object, **kwargs: object) -> None:
+        real_link(*args, **kwargs)  # type: ignore[arg-type]
+        name = str(args[0])
+        order.append(f"link:{name}")
+        if stop_after == "annotation-link" and name.endswith(".pbtxt"):
+            raise RuntimeError("stopped")
+        if stop_after == "db-link" and name.endswith(".db"):
+            raise RuntimeError("stopped")
+
+    def stop_unlink(*args: object, **kwargs: object) -> None:
+        real_unlink(*args, **kwargs)  # type: ignore[arg-type]
+        name = str(args[0])
+        order.append(f"unlink:{name}")
+        if stop_after == "annotation-unlink" and name.endswith(".pbtxt"):
+            raise RuntimeError("stopped")
+
+    with (
+        spore_checkout.opened_directory(home.home) as home_fd,
+        monkeypatch.context() as patch,
+    ):
+        patch.setattr(os, "rename", stop_rename)
+        patch.setattr(os, "link", stop_link)
+        patch.setattr(os, "unlink", stop_unlink)
+        with pytest.raises(RuntimeError, match="stopped"):
+            antigravity_worker_home._promote_conversations(home_fd, shared)
+    assert order[0] == "brain"
     with spore_checkout.opened_directory(home.home) as home_fd:
-        # First pass copies both brain and conversations; run twice to verify idempotence.
-        antigravity_worker_home._promote_conversations(home_fd, shared, attempt)
-        # Re-create an identical copy to simulate a crash between copy/link and unlink.
-        logs.mkdir(parents=True, exist_ok=True)
-        (logs / "transcript_full.jsonl").write_text('{"n": 1}\n')
-        (cli / "conversations" / f"{session}.db").write_text("db-bytes")
-        antigravity_worker_home._promote_conversations(home_fd, shared, attempt)
+        antigravity_worker_home._promote_conversations(home_fd, shared)
+    shared_cli = shared / ".gemini/antigravity-cli"
     assert (
-        shared
-        / ".gemini/antigravity-cli/brain"
-        / session
-        / ".system_generated/logs/transcript_full.jsonl"
+        shared_cli / "brain" / session / ".system_generated/logs/transcript_full.jsonl"
     ).read_text() == '{"n": 1}\n'
-    assert (
-        shared / ".gemini/antigravity-cli/conversations" / f"{session}.db"
-    ).read_text() == "db-bytes"
+    assert (shared_cli / "annotations" / f"{session}.pbtxt").read_text() == "title"
+    assert (shared_cli / "conversations" / f"{session}.db").read_text() == "db-bytes"
+    assert not (cli / "brain" / session).exists()
+    assert not (cli / "annotations" / f"{session}.pbtxt").exists()
+    assert not (cli / "conversations" / f"{session}.db").exists()
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "side-wal",
+        "side-shm",
+        "side-journal",
+        "existing-brain-only",
+        "existing-annotation-only",
+        "existing-db-with-extras",
+        "batch-with-other-valid",
+    ],
+)
+def test_cleanup_refuses_conflicting_or_incomplete_conversations_before_any_move(
+    start: Start, sandbox_env: SandboxEnv, case: str
+) -> None:
+    state, attempt, checkout, shared = start
+    home = prepare_antigravity_home(state, attempt, checkout, shared, auth_dir=None)
+    existing = str(uuid4())
+    own = str(uuid4())
+    _record_origin(state, attempt, home.home, own)
+    cli = home.home / ".gemini/antigravity-cli"
+    shared_cli = shared / ".gemini/antigravity-cli"
+    (shared_cli / "conversations").mkdir(parents=True)
+    (shared_cli / "conversations" / f"{existing}.db").write_text("existing-db")
+    if case.startswith("side-"):
+        suffix = case.removeprefix("side-")
+        (cli / "conversations").mkdir()
+        (cli / "conversations" / f"{existing}.db-{suffix}").write_text("side")
+    elif case == "existing-brain-only":
+        (cli / "brain" / existing).mkdir(parents=True)
+        (cli / "brain" / existing / "note.txt").write_text("extra")
+    elif case == "existing-annotation-only":
+        (cli / "annotations").mkdir()
+        (cli / "annotations" / f"{existing}.pbtxt").write_text("extra")
+    else:
+        (cli / "brain" / existing).mkdir(parents=True)
+        (cli / "brain" / existing / "note.txt").write_text("new")
+        (cli / "annotations").mkdir()
+        (cli / "annotations" / f"{existing}.pbtxt").write_text("new-ann")
+        (cli / "conversations").mkdir()
+        (cli / "conversations" / f"{existing}.db").write_text("new-db")
+        if case == "batch-with-other-valid":
+            (cli / "brain" / own).mkdir(parents=True)
+            (cli / "brain" / own / "note.txt").write_text("own")
+            (cli / "conversations" / f"{own}.db").write_text("own-db")
+
+    result = spore_checkout.cleanup(state, attempt, sandbox_env.env, exited=lambda _: True)
+    assert result is not None and result["state"] == "retained"
+    assert (shared_cli / "conversations" / f"{existing}.db").read_text() == "existing-db"
+    assert not (shared_cli / "brain" / existing).exists()
+    assert not (shared_cli / "annotations" / f"{existing}.pbtxt").exists()
+    assert not (shared_cli / "conversations" / f"{own}.db").exists()
+    assert not (shared_cli / "brain" / own).exists()
+    assert [p.name for p in (shared_cli / "conversations").iterdir()] == [f"{existing}.db"]
+    with transaction(state, initialize=False, read_only=True) as db:
+        assert attempt_origin.managed_home(db, attempt) == home.home
 
 
 @pytest.mark.parametrize(
