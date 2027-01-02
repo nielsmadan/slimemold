@@ -822,6 +822,23 @@ Keep the store and use a new task key for any replacement spore.
   evidence is unclear).
 - **Trust boundary:** `retire` checks the lead against the two SQLite stores under `XDG_STATE_HOME`.
   It is a CLI ownership check, not isolation against software running as the launcher user.
+- **Removing a retired checkout after saving amended or rebased work:** once `spore retire` reports
+  `state: "exited"`, a sandboxed checkout with older unpushed commits left only in its reflogs
+  (`logs/HEAD` or `logs/refs/*`) is retained by default. Pass `--saved-commit COMMIT` with the full
+  lower-case commit ID on the origin that holds the saved work:
+
+  ```sh
+  slimemold spore retire ATTEMPT_ID --saved-commit 0123456789abcdef0123456789abcdef01234567
+  ```
+
+  Slime Mold requires the dispatching lead and a verified exit with no running processes of the
+  attempt, confirms `COMMIT` is a reachable commit object on the checkout's origin, and stops
+  requiring older reflog entries for that run. Nothing extra is stored; if the checkout is kept,
+  fix the reported condition and repeat the command with `--saved-commit COMMIT`. A checkout is
+  still kept if `HEAD` or any local ref is not on the origin, if a stash (`refs/stash` or
+  `logs/refs/stash`), Git operation in progress, staged or uncommitted change, non-ignored untracked
+  file, or submodule exists, or if any process of the attempt is still running. `spore close` and
+  `retire` without `--saved-commit` are unchanged.
 
 <a id="idle-and-silent-worker-notices"></a>
 
@@ -953,7 +970,7 @@ Each entry has `project`, `task`, `receipt`, `attempt`, `session`, `caller`
 | `slimemold spore finish (--dropped DECISION \| --diagnosed ID RESULT \| --merged URL SHA) --summary TEXT` (or `--attempt ATTEMPT [--retry CHALLENGE]`) | `0` receipt printed or `waiting`, `1` mismatch/refused, `3` `busy` | spore session (first form) or Antigravity lead (second form) |
 | `slimemold spore drop ATTEMPT --reason TEXT` | `0` decision ID printed, nonzero refused | lead bound session |
 | `slimemold spore close FINISH_RECEIPT` | `0` state printed, nonzero refused | lead bound session |
-| `slimemold spore retire ATTEMPT_ID` | `0` state printed, nonzero refused/error | lead bound session |
+| `slimemold spore retire ATTEMPT_ID [--saved-commit COMMIT]` | `0` state printed, nonzero refused/error | lead bound session |
 | `slimemold spore list [--json] [--state-dir DIR]` | `0` | read-only |
 | `slimemold models [--json] [--config FILE] [--state-dir DIR]` | `0` | read-only |
 | `slimemold models refresh [--state-dir DIR] [--scheduled]` | `0` ok/no key (or failed with `--scheduled`), `1` failed/busy | needs `ARTIFICIAL_ANALYSIS_KEY` |

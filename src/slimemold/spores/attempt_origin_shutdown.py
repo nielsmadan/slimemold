@@ -11,7 +11,7 @@ from uuid import uuid4
 from slimemold.runtime.resource_sample import read_process_identity as read_process
 from slimemold.spores import attempt_origin, retirement_record
 from slimemold.spores.attempt_finish import origin_finish_receipt
-from slimemold.spores.attempt_retire import guard_writes
+from slimemold.spores.attempt_retire import guard_writes, not_exited_error
 from slimemold.spores.dispatch import checked_id, table_exists, transaction
 from slimemold.spores.dispatch_observation import store_identity
 from slimemold.spores.origin_control import (
@@ -421,3 +421,35 @@ def shutdown(directory: Path, action: Action, caller: Callable[[], str], native:
         ) from exc
     detail = describe(states, submission, refused, dialog_closed=dialog_closed)
     return Result(attempt, receipt, submission, states, states.exited, detail)
+
+
+def verified_retire_exit(
+    directory: Path, attempt: str, lead: str
+) -> tuple[Result, Callable[[Path], bool]]:
+    checked_id(attempt, "attempt ID")
+    with transaction(directory, initialize=False, read_only=True) as db:
+        authorize(db, Action(attempt, "retire"), lead)
+        row = (
+            db.execute(
+                "SELECT receipt, submission, exited_at FROM attempt_origin_shutdowns "
+                "WHERE attempt_id=? AND kind='retire'",
+                (attempt,),
+            ).fetchone()
+            if table_exists(db, "attempt_origin_shutdowns")
+            else None
+        )
+        if row is None or row[2] is None:
+            raise not_exited_error(attempt)
+        witness = attempt_origin.saved_terminal(db, attempt)
+    states = observe(witness) if witness is not None else Processes()
+    return (
+        Result(
+            attempt,
+            checked_id(row[0], "shutdown receipt"),
+            row[1],
+            Processes("gone", "gone", "gone") if states.exited else states,
+            True,
+            EXITED,
+        ),
+        lambda _p: witness is not None and observe(witness).exited,
+    )

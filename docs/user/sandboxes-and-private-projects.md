@@ -423,9 +423,10 @@ from the dispatcher even if named in `pass`. Missing tool folders are created at
   redirect to another repo.
 - After verified exit, `spore close` and `spore retire` report the checkout as `removed` or
   `retained`. Cleanup checks that the origin still has every local ref (and stash) and preserves
-  staged, modified, untracked work or in-progress Git operations. Repository-ignored files are
-  disposable; `close` treats old branch reflog entries as disposable after acceptance, while
-  `retire` checks them.
+  staged, modified, non-ignored untracked work or in-progress Git operations. Repository-ignored
+  files are disposable; `close` treats old branch reflog entries as disposable after acceptance,
+  while `retire` checks them unless `--saved-commit COMMIT` verifies that the named commit holding
+  the saved work is on the origin (in which case any stash or stash log still keeps the checkout).
 - A clone or sandbox startup failure stops the launch and `spore start` reports the failure.
 - For Claude Code and Pi with `nono` or `{session_dir}`, Slime Mold creates a mode `0700` session
   directory under `projects/` or `sessions/` in the agent program's home, refusing symlinks anywhere

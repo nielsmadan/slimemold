@@ -932,7 +932,13 @@ List recorded dispatches and attempts from `dispatch.sqlite3`.
 Retire an unfinished or dropped attempt and verify its spore exited.
 
 - **Who runs it:** the request's `lead` agent session.
-- **Call:** `slimemold spore retire ATTEMPT_ID`
+- **Call:** `slimemold spore retire ATTEMPT_ID [--saved-commit COMMIT]`
+- **Options:** `--saved-commit COMMIT` (full lower-case 40- or 64-character Git commit ID on the
+  checkout's origin that holds the saved work). Only accepted after the retirement has a verified
+  exit; verifies `COMMIT` is a reachable commit on the origin and stops requiring older reflog
+  entries for that run while still keeping the checkout for any unpushed `HEAD` or local ref, stash,
+  Git operation in progress, staged/uncommitted/non-ignored untracked files, submodules, or running
+  process. Nothing extra is stored.
 - **Output:** ordinary and OpenCode JSON: `attempt`, `receipt`, `state`, `queued`, optional
   `checkout`. Antigravity JSON matches `spore close`.
 - **Exit codes:** `0` ok, `1` exit unverified, post-send failure, or error.
