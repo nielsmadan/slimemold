@@ -39,6 +39,12 @@ def test_a_window_across_midnight_is_one_night() -> None:
         {"leave": True},
         {"back": 0},
         {"back": 2, "leave": 2},
+        {"out_at": 0},
+        {"out_at": -1},
+        {"out_at": 100.1},
+        {"out_at": float("nan")},
+        {"out_at": True},
+        {"out_at": "99"},
         {"stay": "alder"},
         {"stay": ["bad name"]},
     ],
@@ -66,8 +72,8 @@ def test_leaving_and_returning_have_different_thresholds() -> None:
 
 def test_custom_thresholds_and_stay_and_a_missing_row() -> None:
     agents = [*seats("north", "ash", "birch"), Seat("cedar", "north", None, ("north",))]
-    limits = parse_move({"leave": -2, "back": 8, "stay": ["ash"]})
-    assert limits == Move(time(3, 50), time(5), -2, 8, frozenset({"ash"}))
+    limits = parse_move({"leave": -2, "back": 8, "stay": ["ash"], "out_at": 98.5})
+    assert limits == Move(time(3, 50), time(5), -2, 8, frozenset({"ash"}), 98.5)
     places = move(agents, {"north": -2, "east": 1}, {}, limits)
     assert places == {"birch": "east"}
     assert move(agents, {"north": 7, "east": 1}, places, limits) == places

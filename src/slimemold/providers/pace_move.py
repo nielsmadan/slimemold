@@ -6,7 +6,7 @@ from datetime import date, datetime
 from pathlib import Path
 
 from slimemold.providers import pace, pace_config
-from slimemold.providers.pace_placement import Move, move
+from slimemold.providers.pace_placement import DEFAULT_OUT_AT, Move, move
 from slimemold.providers.placement import Seat
 from slimemold.providers.provider_record import LIMIT, Outage, Record, lock, valid_provider
 from slimemold.providers.provider_record import load as load_outages
@@ -148,13 +148,15 @@ def enabled(directory: Path) -> bool:
     return settings is not None and settings.move is not None
 
 
-def full(items: Mapping[str, pace.Standing], now: float) -> dict[str, int]:
+def full(
+    items: Mapping[str, pace.Standing], now: float, *, out_at: float = DEFAULT_OUT_AT
+) -> dict[str, int]:
     return {
         name: item.resets_at
         for name, item in items.items()
         if item.known
         and item.used is not None
-        and item.used >= pace_config.PERCENT
+        and item.used >= out_at
         and item.resets_at is not None
         and item.resets_at > now
     }
@@ -183,7 +185,7 @@ def hold_until(directory: Path, state_dir: Path, provider: str, now: float) -> i
     prior = load_outages(directory).out.get(provider)
     recorded = {provider: prior.until} if prior and prior.by == CLOCK else {}
     if (item := items.get(provider)) is not None and item.known:
-        found = full(items, now)
+        found = full(items, now, out_at=settings.move.out_at)
         if provider in found:
             return uncovered(found, items, recorded).get(provider, recorded.get(provider))
         if item.complete:
