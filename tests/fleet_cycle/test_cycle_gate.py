@@ -33,6 +33,22 @@ def test_a_command_below_any_bound_session_is_an_agents_whatever_wraps_it(tmp_pa
     assert calling_agent(db, 310, TABLE) is None
 
 
+def test_calling_agent_picks_the_nearest_bound_ancestor_not_alphabetical(tmp_path: Path) -> None:
+    db = store(tmp_path / "bellhop.sqlite", ALDER_LIVE, BIRCH_LIVE)
+    # 100 is alder (further away, alphabetically first); 200 is birch (nearer)
+    table = {
+        **TABLE,
+        200: Process(100, BEGAN, "agent"),
+        210: Process(200, BEGAN, "python"),
+    }
+    assert calling_agent(db, 210, table) == "birch"
+    twin_a: Bound = ("alder", "claude", "s1", "live", None, 100, None, STARTED)
+    twin_b: Bound = ("birch", "claude", "s2", "live", None, 100, None, STARTED)
+    shared = store(tmp_path / "shared.sqlite", twin_a, twin_b)
+    with pytest.raises(ValueError, match="two live bindings share a recorded process"):
+        calling_agent(shared, 160, TABLE)
+
+
 def test_a_caller_that_cannot_be_placed_is_not_taken_for_a_person(tmp_path: Path) -> None:
     db = store(tmp_path / "bellhop.sqlite", ALDER_LIVE)
     with pytest.raises(ValueError, match="incomplete caller ancestry"):

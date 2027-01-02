@@ -677,24 +677,6 @@ Keys: `monitor`, optional `[disk]` (`path`, `available_warning_gib`, `free_floor
 `window_seconds`, `build_tiers` with `start_free_gib`, `stop_free_gib`, `start_available_gib`,
 `stop_available_gib`). See [Housekeeping](housekeeping.md#machine-resources-and-disk-space-in-full).
 
-### `/etc/slimemold/restart.toml`
-
-- **Where:** `/etc/slimemold/restart.toml` (fixed path).
-- **Who may write:** `root` only; every parent folder must be non-writable by the service account
-  (checked with macOS extended write ACLs as well).
-- **Symlink / `rules/`:** regular file only (`O_NOFOLLOW`); never in `rules/`.
-- **Without it:** only a person at a terminal outside any bound agent session may run
-  `slimemold restart --apply`.
-- **When damaged or unprotected:** refuses agents with the reason; does not stop the clock or a
-  person at a terminal.
-- **Unknown key:** refused.
-
-| Key | Needed | Rule |
-| --- | --- | --- |
-| `callers` | yes (only key) | Non-empty list of valid agent names allowed to restart one other agent on the recipient list |
-
-See [Day-to-day operation](day-to-day-operation.md#6-restart-one-agent).
-
 ### `reviewed-merges.toml`
 
 - **Where:** `~/.config/slimemold/reviewed-merges.toml` (or `rules/reviewed-merges.toml`).

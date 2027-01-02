@@ -1420,3 +1420,23 @@ def test_a_dispatched_worker_is_refused_even_with_a_listed_agent(
         in capsys.readouterr().err
     )
     assert town.agents["alder"][0] == "old-alder"
+
+
+def test_a_nearer_unlisted_session_below_a_listed_ancestor_is_refused(
+    town: Town, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # alder is alphabetically first and listed; worker is nearer in the process chain
+    worker = "spore-abcdef0123456789abcdef0123456789"
+    town.up(worker, "nested-worker")
+    alder_pid = town.agents["alder"][1]
+    worker_pid = town.agents[worker][1]
+    town.installed.table[worker_pid] = Process(alder_pid, BEGAN, "claude")
+    town.installed.table[os.getpid()] = Process(worker_pid, BEGAN, "python")
+    monkeypatch.setattr(sys, "stdin", SimpleNamespace(isatty=lambda: False, fileno=lambda: 0))
+    monkeypatch.setattr(service_policy, "installed_restart_callers", lambda: frozenset({"alder"}))
+    assert main(["restart", "birch", "--apply"]) == 2
+    assert (
+        f"agent {worker} is not listed under callers in /etc/slimemold/restart.toml"
+        in capsys.readouterr().err
+    )
+    assert town.agents["birch"][0] == "old-birch"
