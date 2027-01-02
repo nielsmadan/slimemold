@@ -164,7 +164,7 @@ def profile(folders: Folders, worker: WorkerPaths) -> dict[str, object]:
         "network": {"block": False},
         "security": {
             "signal_mode": "isolated",
-            "process_info_mode": "allow_all",
+            "process_info_mode": "isolated",
             "ipc_mode": "full",
         },
         # Seatbelt takes the last rule that matches.
@@ -182,8 +182,10 @@ def profile(folders: Folders, worker: WorkerPaths) -> dict[str, object]:
 
 
 def _programs() -> Iterable[str]:
-    # Temporary until external tools stop invoking /bin/ps inside the sandbox.
-    yield '(allow process-exec (literal "/bin/ps") (with no-sandbox))'
+    yield "(deny process-info-pidinfo)"
+    yield "(allow process-info-pidinfo (target same-sandbox))"
+    yield '(deny sysctl-read (sysctl-name-prefix "kern.procargs"))'
+    yield '(deny mach-lookup (global-name "com.apple.sysmond"))'
 
 
 # Headless Chrome, started with its own sandbox off.

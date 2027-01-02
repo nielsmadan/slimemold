@@ -236,6 +236,8 @@ file by file.
 - **Docker, Colima, Lima, OrbStack, Rancher Desktop and Podman:** their folders and sockets are
   closed so a spore cannot run commands on the host through a VM or daemon.
 - **Default tmux and Bellhop sockets:** blocked; each spore gets its own private `TMUX_TMPDIR`.
+- In `nono`, `ps`, `pgrep` and `pkill` fail, and `lsof` shows open files only for processes in the
+  same sandbox.
 - **Persistent agent program state:** Claude Code prompt history and one-time prompts, and Pi's
   model list, are read-only and cannot be saved by a spore. Answer one-time prompts outside once.
 - **Claude Code checkout path limit:** checkout paths longer than 200 characters are refused
@@ -405,8 +407,6 @@ from the dispatcher even if named in `pass`. Missing tool folders are created at
   `agent-browser`'s folder there can be renamed.
 - **Claude Code `sessions/`:** a spore can write session files for any PID (not only its own) or
   change `sessions/`'s mode.
-- **`/bin/ps`:** runs outside the sandbox (macOS refuses setuid binaries inside Seatbelt) and can
-  expose environment variables of other same-user processes, including withheld secrets.
 - **Injector:** a spore can read and run the injector binary. Deny the store's key and any extra
   credential files in `deny_read` (for SOPS with age, `~/Library/Application Support/sops` or
   `$XDG_CONFIG_HOME/sops`).
