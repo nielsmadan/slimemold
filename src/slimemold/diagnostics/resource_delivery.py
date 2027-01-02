@@ -106,6 +106,7 @@ class Finding:
     recovering: bool
     memory_processes_unavailable: bool = False
     critical_since: int | None = None
+    disk_severe: bool = False
 
     @property
     def critical_stage(self) -> str:
@@ -127,9 +128,11 @@ def sample_fresh(latest: object, now: int) -> bool:
 
 def current_findings(snapshot: Mapping[str, object], now: int) -> tuple[Finding, ...]:
     value = snapshot.get("findings")
-    if not sample_fresh(snapshot.get("latest"), now) or not isinstance(value, list):
+    latest = snapshot.get("latest")
+    if not sample_fresh(latest, now) or not isinstance(value, list):
         return ()
-    return tuple(finding for item in value if (finding := parse_finding(item)))
+    disk = latest.get("disk") if isinstance(latest, dict) else None
+    return tuple(finding for item in value if (finding := parse_finding(item, disk=disk)))
 
 
 def confirmed_resolutions(snapshot: Mapping[str, object]) -> frozenset[str]:
@@ -185,7 +188,23 @@ def observe(path: Path, now: int) -> Observation:
     return Observation(findings, tracked, coverage, resolved)
 
 
-def parse_finding(value: object) -> Finding | None:
+def _severe_disk(value: Mapping[str, object], disk: object) -> bool:
+    source = value if ("free_bytes" in value or "thresholds" in value) else disk
+    if not isinstance(source, dict):
+        return False
+    free_bytes = source.get("free_bytes")
+    limits = source.get("thresholds")
+    floor_bytes = limits.get("free_floor_bytes") if isinstance(limits, dict) else None
+    return (
+        type(free_bytes) is int
+        and free_bytes >= 0
+        and type(floor_bytes) is int
+        and floor_bytes > 0
+        and free_bytes * 2 < floor_bytes
+    )
+
+
+def parse_finding(value: object, *, disk: object = None) -> Finding | None:
     if not isinstance(value, dict):
         return None
     episode, kind = value.get("id"), value.get("kind")
@@ -199,14 +218,15 @@ def parse_finding(value: object) -> Finding | None:
     memory_unavailable = (
         kind == "memory_pressure" and value.get("memory_processes_unavailable") is True
     )
+    disk_critical = kind == "disk" and value.get("severity") == "critical"
     return Finding(
         episode,
         kind,
-        (kind == "memory_pressure" and value.get("pressure") == "critical")
-        or (kind == "disk" and value.get("severity") == "critical"),
+        (kind == "memory_pressure" and value.get("pressure") == "critical") or disk_critical,
         value.get("recovering") is True,
         memory_unavailable,
         since if kind == "disk" and type(since := value.get("critical_since")) is int else None,
+        disk_critical and _severe_disk(value, disk),
     )
 
 
@@ -329,6 +349,26 @@ def _memory_summary(finding: Finding) -> str:
     return ""
 
 
+def _critical_target(
+    finding: Finding,
+    phases: Mapping[tuple[str, str], Phase],
+    cooling: bool,
+) -> tuple[str, Phase | None, bool]:
+    stage = finding.critical_stage
+    critical = phases.get((finding.episode, stage))
+    if finding.kind != "disk":
+        return stage, critical, False
+    severe_stage = f"{DISK_STAGE}severe-{finding.critical_since or 0}"
+    severe = phases.get((finding.episode, severe_stage))
+    if finding.disk_severe:
+        if critical is not None and critical.token is not None:
+            return stage, critical, False
+        return severe_stage, severe, False
+    if severe is not None:
+        return severe_stage, severe, cooling
+    return stage, critical, cooling
+
+
 def finding_signal(
     finding: Finding,
     phases: Mapping[tuple[str, str], Phase],
@@ -340,8 +380,8 @@ def finding_signal(
     if finding.recovering:
         return None
     episode, label = finding.episode, KINDS[finding.kind]
-    stage = finding.critical_stage
-    initial, critical = (phases.get((episode, name)) for name in ("initial", stage))
+    initial = phases.get((episode, "initial"))
+    stage, critical, held_back = _critical_target(finding, phases, cooling)
     accepted = max(
         (
             phase.accepted
@@ -352,7 +392,6 @@ def finding_signal(
         ),
         default=None,
     )
-    held_back = finding.kind == "disk" and cooling
     critical_pending = critical is not None and critical.token is not None
     summary = _memory_summary(finding)
     if (finding.critical and critical is None and not held_back) or (

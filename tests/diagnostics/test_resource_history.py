@@ -670,3 +670,71 @@ def test_each_fall_below_the_floor_is_dated(path: Path) -> None:
         (finding,) = rows(resource_history.delivery_report(path), "findings")
         dates.append(finding["critical_since"] - AT)
     assert dates == [0, 0, 0, 180]
+
+
+def test_available_low_escalated_to_free_floor_holds_and_closes_unknown(path: Path) -> None:
+    record_disk(path, (0, 50, 99), (60, 50, 99), (120, 50, 99))
+    (warning,) = rows(report(path), "findings")
+    record_disk(path, (180, 9, 99))
+    (critical,) = rows(report(path), "findings")
+    assert critical["id"] == warning["id"]
+    assert critical["breach"] == {"severity": "critical", "reason": "free_floor"}
+    assert critical["breached_available"] is True
+    for seconds in range(240, 1081, 60):
+        record_unknown(path, seconds, 50)
+    assert [row["id"] for row in rows(report(path), "findings")] == [warning["id"]]
+    record_unknown(path, 1140, 50)
+    assert report(path)["findings"] == []
+    (closed,) = rows(report(path), "recent_findings")
+    assert (closed["id"], closed["status"], closed["reason"]) == (
+        warning["id"],
+        "unknown",
+        "reading_unavailable",
+    )
+
+
+def test_pending_available_low_escalated_to_free_floor_preserves_hold(path: Path) -> None:
+    record_disk(path, (0, 50, 99), (60, 9, 99))
+    (critical,) = rows(report(path), "findings")
+    assert critical["breached_available"] is True
+    for seconds in range(120, 961, 60):
+        record_unknown(path, seconds, 50)
+    assert len(rows(report(path), "findings")) == 1
+    record_unknown(path, 1020, 50)
+    (closed,) = rows(report(path), "recent_findings")
+    assert (closed["status"], closed["reason"]) == ("unknown", "reading_unavailable")
+
+
+def test_available_low_after_floor_recovery_holds_unknown_past_first_healthy_reading(
+    path: Path,
+) -> None:
+    record_disk(path, (0, 50, 99), (60, 50, 99), (120, 50, 99), (180, 9, 99), (240, 50, 100))
+    (recovering,) = rows(report(path), "findings")
+    assert recovering["recovering"] is True
+    assert recovering["breached_available"] is True
+    for seconds in range(300, 1141, 60):
+        record_unknown(path, seconds, 50)
+    assert len(rows(report(path), "findings")) == 1
+    record_unknown(path, 1200, 50)
+    (closed,) = rows(report(path), "recent_findings")
+    assert (closed["status"], closed["reason"]) == ("unknown", "reading_unavailable")
+
+
+def test_legacy_available_low_window_without_flag_survives_escalation(path: Path) -> None:
+    record_disk(path, (0, 50, 99), (60, 50, 99), (120, 50, 99))
+    with closing(sqlite3.connect(path)) as connection, connection:
+        connection.execute(
+            "UPDATE windows SET body = json_remove(body, '$.details.breached_available') "
+            "WHERE kind = 'disk'"
+        )
+    record_disk(path, (180, 9, 99))
+    record_unknown(path, 240, 50)
+    (held,) = rows(report(path), "findings")
+    assert held["breached_available"] is True
+    assert held["recovering"] is False
+
+
+def test_pure_free_floor_episode_does_not_set_breached_available(path: Path) -> None:
+    record_disk(path, (0, 9, 900))
+    (finding,) = rows(report(path), "findings")
+    assert "breached_available" not in finding
