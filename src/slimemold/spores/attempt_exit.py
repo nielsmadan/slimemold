@@ -42,6 +42,10 @@ def remaining_processes(launch: PinnedLaunch, *, timeout: float = 3.0) -> tuple[
     return live_pins(launch, processes(timeout=timeout), os.getpid())
 
 
+def snapshot_processes(*, timeout: float = 3.0) -> dict[int, Process]:
+    return processes(timeout=timeout)
+
+
 def live_pins(
     launch: PinnedLaunch, table: Mapping[int, Process], observer: int
 ) -> tuple[ProcessPin, ...]:

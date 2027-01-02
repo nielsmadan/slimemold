@@ -123,7 +123,7 @@ def shim(path: Path, contents: str) -> None:
 
 
 @pytest.fixture
-def fixture() -> Iterator[Fixture]:
+def fixture(monkeypatch: pytest.MonkeyPatch) -> Iterator[Fixture]:
     with tempfile.TemporaryDirectory(prefix="codex-spawn-", dir="/tmp") as directory:
         root = Path(directory).resolve()
         work = root / "work dir's"
@@ -146,12 +146,14 @@ def fixture() -> Iterator[Fixture]:
             "PATH": os.pathsep.join(paths),
             "HOME": str(root),
             "XDG_STATE_HOME": str(state_home),
+            "BELLHOP_RUNTIME_DIR": str(runtime),
             "CODEX_HOME": str(root / "codex-home"),
             "TERM": "xterm-256color",
             "TMUX": "/controller/socket,1234,0",
             "TMUX_PANE": "%7",
             "FIXTURE_EXTRA": "outer environment only",
         }
+        monkeypatch.setenv("BELLHOP_RUNTIME_DIR", str(runtime))
         try:
             yield Fixture(root, work, runtime, state_home / "slimemold/clock", role, env)
         finally:
@@ -286,7 +288,8 @@ attempt_start.start_for_readiness(state, sys.argv[5], lambda *_: launcher, deadl
     assert result.status.detail == (
         "slimemold: unsupported Codex version: codex-cli 0.171.9; "
         "minimum: codex-cli 0.172.0; "
-        "tested: codex-cli 0.172.0, codex-cli 0.179.0, codex-cli 0.180.0"
+        "tested: codex-cli 0.172.0, codex-cli 0.179.0, codex-cli 0.180.0. "
+        "all recorded startup processes have exited"
     )
     retry = advance_startup(
         f.state, receipt, lambda *_: launcher, no_call, deadline=deadline, origin_call=no_call
@@ -642,7 +645,12 @@ def test_newer_codex_that_never_joins_fails_at_readiness_deadline(
             deadline=deadline,
             origin_call=no_origin,
         )
-        assert final.status == Readiness("failed", "no verified join by deadline", None)
+        assert final.status == Readiness(
+            "failed",
+            "no verified join by deadline. "
+            "recorded startup process is still running (codex-server, codex-terminal)",
+            None,
+        )
         assert calls == [("callboard", "who", "--json"), ("callboard", "who", "--json")]
     finally:
         stop_flag.touch()

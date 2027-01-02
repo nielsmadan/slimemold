@@ -146,18 +146,29 @@ def add_dispatch(commands: "argparse._SubParsersAction[argparse.ArgumentParser]"
         "retire",
         help="request and verify exit of an unfinished spore",
         description=(
-            "Record retirement for a pinned Codex, Pi or Claude attempt, or a configured "
-            "Antigravity or OpenCode attempt, after readiness or terminal startup failure. "
-            "Recording it blocks new finish, drop, acceptance and claim records. The running host "
-            "or adapter must support retirement to queue the close. For a configured Antigravity "
-            "or OpenCode attempt the command itself sends quit input into the spore's private "
-            "terminal. Retry with the same attempt ID to check progress."
+            "Record retirement for a pinned Codex, Pi or Claude attempt, an unpinned failed "
+            "Codex, Pi or Claude start with recorded processes and no joined session, or a "
+            "configured Antigravity or "
+            "OpenCode attempt, after readiness or terminal startup failure. Recording it blocks "
+            "new finish, drop, acceptance and claim records. For a ready attempt (or a pinned "
+            "failed Pi or Claude start), the running host or adapter must support retirement to "
+            "queue the close. For an unpinned failed start or a failed Codex start "
+            "without an assigned thread or joined session, the command closes the verified private "
+            "terminal pane with kill-pane (without typing keys) and then sends SIGTERM only to "
+            "verified recorded processes before recording the exit. If an unpinned failed start "
+            "(or a failed Codex start) has a joined session, retire refuses to end running "
+            "processes and records the exit only once they are gone. For a "
+            "configured Antigravity or OpenCode attempt the command itself sends quit input into "
+            "the spore's private terminal. Retry with the same attempt ID to check progress."
         ),
     )
     retire.add_argument(
         "attempt",
         metavar="ATTEMPT_ID",
-        help="pinned Codex, Pi or Claude, or configured Antigravity or OpenCode, dispatch attempt ID",
+        help=(
+            "pinned Codex, Pi or Claude, unpinned failed Codex, Pi or Claude, or configured "
+            "Antigravity or OpenCode, dispatch attempt ID"
+        ),
     )
     listed = actions.add_parser("list", help="list recorded dispatches and their outcomes")
     listed.add_argument("--json", action="store_true", help="print one JSON document (always on)")

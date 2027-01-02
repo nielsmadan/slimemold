@@ -267,6 +267,21 @@ def read_attempt(db: sqlite3.Connection, spore: Spore, *, pinned: bool) -> Attem
             pins,
             ended=_opencode_exit(db, attempt, None, pins),
         )
+    if table_exists(db, failed_start.UNPINNED_TABLE):
+        row = db.execute(
+            "SELECT harness, processes, exited_at FROM attempt_unpinned_retirements "
+            "WHERE attempt_id=?",
+            (attempt,),
+        ).fetchone()
+        if row is not None:
+            unpinned = failed_start.unpinned_for(db, attempt)
+            if row[:2] != (unpinned.key[1], failed_start.unpinned_signature(unpinned)):
+                raise ValueError("a recorded exit does not belong to this failed start")
+            pins = frozenset(unpinned.generations)
+            ended = positive_int(row[2])
+            if ended < max(pin.started_at for pin in pins):
+                raise ValueError("a recorded exit precedes the recorded startup processes")
+            return Attempt(spore, unpinned.key[1], None, unpinned.key, pins, ended=ended)
     started = (
         db.execute("SELECT harness FROM attempt_starts WHERE attempt_id=?", (attempt,)).fetchone()
         if table_exists(db, "attempt_starts")

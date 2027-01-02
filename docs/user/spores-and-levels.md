@@ -785,20 +785,37 @@ Keep the store and use a new task key for any replacement spore.
 ### Retiring and failed-start retirement
 
 - `slimemold spore retire ATTEMPT_ID` records a retirement request for a ready, pinned Codex, Pi,
-  Claude or OpenCode attempt (or configured Antigravity attempt) and blocks new `finish`, `claim`,
-  `accept` and `drop` records. Repeating the command recovers the same receipt and state.
+  Claude or OpenCode attempt (or configured Antigravity attempt), or ends an unpinned failed
+  Codex, Pi or Claude start (or a failed Codex start without an assigned thread) with no joined
+  session and recorded processes, and blocks new `finish`, `claim`, `accept` and `drop` records.
+  Repeating the command recovers the same receipt and state.
 - **States:** `requested` (saved, no ack or verified exit), `accepted` (graceful close queued),
-  `exited` (every pinned process generation verified gone). `queued: false` means no acknowledgment
-  was saved (so the exit is not attributed to the request).
-- **Failed-start retirement:** Pi and Claude assign native session UUIDs before startup, so the
-  adapters can retire a failed start even if it never joined Callboard. For OpenCode, retirement
-  sends `Ctrl-C` twice into the guarded private terminal matching the pinned generation and
-  verifies exit; an unretired failed-start OpenCode terminal stays reported as `unbound` in
-  leftover checks until exited. For a failed Codex start, retirement can only verify exit once all
-  pinned generations are gone (`queued: false`). The inventory preserves `readiness: failed` and
-  reports `failed_start_retirement`.
-- **Host version requirement:** the running Codex/Claude host or Pi adapter must support retirement
-  at launch. An older session leaves `retire` at `requested`.
+  `exited` (every recorded process generation verified gone). `queued: false` means no
+  acknowledgment was saved (so the exit is not attributed to a host/adapter close request).
+- **Failed-start retirement:** pinned Pi and Claude launches assign native session UUIDs before
+  startup, so their adapters can retire a failed start even if it never joined Callboard. When a
+  Codex, Pi or Claude start fails without a pinned launch, or a failed Codex start has no assigned
+  thread, and no session has joined, `retire` first closes the verified private terminal pane with
+  `kill-pane` inside a guarded `if-shell` (matching socket, server PID, start time, UID, single
+  session/window/pane, pane parent and recorded wrappers, without typing any key) and then falls
+  back to `SIGTERM` only to verified recorded processes (`attempt_processes`,
+  `attempt_sandbox_wrappers`, `attempt_roots`), rechecking identity immediately before each signal
+  and never escalating to `SIGKILL`. If identity is uncertain or a private terminal check conflicts
+  before closing the pane, nothing is ended and the command fails. If confirmation fails after the
+  close was sent (including a timeout or socket change), no `SIGTERM` follows; whether the pane
+  closed is uncertain, and the next `retire` records the exit once a fresh snapshot shows all
+  recorded processes gone. If an unpinned failed
+  start (or a failed Codex start) has a joined session, `retire` refuses to end running processes
+  and records the exit only once they are gone. Unpinned verified exits are stored in
+  `attempt_unpinned_retirements` (keeping `user_version` at `1` so earlier versions keep reading
+  snapshots and cleanup records for other attempts). For OpenCode, retirement sends `Ctrl-C` twice
+  into the guarded private terminal matching the pinned generation and verifies exit; an unretired
+  failed-start OpenCode terminal stays reported as `unbound` in leftover checks until exited. The
+  inventory preserves `readiness: failed` and reports `failed_start_retirement`, and
+  `spore list --json` sets `exited_at` once exit is verified.
+- **Host version requirement:** for ready attempts (and pinned failed Pi/Claude starts), the running
+  Codex/Claude host or Pi adapter must support retirement at launch. An older session leaves `retire`
+  at `requested`.
 - **Shared-repo `claims.json` recovery:** if a claim committed to `dispatch.sqlite3` before being
   saved to `claims.json`, the poll recovers the dispatching lead for failed checks, conflicts and
   change requests on the retired attempt (reporting `claims-ambiguous` or `dispatch-unread` if
@@ -865,9 +882,11 @@ Each entry has `project`, `task`, `receipt`, `attempt`, `session`, `caller`
 > [!NOTE]
 > `exited_at` is the Unix time when Slime Mold verified the spore had ended. For Claude, Codex, Pi
 > and OpenCode, each `slimemold tick --apply` checks pending closes (and OpenCode `spore close` and
-> `spore retire` also record `exited_at` immediately once all pinned processes exit). The field
-> stays `null` while any of the spore's original processes are still running. The check can come
-> several minutes after the spore ends. If the process list is unavailable, the next tick tries
+> `spore retire`, as well as `spore retire` for unpinned failed starts and failed Codex starts
+> without an assigned thread or joined session, also record `exited_at` immediately once all
+> recorded processes exit).
+> The field stays `null` while any of the spore's original processes are still running. The check can
+> come several minutes after the spore ends. If the process list is unavailable, the next tick tries
 > again. For older requests without a recorded request time, the clock records the verified exit and
 > leaves `exited_at` as `null`.
 

@@ -57,7 +57,7 @@ SERVER_OWNER, SERVER, TERMINAL_OWNER, TERMINAL = 10, 11, 20, 21
 SPORE_WITH_SNAPSHOT = """
 import json, os, sys
 from datetime import datetime
-from slimemold.spores import attempt_exit
+from slimemold.spores import attempt_exit, failed_start
 from slimemold import cli
 from slimemold.commands import common
 from slimemold.runtime.self_exit import Process
@@ -68,6 +68,12 @@ table = {pid: Process(ppid, datetime.fromisoformat(start), exe)
 table[os.getpid()] = Process(parent, table[parent].start, 'slimemold')
 common.processes = lambda: table
 attempt_exit.processes = lambda *, timeout=3: table if sys.argv[2] != 'partial' else {1: table[1]}
+failed_start._verify_uid_and_birth = lambda gen: (
+    ('live', None)
+    if gen.pid in table and int(table[gen.pid].start.timestamp()) == gen.started_at
+    else ('gone', None)
+)
+os.kill = lambda _pid, _sig: None
 raise SystemExit(cli.main(sys.argv[3:]))
 """
 
@@ -198,6 +204,9 @@ def invoke_spore(
         (pid, p.parent, p.start.isoformat(), p.executable) for pid, p in case.worker.table.items()
     ]
     root = str(state_root) if state_root is not None else case.launch.env["XDG_STATE_HOME"]
+    runtime = Path(case.launch.env["XDG_STATE_HOME"]) / "bellhop-runtime"
+    runtime.mkdir(mode=0o700, exist_ok=True)
+    runtime.chmod(0o700)
     snapshot_kind = "partial" if partial else "complete"
     return subprocess.run(
         [
@@ -216,6 +225,7 @@ def invoke_spore(
             "XDG_STATE_HOME": root,
             "XDG_CONFIG_HOME": root,
             "XDG_DATA_HOME": root,
+            "BELLHOP_RUNTIME_DIR": str(runtime),
         },
         input=json.dumps(snapshot),
         capture_output=True,
@@ -1154,7 +1164,12 @@ def test_failed_codex_verifies_only_complete_exit(unfinished: Case, *, joined: b
     case = unfinished
     w = case.worker
     retire = failed_codex(case, joined=joined)
-    assert "did not pin the original Codex thread" in invoke_spore(case, 50, *retire).stderr
+    expected = (
+        "did not pin the original Codex thread"
+        if joined
+        else "recorded startup processes still run"
+    )
+    assert expected in invoke_spore(case, 50, *retire).stderr
     with transaction(w.directory, initialize=False, read_only=True) as db:
         assert not attempt_pulls.exists(db, failed_start.TABLE)
     with case.registered():
@@ -1162,7 +1177,7 @@ def test_failed_codex_verifies_only_complete_exit(unfinished: Case, *, joined: b
         case.child.send_signal.assert_not_called()
     for pid in (TERMINAL_OWNER, TERMINAL, SERVER_OWNER):
         del w.table[pid]
-    assert "did not pin the original Codex thread" in invoke_spore(case, 50, *retire).stderr
+    assert expected in invoke_spore(case, 50, *retire).stderr
     del w.table[SERVER]
     assert "incomplete process snapshot" in invoke_spore(case, 50, *retire, partial=True).stderr
     receipt = retirement_reply(case, 50, "exited")

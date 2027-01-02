@@ -128,6 +128,10 @@ def fixture(monkeypatch: pytest.MonkeyPatch) -> Iterator[Fixture]:
         lambda: service_policy.StartDecision("allowed", "fixture"),
     )
     with tempfile.TemporaryDirectory(prefix="task-", dir="/tmp") as directory:
+        runtime = Path(directory) / "bellhop-runtime"
+        runtime.mkdir(mode=0o700)
+        runtime.chmod(0o700)
+        monkeypatch.setenv("BELLHOP_RUNTIME_DIR", str(runtime))
         result = Fixture(Path(directory))
         try:
             yield result
@@ -601,7 +605,9 @@ def test_advancing_receipt_waits_through_hold_and_expires_an_unpinned_start(
         patch.setattr(attempt_readiness, "time", SimpleNamespace(time=lambda: deadline))
         expired = advance()
     assert expired.status == attempt_readiness.Readiness(
-        "failed", "no verified join by deadline", None
+        "failed",
+        "no verified join by deadline. recorded startup process is still running (pi)",
+        None,
     )
     assert len(f.calls) == 1
 

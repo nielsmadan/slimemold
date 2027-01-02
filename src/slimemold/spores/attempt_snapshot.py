@@ -219,6 +219,28 @@ def failed_evidence(
     return failed
 
 
+def unpinned_failed_evidence(
+    db: sqlite3.Connection,
+    tables: set[str],
+    retirements: dict[str, RetirementEvidence],
+    failed: dict[str, tuple[object, ...]],
+) -> dict[str, tuple[object, ...]]:
+    unpinned = (
+        {
+            row[0]: row[1:]
+            for row in db.execute(
+                "SELECT attempt_id,receipt,requested_at,exited_at,harness,processes "
+                "FROM attempt_unpinned_retirements"
+            )
+        }
+        if failed_start.UNPINNED_TABLE in tables
+        else {}
+    )
+    if unpinned.keys() & (retirements.keys() | failed.keys()):
+        raise ValueError("duplicate retirement for a dispatch attempt")
+    return unpinned
+
+
 def failed_projection(
     db: sqlite3.Connection,
     attempt: str,
@@ -234,6 +256,22 @@ def failed_projection(
     ):
         raise ValueError("failed-start retirement lacks its original launch")
     return {"failed_start_retirement": retirement_state(record[0], record[1], record[2], record[3])}
+
+
+def unpinned_failed_projection(
+    db: sqlite3.Connection,
+    attempt: str,
+    launch: PinnedLaunch | None,
+    record: tuple[object, ...] | None,
+) -> JSON:
+    if record is None:
+        return {}
+    if launch is not None:
+        raise ValueError("failed-start retirement conflicts with a pinned launch")
+    unpinned = failed_start.unpinned_for(db, attempt)
+    if record[3:] != (unpinned.key[1], failed_start.unpinned_signature(unpinned)):
+        raise ValueError("failed-start retirement lacks its original launch")
+    return {"failed_start_retirement": retirement_state(record[0], record[1], None, record[2])}
 
 
 def opencode_failed_evidence(
@@ -401,8 +439,9 @@ def inventory(db: sqlite3.Connection, *, include_jobs: bool = False) -> list[JSO
     exits = _merged_exits(db, tables)
     retirements = retirement_evidence(db)
     failed = failed_evidence(db, tables, retirements)
+    unpinned_failed = unpinned_failed_evidence(db, tables, retirements, failed)
     oc_failed = opencode_failed_evidence(db, tables, retirements)
-    if failed.keys() & oc_failed.keys():
+    if (failed.keys() | unpinned_failed.keys()) & oc_failed.keys():
         raise ValueError("duplicate retirement for a dispatch attempt")
     pulls = pull_claims(db) if "attempt_pulls" in tables else {}
     drops = (
@@ -439,6 +478,8 @@ def inventory(db: sqlite3.Connection, *, include_jobs: bool = False) -> list[JSO
         failed_info = (
             opencode_failed_projection(db, attempt, oc_failed.get(attempt))
             if attempt in oc_failed
+            else unpinned_failed_projection(db, attempt, launch, unpinned_failed.get(attempt))
+            if attempt in unpinned_failed
             else failed_projection(db, attempt, launch, failed.get(attempt))
         )
         row: JSON = {

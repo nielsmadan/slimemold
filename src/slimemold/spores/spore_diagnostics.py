@@ -31,6 +31,7 @@ _URL = re.compile(r"['\"<]?[a-zA-Z][a-zA-Z0-9+.-]{0,31}://\S*")
 _HEADER = re.compile(
     r"\b((?:proxy-authorization|authorization|cookie|set-cookie)\s*:)\s*.*", re.IGNORECASE
 )
+_OPAQUE_RUN = re.compile(r"(?<![A-Za-z0-9_+/=.~-])[A-Za-z0-9_+/=.-]{24,}")
 _ESCAPE = re.compile(
     r"(?:\x1b\]|\x9d).*?(?:\x07|\x1b\\|\x9c|$)"
     r"|(?:\x1b[P^_X]|[\x90\x98\x9e\x9f]).*?(?:\x1b\\|\x9c|$)"
@@ -65,7 +66,18 @@ def _secret_pattern(values: Iterable[str]) -> re.Pattern[str] | None:
     return re.compile("|".join(map(re.escape, sorted(fragments, key=len, reverse=True))))
 
 
-def _line(raw: bytes | None, secrets: re.Pattern[str] | None) -> str | None:
+def _redact_opaque(match: re.Match[str]) -> str:
+    token = match[0]
+    if token.startswith(("/", "~")):
+        return token
+    if any(ch.isalpha() for ch in token) and any(ch.isdigit() for ch in token):
+        return _REDACTED
+    return token
+
+
+def _line(
+    raw: bytes | None, secrets: re.Pattern[str] | None, *, redact_opaque: bool = False
+) -> str | None:
     if raw is None:
         return _OMITTED
     line = _plain(raw.decode("utf-8", errors="surrogateescape").translate(_RAW_C1))
@@ -73,6 +85,8 @@ def _line(raw: bytes | None, secrets: re.Pattern[str] | None) -> str | None:
     line = _HEADER.sub(r"\1 [redacted]", line)
     if secrets is not None:
         line = secrets.sub(_REDACTED, line)
+    if redact_opaque:
+        line = _OPAQUE_RUN.sub(_redact_opaque, line)
     line = line.strip()
     encoded = line.encode("utf-8")
     if len(encoded) > _MAX_LINE:
@@ -94,6 +108,36 @@ def last_line(
             return line
         end = start - 1
     return None
+
+
+def redact_lines(
+    output: bytes,
+    env: Mapping[str, str],
+    *,
+    secret_names: Sequence[str] = (),
+    max_lines: int = 8,
+    max_bytes: int = _MAX_LINE,
+) -> str | None:
+    if max_lines <= 0 or max_bytes <= 0:
+        return None
+    secrets = _secret_pattern(_secret_values(env, secret_names))
+    collected: list[str] = []
+    end = len(output)
+    while end > 0 and len(collected) < max_lines:
+        start = output.rfind(b"\n", 0, end) + 1
+        if end - start > _MAX_INPUT:
+            if _NONBLANK.search(output, start, end):
+                collected.append(_OMITTED)
+        elif line := _line(output[start:end], secrets, redact_opaque=True):
+            collected.append(line)
+        end = start - 1
+    if not collected:
+        return None
+    text = " | ".join(reversed(collected))
+    encoded = text.encode("utf-8")
+    if len(encoded) > max_bytes:
+        return encoded[: max_bytes - 3].decode("utf-8", errors="ignore").rstrip() + "..."
+    return text
 
 
 def _lines(stream: BinaryIO) -> Iterator[bytes | None]:

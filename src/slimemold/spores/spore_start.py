@@ -14,10 +14,9 @@ from sys import platform as host_platform
 from typing import Never
 
 from slimemold.adapters.claude.claude_spawn import ClaudeSpawner, export_relay
-from slimemold.adapters.claude.claude_spawn import terminal_socket_name as claude_socket_name
 from slimemold.adapters.codex.codex_spawn import CodexSpawner
 from slimemold.adapters.opencode.opencode_spawn import OpenCodeSpawner, opencode_socket_name
-from slimemold.adapters.pi.pi_spawn import PiSpawner, terminal_socket_name
+from slimemold.adapters.pi.pi_spawn import PiSpawner
 from slimemold.config import service_policy
 from slimemold.config.launcher_file import LauncherFile
 from slimemold.config.sync import AntigravitySpore, Settings, load_settings
@@ -35,7 +34,7 @@ from slimemold.runtime.layout import (
     with_approval,
 )
 from slimemold.scheduler.clock_io import JSON, child_environment
-from slimemold.spores import job_links, spore_policy, spore_sandbox
+from slimemold.spores import failed_start, job_links, spore_policy, spore_sandbox
 from slimemold.spores.attempt_origin import require_private_directory
 from slimemold.spores.attempt_readiness import rejected_push, retain_refusal
 from slimemold.spores.attempt_start import FleetLauncher
@@ -287,15 +286,11 @@ type Spawner = type[CodexSpawner | PiSpawner | ClaudeSpawner | OpenCodeSpawner]
 
 
 def socket_name_for(harness: str, attempt: str, name: str) -> str:
+    if (shared := failed_start.terminal_socket_name(harness, attempt, name)) is not None:
+        return shared
     match harness:
-        case "codex":
-            return f"codex-{name}-{attempt[:8]}.tmux"
         case "opencode":
             return opencode_socket_name(attempt)
-        case "pi":
-            return terminal_socket_name(name)
-        case "claude":
-            return claude_socket_name(name)
         case "antigravity":
             return f"agy-{attempt}.tmux"
         case _:

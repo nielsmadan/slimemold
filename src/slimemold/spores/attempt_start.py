@@ -259,12 +259,34 @@ def generation(child: subprocess.Popen[bytes]) -> Generation | None:
     return Generation(child.pid, int(observed.start.timestamp()))
 
 
+def _stop_unrecorded(child: subprocess.Popen[bytes]) -> None:
+    with suppress(OSError):
+        child.terminate()
+    with suppress(OSError, subprocess.TimeoutExpired):
+        child.wait(timeout=2)
+
+
 def record_root(directory: Path, attempt_id: str, role: Kind, root: Generation) -> None:
     with transaction(directory, initialize=False) as db:
+        failed_start.require_not_unpinned_retired(db, attempt_id)
         db.execute(
             "INSERT INTO attempt_roots VALUES (?,?,?,?)",
             (attempt_id, role, root.pid, root.started_at),
         )
+
+
+def _record_spawned_root(
+    directory: Path, attempt_id: str, role: Kind, child: subprocess.Popen[bytes]
+) -> Generation | None:
+    root = generation(child)
+    if root is None:
+        return None
+    try:
+        record_root(directory, attempt_id, role, root)
+    except ValueError:
+        _stop_unrecorded(child)
+        return None
+    return root
 
 
 def launch_roots(
@@ -276,10 +298,9 @@ def launch_roots(
         return roots
     if launch.socket is not None:
         server = launcher.spawn(launch.server)
-        host = generation(server)
+        host = _record_spawned_root(directory, attempt_id, Kind.CODEX_SERVER, server)
         if host is None:
-            return {}
-        record_root(directory, attempt_id, Kind.CODEX_SERVER, host)
+            return roots
         roots[Kind.CODEX_SERVER] = host
         deadline = time.monotonic() + 15
         while not launch.socket.is_socket():
@@ -288,9 +309,10 @@ def launch_roots(
             time.sleep(0.05)
         if server.poll() is not None:
             return roots
-    terminal = generation(launcher.spawn(launch.terminal))
+    terminal = _record_spawned_root(
+        directory, attempt_id, launch.terminal_role, launcher.spawn(launch.terminal)
+    )
     if terminal is not None:
-        record_root(directory, attempt_id, launch.terminal_role, terminal)
         roots[launch.terminal_role] = terminal
     return roots
 
@@ -509,6 +531,17 @@ def _cleanup_error_detail(exc: Exception) -> str:
 
 
 def recover_failed_checkout(directory: Path, attempt: str, status: Readiness) -> Readiness:
+    alive, live_detail, excerpt = failed_start.describe_live_state(directory, attempt, os.environ)
+    base = status.detail
+    if alive is True and base in (spore_sandbox.REFUSAL, spore_sandbox.STILL_RUNNING):
+        base = f"launch did not finish starting before the harness joined; {live_detail}"
+        details = [base]
+    else:
+        details = [base]
+        if live_detail is not None:
+            details.append(live_detail)
+    if excerpt is not None:
+        details.append(f"terminal shows: {excerpt}")
     try:
         checkout = spore_checkout.cleanup(
             directory,
@@ -517,13 +550,10 @@ def recover_failed_checkout(directory: Path, attempt: str, status: Readiness) ->
             exited=lambda path: startup_has_exited(directory, attempt, path),
         )
     except (OSError, sqlite3.Error, subprocess.SubprocessError, ValueError) as exc:
-        return replace(
-            status,
-            detail=f"{status.detail}. could not check or remove checkout: {_cleanup_error_detail(exc)}",
-        )
+        details.append(f"could not check or remove checkout: {_cleanup_error_detail(exc)}")
+        return replace(status, detail=". ".join(details))
     if checkout is None:
-        return status
-    details = [status.detail]
+        return replace(status, detail=". ".join(details))
     if line := spore_diagnostics.diagnostic(directory, attempt):
         details.append(line)
     if checkout["state"] == "retained":
@@ -653,6 +683,44 @@ def request_for(db: sqlite3.Connection, receipt: str) -> Request:
     return Request(*row)
 
 
+def _record_sandbox_failure(  # noqa: PLR0913
+    directory: Path,
+    attempt: str,
+    harness: str,
+    roots: Mapping[Kind, Generation],
+    *,
+    spawned: bool,
+    deadline: int,
+) -> None:
+    wrappers = sandbox_wrappers(directory, attempt)
+    try:
+        table = processes() if (roots or wrappers) else {}
+    except (OSError, ValueError, subprocess.SubprocessError):
+        if (spawned and roots.keys() != dispatch_roles(harness)) or time.time() >= deadline:
+            record_start_failure(
+                directory,
+                attempt,
+                "could not verify whether the launch process is still running",
+            )
+        return
+    live_roots = any(root.live(table) for root in roots.values())
+    live_wrappers = any(wrapper.live(table) for wrapper in wrappers)
+    exited_roots = [role for role, root in roots.items() if not root.live(table)]
+    if (
+        (spawned and roots.keys() != dispatch_roles(harness))
+        or exited_roots
+        or time.time() >= deadline
+    ):
+        if live_roots or live_wrappers:
+            reason = spore_sandbox.STILL_RUNNING
+            if exited_roots:
+                gone = ", ".join(sorted(str(role) for role in exited_roots))
+                reason = f"{gone} exited before the harness joined; {reason}"
+        else:
+            reason = spore_sandbox.REFUSAL
+        record_start_failure(directory, attempt, reason)
+
+
 def observe_launch(  # noqa: PLR0913
     directory: Path,
     attempt: str,
@@ -684,13 +752,14 @@ def observe_launch(  # noqa: PLR0913
     record_refusal(directory, attempt, agent, roots)
     pinned = reconcile(directory, attempt, agent, harness, roots, sandboxed=sandboxed)
     if sandboxed and pinned is None:
-        table = processes() if roots else {}
-        if (
-            (launch is not None and roots.keys() != dispatch_roles(harness))
-            or not all(root.live(table) for root in roots.values())
-            or time.time() >= deadline
-        ):
-            record_start_failure(directory, attempt, spore_sandbox.REFUSAL)
+        _record_sandbox_failure(
+            directory,
+            attempt,
+            harness,
+            roots,
+            spawned=launch is not None,
+            deadline=deadline,
+        )
     return pinned
 
 

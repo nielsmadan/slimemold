@@ -220,6 +220,13 @@ def pin_launch(
     with transaction(directory, initialize=False) as db:
         require_attempt(db, attempt_id)
         launch = observe(directory / "launches", key, started, attempt_id)
+        if (
+            table_exists(db, "attempt_unpinned_retirements")
+            and db.execute(
+                "SELECT 1 FROM attempt_unpinned_retirements WHERE attempt_id=?", (attempt_id,)
+            ).fetchone()
+        ):
+            raise ValueError("this attempt has a retirement request")
         if has_ownership_tables(db):
             previous = stored(db, attempt_id)
             if previous is not None:
