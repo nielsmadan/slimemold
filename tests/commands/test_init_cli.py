@@ -127,11 +127,22 @@ def test_init_syncs_launches_skips_second_launch_and_undoes(
         str(config_dir),
     ]
 
-    assert cli.main(base_args) == 0
+    # First run without --prepared stops before launch with manual guidance and --prepared resume cmd.
+    assert cli.main(base_args) == 1
+    out_err = capsys.readouterr()
+    assert "cp -n" in out_err.out
+    assert "--prepared" in out_err.err
+    assert (
+        "bellhop launch" not in log_file.read_text(encoding="utf-8") if log_file.exists() else True
+    )
+    assert bellhop_cfg.is_file()
+
+    # Resume with --prepared skips sync (intact) and launches gardener.
+    prepared_args = [*base_args, "--prepared"]
+    assert cli.main(prepared_args) == 0
     out = capsys.readouterr().out
     assert "Launched gardener." in out
     assert "march-plants" in out
-    assert bellhop_cfg.is_file()
     assert "hooklinesinker install" not in log_file.read_text(encoding="utf-8")
 
     # Resume when gardener is already live -> skips launching a second gardener.
@@ -148,7 +159,7 @@ def test_init_syncs_launches_skips_second_launch_and_undoes(
         }
     )
     _install_all_stubs(bin_dir, log_file, bellhop_agents_json=live_json)
-    assert cli.main(base_args) == 0
+    assert cli.main(prepared_args) == 0
     assert "gardener is already running; skipping launch." in capsys.readouterr().out
 
     # Undo while gardener is live -> refused.
@@ -179,6 +190,13 @@ def test_init_undo_fails_closed_on_unverifiable_bellhop(
     rc = cli.main(["init", "--undo", "--dir", str(tmp_path / "first-fleet")])
     assert rc == 1
     assert "refused" in capsys.readouterr().err
+
+    # Unknown binding state in a non-null binding must also fail closed.
+    unknown_state = json.dumps({"agents": [{"agent": "gardener", "binding": {"state": "mystery"}}]})
+    _install_all_stubs(bin_dir, log_file, bellhop_agents_json=unknown_state, bellhop_agents_rc=0)
+    rc2 = cli.main(["init", "--undo", "--dir", str(tmp_path / "first-fleet")])
+    assert rc2 == 1
+    assert "unknown state" in capsys.readouterr().err
 
 
 def test_init_interactive_prompt_selects_preset(

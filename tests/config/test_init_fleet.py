@@ -128,18 +128,21 @@ def test_undo_after_sync_removes_only_owned_outputs(
     paths = _make_paths(tmp_path)
     init_fleet.prepare_minimal(paths, env=env)
 
-    # Simulate sync outputs plus an unrelated prompt file.
+    # Simulate sync outputs plus an unrelated prompt file and Claude credentials.
     prompt_dir = paths.fleet_dir / "prompts"
     prompt_dir.mkdir(parents=True, exist_ok=True)
     gardener_prompt = prompt_dir / "gardener.md"
     gardener_prompt.write_text("gardener instructions\n", encoding="utf-8")
     other_prompt = prompt_dir / "other.md"
     other_prompt.write_text("unrelated\n", encoding="utf-8")
+    paths.claude_dir.mkdir(parents=True, exist_ok=True)
+    creds = paths.claude_dir / ".claude.json"
+    creds.write_text('{"account": "kept"}\n', encoding="utf-8")
     schedule = paths.fleet_dir / "jobs.schedule"
     schedule.write_text("gardener 09:00\n", encoding="utf-8")
     paths.bellhop_config.parent.mkdir(parents=True, exist_ok=True)
     paths.bellhop_config.write_text(
-        f'keep = true\n{sync.BEGIN}\n[agents.gardener]\ncmd = "x"\n{sync.END}\n',
+        f'\nkeep = true\n{sync.BEGIN}\n[agents.gardener]\ncmd = "x"\n{sync.END}\n',
         encoding="utf-8",
     )
     init_fleet.record_sync_outputs(paths)
@@ -147,10 +150,49 @@ def test_undo_after_sync_removes_only_owned_outputs(
     result = init_fleet.undo_minimal(paths)
 
     assert result.bellhop_cleaned is True
-    assert paths.bellhop_config.read_text(encoding="utf-8") == "keep = true\n"
+    assert paths.bellhop_config.read_text(encoding="utf-8") == "\nkeep = true\n"
     assert not gardener_prompt.exists()
     assert not schedule.exists()
     assert other_prompt.is_file()
+    assert creds.is_file()
+
+
+def test_plan_sync_step_refuses_edits_to_prompt_and_managed_block(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path))
+    env = {"HOME": str(tmp_path)}
+    paths = _make_paths(tmp_path)
+    init_fleet.prepare_minimal(paths, env=env)
+    assert init_fleet.plan_sync_step(paths) == "run"
+
+    paths.prompt_file.parent.mkdir(parents=True, exist_ok=True)
+    paths.prompt_file.write_text("original\n", encoding="utf-8")
+    paths.schedule_file.write_text("gardener 09:00\n", encoding="utf-8")
+    paths.bellhop_config.parent.mkdir(parents=True, exist_ok=True)
+    paths.bellhop_config.write_text(
+        f'{sync.BEGIN}\n[agents.gardener]\ncmd = "x"\n{sync.END}\n',
+        encoding="utf-8",
+    )
+    init_fleet.record_sync_outputs(paths)
+
+    # Intact -> skip sync.
+    assert init_fleet.plan_sync_step(paths) == "skip"
+
+    # Edit prompt -> refused, edit preserved.
+    paths.prompt_file.write_text("edited by user\n", encoding="utf-8")
+    with pytest.raises(init_fleet.InitCollisionError, match="modified or removed"):
+        init_fleet.plan_sync_step(paths)
+    assert paths.prompt_file.read_text(encoding="utf-8") == "edited by user\n"
+
+    # Restore prompt, edit managed Bellhop block -> refused.
+    paths.prompt_file.write_text("original\n", encoding="utf-8")
+    paths.bellhop_config.write_text(
+        f'{sync.BEGIN}\n# user note\n[agents.gardener]\ncmd = "x"\n{sync.END}\n',
+        encoding="utf-8",
+    )
+    with pytest.raises(init_fleet.InitCollisionError, match="managed block"):
+        init_fleet.plan_sync_step(paths)
 
 
 def test_undo_minimal_rejects_tampered_manifest_paths(tmp_path: Path) -> None:

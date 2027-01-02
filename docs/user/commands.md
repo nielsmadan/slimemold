@@ -291,12 +291,14 @@ Report whether each clock job ran and succeeded within its expected interval.
 Guide setup or safe undo of the first small fleet from packaged `first-fleet` resources.
 
 - **Who runs it:** you.
-- **Call:** `slimemold init [--preset empty|minimal|larger] [--dir DIR] [--config-dir DIR] [--no-launch] [--undo]`
+- **Call:** `slimemold init [--preset empty|minimal|larger] [--dir DIR] [--config-dir DIR] [--prepared] [--no-launch] [--undo]`
 - **Options:** `--preset` (prompts interactively when omitted; currently only `minimal` is available;
   `empty` and `larger` report not yet available and change nothing), `--dir` (default
-  `~/first-fleet`), `--config-dir` (default `~/.config/slimemold`), `--no-launch` (stop after
-  `sync`), `--undo` (remove only unmodified init-managed files, owned sync outputs, and empty
-  directories, preserving edits, unrelated files, credentials, and shared settings).
+  `~/first-fleet`), `--config-dir` (default `~/.config/slimemold`), `--prepared` (confirm that the
+  manual Claude settings, Hooklinesinker hooks, and first-start steps are done so `init` may
+  launch `gardener`), `--no-launch` (stop after `sync`), `--undo` (remove only unmodified
+  init-managed files, owned sync outputs, and empty directories, preserving edits, unrelated files,
+  credentials, and shared settings).
 - **Output:** progress messages and next-step instructions on stdout/stderr. No `--json`.
 - **Exit codes:** `0` setup or undo completed, `1` unavailable preset, missing prerequisite,
   file collision, pending manual step (policy or Claude first start), active sessions on undo, or

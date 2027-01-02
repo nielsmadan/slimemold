@@ -10,6 +10,7 @@ import tempfile
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Literal
 
 from slimemold.config import service_policy, sync
 
@@ -60,6 +61,14 @@ class InitPaths:
     @property
     def launcher_file(self) -> Path:
         return self.config_dir / "launcher.toml"
+
+    @property
+    def prompt_file(self) -> Path:
+        return self.fleet_dir / "prompts" / "gardener.md"
+
+    @property
+    def schedule_file(self) -> Path:
+        return self.fleet_dir / "jobs.schedule"
 
 
 @dataclass(frozen=True)
@@ -122,7 +131,7 @@ def _sha256_file(path: Path) -> str:
     return _sha256_bytes(path.read_bytes())
 
 
-def _reject_symlinks(path: Path, stop_at: Path | None = None) -> None:
+def reject_symlinks(path: Path, stop_at: Path | None = None) -> None:
     cur = path
     while True:
         if cur.is_symlink():
@@ -188,6 +197,21 @@ def _planned_files(
     return planned
 
 
+def _allowed_template_targets(paths: InitPaths) -> frozenset[Path]:
+    template = template_root()
+    targets: set[Path] = {paths.config_file, paths.launcher_file}
+    for sub in ("definitions", "work"):
+        src_root = template / sub
+        for src in src_root.rglob("*"):
+            if src.is_file():
+                targets.add(paths.fleet_dir / src.relative_to(template))
+    return frozenset(targets)
+
+
+def _allowed_sync_targets(paths: InitPaths) -> frozenset[Path]:
+    return frozenset({paths.prompt_file, paths.schedule_file})
+
+
 def _extract_bellhop_managed_block(path: Path) -> str | None:
     if not path.is_file():
         return None
@@ -216,28 +240,19 @@ def _is_under_allowed_root(path: Path, roots: Sequence[Path]) -> bool:
     return any(path.is_relative_to(root) for root in roots)
 
 
-def _validate_manifest(raw: object, paths: InitPaths) -> dict[str, object]:
-    if not isinstance(raw, dict):
-        raise TypeError(f"invalid init manifest: {paths.manifest_path}")
-    if raw.get("schema_version") != MANIFEST_SCHEMA_VERSION:
-        raise ValueError(f"unsupported init manifest schema: {raw.get('schema_version')!r}")
-    if raw.get("preset") != "minimal":
-        raise ValueError(f"unsupported init manifest preset: {raw.get('preset')!r}")
-    if raw.get("fleet_dir") != str(paths.fleet_dir) or raw.get("config_dir") != str(
-        paths.config_dir
-    ):
-        raise ValueError(
-            f"init manifest roots do not match {paths.fleet_dir} and {paths.config_dir}"
-        )
-    allowed_roots = (paths.fleet_dir, paths.config_dir)
-    for field in ("files", "sync_outputs"):
+def _validate_manifest_targets(
+    raw: dict[str, object], paths: InitPaths, allowed_files: frozenset[Path]
+) -> None:
+    allowed_sync = _allowed_sync_targets(paths)
+    for field, allowed_set in (("files", allowed_files), ("sync_outputs", allowed_sync)):
         mapping = raw.get(field, {})
         if not isinstance(mapping, dict):
             raise TypeError(f"invalid {field} in init manifest")
         for key in mapping:
             candidate = Path(str(key))
-            if not candidate.is_absolute() or not _is_under_allowed_root(candidate, allowed_roots):
+            if not candidate.is_absolute() or candidate not in allowed_set:
                 raise ValueError(f"disallowed path in init manifest {field}: {candidate}")
+    allowed_roots = (paths.fleet_dir, paths.config_dir)
     created = raw.get("created_dirs", [])
     if not isinstance(created, list):
         raise TypeError("invalid created_dirs in init manifest")
@@ -245,13 +260,32 @@ def _validate_manifest(raw: object, paths: InitPaths) -> dict[str, object]:
         candidate = Path(str(item))
         if not candidate.is_absolute() or not _is_under_allowed_root(candidate, allowed_roots):
             raise ValueError(f"disallowed directory in init manifest: {candidate}")
+
+
+def _validate_manifest(raw: object, paths: InitPaths) -> dict[str, object]:
+    if not isinstance(raw, dict):
+        raise TypeError(f"invalid init manifest: {paths.manifest_path}")
+    if raw.get("schema_version") != MANIFEST_SCHEMA_VERSION:
+        raise ValueError(f"unsupported init manifest schema: {raw.get('schema_version')!r}")
+    if raw.get("preset") != "minimal":
+        raise ValueError(f"unsupported init manifest preset: {raw.get('preset')!r}")
+    if (
+        raw.get("fleet_dir") != str(paths.fleet_dir)
+        or raw.get("config_dir") != str(paths.config_dir)
+        or raw.get("bellhop_config") != str(paths.bellhop_config)
+    ):
+        raise ValueError(
+            f"init manifest roots do not match {paths.fleet_dir}, {paths.config_dir}, "
+            f"and {paths.bellhop_config}"
+        )
+    _validate_manifest_targets(raw, paths, _allowed_template_targets(paths))
     return raw
 
 
 def _load_manifest(paths: InitPaths) -> dict[str, object] | None:
     if not paths.manifest_path.exists():
         return None
-    _reject_symlinks(paths.manifest_path)
+    reject_symlinks(paths.manifest_path)
     raw: object = json.loads(paths.manifest_path.read_text(encoding="utf-8"))
     return _validate_manifest(raw, paths)
 
@@ -301,41 +335,94 @@ def _write_exclusive(target: Path, content: bytes) -> None:
         raise
 
 
-def check_sync_collisions(paths: InitPaths) -> None:
+def _verify_config_and_agents(paths: InitPaths) -> sync.Settings:
+    settings = sync.load_settings(paths.config_file)
+    reject_symlinks(settings.prompt_dir)
+    reject_symlinks(settings.bellhop_config)
+    if settings.schedule_file is not None:
+        reject_symlinks(settings.schedule_file)
+    expected_agents_dir = (paths.fleet_dir / "definitions").resolve()
+    expected_prompt_dir = (paths.fleet_dir / "prompts").resolve()
+    expected_schedule = paths.schedule_file.resolve()
+    expected_bellhop = paths.bellhop_config.resolve()
+    if (
+        settings.agents_dir.resolve() != expected_agents_dir
+        or settings.prompt_dir.resolve() != expected_prompt_dir
+        or settings.bellhop_config.resolve() != expected_bellhop
+        or (
+            settings.schedule_file is not None
+            and settings.schedule_file.resolve() != expected_schedule
+        )
+    ):
+        raise ValueError(
+            "config.toml was redirected away from the init-managed fleet paths; "
+            "run `slimemold sync` directly instead"
+        )
+    agent_dirs = sorted(
+        child.name
+        for child in settings.agents_dir.iterdir()
+        if child.is_dir() and (child / "agent.toml").is_file()
+    )
+    if agent_dirs != ["gardener"]:
+        raise ValueError(
+            f"unexpected agent definitions in {settings.agents_dir}: {', '.join(agent_dirs)}; "
+            "run `slimemold sync` directly instead"
+        )
+    return settings
+
+
+def plan_sync_step(paths: InitPaths) -> Literal["run", "skip"]:
     manifest = _load_manifest(paths)
-    sync_outputs_raw = manifest.get("sync_outputs", {}) if manifest else {}
+    if manifest is None:
+        raise FileNotFoundError(f"no init manifest found at {paths.manifest_path}")
+    settings = _verify_config_and_agents(paths)
+    sync_outputs_raw = manifest.get("sync_outputs", {})
     owned_sync: dict[str, str] = (
         {str(k): str(v) for k, v in sync_outputs_raw.items()}
         if isinstance(sync_outputs_raw, dict)
         else {}
     )
-    owned_bellhop_sha = manifest.get("bellhop_block_sha256") if manifest else None
+    owned_bellhop_sha = manifest.get("bellhop_block_sha256")
+    in_progress = bool(manifest.get("sync_in_progress", False))
 
-    settings = sync.load_settings(paths.config_file)
-    _reject_symlinks(settings.prompt_dir)
-    _reject_symlinks(settings.bellhop_config)
-    if settings.schedule_file is not None:
-        _reject_symlinks(settings.schedule_file)
+    if owned_sync and isinstance(owned_bellhop_sha, str) and not in_progress:
+        for raw_path, expected_sha in owned_sync.items():
+            target = Path(raw_path)
+            if not target.is_file() or _sha256_file(target) != expected_sha:
+                raise InitCollisionError(
+                    (target,),
+                    f"sync output was modified or removed ({target}); "
+                    "review your changes or run `slimemold sync` directly",
+                )
+        current_block = _extract_bellhop_managed_block(settings.bellhop_config)
+        if (
+            current_block is None
+            or _sha256_bytes(current_block.encode("utf-8")) != owned_bellhop_sha
+        ):
+            raise InitCollisionError(
+                (settings.bellhop_config,),
+                f"managed block in {settings.bellhop_config} was modified; "
+                "review your changes or run `slimemold sync` directly",
+            )
+        return "skip"
 
-    collisions: list[Path] = []
-    gardener_prompt = settings.prompt_dir / "gardener.md"
-    if gardener_prompt.exists() and str(gardener_prompt) not in owned_sync:
-        collisions.append(gardener_prompt)
-    if (
-        settings.schedule_file is not None
-        and settings.schedule_file.exists()
-        and str(settings.schedule_file) not in owned_sync
-    ):
-        collisions.append(settings.schedule_file)
-    if collisions:
-        raise InitCollisionError(collisions)
+    if not in_progress:
+        collisions: list[Path] = []
+        for candidate in (paths.prompt_file, paths.schedule_file):
+            if candidate.exists() and str(candidate) not in owned_sync:
+                collisions.append(candidate)
+        if collisions:
+            raise InitCollisionError(collisions)
+        existing_block = _extract_bellhop_managed_block(settings.bellhop_config)
+        if existing_block is not None and owned_bellhop_sha is None:
+            raise InitCollisionError(
+                (settings.bellhop_config,),
+                f"refusing to overwrite existing slimemold managed block in {settings.bellhop_config}",
+            )
 
-    existing_block = _extract_bellhop_managed_block(settings.bellhop_config)
-    if existing_block is not None and owned_bellhop_sha is None:
-        raise InitCollisionError(
-            (settings.bellhop_config,),
-            f"refusing to overwrite existing slimemold managed block in {settings.bellhop_config}",
-        )
+    manifest["sync_in_progress"] = True
+    _write_manifest(paths.manifest_path, manifest)
+    return "run"
 
 
 def record_sync_outputs(paths: InitPaths) -> None:
@@ -343,19 +430,14 @@ def record_sync_outputs(paths: InitPaths) -> None:
     if manifest is None:
         return
     settings = sync.load_settings(paths.config_file)
-    sync_outputs_raw = manifest.get("sync_outputs", {})
-    sync_outputs: dict[str, str] = (
-        {str(k): str(v) for k, v in sync_outputs_raw.items()}
-        if isinstance(sync_outputs_raw, dict)
-        else {}
-    )
-    for candidate in (settings.prompt_dir / "gardener.md", settings.schedule_file):
-        if candidate is not None and candidate.is_file():
+    sync_outputs: dict[str, str] = {}
+    for candidate in (paths.prompt_file, paths.schedule_file):
+        if candidate.is_file():
             sync_outputs[str(candidate)] = _sha256_file(candidate)
     block = _extract_bellhop_managed_block(settings.bellhop_config)
     manifest["sync_outputs"] = sync_outputs
     manifest["bellhop_block_sha256"] = _sha256_bytes(block.encode("utf-8")) if block else None
-    manifest["bellhop_config"] = str(settings.bellhop_config)
+    manifest["sync_in_progress"] = False
     _write_manifest(paths.manifest_path, manifest)
 
 
@@ -367,7 +449,7 @@ def _check_initial_collisions(
     home: Path,
 ) -> None:
     for target in planned:
-        _reject_symlinks(target, stop_at=home)
+        reject_symlinks(target, stop_at=home)
     collisions = [target for target in planned if target.exists() and str(target) not in tracked]
     if collisions:
         raise InitCollisionError(collisions)
@@ -377,10 +459,7 @@ def _check_initial_collisions(
                 (paths.bellhop_config,),
                 f"refusing to overwrite existing slimemold managed block in {paths.bellhop_config}",
             )
-        for sync_target in (
-            paths.fleet_dir / "prompts" / "gardener.md",
-            paths.fleet_dir / "jobs.schedule",
-        ):
+        for sync_target in (paths.prompt_file, paths.schedule_file):
             if sync_target.exists():
                 raise InitCollisionError((sync_target,))
 
@@ -392,9 +471,9 @@ def prepare_minimal(
     env: Mapping[str, str] | None = None,
 ) -> PrepareResult:
     home = service_policy.account_home(env)
-    _reject_symlinks(paths.fleet_dir)
-    _reject_symlinks(paths.config_dir)
-    _reject_symlinks(paths.bellhop_config)
+    reject_symlinks(paths.fleet_dir)
+    reject_symlinks(paths.config_dir)
+    reject_symlinks(paths.bellhop_config)
 
     template = template_root()
     planned = _planned_files(template, paths, home, bin_dir)
@@ -414,6 +493,7 @@ def prepare_minimal(
         else {}
     )
     bellhop_block_sha = manifest.get("bellhop_block_sha256") if manifest else None
+    sync_in_progress = bool(manifest.get("sync_in_progress", False)) if manifest else False
 
     _check_initial_collisions(paths, planned, tracked, manifest, home)
 
@@ -423,23 +503,21 @@ def prepare_minimal(
         if key not in new_tracked:
             new_tracked[key] = _sha256_bytes(content)
 
-    # Record planned ownership in the manifest before creating files so interruption is resumable.
     allowed_roots = (paths.fleet_dir, paths.config_dir)
     _record_missing_parents(paths.manifest_path, created_dirs, home, allowed_roots)
-    _write_manifest(
-        paths.manifest_path,
-        {
-            "schema_version": MANIFEST_SCHEMA_VERSION,
-            "preset": "minimal",
-            "fleet_dir": str(paths.fleet_dir),
-            "config_dir": str(paths.config_dir),
-            "bellhop_config": str(paths.bellhop_config),
-            "files": new_tracked,
-            "sync_outputs": sync_outputs,
-            "bellhop_block_sha256": bellhop_block_sha,
-            "created_dirs": created_dirs,
-        },
-    )
+    manifest_body: dict[str, object] = {
+        "schema_version": MANIFEST_SCHEMA_VERSION,
+        "preset": "minimal",
+        "fleet_dir": str(paths.fleet_dir),
+        "config_dir": str(paths.config_dir),
+        "bellhop_config": str(paths.bellhop_config),
+        "files": new_tracked,
+        "sync_outputs": sync_outputs,
+        "bellhop_block_sha256": bellhop_block_sha,
+        "sync_in_progress": sync_in_progress,
+        "created_dirs": created_dirs,
+    }
+    _write_manifest(paths.manifest_path, manifest_body)
 
     written: list[Path] = []
     unchanged: list[Path] = []
@@ -458,20 +536,8 @@ def prepare_minimal(
             else:
                 preserved_edits.append(target)
 
-    _write_manifest(
-        paths.manifest_path,
-        {
-            "schema_version": MANIFEST_SCHEMA_VERSION,
-            "preset": "minimal",
-            "fleet_dir": str(paths.fleet_dir),
-            "config_dir": str(paths.config_dir),
-            "bellhop_config": str(paths.bellhop_config),
-            "files": new_tracked,
-            "sync_outputs": sync_outputs,
-            "bellhop_block_sha256": bellhop_block_sha,
-            "created_dirs": created_dirs,
-        },
-    )
+    manifest_body["created_dirs"] = created_dirs
+    _write_manifest(paths.manifest_path, manifest_body)
     return PrepareResult(
         written=tuple(written),
         unchanged=tuple(unchanged),
@@ -497,12 +563,12 @@ def check_prerequisites(
 def strip_owned_bellhop_block(path: Path, expected_sha256: str | None) -> bool:
     if expected_sha256 is None or not path.is_file():
         return False
-    _reject_symlinks(path)
+    reject_symlinks(path)
     block = _extract_bellhop_managed_block(path)
     if block is None or _sha256_bytes(block.encode("utf-8")) != expected_sha256:
         return False
     text = path.read_text(encoding="utf-8")
-    new_text = text.replace(block, "", 1).lstrip("\n")
+    new_text = text.replace(block, "", 1)
     if new_text == text:
         return False
     path.write_text(new_text, encoding="utf-8")
@@ -510,8 +576,8 @@ def strip_owned_bellhop_block(path: Path, expected_sha256: str | None) -> bool:
 
 
 def undo_minimal(paths: InitPaths) -> UndoResult:
-    _reject_symlinks(paths.fleet_dir)
-    _reject_symlinks(paths.config_dir)
+    reject_symlinks(paths.fleet_dir)
+    reject_symlinks(paths.config_dir)
     manifest = _load_manifest(paths)
     if manifest is None:
         raise FileNotFoundError(
@@ -541,7 +607,7 @@ def undo_minimal(paths: InitPaths) -> UndoResult:
         target = Path(raw_path)
         if not target.exists():
             continue
-        _reject_symlinks(target)
+        reject_symlinks(target)
         if target.is_file() and _sha256_file(target) == recorded_digest:
             target.unlink()
             removed.append(target)

@@ -28,12 +28,12 @@ slimemold init
 
 Choose `minimal` (or pass `--preset minimal`). `init` checks prerequisites, copies the
 `first-fleet` definitions and `work/plants.csv` without overwriting existing user files, checks
-the administrator `/etc/slimemold/clock.toml` start policy, runs `slimemold sync`, prints the
+the administrator `/etc/slimemold/clock.toml` start policy, runs `slimemold sync`, and prints the
 manual steps that stay under your control (reviewing `claude/settings.json`, installing
-Hooklinesinker hooks, and Claude's interactive first-start login/trust), and launches `gardener`.
-Re-run `slimemold init --preset minimal` to resume after completing any manual step. To safely
-undo only what `init` created—preserving edited or unrelated files, credentials, and shared
-settings—stop `gardener` and run `slimemold init --undo`.
+Hooklinesinker hooks, and Claude's interactive first-start login/trust) before launching `gardener`.
+After completing those steps, confirm at the prompt or re-run `slimemold init --preset minimal --prepared`
+to launch `gardener`. To safely undo only what `init` created—preserving edited or unrelated files,
+credentials, and shared settings—stop `gardener` and run `slimemold init --undo`.
 
 The numbered steps below show every step in detail if you prefer to run them by hand.
 

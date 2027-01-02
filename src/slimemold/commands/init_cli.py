@@ -18,6 +18,7 @@ MARCH_PLANTS_PROMPT = (
     "Use the task key march-plants and the finding ID march."
 )
 _LIVE_BINDING_STATES = frozenset({"live", "starting"})
+_INACTIVE_BINDING_STATES = frozenset({"failed", "stopped", "ended", "exited", "not running"})
 
 
 class SessionCheckError(RuntimeError):
@@ -52,6 +53,11 @@ def add_init(
         type=Path,
         default=None,
         help=f"slimemold config directory (default: {config_home / 'slimemold'})",
+    )
+    parser.add_argument(
+        "--prepared",
+        action="store_true",
+        help="confirm that the manual Claude settings, Hooklinesinker hooks, and first-start steps are done",
     )
     parser.add_argument(
         "--no-launch",
@@ -109,45 +115,61 @@ def _run_tool(
     )
 
 
-def _retry_command(args: argparse.Namespace) -> str:
+def _retry_command(args: argparse.Namespace, *, prepared: bool = False) -> str:
     parts = ["slimemold", "init", "--preset", "minimal"]
     if args.fleet_dir is not None:
         parts.extend(["--dir", shlex.quote(str(args.fleet_dir.absolute()))])
     if args.config_dir is not None:
         parts.extend(["--config-dir", shlex.quote(str(args.config_dir.absolute()))])
-    if args.no_launch:
+    if prepared or args.prepared:
+        parts.append("--prepared")
+    if args.no_launch and not prepared:
         parts.append("--no-launch")
     return " ".join(parts)
+
+
+def _parse_agent_row(row: object) -> str | None:
+    if not isinstance(row, dict):
+        raise SessionCheckError("bellhop agents --read-only --json contained a non-object row")
+    name = row.get("agent")
+    if not isinstance(name, str) or not name.strip():
+        raise SessionCheckError("bellhop agents --read-only --json contained an invalid agent name")
+    bound = row.get("binding")
+    if bound is None:
+        return None
+    if not isinstance(bound, dict):
+        raise SessionCheckError("bellhop agents --read-only --json contained an invalid binding")
+    state = bound.get("state")
+    if not isinstance(state, str):
+        raise SessionCheckError(f"bellhop binding for {name} has missing/invalid state")
+    if state in _LIVE_BINDING_STATES:
+        return name
+    if state not in _INACTIVE_BINDING_STATES:
+        raise SessionCheckError(f"bellhop binding for {name} has unknown state: {state!r}")
+    return None
 
 
 def _active_agents(env: Mapping[str, str] | None = None) -> list[str]:
     if init_fleet.check_prerequisites(("bellhop",), env=env):
         raise SessionCheckError("bellhop is not on PATH; cannot verify live sessions")
     try:
-        res = _run_tool(["bellhop", "agents", "--json"], env=env, timeout=15)
+        res = _run_tool(["bellhop", "agents", "--read-only", "--json"], env=env, timeout=15)
     except (OSError, subprocess.TimeoutExpired) as exc:
         raise SessionCheckError(f"failed to query bellhop agents: {exc}") from exc
     if res.returncode != 0:
         detail = (res.stderr or res.stdout).strip()
-        raise SessionCheckError(f"bellhop agents --json failed: {detail}")
+        raise SessionCheckError(f"bellhop agents --read-only --json failed: {detail}")
     try:
         payload: object = json.loads(res.stdout)
     except json.JSONDecodeError as exc:
-        raise SessionCheckError(f"bellhop agents --json returned invalid JSON: {exc}") from exc
+        raise SessionCheckError(
+            f"bellhop agents --read-only --json returned invalid JSON: {exc}"
+        ) from exc
     if not isinstance(payload, dict) or not isinstance(payload.get("agents"), list):
-        raise SessionCheckError("bellhop agents --json returned unexpected structure")
+        raise SessionCheckError("bellhop agents --read-only --json returned unexpected structure")
     active: list[str] = []
     for row in payload["agents"]:
-        if not isinstance(row, dict):
-            raise SessionCheckError("bellhop agents --json contained a non-object row")
-        bound = row.get("binding")
-        if bound is None:
-            continue
-        if not isinstance(bound, dict):
-            raise SessionCheckError("bellhop agents --json contained an invalid binding")
-        state = bound.get("state")
-        if state in _LIVE_BINDING_STATES:
-            name = str(row.get("agent") or "unknown")
+        if (name := _parse_agent_row(row)) is not None:
             active.append(name)
     return active
 
@@ -214,19 +236,43 @@ def _print_policy_instructions(decision: service_policy.StartDecision, retry_cmd
 
 
 def _print_manual_claude_and_hooks_guidance(paths: init_fleet.InitPaths) -> None:
+    init_fleet.reject_symlinks(paths.claude_dir)
+    settings_path = paths.claude_dir / "settings.json"
+    init_fleet.reject_symlinks(settings_path)
     claude_q = shlex.quote(str(paths.claude_dir))
     work_q = shlex.quote(str(paths.work_dir))
     example_settings = shlex.quote(str(init_fleet.template_root() / "claude" / "settings.json"))
+    print("\nManual steps under your control (never performed automatically):")
+    if not settings_path.exists():
+        print(
+            "  1. Review the example Claude settings (grants acceptEdits in work/ and allows "
+            "bellhop, callboard, and slimemold Bash commands without prompting) and copy if you accept:\n"
+            f"     mkdir -p {claude_q} && cp -n {example_settings} {claude_q}/settings.json"
+        )
+    else:
+        print(f"  1. Existing Claude settings kept at {shlex.quote(str(settings_path))}.")
     print(
-        "\nManual steps under your control (never performed automatically):\n"
-        "  1. Review and, if you accept its permissions, copy the example Claude settings:\n"
-        f"     mkdir -p {claude_q} && cp {example_settings} {claude_q}/settings.json\n"
         "  2. Install Hooklinesinker hooks for this Claude home:\n"
         "     hooklinesinker install --consumer local\n"
         f"     CLAUDE_CONFIG_DIR={claude_q} hooklinesinker hooks install --agent claude\n"
         "  3. Complete Claude Code's interactive first start (login and folder trust, then /exit):\n"
         f"     cd {work_q} && CLAUDE_CONFIG_DIR={claude_q} claude"
     )
+
+
+def _confirm_prepared(resume_cmd: str) -> bool:
+    if sys.stdin.isatty():
+        try:
+            answer = input("\nHave you completed these manual steps? [y/N]: ").strip().lower()
+        except EOFError:
+            answer = ""
+        if answer in {"y", "yes"}:
+            return True
+    print(
+        f"\nComplete the manual steps above, then resume with:\n  {resume_cmd}",
+        file=sys.stderr,
+    )
+    return False
 
 
 def _resolve_preset(preset: str | None) -> str | None:
@@ -247,7 +293,7 @@ def _resolve_preset(preset: str | None) -> str | None:
     return chosen
 
 
-def _launch_gardener(paths: init_fleet.InitPaths, retry_cmd: str) -> bool:
+def _launch_gardener(retry_cmd: str) -> bool:
     try:
         active = _active_agents()
     except SessionCheckError as exc:
@@ -278,7 +324,7 @@ def _launch_gardener(paths: init_fleet.InitPaths, retry_cmd: str) -> bool:
     return True
 
 
-def _prepare_and_sync(args: argparse.Namespace, paths: init_fleet.InitPaths, retry_cmd: str) -> int:
+def _prepare_and_sync(paths: init_fleet.InitPaths, retry_cmd: str) -> int:
     missing = init_fleet.check_prerequisites()
     if missing:
         joined = ", ".join(missing)
@@ -316,17 +362,54 @@ def _prepare_and_sync(args: argparse.Namespace, paths: init_fleet.InitPaths, ret
         return 1
 
     try:
-        init_fleet.check_sync_collisions(paths)
-    except (init_fleet.InitCollisionError, init_fleet.InitSymlinkError, ValueError, OSError) as exc:
+        action = init_fleet.plan_sync_step(paths)
+    except (
+        init_fleet.InitCollisionError,
+        init_fleet.InitSymlinkError,
+        FileNotFoundError,
+        TypeError,
+        ValueError,
+        OSError,
+    ) as exc:
         print(f"slimemold init: {exc}", file=sys.stderr)
         return 1
 
-    sync_rc = sync_cmd.run_sync(
-        argparse.Namespace(config=paths.config_file, rules_commit=None, overwrite_rules=False)
-    )
-    if sync_rc != 0:
-        return sync_rc
-    init_fleet.record_sync_outputs(paths)
+    if action == "run":
+        sync_rc = sync_cmd.run_sync(
+            argparse.Namespace(config=paths.config_file, rules_commit=None, overwrite_rules=False)
+        )
+        if sync_rc != 0:
+            return sync_rc
+        init_fleet.record_sync_outputs(paths)
+    return 0
+
+
+def _finish_minimal(args: argparse.Namespace, paths: init_fleet.InitPaths) -> int:
+    retry_cmd = _retry_command(args)
+    if _prepare_and_sync(paths, retry_cmd) != 0:
+        return 1
+
+    try:
+        _print_manual_claude_and_hooks_guidance(paths)
+    except init_fleet.InitSymlinkError as exc:
+        print(f"slimemold init: {exc}", file=sys.stderr)
+        return 1
+
+    resume_prepared = _retry_command(args, prepared=True)
+    if args.no_launch:
+        print(f"\nNext step once manual steps are complete:\n  {resume_prepared}")
+        return 0
+
+    if not args.prepared and not _confirm_prepared(resume_prepared):
+        return 1
+
+    if not _launch_gardener(resume_prepared):
+        return 1
+
+    print("\nNext steps:")
+    print("  slimemold sessions")
+    print(f'  bellhop send gardener "{MARCH_PLANTS_PROMPT}" --from me')
+    print("  slimemold init --undo")
     return 0
 
 
@@ -346,17 +429,4 @@ def run_init(args: argparse.Namespace) -> int:
             file=sys.stderr,
         )
         return 1
-
-    retry_cmd = _retry_command(args)
-    if _prepare_and_sync(args, paths, retry_cmd) != 0:
-        return 1
-
-    _print_manual_claude_and_hooks_guidance(paths)
-    if not args.no_launch and not _launch_gardener(paths, retry_cmd):
-        return 1
-
-    print("\nNext steps:")
-    print("  slimemold sessions")
-    print(f'  bellhop send gardener "{MARCH_PLANTS_PROMPT}" --from me')
-    print("  slimemold init --undo")
-    return 0
+    return _finish_minimal(args, paths)

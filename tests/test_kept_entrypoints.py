@@ -280,6 +280,35 @@ def test_installed_wheel_includes_first_fleet_template(
     assert init_res.returncode == 0, init_res.stderr
     assert Path(init_res.stdout.strip()).resolve().is_relative_to(venv.resolve())
 
+    # End-to-end installed run through actual sync with synthetic tools and policy.
+    syn_home = tmp_path / "syn-home"
+    syn_home.mkdir()
+    stubs = tmp_path / "stubs"
+    stubs.mkdir()
+    for tool in ("claude", "tmux", "callboard", "hooklinesinker", "bellhop"):
+        stub = stubs / tool
+        stub.write_text("#!/bin/sh\nprintf '{\"agents\": []}'\nexit 0\n", encoding="utf-8")
+        stub.chmod(0o755)
+    e2e_snippet = (
+        "import sys; from slimemold import cli; from slimemold.config import service_policy; "
+        "service_policy.installed_start_decision = lambda: service_policy.StartDecision('allowed', 'ok'); "
+        "sys.exit(cli.main(['init', '--preset', 'minimal', '--no-launch']))"
+    )
+    e2e_env = {**env, "HOME": str(syn_home), "PATH": f"{venv / 'bin'}:{stubs}:/usr/bin:/bin"}
+    e2e_res = subprocess.run(
+        [python, "-I", "-c", e2e_snippet],
+        cwd=tmp_path,
+        env=e2e_env,
+        capture_output=True,
+        text=True,
+        timeout=20,
+        check=False,
+    )
+    assert e2e_res.returncode == 0, f"stdout:\n{e2e_res.stdout}\nstderr:\n{e2e_res.stderr}"
+    assert (syn_home / "first-fleet" / "prompts" / "gardener.md").is_file()
+    assert (syn_home / ".config" / "bellhop" / "config.toml").is_file()
+    assert "--prepared" in e2e_res.stdout
+
 
 def test_git_archive_installed_build_reports_commit_in_version(tmp_path: Path) -> None:
     repo = tmp_path / "repo"
