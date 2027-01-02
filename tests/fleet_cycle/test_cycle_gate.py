@@ -4,7 +4,12 @@ import pytest
 
 from sessions.test_terminal import ALDER_LIVE, BEGAN, BIRCH_LIVE, STARTED, Bound, store
 from slimemold.config.service_policy import StartDecision
-from slimemold.fleet_cycle.cycle_gate import calling_agent, refusal
+from slimemold.fleet_cycle.cycle_gate import (
+    calling_agent,
+    refusal,
+    restart_grant_refusal,
+    restart_refusal,
+)
 from slimemold.runtime.self_exit import Process
 
 TABLE = {
@@ -65,3 +70,45 @@ def test_a_command_that_needs_the_pause_lifted_says_so() -> None:
         "starts are still paused (pause marker present); lift the pause first"
     )
     assert refusal(True, None, UNKNOWN, paused=False) is not None
+
+
+def test_restart_refusal_keeps_the_terminal_rule_without_a_grant() -> None:
+    assert restart_refusal(True, None, ALLOWED, callers=frozenset(), target="alder") is None
+    assert restart_refusal(False, None, ALLOWED, callers=frozenset(), target="alder") == (
+        "standard input is not a terminal; run it yourself from one"
+    )
+    assert restart_refusal(False, "cedar", ALLOWED, callers=frozenset(), target="alder") == (
+        "standard input is not a terminal; run it yourself from one"
+    )
+    assert restart_refusal(True, "cedar", ALLOWED, callers=frozenset(), target="alder") == (
+        "it was started from inside an agent's session (cedar); run it yourself"
+    )
+
+
+def test_restart_refusal_allows_only_a_listed_agent_for_one_other_agent() -> None:
+    grant = frozenset({"cedar"})
+    assert restart_refusal(False, "cedar", ALLOWED, callers=grant, target="alder") is None
+    assert restart_refusal(True, None, ALLOWED, callers=grant, target="alder") is None
+    assert restart_refusal(False, "alder", ALLOWED, callers=grant, target="birch") == (
+        "agent alder is not listed in /etc/slimemold/restart.toml; run it yourself from a terminal"
+    )
+    assert restart_refusal(False, "cedar", ALLOWED, callers=grant, target=None) == (
+        "agent cedar may restart one other agent, not --all"
+    )
+    assert restart_refusal(False, "cedar", ALLOWED, callers=grant, target="cedar") == (
+        "agent cedar may not restart itself; name another agent"
+    )
+    assert restart_refusal(False, "cedar", PAUSED, callers=grant, target="alder") == (
+        "starts are still paused (pause marker present); lift the pause first"
+    )
+    assert restart_refusal(False, "cedar", UNKNOWN, callers=grant, target="alder") == (
+        "the pause could not be checked (cannot trust pause marker directory: it is writable); "
+        "repair that first"
+    )
+
+
+def test_restart_grant_refusal_explains_the_broken_file() -> None:
+    assert restart_grant_refusal("unknown restart policy keys: extra") == (
+        "the restart grant could not be read (unknown restart policy keys: extra); "
+        "repair /etc/slimemold/restart.toml first"
+    )

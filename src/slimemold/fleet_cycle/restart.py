@@ -161,9 +161,10 @@ def add_parsers(commands: "argparse._SubParsersAction[argparse.ArgumentParser]")
         "restart",
         help="restart one permanent agent, or all of them, now",
         description="Ask an agent's session to save and exit, and start the agent again once it "
-        "has. Without --apply nothing is done. A session that still runs after "
-        f"{EXIT_WAIT} seconds is left alone; with --force or --force-unseen it is ended by "
-        "closing its tmux pane, which cannot be undone.",
+        "has. Without --apply nothing is done. With --apply, you run it at a terminal, or an "
+        "agent listed in /etc/slimemold/restart.toml may run it for one other agent. A session "
+        f"that still runs after {EXIT_WAIT} seconds is left alone; with --force or --force-unseen "
+        "it is ended by closing its tmux pane, which cannot be undone.",
         allow_abbrev=False,
     )
     scope = parser.add_mutually_exclusive_group(required=True)

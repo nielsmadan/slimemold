@@ -346,6 +346,23 @@ class HandGate:
     def refusal(self, *, paused: bool) -> str | None:
         return cycle_gate.refusal(self.typed, self.caller, self.pause, paused=paused)
 
+    def restart_refusal(
+        self,
+        *,
+        target: str | None,
+        callers: Callable[[], frozenset[str]] | None = None,
+    ) -> str | None:
+        if self.caller is None:
+            return self.refusal(paused=False)
+        load = service_policy.installed_restart_callers if callers is None else callers
+        try:
+            allowed = load()
+        except service_policy.POLICY_ERRORS as exc:
+            return cycle_gate.restart_grant_refusal(str(exc))
+        return cycle_gate.restart_refusal(
+            self.typed, self.caller, self.pause, callers=allowed, target=target
+        )
+
 
 def hand_gate(paths: ClockPaths, policy: service_policy.ClockPolicy) -> HandGate:
     pause = service_policy.pause_decision(policy.pause_marker)

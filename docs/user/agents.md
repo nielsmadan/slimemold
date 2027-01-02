@@ -70,7 +70,8 @@ If an agent refuses to run `slimemold exit`, attach with `slimemold attach garde
 and press Enter, then wait for `bellhop agents` to show `failed`.
 
 With the clock policy and recipient list configured, `slimemold restart NAME --apply` (run from your
-terminal outside any bound agent session) does both steps at once. See
+terminal outside any bound agent session, or by an agent listed in `/etc/slimemold/restart.toml` for
+one other agent) does both steps at once. See
 [Day-to-day operation](day-to-day-operation.md#6-restart-one-agent) and
 [Commands](commands.md#restart).
 

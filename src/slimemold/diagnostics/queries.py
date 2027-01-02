@@ -197,6 +197,13 @@ def action(record: Record) -> Document:
                 "by": who.get("agent") or who.get("user"),
             }
         )
+    if body.get("event") == "restart-request" and isinstance(who := body.get("asked_by"), dict):
+        result.update(
+            {
+                "by": who.get("agent") or who.get("user"),
+                "ending": body.get("ending"),
+            }
+        )
     return result
 
 

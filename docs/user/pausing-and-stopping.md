@@ -46,7 +46,8 @@ There is no `slimemold pause` or `slimemold resume` command. Starts are paused b
 marker file named by `pause_marker` in `/etc/slimemold/clock.toml` (a file only an administrator
 can change). While that marker exists, `slimemold launch`, `slimemold tick --as-clock`,
 `slimemold nudge --as-clock`, `slimemold attach` auto-starts, `attach --fork`/`--side`,
-`slimemold fork start`, `slimemold cycle start` and `slimemold restart --apply` all refuse to start
+`slimemold fork start`, `slimemold cycle start` and `slimemold restart --apply` (whether run from a
+terminal or by an agent listed in `/etc/slimemold/restart.toml`) all refuse to start
 anything.
 
 Pick the command that matches how your Mac manages the marker:

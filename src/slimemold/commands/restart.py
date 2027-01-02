@@ -170,20 +170,26 @@ def show_restart_preview(args: argparse.Namespace) -> int:
 
 def apply_restart(args: argparse.Namespace) -> int:
     paths = _common.service_clock_paths()
-    if reason := _common.hand_gate(paths, service_policy.installed_policy()).refusal(paused=False):
+    gate = _common.hand_gate(paths, service_policy.installed_policy())
+    if reason := gate.restart_refusal(target=args.agent):
         raise _common.Refused(reason)
     console = replace(_common.cycle_console(0), say=_common.to_stderr if args.json else say_now)
     ending = "force" if args.force else "force-unseen" if args.force_unseen else None
     with restart_turn(paths, wait=_common.CYCLE_LOCK_WAIT):
         view = restart_view(args)
+        if gate.caller is not None and (reason := gate.restart_refusal(target=args.agent)):
+            raise _common.Refused(reason)
         if view.scope.earlier is not None and view.scope.everyone:
             console.say("Continuing the restart that was begun and not finished.")
+        who = asked_by(_common.processes())
+        if gate.caller is not None:
+            who = {**who, "agent": gate.caller}
         request = {
             "event": "restart-request",
             "all": view.scope.everyone,
             "agents": list(view.scope.names),
             "ending": ending,
-            "asked_by": asked_by(_common.processes()),
+            "asked_by": who,
         }
         done = restart_round(view, console, ending, [request])
     console.say(restart.verdict(done.results))

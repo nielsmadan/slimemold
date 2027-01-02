@@ -32,7 +32,7 @@ the shell reports the exit code of the last program, not `slimemold`.
 | Render Slime Mold's Antigravity hooks | `slimemold integration export antigravity` | you, or a configuration tool |
 | Ask your own bound session to exit | `slimemold exit` | an agent in its session |
 | Preview the next daily digest | `slimemold digest` | you, or an agent |
-| Restart one or all agents now | `slimemold restart` | you (preview: anyone; `--apply`: you at a terminal, never an agent) |
+| Restart one or all agents now | `slimemold restart` | you (preview: anyone; `--apply`: you at a terminal, or an agent listed in `/etc/slimemold/restart.toml` for one other agent) |
 | Inspect, shut down, or restart the whole fleet | `slimemold cycle status`, `shutdown`, `start` | you (`status`: anyone; `shutdown`/`start`: you at a terminal, never an agent) |
 | Hand out a task to a spore | `slimemold dispatch` | an agent in its session |
 | Drive a spore through its lifecycle | `slimemold spore start`, `answer`, `claim`, `finish`, `drop`, `accept`, `close`, `retire`, `list` | lead agent, spore, or you (`list`) |
@@ -742,7 +742,11 @@ Show the latest resource reading and active/recent findings, or one finding and 
 Preview or carry out a restart of one agent or all agents on the recipient list.
 
 - **Who runs it:** anyone may preview. `--apply` requires you at a terminal, outside any bound
-  agent session, while starts are allowed.
+  agent session, while starts are allowed. When `/etc/slimemold/restart.toml` lists `callers`, a
+  listed agent may run `--apply` (also with `--force` or `--force-unseen`) for one other agent on
+  the recipient list while starts are allowed, even without a terminal. Never `--all`, never itself.
+  A missing file keeps the terminal-only rule; a malformed or unprotected file refuses listed and
+  unlisted agents with the reason without blocking the clock or a person at a terminal.
 - **Call:** `slimemold restart (NAME | --all) [--apply] [--force | --force-unseen] [--json]`
 - **Options:** `NAME` or `--all` (required), `--apply` (perform restarts; default previews),
   `--force` / `--force-unseen` (require `--apply`), `--json` (progress goes to stderr).

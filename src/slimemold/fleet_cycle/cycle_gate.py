@@ -14,11 +14,7 @@ def calling_agent(store: Path, pid: int, table: Mapping[int, Process]) -> str | 
     return next((agent for agent, binding in sorted(bound.items()) if binding.owner in chain), None)
 
 
-def refusal(typed: bool, agent: str | None, pause: StartDecision, *, paused: bool) -> str | None:
-    if not typed:
-        return "standard input is not a terminal; run it yourself from one"
-    if agent is not None:
-        return f"it was started from inside an agent's session ({agent}); run it yourself"
+def pause_refusal(pause: StartDecision, *, paused: bool) -> str | None:
     if pause.decision == "unavailable":
         return f"the pause could not be checked ({pause.reason}); repair that first"
     if paused and pause.decision != "paused":
@@ -26,3 +22,39 @@ def refusal(typed: bool, agent: str | None, pause: StartDecision, *, paused: boo
     if not paused and pause.decision != "allowed":
         return f"starts are still paused ({pause.reason}); lift the pause first"
     return None
+
+
+def refusal(typed: bool, agent: str | None, pause: StartDecision, *, paused: bool) -> str | None:
+    if not typed:
+        return "standard input is not a terminal; run it yourself from one"
+    if agent is not None:
+        return f"it was started from inside an agent's session ({agent}); run it yourself"
+    return pause_refusal(pause, paused=paused)
+
+
+def restart_grant_refusal(reason: str) -> str:
+    return (
+        f"the restart grant could not be read ({reason}); repair /etc/slimemold/restart.toml first"
+    )
+
+
+def restart_refusal(
+    typed: bool,
+    agent: str | None,
+    pause: StartDecision,
+    *,
+    callers: frozenset[str],
+    target: str | None,
+) -> str | None:
+    if agent is None or not callers:
+        return refusal(typed, agent, pause, paused=False)
+    if agent not in callers:
+        return (
+            f"agent {agent} is not listed in /etc/slimemold/restart.toml; "
+            "run it yourself from a terminal"
+        )
+    if target is None:
+        return f"agent {agent} may restart one other agent, not --all"
+    if target == agent:
+        return f"agent {agent} may not restart itself; name another agent"
+    return pause_refusal(pause, paused=False)

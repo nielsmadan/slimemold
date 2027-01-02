@@ -137,6 +137,27 @@ def installed_cleanup_monitor() -> str | None:
     return cleanup_monitor(Path("/etc").resolve(strict=True), 0)
 
 
+def restart_callers(anchor: Path, owner: int) -> frozenset[str]:
+    try:
+        data = policy_document(anchor, owner, "restart.toml")
+    except FileNotFoundError:
+        return frozenset()
+    path = anchor / "slimemold/restart.toml"
+    if any(cleanup_writable(component) for component in (path, *path.parents)):
+        raise ValueError("the restart grant must be protected from the service account")
+    unknown = data.keys() - {"callers"}
+    if unknown:
+        raise ValueError(f"unknown restart policy keys: {', '.join(sorted(unknown))}")
+    names = name_list(data.get("callers"))
+    if names is None:
+        raise ValueError("restart policy requires a nonempty callers list")
+    return names
+
+
+def installed_restart_callers() -> frozenset[str]:
+    return restart_callers(Path("/etc").resolve(strict=True), 0)
+
+
 def read_policy(anchor: Path, owner: int) -> ClockPolicy:
     data = policy_document(anchor, owner, "clock.toml")
     unknown = data.keys() - {"clock_recipients", "pause_marker"}
