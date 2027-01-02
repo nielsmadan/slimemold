@@ -464,6 +464,9 @@ past the version that added them:
   while a session started from it still runs.
 - **`[nudge].message` (after `0.6.2`):** older builds refuse this key; remove it from
   `config.toml` before rolling back.
+- **Claude `nono` session isolation (after `0.6.2`):** adds no config keys or database changes.
+  Older builds launch Claude spores without a private `CLAUDE_CODE_TMPDIR` socket folder or the
+  `sessions/` key-read, listing and `cc-socks` socket rules.
 - **Antigravity (`0.6.2`):** older builds refuse `harness = "antigravity"` and `homes.antigravity`.
 - **Antigravity launcher defaults (after `0.6.2`):** before switching to a build that requires
   explicit settings, restore `startup_hook` under `[antigravity]` in `launcher.toml` with the exact

@@ -255,6 +255,22 @@ def finish(harness: str, params: Sequence[str], env: Mapping[str, str]) -> Never
         harness=launch.harness,
         caller=sandbox_caller(launch, handoff.process, env),
     )
+    try:
+        _exec_confined(launch, stage, handoff, args, state, confined, env)
+    except BaseException:
+        spore_sandbox.remove_claude_tmp(confined.claude_tmp)
+        raise
+
+
+def _exec_confined(  # noqa: PLR0913, PLR0917
+    launch: Launch,
+    stage: InjectedStage,
+    handoff: Handoff,
+    args: Sequence[str],
+    state: Path,
+    confined: spore_sandbox.Confinement,
+    env: Mapping[str, str],
+) -> Never:
     names = launch.profile.secrets
     if handoff.origin is not None:
         child = child_environment(launch, stage, handoff, env, "antigravity")
@@ -323,6 +339,7 @@ def finish(harness: str, params: Sequence[str], env: Mapping[str, str]) -> Never
             command,
             child,
             secret_names=names,
+            claude_tmp=confined.claude_tmp,
         )
     os.execvpe(command[0], command, child)  # noqa: S606
 

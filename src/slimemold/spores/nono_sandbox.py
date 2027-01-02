@@ -525,14 +525,19 @@ def start(  # noqa: PLR0913
     session: Path,
     caller: Caller,
     codex: CodexHome | None = None,
+    claude_tmp: Path | None = None,
 ) -> Start:
     nono, env = settings(file), worker_env(file, harness, caller.env)
+    resolved_claude_tmp = (
+        true_path(claude_tmp) if claude_tmp is not None and harness == "claude" else None
+    )
     paths = worker_paths(
         harness,
         true_path(home),
         checkout=true_path(checkout),
         session=true_path(session),
         save_login=worker.save_login,
+        claude_tmp=resolved_claude_tmp,
     )
     if codex is not None:
         auth = folders.codex_auth
@@ -562,8 +567,17 @@ def start(  # noqa: PLR0913
         env={
             **({"TMPDIR": env["TMPDIR"]} if env.get("TMPDIR") else {}),
             **tool_env(nono.tools, checkout.name),
-            **nono.env,
+            **{
+                name: value
+                for name, value in nono.env.items()
+                if resolved_claude_tmp is None or name != "XDG_RUNTIME_DIR"
+            },
             **HARNESSES[harness].env,
+            **(
+                {"CLAUDE_CODE_TMPDIR": str(resolved_claude_tmp)}
+                if resolved_claude_tmp is not None
+                else {}
+            ),
             **({"CODEX_SQLITE_HOME": str(codex.home)} if codex is not None else {}),
         },
         private_tmpdir=folders.tmpdir is not None
