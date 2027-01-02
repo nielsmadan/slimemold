@@ -32,6 +32,13 @@ def _write_executable(path: Path, body: str) -> Path:
     return path
 
 
+def _replace_executable(path: Path, body: str) -> None:
+    replacement = path.with_name(path.name + ".new")
+    replacement.write_text(body, encoding="utf-8")
+    replacement.chmod(stat.S_IMODE(path.stat().st_mode))
+    os.replace(replacement, path)
+
+
 def _wait_until(predicate: Callable[[], bool], *, timeout: float = 20.0) -> None:
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
@@ -2440,8 +2447,7 @@ PATH = {custom_path!r}
         assert cli.main(["clock", "status", "--state-dir", str(state_dir), "--json"]) == 0
         status_doc = json.loads(capsys.readouterr().out)
     finally:
-        fake_slimemold.write_text(f"#!{PYTHON}\nimport sys\n# v2\nsys.exit(0)\n", encoding="utf-8")
-        fake_slimemold.chmod(0o755)
+        _replace_executable(fake_slimemold, f"#!{PYTHON}\nimport sys\n# v2\nsys.exit(0)\n")
         thread.join(timeout=10)
     assert results == [0]
 
@@ -2551,8 +2557,7 @@ enabled = false
     thread.start()
     try:
         _wait_until(poll_started.exists, timeout=10.0)
-        fake_slimemold.write_text(f"#!{PYTHON}\nimport sys\n# v2\nsys.exit(0)\n", encoding="utf-8")
-        fake_slimemold.chmod(0o755)
+        _replace_executable(fake_slimemold, f"#!{PYTHON}\nimport sys\n# v2\nsys.exit(0)\n")
         _wait_until(
             lambda: any(
                 ev.get("event") == "supervisor-drain" and ev.get("reason") == "upgrade"
@@ -2647,8 +2652,7 @@ enabled = false
     thread.start()
     try:
         _wait_until(tick_started.exists, timeout=10.0)
-        fake_slimemold.write_text(f"#!{PYTHON}\nimport sys\n# v2\nsys.exit(0)\n", encoding="utf-8")
-        fake_slimemold.chmod(0o755)
+        _replace_executable(fake_slimemold, f"#!{PYTHON}\nimport sys\n# v2\nsys.exit(0)\n")
         _wait_until(
             lambda: any(
                 ev.get("event") == "supervisor-drain" and ev.get("reason") == "upgrade"
@@ -2823,10 +2827,7 @@ def test_config_watch_handles_invalid_untrusted_plist_only_and_valid_reload(
     finally:
         real_cfg_dir.chmod(0o700)
         if thread.is_alive():
-            fake_slimemold.write_text(
-                f"#!{PYTHON}\nimport sys\n# stop\nsys.exit(0)\n", encoding="utf-8"
-            )
-            fake_slimemold.chmod(0o755)
+            _replace_executable(fake_slimemold, f"#!{PYTHON}\nimport sys\n# stop\nsys.exit(0)\n")
             thread.join(timeout=5.0)
 
     assert results == [0]
