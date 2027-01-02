@@ -21,6 +21,7 @@ from slimemold.reviews.poll import (
     Merge,
     Pull,
     ReadDeadline,
+    Release,
     RepoMemory,
     Review,
     Seen,
@@ -68,6 +69,7 @@ REPLY = {
                     "associatedPullRequests": {"nodes": [{"number": 6}]},
                 }
             },
+            "releases": {"nodes": []},
             "open": {"pageInfo": WHOLE, "nodes": [NODE]},
             "merged": {
                 "pageInfo": WHOLE,
@@ -979,6 +981,85 @@ def test_a_missing_description_does_not_cost_the_listing(kind: str) -> None:
 
     found = github.fetch("o/n", "secret", send, label="Pat", listing=True)
     assert found.has_listing
+
+
+def release_node(tag: str, **changes: object) -> dict[str, object]:
+    return {
+        "tagName": tag,
+        "publishedAt": "2026-01-02T00:00:00Z",
+        "isDraft": False,
+        "isPrerelease": False,
+        "tagCommit": {"oid": "a" * 40},
+        **changes,
+    }
+
+
+def with_releases(*nodes: object) -> Callable[[Any], None]:
+    def change(reply: Any) -> None:
+        listing_reply(reply)
+        reply["data"]["repository"]["releases"] = {"nodes": list(nodes)}
+
+    return change
+
+
+def test_the_listing_reads_published_releases_and_leaves_out_drafts() -> None:
+    nodes = (
+        release_node("v2-rc", isPrerelease=True),
+        release_node("v2", isDraft=True, publishedAt=None),
+        release_node("go/v1.1"),
+        release_node("v1", tagCommit=None),
+    )
+    found = github.fetch(
+        "o/n", "secret", lambda *_: changed(with_releases(*nodes)), label="Pat", listing=True
+    )
+    assert found.releases == (
+        Release("v2-rc", "a" * 40, "2026-01-02T00:00:00Z", prerelease=True),
+        Release("go/v1.1", "a" * 40, "2026-01-02T00:00:00Z"),
+        Release("v1", None, "2026-01-02T00:00:00Z"),
+    )
+
+
+@pytest.mark.parametrize(
+    "node",
+    [
+        pytest.param(None, id="missing release"),
+        pytest.param(release_node(""), id="empty tag"),
+        pytest.param(release_node("v1", publishedAt="yesterday"), id="odd time"),
+    ],
+)
+def test_an_odd_release_leaves_the_releases_unknown_and_the_listing_whole(node: object) -> None:
+    found = github.fetch(
+        "o/n",
+        "secret",
+        lambda *_: changed(with_releases(release_node("v2"), node)),
+        listing=True,
+    )
+    assert found.releases is None
+    assert found.has_listing
+
+
+def test_a_fault_in_the_releases_costs_one_more_query_and_not_the_listing() -> None:
+    asked: list[bool] = []
+
+    def send(body: bytes, token: str) -> bytes:
+        query = json.loads(body)["query"]
+        if "fragment Checks" in query:
+            return changed(listing_reply)
+        asked.append("releases(" in query)
+        if "releases(" in query:
+            return json.dumps(
+                {
+                    "data": {"repository": None},
+                    "errors": [{"path": ["repository", "releases"], "message": "no answer"}],
+                }
+            ).encode()
+        return changed(listing_reply)
+
+    found = github.fetch("o/n", "secret", send, label="Pat", listing=True)
+    assert asked == [True, False]
+    assert found.releases is None
+    assert found.has_listing
+    assert found.pulls[0].number == 7
 
 
 def test_an_unreachable_listing_costs_no_more_attempts_than_before() -> None:

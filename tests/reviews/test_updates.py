@@ -264,6 +264,7 @@ def answer() -> bytes:
         "open": {"pageInfo": whole, "nodes": [update]},
         "merged": {"pageInfo": whole, "nodes": []},
         "closed": {"pageInfo": whole, "nodes": []},
+        "releases": {"nodes": []},
     }
     return json.dumps({"data": {"repository": repository}}).encode()
 

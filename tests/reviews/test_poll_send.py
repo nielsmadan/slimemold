@@ -35,7 +35,7 @@ from slimemold.diagnostics.alerts import Alert, lock, sender_executable
 from slimemold.fleet_cycle import restart_record
 from slimemold.reviews import claims, github, poll_memory, poll_worker
 from slimemold.reviews.github import Unreachable
-from slimemold.reviews.poll import Merge, Pull, Review, Snapshot
+from slimemold.reviews.poll import Merge, Pull, Release, Review, Snapshot
 from slimemold.reviews.poll import load_settings as load_poll
 from slimemold.reviews.poll_delivery import TRIES
 from slimemold.reviews.poll_memory import Memory, Notice
@@ -76,6 +76,7 @@ class World:
         self.state = tmp_path / "state"
         self.pulls: tuple[Pull, ...] = ()
         self.merges: tuple[Merge, ...] = ()
+        self.releases: tuple[Release, ...] | None = ()
         self.main_checks = "SUCCESS"
         self.main_pull: int | None = None
         self.branch: str | None = "main"
@@ -116,6 +117,7 @@ class World:
             self.merges,
             branch=self.branch,
             has_listing=listing,
+            releases=self.releases if listing else None,
         )
 
     def send(self, room: str, alert: Alert, env: Mapping[str, str], *, command: object) -> None:

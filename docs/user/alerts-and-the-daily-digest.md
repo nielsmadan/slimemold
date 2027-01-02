@@ -234,15 +234,16 @@ EOF
 out. It uses the same sender as alerts (`stagedoor` or `SLIMEMOLD_ALERT_COMMAND`) with key
 `slimemold-digest-<YYYY-MM-DD>`.
 
-The digest is one short message with five parts in order:
+The digest is one short message with six parts in order:
 
 1. **Numbers:** tasks done since the last digest (and how many the operator asked for when
    `asked_field` and `asked_value` are set), plus up to 5 repositories with the most merged pull
    requests by the agents and their counts.
-2. **Major features delivered**, if any (from `text_job`).
-3. **Major features likely to be picked up next** (from `text_job`).
-4. **Decisions that hold up further development**, if any (from `text_job`).
-5. **Usage** of the last closed day: tokens and list price in total and by group (`spore`, `leads`,
+2. **Released**, if anything was: each repository with the versions released since the last digest.
+3. **Major features delivered**, if any (from `text_job`).
+4. **Major features likely to be picked up next** (from `text_job`).
+5. **Decisions that hold up further development**, if any (from `text_job`).
+6. **Usage** of the last closed day: tokens and list price in total and by group (`spore`, `leads`,
    `stewards` and any other group in `usage-report.json`).
 
 No links and no task or pull request numbers are included. Set `markdown = true` to pass
@@ -266,8 +267,12 @@ Merged pull requests by the agents: 6
 - widgets: 4
 - gadgets: 2
 
+Released
+- gadgets: v1.4.0
+- widgets: go/v0.2.0, rust-v0.2.1
+
 Major features delivered
-- Replaced the long daily digest with a five-part summary.
+- Replaced the long daily digest with a short summary.
 
 Major features likely to be picked up next
 - Waiting pull-request notices.
@@ -307,12 +312,14 @@ Each item below is optional and uses the same alert sender or daily digest:
   the last digest and optionally how many matched `asked_field` / `asked_value`; see
   [Daily digest in full](#daily-digest-in-full).
 - **Summary text in the digest (`text_job`):** inserts the newest successful shared result of a
-  named job (cut at the last whole line within 2,000 characters with `…` if longer) as parts 2 to 4;
+  named job (cut at the last whole line within 2,000 characters with `…` if longer) as parts 3 to 5;
   see [Daily digest in full](#daily-digest-in-full).
 - **Usage in the digest (`usage.toml`):** summarizes the last closed day's tokens and list price
   in total and by group; see [Usage and limits](usage-and-limits.md).
 - **Merged pull requests in the digest (`poll.toml`):** counts merged pull requests by the agents
   from `pulls.json` for up to 5 repositories; see [GitHub poll](github-poll.md).
+- **Releases in the digest (`poll.toml`):** lists what the watched repositories released, from
+  `releases.json`; see [GitHub poll](github-poll.md#releases).
 - **Forced session ends and idle side sessions:** forced ends during shutdown or restart and stuck
   idle side sessions raise alerts (see [Pausing and stopping](pausing-and-stopping.md)).
 
@@ -538,10 +545,10 @@ See [Schedules and the clock](schedules-and-the-clock.md#unread-messages).
 | `room` | yes | Destination name (valid name) |
 | `at` | yes | Local time `HH:MM` from which the digest may go out |
 | `markdown` | no | Boolean (default `false`); when `true`, passes `--markdown` to the alert command and formats headings/bold text |
-| `text_job` | no | Valid job name whose newest successful shared result since the last digest supplies parts 2 to 4 |
+| `text_job` | no | Valid job name whose newest successful shared result since the last digest supplies parts 3 to 5 |
 | `[tasks]` | no | Task-count table (`finished_command`, optional `asked_field` and `asked_value`) |
 
-**The five parts** (in order, in one message capped at 3,500 characters):
+**The six parts** (in order, in one message capped at 3,500 characters):
 
 1. **Numbers:**
    - **Tasks done:** count of newly finished UIDs from `finished_command` since the last delivered
@@ -557,8 +564,18 @@ See [Schedules and the clock](schedules-and-the-clock.md#unread-messages).
      `settings.dev` within the last 14 days; no new GitHub query is made. Shows total count and up
      to 5 repositories with the most merges sorted by `(-count, name)`, using the short repository
      name unless two configured repositories share it (then `owner/repo`).
-2. **Major features delivered**, **3. Major features likely to be picked up next**, and
-   **4. Decisions that hold up further development:**
+2. **Released:**
+   - One line for each watched repository with the tags of the releases that the poll first saw since
+     the last delivered digest, newest first. The section is left out when there are none, and
+     without `poll.toml`.
+   - Goes by the poll's saves in `releases.json`, not by the time of publishing, so a release
+     between the last poll and the digest is in the next one, once.
+   - Names the repositories whose releases were not read once since the last digest, or only says how
+     many when there are more than 3. Prints
+     `Released: unavailable` when `releases.json` is missing, unreadable or more than a day old; the
+     next digest then covers the time since the last one that could tell.
+3. **Major features delivered**, **4. Major features likely to be picked up next**, and
+   **5. Decisions that hold up further development:**
    - Supplied by `text_job`'s newest terminal shared run (`item_key = ''`) in `dispatch.sqlite3`
      with `since < ended_at <= now`. If the sanitized text exceeds 2,000 characters (or makes the
      message exceed 3,500 characters), it is cut at the end of the last whole line that fits and
@@ -566,7 +583,7 @@ See [Schedules and the clock](schedules-and-the-clock.md#unread-messages).
    - If the run is missing, failed/forced/missed, unreadable, or empty (or if there is no room left
      in the 3,500-character message limit), the digest still goes out on time with one line
      explaining that the summary text is missing.
-5. **Usage:**
+6. **Usage:**
    - Reads the saved report behind `slimemold usage report` for the last closed calendar day in
      `usage.toml`'s `zone`. Set `usage.toml`'s `at` earlier than `digest.toml`'s `at` so yesterday
      is refreshed before the digest runs; otherwise this section reports `missing (not refreshed
@@ -615,9 +632,9 @@ update `digest-tasks.json`.
 
 **Saved digest and rollback:** before sending, the digest text, key and state are saved in
 `digest.json` and retried unchanged until delivered, marked `send_uncertain` (which also counts as
-reported), or marked `undeliverable`. `digest.json` adds optional top-level `last_at` and `merges_at` (Unix epoch seconds of the last
-delivered digest's draft time and poll `read_at` cutoff), optional `pending.drafted_at`, optional
-`pending.merges_at`, and optional `pending.markdown` (omitted when `false`); older builds ignore
+reported), or marked `undeliverable`. `digest.json` adds optional top-level `last_at`, `merges_at` and `releases_at` (Unix epoch seconds of
+the last delivered digest's draft time, poll `read_at` cutoff and last save of `releases.json`),
+optional `pending.drafted_at`, `pending.merges_at` and `pending.releases_at`, and optional `pending.markdown` (omitted when `false`); older builds ignore
 these extra keys and still read and deliver saved digests (including any legacy `follow_up` split
 message) unchanged. An undelivered saved digest always goes out first, unchanged, and only one
 digest is sent per day.

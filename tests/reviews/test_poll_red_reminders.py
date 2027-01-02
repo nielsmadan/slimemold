@@ -48,7 +48,8 @@ class ReminderWorld(WorkflowWorld):
             raise self.errors[slug]
         snap = self.snapshots.get(slug)
         if snap is not None:
-            return replace(snap, has_listing=bool(kw.get("listing", snap.has_listing)))
+            listing = bool(kw.get("listing", snap.has_listing))
+            return replace(snap, has_listing=listing, releases=() if listing else None)
         return replace(self.fetch(slug, token), branch=self.branches.get(slug, "main"))
 
     def set_remind_days(self, days: int | None) -> None:

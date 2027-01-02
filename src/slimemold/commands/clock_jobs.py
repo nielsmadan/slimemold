@@ -53,6 +53,7 @@ from slimemold.diagnostics.digest import (
     MergedRepos,
     Pending,
     Progress,
+    ReleasedRepos,
     Sources,
     TaskCounts,
     TaskSettings,
@@ -62,6 +63,8 @@ from slimemold.diagnostics.digest import (
     job_text_from_row,
     load_progress,
     merged_repos,
+    released_repos,
+    releases_since,
     save_progress,
     summarize_usage,
 )
@@ -82,6 +85,7 @@ from slimemold.providers import (
 )
 from slimemold.reviews import (
     pull_list,
+    releases,
 )
 from slimemold.reviews.poll import load_settings as load_poll
 from slimemold.runtime import child_runs
@@ -222,6 +226,19 @@ def listed_merges(config_dir: Path, state_dir: Path, since: int, now_ts: int) ->
     )
 
 
+def listed_releases(
+    config_dir: Path, state_dir: Path, since: int, now_ts: int
+) -> ReleasedRepos | None:
+    try:
+        poll_settings = load_poll(config_dir / "poll.toml")
+        if poll_settings is None:
+            return None
+        stored = releases.load(state_dir / releases.NAME)
+    except (OSError, ValueError):
+        return ReleasedRepos(readable=False)
+    return released_repos(stored, since, now_ts, [repo.slug for repo in poll_settings.repos])
+
+
 def warn_ignored_digest(
     config_path: Path,
     settings: DigestSettings,
@@ -331,7 +348,8 @@ def digest_sources(  # noqa: PLR0913
         as_clock=as_clock,
     )
     usage = summarize_usage(usage_doc, now=now, incomplete_days=incomplete_days)
-    return Sources(tasks=tasks, merges=merges, job_text=job_text, usage=usage)
+    released = listed_releases(config_dir, paths.state_dir, releases_since(progress, now), now_ts)
+    return Sources(tasks=tasks, merges=merges, job_text=job_text, usage=usage, released=released)
 
 
 def deliver_digest(paths: _common.ClockPaths, now: datetime) -> None:
@@ -396,10 +414,11 @@ def deliver_digest(paths: _common.ClockPaths, now: datetime) -> None:
             markdown=pending.markdown,
             drafted_at=pending.drafted_at,
             merges_at=pending.merges_at,
+            releases_at=pending.releases_at,
         )
         save_progress(
             state,
-            Progress(progress.sent, progress.seen, follow_up, progress.last_at, progress.merges_at),
+            replace(progress, pending=follow_up),
         )
         key = f"slimemold-digest-{pending.date}-report"
         delivered = send_digest_part(
@@ -420,7 +439,11 @@ def deliver_digest(paths: _common.ClockPaths, now: datetime) -> None:
         else progress.last_at
     )
     merges_at = pending.merges_at if delivered else progress.merges_at
-    save_progress(state, Progress(today, reported, last_at=last_at, merges_at=merges_at))
+    releases_at = pending.releases_at if delivered else progress.releases_at
+    save_progress(
+        state,
+        Progress(today, reported, last_at=last_at, merges_at=merges_at, releases_at=releases_at),
+    )
 
 
 def preview_digest(

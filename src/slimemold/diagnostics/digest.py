@@ -10,12 +10,13 @@ from pathlib import Path
 from typing import cast
 
 from slimemold.diagnostics.usage_aggregate import TOKEN_KEYS, closed_day
-from slimemold.reviews import pull_list, task_list
+from slimemold.reviews import pull_list, releases, task_list
 from slimemold.runtime.layout import required_string, valid_name, validate_job_name
 
 MESSAGE_LIMIT = 3500
 JOB_TEXT_LIMIT = 2000
 TOP_REPOS = 5
+MAX_UNREAD_NAMES = 3
 MAX_USAGE_GROUPS = 10
 MAX_GROUP_NAME_LEN = 64
 DAY_SECONDS = 86400
@@ -105,6 +106,14 @@ class MergedRepos:
 
 
 @dataclass(frozen=True)
+class ReleasedRepos:
+    repos: tuple[tuple[str, tuple[str, ...]], ...] = ()
+    unread: tuple[str, ...] = ()
+    readable: bool = True
+    through: int | None = None
+
+
+@dataclass(frozen=True)
 class JobText:
     text: str | None = None
     problem: str | None = None
@@ -133,6 +142,7 @@ class Sources:
     merges: MergedRepos | None = None
     job_text: JobText | None = None
     usage: UsageSummary | None = None
+    released: ReleasedRepos | None = None
 
 
 @dataclass(frozen=True)
@@ -147,6 +157,7 @@ class Pending:
     markdown: bool = False
     drafted_at: int | None = None
     merges_at: int | None = None
+    releases_at: int | None = None
 
 
 @dataclass(frozen=True)
@@ -156,6 +167,7 @@ class Progress:
     pending: Pending | None = None
     last_at: int | None = None
     merges_at: int | None = None
+    releases_at: int | None = None
 
 
 @dataclass
@@ -254,6 +266,9 @@ def pending_from(value: object) -> Pending | None:
     merges_at = value.get("merges_at")
     if merges_at is not None and not valid_epoch(merges_at):
         raise ValueError("invalid pending merges_at")
+    releases_at = value.get("releases_at")
+    if releases_at is not None and not valid_epoch(releases_at):
+        raise ValueError("invalid pending releases_at")
     return Pending(
         value["date"],
         value["room"],
@@ -265,6 +280,7 @@ def pending_from(value: object) -> Pending | None:
         markdown,
         drafted_at,
         merges_at,
+        releases_at,
     )
 
 
@@ -278,14 +294,17 @@ def load_progress(path: Path) -> Progress | None:
         sent, seen = data["sent"], data["seen"]
         last_at = data.get("last_at")
         merges_at = data.get("merges_at")
+        releases_at = data.get("releases_at")
         if (
             not (sent is None or isinstance(sent, str))
             or not names_by_directory(seen)
             or (last_at is not None and not valid_epoch(last_at))
             or (merges_at is not None and not valid_epoch(merges_at))
+            or (releases_at is not None and not valid_epoch(releases_at))
         ):
             raise ValueError("invalid digest state")
-        return Progress(sent, seen, pending_from(data.get("pending")), last_at, merges_at)
+        pending = pending_from(data.get("pending"))
+        return Progress(sent, seen, pending, last_at, merges_at, releases_at)
     except (ValueError, KeyError, TypeError) as exc:
         raise ValueError(
             f"{path}: unreadable digest state; nothing sent and the file left alone"
@@ -299,6 +318,8 @@ def save_progress(path: Path, progress: Progress) -> None:
         del data["last_at"]
     if progress.merges_at is None:
         del data["merges_at"]
+    if progress.releases_at is None:
+        del data["releases_at"]
     if progress.pending:
         if progress.pending.task_batch is None:
             del data["pending"]["task_batch"]
@@ -312,6 +333,8 @@ def save_progress(path: Path, progress: Progress) -> None:
             del data["pending"]["drafted_at"]
         if progress.pending.merges_at is None:
             del data["pending"]["merges_at"]
+        if progress.pending.releases_at is None:
+            del data["pending"]["releases_at"]
     temporary.write_text(json.dumps(data) + "\n")
     temporary.replace(path)
 
@@ -324,6 +347,12 @@ def digest_since(progress: Progress | None, now: datetime) -> int:
     if progress is not None and progress.last_at is not None:
         return progress.last_at
     return int(now.timestamp()) - DAY_SECONDS
+
+
+def releases_since(progress: Progress | None, now: datetime) -> int:
+    if progress is not None and progress.releases_at is not None:
+        return progress.releases_at
+    return digest_since(progress, now)
 
 
 def escape_html(text: str) -> str:
@@ -438,6 +467,37 @@ def merged_repos(
         repos=tuple(ordered[:TOP_REPOS]),
         incomplete=incomplete,
         through=raw_through,
+    )
+
+
+def released_repos(
+    stored: releases.Store | None, since: int, now_ts: int, configured: Sequence[str]
+) -> ReleasedRepos:
+    if stored is None or now_ts - stored.saved_at > DAY_SECONDS:
+        return ReleasedRepos(readable=False)
+    names = display_repo_names(configured)
+    read = {slug: stored.repos[slug] for slug in configured if slug in stored.repos}
+    fresh = {
+        names[slug]: sorted(
+            (r for r in entry.counted if since < r.seen_at <= stored.saved_at),
+            key=lambda r: (r.published_at, r.tag),
+            reverse=True,
+        )
+        for slug, entry in read.items()
+    }
+    unread = [
+        names[slug]
+        for slug in configured
+        if slug not in read or read[slug].read_at < since < stored.saved_at
+    ]
+    return ReleasedRepos(
+        repos=tuple(
+            (name, tuple(r.tag for r in found))
+            for name, found in sorted(fresh.items(), key=lambda pair: (pair[0].lower(), pair[0]))
+            if found
+        ),
+        unread=tuple(sorted(unread, key=lambda name: (name.lower(), name))),
+        through=stored.saved_at,
     )
 
 
@@ -587,6 +647,33 @@ def numbers_section(sources: Sources, *, markdown: bool) -> list[str]:
     return lines
 
 
+def released_section(released: ReleasedRepos | None, *, markdown: bool) -> list[str]:
+    heading = "## Released" if markdown else "Released"
+    if released is None:
+        return []
+    if not released.readable:
+        return [f"{heading}: unavailable"]
+
+    def field(value: str) -> str:
+        return escape_field(value, markdown=markdown)
+
+    lines = [
+        f"- **{field(name)}:** {', '.join(map(field, tags))}"
+        if markdown
+        else f"- {field(name)}: {', '.join(map(field, tags))}"
+        for name, tags in released.repos
+    ]
+    if released.unread:
+        few = len(released.unread) <= MAX_UNREAD_NAMES
+        shown = (
+            ", ".join(map(field, released.unread))
+            if few
+            else f"{len(released.unread)} repositories"
+        )
+        lines.append(f"Not read since the last digest: {shown}")
+    return [heading, *lines] if lines else []
+
+
 def job_text_section(job_text: JobText | None, *, markdown: bool) -> list[str]:
     if job_text is None:
         return []
@@ -643,12 +730,14 @@ def usage_section(
 def compose(sources: Sources, now: datetime, *, markdown: bool = False) -> str:
     title = f"# Slime Mold, {now:%A %Y-%m-%d}" if markdown else f"Slime Mold, {now:%A %Y-%m-%d}"
     numbers = numbers_section(sources, markdown=markdown)
+    released = released_section(sources.released, markdown=markdown)
     body = job_text_section(sources.job_text, markdown=markdown)
 
     def render(job_part: list[str], max_groups: int = MAX_USAGE_GROUPS) -> str:
         sections = [
             [title],
             numbers,
+            released,
             job_part,
             usage_section(sources.usage, markdown=markdown, max_groups=max_groups),
         ]
@@ -703,6 +792,13 @@ def draft(
         if base.merges_at is not None or sources.merges is None
         else digest_since(base, now)
     )
+    releases_at = (
+        base.releases_at
+        if sources.released is None
+        else sources.released.through
+        if sources.released.through is not None
+        else releases_since(base, now)
+    )
     return Progress(
         base.sent,
         {},
@@ -715,7 +811,9 @@ def draft(
             markdown=settings.markdown,
             drafted_at=int(now.timestamp()),
             merges_at=merges_at,
+            releases_at=releases_at,
         ),
         last_at=base.last_at,
         merges_at=base.merges_at,
+        releases_at=base.releases_at,
     )

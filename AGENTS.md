@@ -150,7 +150,8 @@ installed wheel build. `scripts/migrate_layout.py` converts open branches using
   a pipe, never as a file, because a spore running at the same time could change a file.
 - `reviews/`: `poll.py` holds the GitHub poll's config and rules; `github.py` fetches the snapshot;
   `claims.py` records PR ownership; `poll_memory.py` carries findings across runs (`poll.json`);
-  `pull_list.py` builds `pulls.json`; `stale_pulls.py` holds stale-PR rules and parking
+  `pull_list.py` builds `pulls.json`; `releases.py` keeps `releases.json`, which the digest reads;
+  `stale_pulls.py` holds stale-PR rules and parking
   (`parked.json`); `poll_stale.py` words stale-PR notices (`poll-stale.json`, sent from
   `commands/poll_rounds.py`); `poll_worker.py`, `poll_worker_live.py` and `poll_worker_send.py`
   route spore PR findings; `poll_delivery.py`, `poll_idle.py`, `poll_silent.py`, `poll_ready.py`, `poll_red_reminders.py`, `poll_stalled.py`, `poll_tasks.py`,

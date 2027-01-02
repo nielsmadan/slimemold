@@ -239,6 +239,7 @@ file it does not accept, it refuses the whole commit (`refused rules entry`) or 
 | `rules/stalled-tasks.toml` (Poll rollback) | `0.6.2` | Ignores file, `poll-stalled-tasks.json` and `stalled-tasks.lock`; refuses it in commits/manifests | Way **A** |
 | `alert-copies.toml`, `attached-idle.toml`, `pace.toml`, `ready-tasks.toml`, `red-reminders.toml`, `stale-pulls.toml`, `standards.toml`, `usage.toml` | `0.6.2` | Ignore the file and its state; refuse it in commits/manifests | Way **A** |
 | `jobs/` (`at_once`, `after_job`) | `0.6.2` | Pre-jobs builds ignore `jobs/` and `job_*`; builds without `at_once`/`after_job` reject them | [Rolling back past `jobs/`](#rolling-back-past-jobs) |
+| `releases.json`, `releases_at` in `digest.json` | after `0.6.2` | Ignores both: the digest has no `Released` section, and a digest sent there drops `releases_at` | Nothing required |
 | `watches/` (`watches.toml`, `watches.sqlite3`) | `0.6.2` | Ignores file, `watches.sqlite3` and `watches.lock`; `slimemold watch` is absent | Nothing required |
 
 Non-rule config keys (`[disk]`, `[notices]`, `[move]`, `ignored_status`, `program`, etc.) are
