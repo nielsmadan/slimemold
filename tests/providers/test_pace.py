@@ -1865,3 +1865,43 @@ def test_pace_shows_a_subscription_at_its_reserve(
     )
     assert main([*args, "--json"]) == 0
     assert json.loads(capsys.readouterr().out)["subscriptions"][0]["reserve_until"] == WEEK_END
+
+
+LATE_MONTH = WEEK_END + 27 * 3600
+LATE = (
+    '[subscriptions.blue]\nprovider = "claude"\naccount = "one"\nweekly = "week"\nmonthly = "month"\n'
+    "slow = 7\nstop = 2\nreserve = 15\n[use_up]\nhours = 6\nleave = 1\n"
+)
+
+
+def late_month(before: float, *, week: float = 90, settings_text: str = LATE) -> pace.Standing:
+    settings = pace_config.parse_settings(settings_text)
+    now = WEEK_END - before
+    fetched = int(now)
+    entry = pace.Entry(
+        pace.source(settings.subscriptions["blue"]),
+        (pace.Figure(week, WEEK_END, fetched, None),),
+        monthly_figures=(pace.Figure(86, LATE_MONTH, fetched, None),),
+    )
+    return pace.standings_for(pace.State({"blue": entry}, {}), settings, now)["blue"]
+
+
+def test_use_up_is_off_while_the_months_reserve_holds() -> None:
+    item = late_month(3 * 3600)
+    assert (item.level, item.use_up, item.kept_until, item.reserve_until) == (
+        "ok",
+        False,
+        LATE_MONTH,
+        LATE_MONTH,
+    )
+
+
+def test_the_start_of_using_up_skips_a_time_at_which_a_hold_applies() -> None:
+    assert late_month(8 * 3600).opens_at == LATE_MONTH - 6 * 3600
+
+
+def test_no_surplus_while_a_hold_applies() -> None:
+    settings = LATE.replace("reserve = 15\n", "reserve = 15\nsurplus = 10\nsurplus_end = 5\n")
+    item = late_month(8 * 3600, week=70, settings_text=settings)
+    assert item.room == pytest.approx(30 * 100 / 31 - 86)
+    assert (item.kept_until, item.surplus) == (LATE_MONTH, False)
