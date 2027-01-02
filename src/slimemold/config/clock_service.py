@@ -52,6 +52,7 @@ PLIST_THROTTLE_INTERVAL = 5
 PLIST_EXIT_TIMEOUT_BUFFER_SECS = 30
 PLIST_MODE = 0o644
 NOT_FOUND = 113
+LAUNCHD_DOMAINS = ("user", "gui")
 LAUNCHCTL_TIMEOUT_SECS = 5
 _LAUNCHCTL_LIST_COLUMNS = 3
 
@@ -914,6 +915,70 @@ def _is_clock_label(label: str) -> bool:
     return "." in label and label.rsplit(".", 1)[-1] in VALID_LABEL_ENDINGS
 
 
+@dataclass(frozen=True)
+class LaunchdDomainProbe:
+    domain: str
+    result: subprocess.CompletedProcess[str] | None = None
+    error: OSError | subprocess.SubprocessError | None = None
+
+
+@dataclass(frozen=True)
+class LaunchdLookup:
+    label: str
+    uid: int
+    found: tuple[LaunchdDomainProbe, ...]
+    errors: tuple[LaunchdDomainProbe, ...]
+
+    @property
+    def conflict(self) -> bool:
+        return len(self.found) > 1
+
+    def conflict_domains(self) -> str:
+        return " and ".join(f"{probe.domain}/{self.uid}" for probe in self.found)
+
+    def error_summary(self) -> str:
+        parts: list[str] = []
+        for probe in self.errors:
+            if probe.error is not None:
+                parts.append(f"{probe.domain}/{self.uid}: {probe.error}")
+            elif probe.result is not None:
+                parts.append(
+                    f"{probe.domain}/{self.uid}: launchctl exited {probe.result.returncode}"
+                )
+        return "; ".join(parts)
+
+
+def query_launchd_label(
+    label: str,
+    uid: int,
+    *,
+    timeout_secs: float = LAUNCHCTL_TIMEOUT_SECS,
+    runner: LaunchctlRunner | None = None,
+) -> LaunchdLookup:
+    execute: LaunchctlRunner = (
+        (lambda argv: _run_launchctl(argv, timeout_secs=timeout_secs)) if runner is None else runner
+    )
+    found: list[LaunchdDomainProbe] = []
+    errors: list[LaunchdDomainProbe] = []
+    for domain in LAUNCHD_DOMAINS:
+        argv = ["/bin/launchctl", "print", f"{domain}/{uid}/{label}"]
+        try:
+            result = execute(argv)
+        except (OSError, subprocess.SubprocessError) as exc:
+            errors.append(LaunchdDomainProbe(domain=domain, error=exc))
+            continue
+        if result.returncode == 0:
+            found.append(LaunchdDomainProbe(domain=domain, result=result))
+        elif result.returncode != NOT_FOUND:
+            errors.append(LaunchdDomainProbe(domain=domain, result=result))
+    return LaunchdLookup(
+        label=label,
+        uid=uid,
+        found=tuple(found),
+        errors=tuple(errors),
+    )
+
+
 def conflicting_launchd_labels(
     uid: int,
     *,
@@ -934,31 +999,23 @@ def conflicting_launchd_labels(
     loaded = _parse_launchctl_list(listed.stdout)
 
     replaces_set = set(replaces)
-    active: set[str] = set()
-    for label in loaded:
-        if label == own_label:
-            continue
-        if _is_clock_label(label) or label in replaces_set:
-            active.add(label)
+    active: set[str] = {
+        label
+        for label in loaded
+        if label != own_label and (_is_clock_label(label) or label in replaces_set)
+    }
 
-    if own_label is not None and own_label in loaded:
-        try:
-            result = execute(["/bin/launchctl", "print", f"gui/{uid}/{own_label}"])
-        except (OSError, subprocess.SubprocessError) as exc:
-            if active:
-                return tuple(sorted(active))
-            raise ValueError(
-                f"could not ask launchd about conflicting job {own_label}: {exc}"
-            ) from exc
-        if result.returncode == 0:
-            if not _is_loaded_supervised(result.stdout):
+    if own_label is not None:
+        lookup = query_launchd_label(own_label, uid, timeout_secs=timeout_secs, runner=execute)
+        if lookup.conflict:
+            active.add(own_label)
+        elif lookup.found:
+            result = lookup.found[0].result
+            if result is None or not _is_loaded_supervised(result.stdout):
                 active.add(own_label)
-        elif result.returncode != NOT_FOUND:
-            if active:
-                return tuple(sorted(active))
+        if lookup.errors and not active:
             raise ValueError(
-                f"could not ask launchd about conflicting job {own_label}: "
-                f"launchctl exited {result.returncode}"
+                f"could not ask launchd about conflicting job {own_label}: {lookup.error_summary()}"
             )
 
     return tuple(sorted(active))

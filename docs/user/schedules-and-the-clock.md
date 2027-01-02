@@ -449,8 +449,10 @@ The commands below require administrator rights for `/etc/slimemold` and `/Libra
    `*.slimemold-tick.plist` or `*.slimemold-clock.plist` remains across both `LaunchAgents` folders:
 
 ```sh
-launchctl bootout gui/$(id -u)/<old-label>
+launchctl bootout user/$(id -u)/<old-label>
 ```
+
+(Use `gui/$(id -u)/<old-label>` for an older agent loaded with `session_type = "Aqua"`.)
 
 5. Write the plist as `root` (passing `--home` so `~/` resolves to your service user's home, not
    root's):
@@ -463,10 +465,11 @@ sudo slimemold clock plist \
   --out /Library/LaunchAgents/org.example.slimemold-clock.plist
 ```
 
-6. Load it as your service user:
+6. Load it as your service user (use `user/$(id -u)` for the default `session_type = "Background"`, or
+   `gui/$(id -u)` if you set `session_type = "Aqua"`):
 
 ```sh
-launchctl bootstrap gui/$(id -u) /Library/LaunchAgents/org.example.slimemold-clock.plist
+launchctl bootstrap user/$(id -u) /Library/LaunchAgents/org.example.slimemold-clock.plist
 ```
 
 If you install under a separate protected installation owner instead of `root`, write the plist to a
@@ -501,8 +504,9 @@ When no supervisor is running (as in this trial), it prints:
 
 With the service loaded (not run here), also check:
 
-- `launchctl print gui/$(id -u)/org.example.slimemold-clock` for `launchd` state, PID, and
-  the effective timeout in seconds (look for `exit timeout`);
+- `launchctl print user/$(id -u)/org.example.slimemold-clock` for `launchd` state, PID, and
+  the effective timeout in seconds (look for `exit timeout`; use `gui/$(id -u)` if you set
+  `session_type = "Aqua"`);
 - `slimemold health --json` (adds the `supervisor` object and reports `startup_error`,
   `config_error`, `conflict_error`, and `held_lanes`) and `slimemold selfcheck --json`;
 - logs in `log_dir` (default `~/Library/Logs/slimemold`, directory mode `0700`, files mode `0600`,
@@ -518,9 +522,11 @@ timed step is running, let it finish first. This check is a snapshot. Another st
 before you stop the clock.
 
 ```sh
-launchctl bootout gui/$(id -u)/org.example.slimemold-clock
+launchctl bootout user/$(id -u)/org.example.slimemold-clock
 sudo rm /Library/LaunchAgents/org.example.slimemold-clock.plist
 ```
+
+(Use `gui/$(id -u)` instead of `user/$(id -u)` if you set `session_type = "Aqua"`.)
 
 On `SIGTERM` the supervisor stops `waiting`, starts nothing new and gives running timed steps
 up to `drain_limit_secs` to finish, subject to each step’s own timeout. When `launchd` stops the

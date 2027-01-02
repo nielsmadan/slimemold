@@ -28,6 +28,7 @@ class Machine:
         self.config = base / "config.toml"
         self.state = base / "state"
         self.loaded = 0
+        self.domain_codes: dict[str, int] | None = None
         self.pause_marker: Path | None = None
         self.expected_label = "sample.clock"
         self.config.write_text(
@@ -44,7 +45,13 @@ class Machine:
         assert argv[:2] == ["/bin/launchctl", "print"] and argv[2].endswith(
             f"/{self.expected_label}"
         )
-        return subprocess.CompletedProcess(argv, self.loaded, "", "")
+        domain = argv[2].split("/", 1)[0]
+        if self.domain_codes is not None:
+            return subprocess.CompletedProcess(
+                argv, self.domain_codes[domain], "SECRET_RAW_STDOUT", "SECRET_RAW_STDERR"
+            )
+        code = (0 if domain == "user" else 113) if self.loaded == 0 else self.loaded
+        return subprocess.CompletedProcess(argv, code, "", "")
 
     def check(
         self, capsys: pytest.CaptureFixture[str], label: str | None = "sample.clock"
@@ -469,8 +476,63 @@ def test_a_launchctl_that_gives_no_answer_is_not_called_unloaded(
     machine: Machine, capsys: pytest.CaptureFixture[str]
 ) -> None:
     machine.loaded = -15
+    uid = os.getuid()
     message = failed(machine, capsys, "jobs_loaded")
-    assert message == "ValueError: could not ask launchd about sample.clock: launchctl exited -15"
+    assert message == (
+        f"ValueError: could not ask launchd about sample.clock: "
+        f"user/{uid}: launchctl exited -15; gui/{uid}: launchctl exited -15"
+    )
+
+
+def test_desktop_only_job_passes_jobs_loaded(
+    machine: Machine, capsys: pytest.CaptureFixture[str]
+) -> None:
+    machine.domain_codes = {"user": 113, "gui": 0}
+    code, checks = machine.check(capsys)
+    assert (code, checks["jobs_loaded"]) == (0, (True, "launchd has loaded 1 of 1 jobs"))
+
+
+def test_same_label_in_both_domains_fails_jobs_loaded_even_when_paused(
+    machine: Machine, marker_dir: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    uid = os.getuid()
+    machine.domain_codes = {"user": 0, "gui": 0}
+    machine.pause_marker = marker_dir / "paused"
+    machine.pause_marker.write_text("held")
+    message = failed(machine, capsys, "jobs_loaded")
+    assert message == (
+        f"ValueError: launchd has loaded 2 of 1 jobs: "
+        f"sample.clock is loaded in both user/{uid} and gui/{uid}"
+    )
+
+
+def test_background_hit_does_not_mask_desktop_domain_error(
+    machine: Machine, capsys: pytest.CaptureFixture[str]
+) -> None:
+    uid = os.getuid()
+    machine.domain_codes = {"user": 0, "gui": 125}
+    message = failed(machine, capsys, "jobs_loaded")
+    assert message == (
+        f"ValueError: could not ask launchd about sample.clock: gui/{uid}: launchctl exited 125"
+    )
+    assert "SECRET_RAW_STDOUT" not in message
+    assert "SECRET_RAW_STDERR" not in message
+
+
+def test_background_hit_does_not_mask_desktop_timeout(
+    machine: Machine, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    uid = os.getuid()
+
+    def timeout_gui(argv: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        if argv[2].startswith("user/"):
+            return subprocess.CompletedProcess(argv, 0, "", "")
+        raise subprocess.TimeoutExpired(argv, 5)
+
+    monkeypatch.setattr("slimemold.diagnostics.selfcheck.subprocess.run", timeout_gui)
+    message = failed(machine, capsys, "jobs_loaded")
+    assert f"ValueError: could not ask launchd about sample.clock: gui/{uid}: " in message
+    assert "timed out" in message
 
 
 def test_an_unloaded_launch_agent_fails_the_jobs_check(

@@ -13,5 +13,5 @@ version = ["/usr/bin/sudo", "-n", "-H", "-u", "example", "/opt/example/bin/slime
 health = ["/usr/bin/sudo", "-n", "-H", "-u", "example", "/opt/example/bin/slimemold", "health", "--json"]
 selfcheck = ["/usr/bin/sudo", "-n", "-H", "-u", "example", "/opt/example/bin/slimemold", "selfcheck", "--json"]
 alert = ["/usr/local/libexec/watchdog/alert"]
-pause = [["/usr/bin/sudo", "-n", "/bin/launchctl", "bootout", "gui/501/org.example.slimemold-clock"]]
-resume = [["/usr/bin/sudo", "-n", "/bin/launchctl", "bootstrap", "gui/501", "/Library/LaunchAgents/org.example.slimemold-clock.plist"]]
+pause = [["/usr/bin/sudo", "-n", "/bin/launchctl", "bootout", "user/501/org.example.slimemold-clock"]]
+resume = [["/usr/bin/sudo", "-n", "/bin/launchctl", "bootstrap", "user/501", "/Library/LaunchAgents/org.example.slimemold-clock.plist"]]

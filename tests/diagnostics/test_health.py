@@ -1,4 +1,5 @@
 import json
+import os
 import subprocess
 import time
 from contextlib import closing
@@ -294,6 +295,7 @@ def test_launchd_evidence_is_withheld_unless_it_matches_the_latest_tick(
     assert report(entries, launchd)["warnings"] == [UNMATCHED]
 
 
+@pytest.mark.parametrize("active_domain", ["user", "gui"])
 @pytest.mark.parametrize(
     ("code", "output", "expected"),
     [
@@ -305,14 +307,26 @@ def test_launchd_evidence_is_withheld_unless_it_matches_the_latest_tick(
     ],
 )
 def test_launchd_state_is_read_or_reported_unavailable(
-    monkeypatch: pytest.MonkeyPatch, code: int, output: str, expected: Launchd
+    monkeypatch: pytest.MonkeyPatch,
+    active_domain: str,
+    code: int,
+    output: str,
+    expected: Launchd,
 ) -> None:
+    asked: list[list[str]] = []
+
     def fake(argv: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
-        assert argv == ["/bin/launchctl", "print", "gui/501/sample"]
-        return subprocess.CompletedProcess(argv, code, output, "")
+        asked.append(argv)
+        if argv == ["/bin/launchctl", "print", f"{active_domain}/501/sample"]:
+            return subprocess.CompletedProcess(argv, code, output, "")
+        return subprocess.CompletedProcess(argv, 113, "", "")
 
     monkeypatch.setattr("slimemold.diagnostics.health.subprocess.run", fake)
     assert launchd_state("sample", 501) == expected
+    assert asked == [
+        ["/bin/launchctl", "print", "user/501/sample"],
+        ["/bin/launchctl", "print", "gui/501/sample"],
+    ]
 
 
 def save(path: Path, entries: list[Entry]) -> None:
@@ -416,7 +430,11 @@ def test_health_correlates_the_installed_label_without_a_flag(
 
     def launchctl(argv: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
         assert argv[:2] == ["/bin/launchctl", "print"] and argv[2].endswith(f"/{label}")
-        return subprocess.CompletedProcess(argv, 0, "state = not running\nlast exit code = 0\n", "")
+        if argv[2].startswith("user/"):
+            return subprocess.CompletedProcess(
+                argv, 0, "state = not running\nlast exit code = 0\n", ""
+            )
+        return subprocess.CompletedProcess(argv, 113, "", "")
 
     monkeypatch.setattr("slimemold.diagnostics.health.subprocess.run", launchctl)
     assert main(["health", "--state-dir", str(tmp_path)]) == 0
@@ -890,7 +908,7 @@ def test_health_warns_when_launcher_file_for_antigravity_link_is_unreadable(
             Launchd(
                 None,
                 state=None,
-                warning="launchd evidence unavailable: launchctl exited 1 for sample",
+                warning="launchd evidence unavailable: gui/501: launchctl exited 1 for sample",
                 supervised=True,
             ),
         ),
@@ -899,12 +917,96 @@ def test_health_warns_when_launcher_file_for_antigravity_link_is_unreadable(
 def test_launchd_state_supervised_handles_never_exited_and_unloaded(
     monkeypatch: pytest.MonkeyPatch, code: int, output: str, expected: Launchd
 ) -> None:
+    asked: list[list[str]] = []
+
     def fake(argv: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
-        assert argv == ["/bin/launchctl", "print", "gui/501/sample"]
-        return subprocess.CompletedProcess(argv, code, output, "")
+        asked.append(argv)
+        if argv == ["/bin/launchctl", "print", "gui/501/sample"]:
+            return subprocess.CompletedProcess(argv, code, output, "")
+        return subprocess.CompletedProcess(argv, 113, "", "")
 
     monkeypatch.setattr("slimemold.diagnostics.health.subprocess.run", fake)
     assert launchd_state("sample", 501, supervised=True) == expected
+    assert asked == [
+        ["/bin/launchctl", "print", "user/501/sample"],
+        ["/bin/launchctl", "print", "gui/501/sample"],
+    ]
+
+
+def test_launchd_state_reports_conflict_and_second_domain_errors(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def both_loaded(argv: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess(argv, 0, "\tstate = running\n\tlast exit code = 0\n", "")
+
+    monkeypatch.setattr("slimemold.diagnostics.health.subprocess.run", both_loaded)
+    assert launchd_state("sample", 501, supervised=True) == Launchd(
+        None,
+        state=None,
+        warning="launchd conflict: sample is loaded in both user/501 and gui/501",
+        supervised=True,
+        conflict=True,
+    )
+
+    def user_ok_gui_no_login_error(
+        argv: list[str], **kwargs: object
+    ) -> subprocess.CompletedProcess[str]:
+        if argv == ["/bin/launchctl", "print", "user/501/sample"]:
+            return subprocess.CompletedProcess(
+                argv, 0, "\tstate = running\n\tlast exit code = 0\n", ""
+            )
+        return subprocess.CompletedProcess(argv, 125, "SECRET_RAW_STDOUT", "SECRET_RAW_STDERR")
+
+    monkeypatch.setattr("slimemold.diagnostics.health.subprocess.run", user_ok_gui_no_login_error)
+    errored = launchd_state("sample", 501, supervised=True)
+    assert errored == Launchd(
+        None,
+        state=None,
+        warning="launchd evidence unavailable: gui/501: launchctl exited 125 for sample",
+        supervised=True,
+    )
+    assert "SECRET_RAW_STDOUT" not in (errored.warning or "")
+    assert "SECRET_RAW_STDERR" not in (errored.warning or "")
+
+    def user_ok_gui_timeout(argv: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        if argv == ["/bin/launchctl", "print", "user/501/sample"]:
+            return subprocess.CompletedProcess(
+                argv, 0, "\tstate = running\n\tlast exit code = 0\n", ""
+            )
+        raise subprocess.TimeoutExpired(argv, 5)
+
+    monkeypatch.setattr("slimemold.diagnostics.health.subprocess.run", user_ok_gui_timeout)
+    timed_out = launchd_state("sample", 501, supervised=True)
+    assert timed_out.conflict is False
+    assert timed_out.warning is not None
+    assert timed_out.warning.startswith("launchd evidence unavailable: gui/501: ")
+    assert "timed out" in timed_out.warning
+
+
+def test_health_marks_clock_tick_unhealthy_on_dual_domain_conflict(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    record_service_runs(tmp_path / NAME)
+    label = "org.example.slimemold-clock"
+    monkeypatch.setattr(
+        "slimemold.config.clock_install.discover",
+        lambda home, uid: ClockInstallation(label, supervised=True),
+    )
+
+    def both_domains(argv: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess(argv, 0, "\tstate = running\n\tlast exit code = 0\n", "")
+
+    monkeypatch.setattr("slimemold.diagnostics.health.subprocess.run", both_domains)
+    code = main(["health", "--json", "--state-dir", str(tmp_path)])
+    result = json.loads(capsys.readouterr().out)
+    assert code == 1
+    expected_msg = (
+        f"launchd conflict: {label} is loaded in both user/{os.getuid()} and gui/{os.getuid()}"
+    )
+    assert expected_msg in result["warnings"]
+    tick, nudge = result["jobs"]
+    assert (tick["healthy"], tick["reason"]) == (False, expected_msg)
+    assert nudge["healthy"] is True
 
 
 def test_legacy_health_document_omits_supervisor_field() -> None:
@@ -950,9 +1052,11 @@ def test_supervised_running_launchd_is_healthy_with_null_launchd_exit_and_superv
 
     def launchctl(argv: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
         assert argv[:2] == ["/bin/launchctl", "print"] and argv[2].endswith(f"/{label}")
-        return subprocess.CompletedProcess(
-            argv, 0, "\tstate = running\n\tlast exit code = (never exited)\n", ""
-        )
+        if argv[2].startswith("user/"):
+            return subprocess.CompletedProcess(
+                argv, 0, "\tstate = running\n\tlast exit code = (never exited)\n", ""
+            )
+        return subprocess.CompletedProcess(argv, 113, "", "")
 
     monkeypatch.setattr("slimemold.diagnostics.health.subprocess.run", launchctl)
     code = main(["health", "--json", "--state-dir", str(tmp_path)])
@@ -1048,9 +1152,11 @@ def test_supervised_startup_error_marks_clock_tick_unhealthy_immediately(
     )
 
     def launchctl(argv: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
-        return subprocess.CompletedProcess(
-            argv, 0, "\tstate = not running\n\tlast exit code = 1\n", ""
-        )
+        if argv[2].startswith("user/"):
+            return subprocess.CompletedProcess(
+                argv, 0, "\tstate = not running\n\tlast exit code = 1\n", ""
+            )
+        return subprocess.CompletedProcess(argv, 113, "", "")
 
     monkeypatch.setattr("slimemold.diagnostics.health.subprocess.run", launchctl)
     code = main(["health", "--json", "--state-dir", str(tmp_path)])
@@ -1212,7 +1318,12 @@ def test_supervised_corrupt_state_file_is_reported_in_warnings(
     monkeypatch.setattr(
         "slimemold.diagnostics.health.subprocess.run",
         lambda argv, **kwargs: subprocess.CompletedProcess(
-            argv, 0, "\tstate = running\n\tlast exit code = (never exited)\n", ""
+            argv,
+            0 if argv[2].startswith("user/") else 113,
+            "\tstate = running\n\tlast exit code = (never exited)\n"
+            if argv[2].startswith("user/")
+            else "",
+            "",
         ),
     )
     code = main(["health", "--json", "--state-dir", str(tmp_path)])
@@ -1294,7 +1405,10 @@ def test_legacy_health_ignores_leftover_supervisor_state_on_disk(
     monkeypatch.setattr(
         "slimemold.diagnostics.health.subprocess.run",
         lambda argv, **kwargs: subprocess.CompletedProcess(
-            argv, 0, "\tstate = not running\n\tlast exit code = 0\n", ""
+            argv,
+            0 if argv[2].startswith("user/") else 113,
+            "\tstate = not running\n\tlast exit code = 0\n" if argv[2].startswith("user/") else "",
+            "",
         ),
     )
 
@@ -1421,7 +1535,12 @@ def test_supervised_running_with_nonzero_exit_warns_even_when_paused(
             -15,
             "",
             StartDecision("paused", "pause marker present"),
-            ["launchd evidence unavailable: launchctl exited -15 for org.example.slimemold-clock"],
+            [
+                (
+                    f"launchd evidence unavailable: user/{os.getuid()}: launchctl exited -15; "
+                    f"gui/{os.getuid()}: launchctl exited -15 for org.example.slimemold-clock"
+                )
+            ],
         ),
     ],
 )
@@ -1438,10 +1557,13 @@ def test_supervised_launchd_pause_marker_behavior(
         "slimemold.config.clock_install.discover",
         lambda home, uid: ClockInstallation(label, supervised=True),
     )
-    monkeypatch.setattr(
-        "slimemold.diagnostics.health.subprocess.run",
-        lambda argv, **kwargs: subprocess.CompletedProcess(argv, returncode, stdout, ""),
-    )
+
+    def fake_launchctl(argv: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        if returncode == 0 and argv[2].startswith("gui/"):
+            return subprocess.CompletedProcess(argv, 113, "", "")
+        return subprocess.CompletedProcess(argv, returncode, stdout, "")
+
+    monkeypatch.setattr("slimemold.diagnostics.health.subprocess.run", fake_launchctl)
     monkeypatch.setattr(
         "slimemold.config.service_policy.installed_start_decision",
         lambda: decision,
@@ -1651,7 +1773,12 @@ def test_supervised_health_propagates_configured_tick_interval_secs(
     monkeypatch.setattr(
         "slimemold.diagnostics.health.subprocess.run",
         lambda argv, **kwargs: subprocess.CompletedProcess(
-            argv, 0, "\tstate = running\n\tlast exit code = (never exited)\n", ""
+            argv,
+            0 if argv[2].startswith("user/") else 113,
+            "\tstate = running\n\tlast exit code = (never exited)\n"
+            if argv[2].startswith("user/")
+            else "",
+            "",
         ),
     )
     code = main(["health", "--json", "--state-dir", str(tmp_path)])
