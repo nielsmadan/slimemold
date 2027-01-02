@@ -281,7 +281,7 @@ def guard_opencode_writes(db: sqlite3.Connection) -> None:
 
 
 @dataclass(frozen=True)
-class _OpenCodeTarget:
+class OpenCodeTarget:
     attempt: str
     start: attempt_opencode.Start
     session: str | None
@@ -290,7 +290,7 @@ class _OpenCodeTarget:
     lead: str
 
 
-def _opencode_target(db: sqlite3.Connection, attempt: str, lead: str) -> _OpenCodeTarget:
+def opencode_target(db: sqlite3.Connection, attempt: str, lead: str) -> OpenCodeTarget:
     if job_links.link_for_attempt(db, attempt) is not None:
         raise ValueError("job attempts cannot be retired with spore retire")
     start = attempt_opencode.stored(db, attempt)
@@ -308,14 +308,12 @@ def _opencode_target(db: sqlite3.Connection, attempt: str, lead: str) -> _OpenCo
         is_failed = False
     if owner != lead:
         raise ValueError("only the dispatching lead can retire this attempt")
-    return _OpenCodeTarget(
+    return OpenCodeTarget(
         attempt, start, session, is_failed, attempt_opencode.stored_witness(db, attempt), lead
     )
 
 
-def _load_opencode(
-    db: sqlite3.Connection, target: _OpenCodeTarget
-) -> tuple[Retirement, str] | None:
+def load_opencode(db: sqlite3.Connection, target: OpenCodeTarget) -> tuple[Retirement, str] | None:
     if not attempt_pulls.exists(db, attempt_opencode.RETIREMENTS_TABLE):
         return None
     row = db.execute(
@@ -339,7 +337,7 @@ def _load_opencode(
 
 def _record_opencode_exit(
     directory: Path,
-    target: _OpenCodeTarget,
+    target: OpenCodeTarget,
     retirement: Retirement,
     caller: Callable[[], str],
 ) -> Retirement:
@@ -347,9 +345,9 @@ def _record_opencode_exit(
         with transaction(directory, initialize=False) as db:
             if caller() != target.lead:
                 raise ValueError("the calling lead changed while checking retirement")
-            if _opencode_target(db, target.attempt, target.lead) != target:
+            if opencode_target(db, target.attempt, target.lead) != target:
                 raise ValueError("the retirement target changed during exit verification")
-            latest = _load_opencode(db, target)
+            latest = load_opencode(db, target)
             if latest is None or latest[0].receipt != retirement.receipt:
                 raise ValueError("the retirement request changed during exit verification")
             current = latest[0]
@@ -366,17 +364,17 @@ def _record_opencode_exit(
 
 
 def _create_opencode_retirement(
-    directory: Path, target: _OpenCodeTarget, caller: Callable[[], str]
+    directory: Path, target: OpenCodeTarget, caller: Callable[[], str]
 ) -> tuple[Retirement, str]:
     verified_exit = (
         int(time.time()) if not opencode_control.live_generations(target.start) else None
     )
     with transaction(directory, initialize=False) as db:
-        if caller() != target.lead or _opencode_target(db, target.attempt, target.lead) != target:
+        if caller() != target.lead or opencode_target(db, target.attempt, target.lead) != target:
             raise ValueError(
                 "the calling lead or retirement target changed while recording retirement"
             )
-        if existing := _load_opencode(db, target):
+        if existing := load_opencode(db, target):
             return existing
         if fin := attempt_opencode.finish_receipt_for_attempt(db, target.attempt):
             raise ValueError(
@@ -404,7 +402,7 @@ def _create_opencode_retirement(
 
 def _submit_opencode_quit(  # noqa: PLR0913
     directory: Path,
-    target: _OpenCodeTarget,
+    target: OpenCodeTarget,
     retirement: Retirement,
     caller: Callable[[], str],
     *,
@@ -420,7 +418,7 @@ def _submit_opencode_quit(  # noqa: PLR0913
         if caller() != target.lead:
             return "the calling lead changed before retiring the spore"
         with transaction(directory, initialize=False, timeout=0.5) as db:
-            if _opencode_target(db, target.attempt, target.lead) != target:
+            if opencode_target(db, target.attempt, target.lead) != target:
                 return "the OpenCode retirement target changed; retry"
             changed = db.execute(
                 "UPDATE attempt_opencode_retirements "
@@ -469,7 +467,7 @@ def _submit_opencode_quit(  # noqa: PLR0913
                 )
             elif claimed:
                 sent_now = True
-            if updated := _load_opencode(db, target):
+            if updated := load_opencode(db, target):
                 retirement = updated[0]
     except (OSError, sqlite3.Error, ValueError) as exc:
         raise ExitUnverified(retirement, exc) from exc
@@ -489,8 +487,8 @@ def _retire_opencode(  # noqa: PLR0913
     on_refusal: Callable[[str], None] | None,
 ) -> Retirement:
     with transaction(directory, initialize=False, read_only=True) as db:
-        target = _opencode_target(db, attempt, lead)
-        loaded = _load_opencode(db, target)
+        target = opencode_target(db, attempt, lead)
+        loaded = load_opencode(db, target)
     retirement, submission = loaded or _create_opencode_retirement(directory, target, caller)
     if retirement.exited_at is not None:
         return retirement

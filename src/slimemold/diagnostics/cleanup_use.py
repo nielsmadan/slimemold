@@ -14,6 +14,7 @@ from slimemold.runtime.self_exit import Process, processes
 from slimemold.sessions import attached_records, recorded_sessions, terminal
 from slimemold.spores import (
     attempt_members,
+    attempt_opencode,
     attempt_origin,
     attempt_retire,
     failed_start,
@@ -186,6 +187,7 @@ def _retirements(db: sqlite3.Connection) -> dict[str, tuple[str, int | None]]:
         failed_start.TABLE,
         *retirement_record.TABLES.values(),
         retirement_record.ORIGIN_TABLE,
+        retirement_record.OPENCODE_TABLE,
     ):
         if not table_exists(db, table):
             continue
@@ -226,6 +228,59 @@ def _verify_origin_retirement(db: sqlite3.Connection, info: recorded_sessions.At
         raise ValueError("original shutdown disagrees with retirement")
 
 
+def _verify_opencode_witness(
+    attempt: str,
+    start: attempt_opencode.Start,
+    witness: attempt_opencode.TerminalWitness | None,
+) -> None:
+    if witness is None:
+        raise ValueError("retirement lacks its OpenCode terminal witness")
+    if witness.name != f"spore-{attempt}":
+        raise ValueError("retirement terminal witness does not match the attempt")
+    if (
+        start.terminal is None
+        or start.pane is None
+        or witness.tmux_birth_us // 1_000_000 != start.terminal.started_at
+        or witness.pane_birth_us // 1_000_000 != start.pane.started_at
+    ):
+        raise ValueError("retirement terminal witness does not match its launch")
+    if start.server is None:
+        if witness.server_birth_us is not None:
+            raise ValueError("retirement terminal witness has an unexpected server start time")
+    elif (
+        witness.server_birth_us is None
+        or witness.server_birth_us // 1_000_000 != start.server.started_at
+    ):
+        raise ValueError("retirement terminal witness does not match the OpenCode server")
+
+
+def _verify_opencode_retirement(
+    db: sqlite3.Connection, info: recorded_sessions.Attempt, lead: str
+) -> None:
+    attempt = info.spore.attempt
+    if info.harness != "opencode":
+        raise ValueError("retirement does not match an OpenCode attempt")
+    target = attempt_retire.opencode_target(db, attempt, lead)
+    if target.is_failed:
+        failed = attempt_opencode.failed_row(db, attempt)
+        if failed is None or not failed[2].strip():
+            raise ValueError("failed-start retirement lacks a valid OpenCode failure")
+    elif target.session != info.session:
+        raise ValueError("retirement does not match the OpenCode session")
+    if attempt_retire.load_opencode(db, target) is None:
+        raise ValueError("retirement does not match the recorded OpenCode attempt")
+    _verify_opencode_witness(attempt, target.start, target.witness)
+    member_launch = attempt_members.stored(db, attempt)
+    start = (
+        db.execute(
+            "SELECT agent,harness,token FROM attempt_starts WHERE attempt_id=?", (attempt,)
+        ).fetchone()
+        if table_exists(db, "attempt_starts")
+        else None
+    )
+    start_evidence(db, attempt, start, member_launch)
+
+
 def _verify_retirement(
     db: sqlite3.Connection, spore: recorded_sessions.Spore, lead: str, table: str, exited: int
 ) -> None:
@@ -237,6 +292,9 @@ def _verify_retirement(
         raise ValueError("retirement lacks a verified exit for its launch")
     if table == retirement_record.ORIGIN_TABLE:
         _verify_origin_retirement(db, info)
+        return
+    if table == retirement_record.OPENCODE_TABLE:
+        _verify_opencode_retirement(db, info, lead)
         return
     target = attempt_retire.retirement_target(db, attempt, lead)
     if target.table != table or attempt_retire.load(db, attempt, target) is None:
