@@ -189,9 +189,11 @@ def test_codex_ui_gets_no_secret_and_needs_no_injection(site: Installation) -> N
 
 
 @pytest.mark.parametrize("leg", ["codex-server", "codex-ui"])
+@pytest.mark.parametrize("platform", ["darwin", "linux"])
 def test_confined_codex_trusts_the_checkout_and_keeps_sqlite_private(
-    site: Installation, leg: str
+    site: Installation, leg: str, platform: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    monkeypatch.setattr(sys, "platform", platform)
     home = site.home / "worker home"
     checkout = site.home / "assigned.checkout"
     args = site.args(leg)[1:]
@@ -209,6 +211,18 @@ def test_confined_codex_trusts_the_checkout_and_keeps_sqlite_private(
     assert f"sqlite_home={json.dumps(str(home))}" in plan.argv
     assert 'cli_auth_credentials_store="file"' in plan.argv
     assert 'sandbox_mode="danger-full-access"' in plan.argv
+    assert ("allow_login_shell=false" in plan.argv) is (platform == "darwin")
+
+
+@pytest.mark.parametrize("leg", ["codex-server", "codex-ui"])
+def test_unsandboxed_codex_does_not_disable_login_shell(site: Installation, leg: str) -> None:
+    plan = plan_launch(
+        site.runtime / "bin/python",
+        "codex",
+        site.args(leg)[1:],
+        runtime_dir=site.socket_dir,
+    )
+    assert "allow_login_shell=false" not in plan.argv
 
 
 def test_pi_loads_the_packaged_adapter_and_its_own_fixed_variables(site: Installation) -> None:

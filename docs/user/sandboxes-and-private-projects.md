@@ -175,6 +175,9 @@ See [sign-in for sandboxed Codex spores](secrets.md#sign-in-for-sandboxed-codex-
 On macOS, Codex in `nono` uses `/etc/ssl/cert.pem` for TLS verification. A launcher's explicit
 `CODEX_CA_CERTIFICATE`, `SSL_CERT_FILE` or `SSL_CERT_DIR` takes precedence. If the default bundle
 is missing, set `CODEX_CA_CERTIFICATE` in `[codex.env]` to a PEM CA bundle the spore can read.
+On macOS the launcher also passes `allow_login_shell=false` to sandboxed Codex workers so commands
+that Codex starts keep the launcher's `PATH` order, and a request for a login shell is refused. A
+command that itself calls `/bin/zsh -lc` is not covered.
 
 `nono` confines the Codex app-server, remote terminal and their tools. Both Codex processes share
 one mode `0700` `CODEX_HOME` beside the checkout, with a private SQLite database and read-only links

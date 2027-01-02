@@ -677,10 +677,12 @@ def _codex_sandbox_options(sandbox: tuple[Path, Path] | None) -> tuple[str, ...]
         ("cli_auth_credentials_store", "file"),
         ("sandbox_mode", "danger-full-access"),
     )
+    no_login_shell = ("-c", "allow_login_shell=false") if sys.platform == "darwin" else ()
     return (
         "-c",
         trusted,
         *(arg for key, value in settings for arg in ("-c", f"{key}={_toml_string(value)}")),
+        *no_login_shell,
     )
 
 
