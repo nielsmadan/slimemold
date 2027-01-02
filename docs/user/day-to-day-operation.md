@@ -352,8 +352,9 @@ that would end it:
 Add `--json` for one JSON document on standard output (progress goes to standard error). Exit codes:
 0 all done (or preview), 1 failure, 2 refused (nothing done), 3 not finished (some agent is
 `not restarted`, `not back` or `not reached`), 130 interrupted. `restart` refuses while starts are
-paused. Forced ends are recorded in `restart.forced.json`; `slimemold log` logs `restart-request`
-(`ending`, `asked_by`, and top-level `by` naming the caller agent or user) and `restart-result`.
+paused. Forced ends are recorded in `restart.forced.json`; history records `restart-request`
+(`ending`, `asked_by`, and `target` for one agent) and `restart-result`, while `slimemold log`
+shows `by`, `target`, and `ending` on `restart-request`.
 After interruption, `--all` skips agents restarted within the last hour; an applied service tick
 takes over killed runs from `restart.json` within 30 minutes. One group holds the clock lock for at
 most 25 minutes; a pause ends waits within seconds. An agent that opens a new session inside the

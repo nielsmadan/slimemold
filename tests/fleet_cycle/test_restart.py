@@ -1272,12 +1272,13 @@ def test_a_listed_agent_restarts_one_other_agent_and_records_caller_and_option(
     assert town.agents["alder"][0] == "new-alder"
     [event] = town.events("restart-request")
     assert event["asked_by"]["agent"] == "cedar"  # type: ignore[index]
+    assert event["target"] == "alder"
     assert event["ending"] == ending
     capsys.readouterr()
     assert main(["log", "--state-dir", str(town.state), "--json"]) == 0
     entries = json.loads(capsys.readouterr().out)["entries"]
     row = next(entry for entry in entries if entry["action"] == "restart-request")
-    assert row["by"] == "cedar" and row["ending"] == ending
+    assert row["by"] == "cedar" and row["target"] == "alder" and row["ending"] == ending
 
 
 def test_a_listed_agent_cannot_restart_all_itself_unlisted_or_while_paused(
@@ -1440,3 +1441,20 @@ def test_a_nearer_unlisted_session_below_a_listed_ancestor_is_refused(
         in capsys.readouterr().err
     )
     assert town.agents["birch"][0] == "old-birch"
+
+
+def test_a_held_single_target_is_still_named_in_restart_request_and_log(
+    town: Town, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    as_agent(town, "cedar", monkeypatch)
+    monkeypatch.setattr(service_policy, "installed_restart_callers", lambda: frozenset({"cedar"}))
+    monkeypatch.setattr(Services, "provider_hold", lambda self, agent: "provider out")
+    assert main(["restart", "alder", "--apply"]) == 3
+    [event] = town.events("restart-request")
+    assert event["agents"] == [] and event["target"] == "alder"
+    assert event["asked_by"]["agent"] == "cedar"  # type: ignore[index]
+    capsys.readouterr()
+    assert main(["log", "--state-dir", str(town.state), "--json"]) == 0
+    entries = json.loads(capsys.readouterr().out)["entries"]
+    row = next(entry for entry in entries if entry["action"] == "restart-request")
+    assert row["by"] == "cedar" and row["target"] == "alder" and row["ending"] is None

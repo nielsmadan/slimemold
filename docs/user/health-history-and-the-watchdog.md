@@ -465,7 +465,7 @@ if the store or cursor cannot be read.
   Outcome classes: `ok`, `pending`, `error`, `skipped` (unknown outcomes keep their spelling as
   `pending`). Poll events also include `repo`, `number`, `finding`, `task`, `attempt`, `worker`,
   `runs` when recorded; `pace-move`, `provider-request`, and `restart-request` add their own fields
-  (`restart-request` adds `by` and `ending`).
+  (`restart-request` adds `by`, `ending`, and `target` for one agent).
 - **`status`:** `--limit 1..200` (default `50`) recent triggers plus latest trigger per observed
   agent. Live `phase` and `session_id` stay `null` with a warning because `slimemold status` does
   not yet query Bellhop's read-only inventory.

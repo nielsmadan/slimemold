@@ -188,6 +188,7 @@ def apply_restart(args: argparse.Namespace) -> int:
             "event": "restart-request",
             "all": view.scope.everyone,
             "agents": list(view.scope.names),
+            **({} if args.agent is None else {"target": args.agent}),
             "ending": ending,
             "asked_by": who,
         }
