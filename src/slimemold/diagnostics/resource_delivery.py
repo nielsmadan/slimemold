@@ -22,6 +22,7 @@ OUTAGE_WAIT = 15 * 60
 OUTAGE_GAP = 15 * 60
 CRITICAL_DISK_COOLDOWN = 60 * 60
 DISK_STAGE = "disk-critical-"
+DISK_SEVERE_STAGE = f"{DISK_STAGE}severe-"
 RETRY_DELAY = 5 * 60
 RETRY_WINDOW = 2 * 60 * 60
 RETENTION = 3 * 24 * 60 * 60
@@ -106,6 +107,7 @@ class Finding:
     recovering: bool
     memory_processes_unavailable: bool = False
     critical_since: int | None = None
+    disk_severe: bool = False
 
     @property
     def critical_stage(self) -> str:
@@ -127,9 +129,11 @@ def sample_fresh(latest: object, now: int) -> bool:
 
 def current_findings(snapshot: Mapping[str, object], now: int) -> tuple[Finding, ...]:
     value = snapshot.get("findings")
-    if not sample_fresh(snapshot.get("latest"), now) or not isinstance(value, list):
+    latest = snapshot.get("latest")
+    if not sample_fresh(latest, now) or not isinstance(value, list):
         return ()
-    return tuple(finding for item in value if (finding := parse_finding(item)))
+    disk = latest.get("disk") if isinstance(latest, dict) else None
+    return tuple(finding for item in value if (finding := parse_finding(item, disk=disk)))
 
 
 def confirmed_resolutions(snapshot: Mapping[str, object]) -> frozenset[str]:
@@ -185,7 +189,23 @@ def observe(path: Path, now: int) -> Observation:
     return Observation(findings, tracked, coverage, resolved)
 
 
-def parse_finding(value: object) -> Finding | None:
+def _severe_disk(value: Mapping[str, object], disk: object) -> bool:
+    source = value if ("free_bytes" in value or "thresholds" in value) else disk
+    if not isinstance(source, dict):
+        return False
+    free_bytes = source.get("free_bytes")
+    limits = source.get("thresholds")
+    floor_bytes = limits.get("free_floor_bytes") if isinstance(limits, dict) else None
+    return (
+        type(free_bytes) is int
+        and free_bytes >= 0
+        and type(floor_bytes) is int
+        and floor_bytes > 0
+        and free_bytes * 2 < floor_bytes
+    )
+
+
+def parse_finding(value: object, *, disk: object = None) -> Finding | None:
     if not isinstance(value, dict):
         return None
     episode, kind = value.get("id"), value.get("kind")
@@ -199,14 +219,15 @@ def parse_finding(value: object) -> Finding | None:
     memory_unavailable = (
         kind == "memory_pressure" and value.get("memory_processes_unavailable") is True
     )
+    disk_critical = kind == "disk" and value.get("severity") == "critical"
     return Finding(
         episode,
         kind,
-        (kind == "memory_pressure" and value.get("pressure") == "critical")
-        or (kind == "disk" and value.get("severity") == "critical"),
+        (kind == "memory_pressure" and value.get("pressure") == "critical") or disk_critical,
         value.get("recovering") is True,
         memory_unavailable,
         since if kind == "disk" and type(since := value.get("critical_since")) is int else None,
+        disk_critical and _severe_disk(value, disk),
     )
 
 
@@ -329,19 +350,41 @@ def _memory_summary(finding: Finding) -> str:
     return ""
 
 
-def finding_signal(
+def _critical_target(
+    finding: Finding,
+    phases: Mapping[tuple[str, str], Phase],
+    cooling: bool,
+    severe_cooling: bool,
+) -> tuple[str, Phase | None, bool]:
+    stage = finding.critical_stage
+    critical = phases.get((finding.episode, stage))
+    if finding.kind != "disk":
+        return stage, critical, False
+    severe_stage = f"{DISK_SEVERE_STAGE}{finding.critical_since or 0}"
+    severe = phases.get((finding.episode, severe_stage))
+    if finding.disk_severe:
+        if critical is not None and critical.token is not None:
+            return stage, critical, False
+        return severe_stage, severe, severe_cooling
+    if severe is not None:
+        return severe_stage, severe, cooling
+    return stage, critical, cooling
+
+
+def finding_signal(  # noqa: PLR0913
     finding: Finding,
     phases: Mapping[tuple[str, str], Phase],
     tracked: frozenset[str] | None,
     now: int,
     *,
     cooling: bool = False,
+    severe_cooling: bool = False,
 ) -> Signal | None:
     if finding.recovering:
         return None
     episode, label = finding.episode, KINDS[finding.kind]
-    stage = finding.critical_stage
-    initial, critical = (phases.get((episode, name)) for name in ("initial", stage))
+    initial = phases.get((episode, "initial"))
+    stage, critical, held_back = _critical_target(finding, phases, cooling, severe_cooling)
     accepted = max(
         (
             phase.accepted
@@ -352,7 +395,6 @@ def finding_signal(
         ),
         default=None,
     )
-    held_back = finding.kind == "disk" and cooling
     critical_pending = critical is not None and critical.token is not None
     summary = _memory_summary(finding)
     if (finding.critical and critical is None and not held_back) or (
@@ -373,13 +415,15 @@ def finding_signal(
     return None
 
 
-def disk_cooling(db: sqlite3.Connection, monitor: str, now: int) -> bool:
+def disk_cooling(
+    db: sqlite3.Connection, monitor: str, now: int, *, prefix: str = DISK_STAGE
+) -> bool:
     latest = db.execute(
         "SELECT MAX(COALESCE(phases.accepted, wakes.created)) FROM phases "
         "LEFT JOIN wakes ON wakes.token = phases.token "
         "WHERE phases.monitor = ? AND phases.stage LIKE ? || '%' "
         "AND (phases.accepted IS NOT NULL OR wakes.message IS NOT NULL)",
-        (monitor, DISK_STAGE),
+        (monitor, prefix),
     ).fetchone()[0]
     return latest is not None and 0 <= now - latest < CRITICAL_DISK_COOLDOWN
 
@@ -494,10 +538,16 @@ def prepare(
     )
     db.execute("DELETE FROM phases WHERE token IS NULL AND seen < ?", (now - RETENTION,))
     cooling = disk_cooling(db, monitor, now)
+    severe_cooling = disk_cooling(db, monitor, now, prefix=DISK_SEVERE_STAGE)
     findings = [
         signal
         for finding in view.findings
-        if (signal := finding_signal(finding, phases, tracked, now, cooling=cooling)) is not None
+        if (
+            signal := finding_signal(
+                finding, phases, tracked, now, cooling=cooling, severe_cooling=severe_cooling
+            )
+        )
+        is not None
     ]
     signals = sorted(
         [*coverage, *checks, *owner_reviews, *findings], key=lambda item: item.priority

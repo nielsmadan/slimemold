@@ -866,3 +866,314 @@ def test_managed_monitor_wakes_via_bellhop_send_with_receipt(
     assert len(calls) == 1
     assert calls[0][:2] == ("bellhop", "send")
     assert "Review critical disk space" in calls[0][10]
+
+
+def test_severe_drop_wakes_early_once_during_disk_cooldown(configured: Scenario) -> None:
+    policy = DiskPolicy(available_warning_bytes=100, free_floor_bytes=15)
+
+    def step_disk(minute: int, free: int, *, deliver: bool = True) -> None:
+        elapsed = 60 * minute
+        disk_reading = DiskReading("/", 1_000, free, 900, "macos_important")
+        sample = Sample(
+            "boot", START + elapsed, float(elapsed), "normal", (), {}, (), disk=disk_reading
+        )
+        assert resource_history.record(configured.readings, sample, {}, (), policy)
+        if deliver:
+            configured.step(elapsed)
+
+    step_disk(0, 14)
+    assert len(launches(configured)) == 1
+    for minute in (1, 2, 3):
+        step_disk(minute, 8)
+    assert len(launches(configured)) == 1
+    step_disk(4, 1)
+    assert len(launches(configured)) == 2
+    assert "Review critical disk space" in launches(configured)[1][1]
+    for minute in range(5, 66):
+        step_disk(minute, 1, deliver=minute in (5, 10, 60, 65))
+    for minute in range(66, 71):
+        step_disk(minute, 10, deliver=minute == 70)
+    critical_prompts = [
+        prompt for _, prompt in launches(configured) if "Review critical disk space" in prompt
+    ]
+    assert len(critical_prompts) == 2
+    with closing(sqlite3.connect(configured.ledger)) as db:
+        stages = {
+            row[0]
+            for row in db.execute(
+                "SELECT stage FROM phases WHERE stage LIKE ? || '%'",
+                (resource_delivery.DISK_STAGE,),
+            )
+        }
+    assert stages == {
+        f"{resource_delivery.DISK_STAGE}{START}",
+        f"{resource_delivery.DISK_STAGE}severe-{START}",
+    }
+
+
+def test_disk_started_severe_does_not_rewake_when_staying_low_or_warming(
+    configured: Scenario,
+) -> None:
+    policy = DiskPolicy(available_warning_bytes=100, free_floor_bytes=15)
+    for minute in range(66):
+        elapsed = 60 * minute
+        free = 10 if minute >= 65 else 1
+        sample = Sample(
+            "boot",
+            START + elapsed,
+            float(elapsed),
+            "normal",
+            (),
+            {},
+            (),
+            disk=DiskReading("/", 1_000, free, 900, "macos_important"),
+        )
+        assert resource_history.record(configured.readings, sample, {}, (), policy)
+        if minute in (0, 5, 65):
+            configured.step(elapsed)
+    critical_prompts = [
+        prompt for _, prompt in launches(configured) if "Review critical disk space" in prompt
+    ]
+    assert len(critical_prompts) == 1
+
+
+@pytest.mark.parametrize(
+    ("item", "fallback_disk", "expected"),
+    [
+        pytest.param(
+            {"free_bytes": 7, "thresholds": {"free_floor_bytes": 14}}, None, False, id="exact-half"
+        ),
+        pytest.param(
+            {"free_bytes": 6, "thresholds": {"free_floor_bytes": 14}}, None, True, id="below-half"
+        ),
+        pytest.param(
+            {"free_bytes": 7, "thresholds": {"free_floor_bytes": 15}},
+            None,
+            True,
+            id="odd-floor-below",
+        ),
+        pytest.param(
+            {"free_bytes": 8, "thresholds": {"free_floor_bytes": 15}},
+            None,
+            False,
+            id="odd-floor-above",
+        ),
+        pytest.param({"thresholds": {"free_floor_bytes": 15}}, None, False, id="missing-free"),
+        pytest.param({"free_bytes": 1}, None, False, id="missing-thresholds"),
+        pytest.param(
+            {"free_bytes": 1, "thresholds": {"free_floor_bytes": 0}}, None, False, id="zero-floor"
+        ),
+        pytest.param(
+            {"free_bytes": 1, "thresholds": {"free_floor_bytes": None}},
+            None,
+            False,
+            id="null-floor",
+        ),
+        pytest.param(
+            {"free_bytes": "1", "thresholds": {"free_floor_bytes": 15}}, None, False, id="str-free"
+        ),
+        pytest.param(
+            {"free_bytes": False, "thresholds": {"free_floor_bytes": 15}},
+            None,
+            False,
+            id="bool-free",
+        ),
+        pytest.param(
+            {"free_bytes": -1, "thresholds": {"free_floor_bytes": 15}},
+            None,
+            False,
+            id="negative-free",
+        ),
+        pytest.param(
+            {"free_bytes": 1, "thresholds": {"free_floor_bytes": True}},
+            None,
+            False,
+            id="bool-floor",
+        ),
+        pytest.param(
+            {"severity": "warning", "free_bytes": 1, "thresholds": {"free_floor_bytes": 15}},
+            None,
+            False,
+            id="not-critical",
+        ),
+        pytest.param(
+            {"free_bytes": "bad", "thresholds": {"free_floor_bytes": 15}},
+            {"free_bytes": 1, "thresholds": {"free_floor_bytes": 15}},
+            False,
+            id="invalid-explicit-no-fallback",
+        ),
+        pytest.param(
+            {},
+            {"free_bytes": 1, "thresholds": {"free_floor_bytes": 15}},
+            True,
+            id="fallback-latest-disk",
+        ),
+    ],
+)
+def test_parse_finding_severe_disk_checks_threshold_and_types(
+    item: JSON, fallback_disk: JSON | None, expected: bool
+) -> None:
+    base = disk("critical")
+    parsed = resource_delivery.parse_finding({**base, **item}, disk=fallback_disk)
+    assert parsed is not None
+    assert parsed.disk_severe is expected
+
+
+def test_severe_drop_in_new_episode_bypasses_cooldown_and_restarts_it(scenario: Scenario) -> None:
+    scenario.findings = [
+        {**disk("critical", since=START), "free_bytes": 14, "thresholds": {"free_floor_bytes": 15}}
+    ]
+    scenario.step()
+    assert len(launches(scenario)) == 1
+    scenario.findings = [
+        {
+            **disk("critical", since=START + NUDGE, episode=CPU),
+            "free_bytes": 1,
+            "thresholds": {"free_floor_bytes": 15},
+        }
+    ]
+    scenario.step(NUDGE)
+    assert len(launches(scenario)) == 2
+    assert f"Review critical disk space {CPU}." in launches(scenario)[1][1]
+    third = "resource-" + "3" * 32
+    scenario.findings = [
+        {
+            **disk("critical", since=START + 2 * NUDGE, episode=third),
+            "free_bytes": 14,
+            "thresholds": {"free_floor_bytes": 15},
+        }
+    ]
+    scenario.step(NUDGE + HOUR - 1)
+    assert len(launches(scenario)) == 2
+    scenario.step(NUDGE + HOUR)
+    assert len(launches(scenario)) == 3
+
+
+def test_pending_normal_critical_wake_retries_without_duplicate_severe_wake(
+    scenario: Scenario,
+) -> None:
+    scenario.bellhop.states.extend(["pending", "sent"])
+    scenario.findings = [
+        {**disk("critical", since=START), "free_bytes": 14, "thresholds": {"free_floor_bytes": 15}}
+    ]
+    scenario.step()
+    assert len(launches(scenario)) == 1
+    scenario.findings = [
+        {**disk("critical", since=START), "free_bytes": 1, "thresholds": {"free_floor_bytes": 15}}
+    ]
+    scenario.step(NUDGE)
+    assert len(launches(scenario)) == 1
+    assert scenario.bellhop.calls[-1] == ("bellhop", "status", "bh_000000000001")
+    scenario.step(2 * NUDGE)
+    assert len(launches(scenario)) == 2
+    assert f"Review critical disk space {MEMORY}." in launches(scenario)[1][1]
+
+
+@pytest.mark.parametrize(
+    ("token", "accepted", "message", "cooling_now"),
+    [
+        pytest.param("tok-draft", None, None, False, id="unaccepted-unsent-draft"),
+        pytest.param("tok-queued", None, "bh_000000000001", True, id="queued-wake"),
+        pytest.param(None, START, None, True, id="accepted-phase"),
+        pytest.param(None, None, None, False, id="settled-unaccepted"),
+    ],
+)
+def test_disk_cooling_requires_accepted_or_queued_wake(
+    tmp_path: Path,
+    token: str | None,
+    accepted: int | None,
+    message: str | None,
+    cooling_now: bool,
+) -> None:
+    with closing(resource_delivery.ledger(tmp_path / "delivery.sqlite3")) as db, db:
+        if token is not None:
+            db.execute(
+                "INSERT INTO wakes (token, monitor, body, created, due, message) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
+                (token, MONITOR, "notice", START, START, message),
+            )
+        db.execute(
+            "INSERT INTO phases (monitor, episode, stage, token, accepted, seen) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            (MONITOR, MEMORY, f"{resource_delivery.DISK_STAGE}{START}", token, accepted, START),
+        )
+        assert resource_delivery.disk_cooling(db, MONITOR, START + NUDGE) is cooling_now
+        assert resource_delivery.disk_cooling(db, MONITOR, START + HOUR) is False
+
+
+@pytest.mark.parametrize(
+    ("stage", "wake_state", "cooling_now"),
+    [
+        pytest.param(
+            f"{resource_delivery.DISK_SEVERE_STAGE}{START}",
+            ("tok-draft", None, None),
+            False,
+            id="unaccepted-unsent-severe-draft",
+        ),
+        pytest.param(
+            f"{resource_delivery.DISK_STAGE}{START}",
+            (None, START, None),
+            False,
+            id="accepted-mild-wake-does-not-cool-severe",
+        ),
+        pytest.param(
+            f"{resource_delivery.DISK_SEVERE_STAGE}{START}",
+            ("tok-queued", None, "bh_000000000001"),
+            True,
+            id="queued-severe-wake",
+        ),
+        pytest.param(
+            f"{resource_delivery.DISK_SEVERE_STAGE}{START}",
+            (None, START, None),
+            True,
+            id="accepted-severe-wake",
+        ),
+    ],
+)
+def test_severe_disk_cooling_boundary(
+    tmp_path: Path,
+    stage: str,
+    wake_state: tuple[str | None, int | None, str | None],
+    cooling_now: bool,
+) -> None:
+    token, accepted, message = wake_state
+    prefix = resource_delivery.DISK_SEVERE_STAGE
+    with closing(resource_delivery.ledger(tmp_path / "delivery.sqlite3")) as db, db:
+        if token is not None:
+            db.execute(
+                "INSERT INTO wakes (token, monitor, body, created, due, message) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
+                (token, MONITOR, "notice", START, START, message),
+            )
+        db.execute(
+            "INSERT INTO phases (monitor, episode, stage, token, accepted, seen) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            (MONITOR, MEMORY, stage, token, accepted, START),
+        )
+        assert (
+            resource_delivery.disk_cooling(db, MONITOR, START + NUDGE, prefix=prefix) is cooling_now
+        )
+        assert resource_delivery.disk_cooling(db, MONITOR, START + HOUR, prefix=prefix) is False
+
+
+@pytest.mark.parametrize(
+    "pattern",
+    [
+        pytest.param((1, 1, 1, 1, 16), id="same-finding-refreshed-critical-since"),
+        pytest.param((1, 16, 16, 16, 16), id="new-finding-ids"),
+    ],
+)
+def test_oscillating_severe_drops_wake_once_per_hour(
+    configured: Scenario, pattern: tuple[int, ...]
+) -> None:
+    def reading(minute: int) -> DiskReading:
+        return DiskReading("/", 1_000, pattern[minute % len(pattern)], 900, "macos_important")
+
+    assert simulate(configured, 60, reading).count("Review critical disk space") == 1
+    policy = DiskPolicy(available_warning_bytes=100, free_floor_bytes=15)
+    elapsed = 60 * 60
+    sample = Sample("boot", START + elapsed, float(elapsed), "normal", (), {}, (), disk=reading(60))
+    assert resource_history.record(configured.readings, sample, {}, (), policy)
+    configured.step(elapsed)
+    prompts = "\n".join(prompt for _, prompt in launches(configured))
+    assert prompts.count("Review critical disk space") == 2

@@ -1,4 +1,5 @@
 from collections import defaultdict
+from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from typing import Literal, NotRequired, TypedDict, cast
 from uuid import uuid4
@@ -326,6 +327,11 @@ def usage_bound(prior: float | None, now: float | None, *, lower: bool) -> float
     return min(prior, now) if lower else max(prior, now)
 
 
+def _is_available_low(details: Mapping[str, object]) -> bool:
+    breach = details.get("breach")
+    return isinstance(breach, dict) and breach.get("reason") == "available_low"
+
+
 def carried_details(
     measurement: Measurement, prior: Window | None, now: Reading
 ) -> dict[str, object]:
@@ -334,14 +340,19 @@ def carried_details(
         **{key: before[key] for key in ("breach", "critical_since") if key in before},
         **measurement.details,
     }
+    if (
+        before.get("breached_available") is True
+        or _is_available_low(before)
+        or _is_available_low(measurement.details)
+    ):
+        details["breached_available"] = True
     if details.get("severity") == "critical" and before.get("severity") != "critical":
         details["critical_since"] = now["at"]
     return details
 
 
 def breached_available(prior: Window) -> bool:
-    breach = cast(dict[str, object], prior.details["breach"])
-    return breach["reason"] == "available_low"
+    return prior.details.get("breached_available") is True or _is_available_low(prior.details)
 
 
 def holds_disk(prior: Window, observed: Measurement | None, now: Reading) -> bool:
